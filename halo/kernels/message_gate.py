@@ -194,7 +194,7 @@ class _DualRMSNormCat(torch.autograd.Function):
             m2d, _ = _as_2d_rows(message)
             n_rows, hidden_size = h2d.shape
             single_tile, block_h, num_warps = _norm_tile_cfg(hidden_size)
-            save_for_bwd = bool(torch.is_grad_enabled() and any(ctx.needs_input_grad[:2]))
+            save_for_bwd = bool(any(ctx.needs_input_grad[:2]))
 
             out = torch.empty((n_rows, 2 * hidden_size), device=h2d.device, dtype=out_dtype)
             rstd_h = torch.empty((n_rows,), device=h2d.device, dtype=torch.float32) if save_for_bwd else h2d
@@ -286,7 +286,7 @@ class _TanhGateMixPacked(torch.autograd.Function):
             g2d, _ = _as_2d_rows(gates_2h)
             hidden_size = h2d.shape[1]
             out = _launch_tanh_mix_fwd(h2d, m2d, g2d[:, :hidden_size], g2d[:, hidden_size:])
-        if torch.is_grad_enabled() and any(ctx.needs_input_grad):
+        if any(ctx.needs_input_grad):
             ctx.save_for_backward(h2d, m2d, g2d)
             ctx.lead = lead
         return out.view(*lead, hidden_size)
@@ -321,7 +321,7 @@ class _TanhGateMixSeparate(torch.autograd.Function):
             mg2d, _ = _as_2d_rows(mg_raw)
             hidden_size = h2d.shape[1]
             out = _launch_tanh_mix_fwd(h2d, m2d, fg2d, mg2d)
-        if torch.is_grad_enabled() and any(ctx.needs_input_grad):
+        if any(ctx.needs_input_grad):
             ctx.save_for_backward(h2d, m2d, fg2d, mg2d)
             ctx.lead = lead
         return out.view(*lead, hidden_size)

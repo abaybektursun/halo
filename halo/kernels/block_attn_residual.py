@@ -417,7 +417,7 @@ class _FusedBlockAttnResidual(torch.autograd.Function):
             k_pad = max(4, triton.next_power_of_2(kp1))
             use_reg = kp1 <= 16 and q_pad <= 16
             block_h = _select_block_h(hidden, q_pad)
-            save_for_bwd = bool(torch.is_grad_enabled() and any(ctx.needs_input_grad[:4]))
+            save_for_bwd = bool(any(ctx.needs_input_grad[:4]))
 
             out = torch.empty((n_tokens, n_queries, hidden), device=p2d.device, dtype=torch.float32)
             need_bufs = save_for_bwd or not use_reg

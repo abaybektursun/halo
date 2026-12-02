@@ -35,6 +35,20 @@ _ATTENTION_CLASSES = (
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
+# Compact fallback for GPUs with <= 100 KiB opt-in SMEM per block (e.g. Ada SM89 L40S, where 32/64/64/32 needs 128 KiB).
+_KERNEL_OPTIONS_COMPACT = {"BLOCK_M1": 32, "BLOCK_N1": 32, "BLOCK_M2": 32, "BLOCK_N2": 32}
+_COMPACT_SMEM_THRESHOLD = 131584
+
+
+def _select_kernel_options(query: torch.Tensor) -> dict[str, int] | None:
+    if query.dtype == torch.float32:
+        return None
+    if query.device.type == "cuda":
+        smem_optin = getattr(torch.cuda.get_device_properties(query.device), "shared_memory_per_block_optin", 0)
+        if 0 < smem_optin < _COMPACT_SMEM_THRESHOLD:
+            return _KERNEL_OPTIONS_COMPACT
+    return _KERNEL_OPTIONS
+
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -233,7 +247,7 @@ def inkling2_relative_flex_attention(
         "scale": scaling,
         "enable_gqa": key.shape[1] != query.shape[1],
         "return_aux": AuxRequest(lse=True),
-        "kernel_options": None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
+        "kernel_options": _select_kernel_options(query),
     }
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
         if batched:

@@ -88,7 +88,8 @@ _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 def _unweighted_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     """Fused ATen RMSNorm for Inkling 2's weightless ``UnweightedRMSNorm`` (``v_norm`` in every attention layer)."""
-    return F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, self.variance_epsilon)
+    eps = getattr(self, "eps", getattr(self, "variance_epsilon", 1e-6))
+    return F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, eps)
 
 
 def _can_concat_gate_linears(fg: nn.Module, mg: nn.Module) -> bool:
