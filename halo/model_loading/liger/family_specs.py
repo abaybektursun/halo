@@ -12,7 +12,7 @@ _WITHHOLDABLE_UPSTREAM_ROLES = {"rms_norm": "rms_norm", "swiglu": "glu_mlp", "ge
 
 _RMS_NORM_CASTING_MODES = ("llama", "gemma")
 
-_RmsNormKernel = Literal["liger", "native"]
+_RmsNormKernel = Literal["liger", "native", "hybrid"]
 _RMS_NORM_KERNELS = get_args(_RmsNormKernel)
 
 
@@ -32,8 +32,11 @@ class LigerFamilySpec:
     rms_norm_casting_mode: str = "llama"
     rms_norm_offset: float = 0.0
     # "liger" swaps in LigerRMSNorm; "native" torch's fused `F.rms_norm` under the same mode (offset 0 only), which
-    # also serves weightless norms and is several times cheaper to launch and run.
+    # also serves weightless norms and is several times cheaper to launch and run; "hybrid" routes weightless norms
+    # and small token counts (`<= 2048`) to `F.rms_norm` and larger CUDA batches (or non-zero offsets) to LigerRMSNorm.
     rms_norm_kernel: _RmsNormKernel = "liger"
+    # Per-class offset overrides for families that mix plain (`0.0`) and centered (`1.0`) RMSNorm classes.
+    rms_norm_class_offsets: tuple[tuple[str, float], ...] = ()
     # Gated norm classes: `norm(x) * weight * act(gate)` over the last dim, served by `fla`'s fused kernel
     # under the same `rms_norm` flag. A grouped gated norm is a different function and must not be listed.
     gated_rms_norm: tuple[str, ...] = ()
@@ -96,6 +99,12 @@ class LigerFamilySpec:
                 f"LigerFamilySpec for {self.model_types} pairs the native RMSNorm with offset "
                 f"{self.rms_norm_offset}; the native kernel implements offset 0 only"
             )
+        unknown_offsets = sorted({name for name, _ in self.rms_norm_class_offsets} - set(self.rms_norm))
+        if unknown_offsets:
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} declares rms_norm_class_offsets for {unknown_offsets}, "
+                f"which are not listed in rms_norm={self.rms_norm}"
+            )
         if self.upstream_off and not self.delegates_to_upstream:
             raise ValueError(f"LigerFamilySpec for {self.model_types} withholds upstream flags but does not delegate")
         for flag in self.upstream_off:
@@ -113,6 +122,13 @@ class LigerFamilySpec:
                 f"LigerFamilySpec for {self.model_types} delegates to upstream Liger but adds no role "
                 f"of its own to a native modeling module; drop it and resolve on the upstream registry."
             )
+
+    def norm_offset(self, class_name: str) -> float:
+        """Offset added to ``weight`` for ``class_name``, falling back to :attr:`rms_norm_offset`."""
+        for name, offset in self.rms_norm_class_offsets:
+            if name == class_name:
+                return offset
+        return self.rms_norm_offset
 
 
 # A multimodal wrapper is listed only where its text tower can be nothing but the family named here; one
@@ -355,5 +371,21 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         remote_classes=("BailingMoeV3RMSNorm", "BailingMoeV3MLP"),
         rms_norm=("BailingMoeV3RMSNorm",),
         glu_mlp=("BailingMoeV3MLP",),
+    ),
+    # Meta Muse Glimmer (30B VLM). `MuseGlimmerRMSNorm` uses offset 0 with weightless QK/embedding norms;
+    # `MuseGlimmerTextCenteredRMSNorm` uses Gemma-style `(1 + w)` sandwich norms. Hybrid RMSNorm serves weightless
+    # norms and small batches (`<= 2048` tokens) via `F.rms_norm` and larger CUDA batches via `LigerRMSNorm`; FLCE
+    # defaults on through the zero-sync softcap linear cross-entropy kernel (`[B*S, 202048]` logits plane).
+    LigerFamilySpec(
+        model_types=("muse_glimmer", "muse_glimmer_text"),
+        modeling_module="transformers.models.muse_glimmer.modeling_muse_glimmer",
+        rms_norm=("MuseGlimmerRMSNorm", "MuseGlimmerTextCenteredRMSNorm"),
+        rms_norm_casting_mode="gemma",
+        rms_norm_kernel="hybrid",
+        rms_norm_class_offsets=(("MuseGlimmerTextCenteredRMSNorm", 1.0),),
+        glu_mlp=("MuseGlimmerTextMLP",),
+        causal_lm=("MuseGlimmerForConditionalGeneration",),
+        rope=True,
+        flce_default=True,
     ),
 )
