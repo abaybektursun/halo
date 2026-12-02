@@ -314,7 +314,12 @@ def _extract_valid_text_chunk(
     length: int,
 ) -> list[str]:
     """Slice ``text_col`` (respecting ``_indices`` when present) and filter null/empty UTF-8 rows in C++."""
-    chunk = text_col.slice(start, length) if indices_col is None else text_col.take(indices_col.slice(start, length))
+    if indices_col is None:
+        chunk = text_col.slice(start, length)
+        if hasattr(pa.types, "is_string_view") and pa.types.is_string_view(chunk.type):
+            chunk = chunk.cast(pa.large_string())
+    else:
+        chunk = text_col.take(indices_col.slice(start, length))
     if chunk.null_count == length:
         return []
     non_empty = pc.greater(pc.binary_length(chunk), 0)
@@ -428,6 +433,9 @@ def _fast_tokenize_text_dataset(
         or (hasattr(pa.types, "is_string_view") and pa.types.is_string_view(text_type))
     )
     indices_col = dataset._indices.column(0) if getattr(dataset, "_indices", None) is not None else None
+    if indices_col is not None and hasattr(pa.types, "is_string_view") and pa.types.is_string_view(text_type):
+        text_col = text_col.cast(pa.large_string())
+        text_type = text_col.type
 
     def _iter_valid_text_chunks() -> Iterator[list[str]]:
         if not is_utf8:

@@ -183,14 +183,20 @@ def test_fast_tokenization_all_rejected_raises_loud(tmp_path, monkeypatch, pack_
     assert not list(tmp_path.glob("fast-tokenize-*.arrow"))
 
 
-@pytest.mark.parametrize("pack_sequences", [False, True], ids=["unpacked", "packed_disk_backed"])
-def test_fast_tokenization_string_view_parity(tmp_path, monkeypatch, pack_sequences):
-    """PyArrow 24+ string_view columns must tokenize bit-identically and never silently drop rows."""
+@pytest.mark.parametrize(
+    ("pack_sequences", "with_indices"),
+    [(False, False), (True, False), (False, True)],
+    ids=["unpacked", "packed_disk_backed", "indexed_select"],
+)
+def test_fast_tokenization_string_view_parity(tmp_path, monkeypatch, pack_sequences, with_indices):
+    """PyArrow 24+ string_view columns (with or without _indices) must tokenize bit-identically."""
     monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", tmp_path)
     tokenizer = _build_fast_bpe_tokenizer(with_eos=True)
     texts = _edge_case_texts()
     table = pa.table({"text": pa.array(texts, type=pa.string_view())})
     dataset = Dataset(table)
+    if with_indices:
+        dataset = dataset.select(list(reversed(range(len(dataset)))))
     assert pa.types.is_string_view(dataset.data.column("text").type)
 
     config = PreprocessingConfig(
