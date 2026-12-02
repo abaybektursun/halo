@@ -11,11 +11,22 @@ import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTarget
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.fused_glu import SoftcappedSwiGLUCombine
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 # This layer's buffers per frozen projection: packed data, block scales, NVFP4's per-expert global scale.
 _FROZEN_PARTS = ("_frozen_data", "_frozen_scales", "_frozen_global")
+
+
+def _extract_softcaps(act_fn: object) -> tuple[float, float] | None:
+    gate_mod = getattr(act_fn, "gate_softcap", None)
+    up_mod = getattr(act_fn, "up_softcap", None)
+    gate_cap = getattr(gate_mod, "softcap", gate_mod)
+    up_cap = getattr(up_mod, "softcap", up_mod)
+    if isinstance(gate_cap, (int, float)) and isinstance(up_cap, (int, float)) and gate_cap > 0 and up_cap > 0:
+        return float(gate_cap), float(up_cap)
+    return None
 
 
 class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
@@ -38,10 +49,11 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
             return F.linear(self._router_input(flat).float(), self.gate.weight.float())
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
-        """``Inkling2SoftcappedSwiGLU(gate, up)`` is the whole combine. The latch takes the bound ``forward``: assigning
-        the module would register it as a submodule and leave the class-level ``None`` latch in place."""
+        """Latch our packed Triton :class:`SoftcappedSwiGLUCombine` over ``gate_up`` when caps are readable, falling
+        back to ``experts.act_fn.forward`` otherwise."""
         self.act_fn = experts.act_fn
-        self._fused_glu_mul = experts.act_fn.forward
+        caps = _extract_softcaps(experts.act_fn)
+        self._fused_glu_mul = SoftcappedSwiGLUCombine(*caps) if caps is not None else experts.act_fn.forward
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         slots = self.FAMILY.frozen_expert_slots

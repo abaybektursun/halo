@@ -13,6 +13,8 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.block_attn_residual import fused_block_attention_residual
+from halo.kernels.fused_glu import SoftcappedSwiGLUCombine, fused_glu_enabled
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -46,17 +48,38 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
-    memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
-    at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
-    matmuls."""
+    """Each position's queries attend over its block states: zero-stack Triton on CUDA, plain matmuls on CPU."""
+    hidden_size = partial_block_states.shape[-1]
+    queries = self.query.view(-1, hidden_size)
+    if partial_block_states.is_cuda:
+        eps = getattr(self.norm, "eps", getattr(self.norm, "variance_epsilon", 1e-6))
+        norm_weight = getattr(self.norm, "weight", None)
+        return fused_block_attention_residual(
+            block_states, partial_block_states, queries, norm_weight=norm_weight, eps=eps
+        ).unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
-    hidden_size = stacked_states.shape[-1]
-    queries = self.query.float().view(-1, hidden_size)
     # [..., blocks, queries], normalized over the blocks
-    weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
+    weights = (stacked_states @ queries.float().T * hidden_size**-0.5).softmax(dim=-2)
     return (weights.transpose(-1, -2) @ stacked_states).unbind(-2)
+
+
+def _softcapped_swiglu_forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """Fused Triton softcapped SwiGLU on CUDA for non-EP expert paths; exact eager fp32 on CPU."""
+    gate_cap = getattr(self.gate_softcap, "softcap", self.gate_softcap)
+    up_cap = getattr(self.up_softcap, "softcap", self.up_softcap)
+    if (
+        gate.is_cuda
+        and fused_glu_enabled()
+        and isinstance(gate_cap, (int, float))
+        and isinstance(up_cap, (int, float))
+        and gate_cap > 0
+        and up_cap > 0
+    ):
+        return SoftcappedSwiGLUCombine(gate_cap, up_cap)(gate, up)
+    input_dtype = gate.dtype
+    g, u = gate.float(), up.float()
+    return (self.gate_softcap(g) * torch.sigmoid(g) * self.up_softcap(u)).to(input_dtype)
 
 
 def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
@@ -78,15 +101,19 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
-    """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
-    pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
-    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
+    """Inkling-2-Mini's messages: zero-stack Triton on CUDA, plain matmuls on CPU."""
+    queries = self.query[loop_layer_idx]
+    if partial_block_states.is_cuda:
+        eps = getattr(self.norm, "eps", getattr(self.norm, "variance_epsilon", 1e-6))
+        norm_weight = getattr(self.norm, "weight", None)
+        return fused_block_attention_residual(
+            block_states, partial_block_states, queries, norm_weight=norm_weight, eps=eps
+        )
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
-    queries = self.query[loop_layer_idx].float()
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
-    weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
+    weights = (stacked_states @ queries.float().T * hidden_size**-0.5).softmax(dim=-2)
     return weights.transpose(-1, -2) @ stacked_states
 
 
@@ -310,9 +337,15 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "block_states", "partial_block_states"),
         "_block_attention_residual_forward",
     )
+    verify_upstream_parameters(
+        cls("SoftcappedSwiGLU").forward,
+        ("self", "gate", "up"),
+        "_softcapped_swiglu_forward",
+    )
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
+    patch_layer_forward(cls("SoftcappedSwiGLU"), _softcapped_swiglu_forward)
     patch_layer_forward(
         cls("RelativePositionBias"), _relative_position_bias_forward(upstream["relative_position_bias"])
     )
