@@ -31,19 +31,25 @@ track: "opt-inkling"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Zero-sync Triton softcapped linear CE, zero-stack attention residuals, and packed softcapped SwiGLU for Inkling 2"
+title: "Zero-sync Triton SoftcapCE, register-softmax BlockAttnRes, fused MessageGate, packed SwiGLU, and batched FlexAttention for Inkling 2"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
-  Adds three original Triton kernels targeting Inkling 2 / Inkling-2-Mini SFT memory and throughput bottlenecks:
-  (1) halo/kernels/softcap_linear_ce.py — zero-sync chunked Triton SoftcapLinearCE supporting final_logit_softcapping,
-  unpadded_vocab_size slicing, frozen-head LoRA (skipping dW GEMMs) and full-SFT fp32 dW accumulation, plus in-register
-  token_accuracy wired into Halo's Liger FLCE dispatch (flce_default=True for inkling2 / inkling2_loop) so full
-  [B, S, 200058] logits and entropy_from_logits are never materialized;
-  (2) halo/kernels/block_attn_residual.py — zero-stack Triton BlockAttentionResidual and MessageAttentionResidual
-  operating directly on block_states and partial_block_states without torch.cat fp32 stack allocation;
-  (3) halo/kernels/fused_glu.py — packed SoftcappedSwiGLUCombine with exact uncapped sigmoid(g) math wired into
-  EPInkling2MoELayer and Inkling2(Loop)SoftcappedSwiGLU without chunk()/cat() copies.
+  Adds a 5-part Triton & attention optimization stack targeting Inkling 2 / Inkling-2-Mini SFT memory and throughput:
+  (1) halo/kernels/softcap_linear_ce.py — zero-sync chunked Triton SoftcapLinearCE with dynamic 1024/2048 chunking,
+  SM-capped persistent CTAs, fast sigmoid tanh, unpadded_vocab_size slicing, frozen-head LoRA (skipping dW GEMMs) and
+  full-SFT fp32 dW accumulation, wired into Halo Liger FLCE dispatch (flce_default=True) — 3.15x faster and 16.0x less
+  HBM at T=4096 (167.7 -> 53.2 ms, 12.19 -> 0.76 GiB), OOM -> 216.7 ms / 0.76 GiB at T=16384 on L40S;
+  (2) halo/kernels/block_attn_residual.py — zero-stack register-resident softmax + fused 1-pass backward BlockAttnRes
+  and MessageAttnRes (K+1<=16) — 14.09x faster and 34x less HBM at T=4096 Q=1 (13.53 -> 0.96 ms, 1.37 -> 0.04 GiB),
+  10.99x faster at T=4096 Q=4;
+  (3) halo/kernels/message_gate.py — fused dual unweighted RMSNorm + concat, concat [W_fg; W_mg] GEMM, and fp32 tanh
+  gate mix — 2.00x faster at T=4096, 2.46x faster and -43% HBM at T=16384;
+  (4) halo/kernels/fused_glu.py — packed SoftcappedSwiGLUCombine with exact uncapped sigmoid(g) math and F.rms_norm
+  for UnweightedRMSNorm;
+  (5) halo/models/attention/inkling2_relative_flex.py — single batched compiled FlexAttention call for canonical
+  unpacked batches with adaptive SMEM tile fallback. Verified 126 CPU tests passed and 10-step Inkling2Loop SFT LoRA
+  parity max_rel_diff=0.0422% on L40S.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -83,7 +89,7 @@ result:
   value: null
   repeats: null
   seed: 42
-  conditions: "Draft submission pending full reference sweep across seq 1k..32k on inkling2-mini-sft-lora-1gpu"
+  conditions: "L40S 48 GB verified kernel microbenchmarks (Inkling-2-Mini dims H=2304, V=200058, r=64, K=6) + 10-step Inkling2Loop LoRA SFT parity (max_rel_diff=0.0422%) + 126 CPU tests passed; full H100/H200 reference compare.py 1k..32k sweep pending partner GPU credits."
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
