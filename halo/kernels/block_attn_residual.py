@@ -27,8 +27,10 @@ def fused_block_attn_residual_enabled() -> bool:
 @triton.jit
 def _load_block_x(b_ptr, p_ptr, n, k, K_blocks, stride_bn, stride_bk, stride_pn, offs, h_mask):
     if k < K_blocks:
-        return tl.load(b_ptr + n * stride_bn + k * stride_bk + offs, mask=h_mask, other=0.0).to(tl.float32)
-    return tl.load(p_ptr + n * stride_pn + offs, mask=h_mask, other=0.0).to(tl.float32)
+        x = tl.load(b_ptr + n * stride_bn + k * stride_bk + offs, mask=h_mask, other=0.0).to(tl.float32)
+    else:
+        x = tl.load(p_ptr + n * stride_pn + offs, mask=h_mask, other=0.0).to(tl.float32)
+    return x
 
 
 @triton.jit
@@ -212,7 +214,7 @@ def _block_attn_res_bwd_dx_kernel(
 
 
 def _select_block_h(hidden_size: int, q_pad: int) -> int:
-    return min(max(64, 2048 // q_pad), max(64, triton.next_power_of_2(hidden_size)))
+    return min(max(128, 2048 // q_pad), max(128, triton.next_power_of_2(hidden_size)))
 
 
 def _as_flat_blocks(block_states: torch.Tensor, partial: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -244,7 +246,7 @@ class _FusedBlockAttnResidual(torch.autograd.Function):
 
         n_tokens, k_blocks, hidden = b3d.shape
         n_queries, kp1 = q2d.shape[0], k_blocks + 1
-        q_pad = max(2, triton.next_power_of_2(n_queries))
+        q_pad = max(4, triton.next_power_of_2(n_queries))
         block_h = _select_block_h(hidden, q_pad)
 
         out = torch.empty((n_tokens, n_queries, hidden), device=p2d.device, dtype=torch.float32)
