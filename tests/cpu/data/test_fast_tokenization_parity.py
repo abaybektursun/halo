@@ -9,6 +9,7 @@ import tempfile
 import time
 
 import datasets
+import pyarrow as pa
 import pytest
 import torch
 from datasets import Dataset
@@ -24,8 +25,9 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
 from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.text_rows import build_text_row_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.tokenization import _drop_rejected_rows, tokenize_dataset
+from halo.data.preprocessed.tokenization import _can_fast_tokenize_text, _drop_rejected_rows, tokenize_dataset
 from halo.kernels.softcap_linear_ce import zero_sync_softcap_linear_ce
+from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy
 from halo.models.head_transform import resolve_head_transform_spec
 from scripts.benchmarks.reference.preparation import TOKEN_COLUMNS, digest_rows
 
@@ -54,7 +56,9 @@ def _build_fast_bpe_tokenizer(*, with_eos: bool = True) -> PreTrainedTokenizerFa
     )
 
 
-def _legacy_tokenize_text(dataset: Dataset, tokenizer: PreTrainedTokenizerFast, config: PreprocessingConfig) -> Dataset:
+def _legacy_tokenize_text(
+    dataset: Dataset, tokenizer: PreTrainedTokenizerFast, config: PreprocessingConfig
+) -> Dataset:
     """Exact pre-optimization Halo text path: per-row coordinated_map + second coordinated_filter pass."""
     proc = build_text_row_processor(
         tokenizer=tokenizer,
@@ -162,12 +166,81 @@ def test_fast_tokenization_restores_backend_state_and_env(tmp_path, monkeypatch)
     assert os.environ["TOKENIZERS_PARALLELISM"] == "false"
 
 
-def test_fast_tokenization_all_rejected_raises_loud():
+@pytest.mark.parametrize("pack_sequences", [False, True], ids=["in_memory", "disk_backed_packed"])
+def test_fast_tokenization_all_rejected_raises_loud(tmp_path, monkeypatch, pack_sequences):
+    monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", tmp_path)
     tokenizer = _build_fast_bpe_tokenizer(with_eos=True)
     dataset = Dataset.from_dict({"text": ["", None, ""]})
-    config = PreprocessingConfig(model_name_or_path="local/synthetic-bpe", mode="text", max_length=16, num_proc=1)
+    config = PreprocessingConfig(
+        model_name_or_path="local/synthetic-bpe",
+        mode="text",
+        max_length=16,
+        pack_sequences=pack_sequences,
+        num_proc=1,
+    )
     with pytest.raises(ValueError, match="Every example in the 'train' split was dropped"):
         tokenize_dataset(dataset, tokenizer, config)
+    assert not list(tmp_path.glob("fast-tokenize-*.arrow"))
+
+
+@pytest.mark.parametrize("pack_sequences", [False, True], ids=["unpacked", "packed_disk_backed"])
+def test_fast_tokenization_string_view_parity(tmp_path, monkeypatch, pack_sequences):
+    """PyArrow 24+ string_view columns must tokenize bit-identically and never silently drop rows."""
+    monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", tmp_path)
+    tokenizer = _build_fast_bpe_tokenizer(with_eos=True)
+    texts = _edge_case_texts()
+    table = pa.table({"text": pa.array(texts, type=pa.string_view())})
+    dataset = Dataset(table)
+    assert pa.types.is_string_view(dataset.data.column("text").type)
+
+    config = PreprocessingConfig(
+        model_name_or_path="local/synthetic-bpe",
+        mode="text",
+        text_field="text",
+        max_length=32,
+        append_eos=True,
+        pack_sequences=pack_sequences,
+        num_proc=1,
+        tokenizer_backend="hf",
+    )
+
+    legacy = _legacy_tokenize_text(dataset, tokenizer, config)
+    fast = tokenize_dataset(dataset, tokenizer, config, split_name="train")
+
+    assert len(fast) == len(legacy)
+    assert fast["input_ids"] == legacy["input_ids"]
+    assert fast["attention_mask"] == legacy["attention_mask"]
+    assert digest_rows(fast, TOKEN_COLUMNS) == digest_rows(legacy, TOKEN_COLUMNS)
+    # Packed mode writes a memory-mapped Arrow file so downstream coordinated_pack pickles a path, not RAM.
+    assert bool(fast.cache_files) is pack_sequences
+
+
+def test_can_fast_tokenize_text_guards(monkeypatch):
+    """Distributed runs, custom _encode_plus overrides, and GigatokenTokenizerProxy must fall back to coordinated_map."""
+    tokenizer = _build_fast_bpe_tokenizer(with_eos=True)
+    dataset = Dataset.from_dict({"text": ["hello world"]})
+    config = PreprocessingConfig(model_name_or_path="local/synthetic-bpe", mode="text", max_length=32, num_proc=1)
+
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.delenv("SLURM_STEP_NUM_TASKS", raising=False)
+    assert _can_fast_tokenize_text(dataset, tokenizer, config) is True
+
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    assert _can_fast_tokenize_text(dataset, tokenizer, config) is False
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+
+    class _CustomEncodeTokenizer(PreTrainedTokenizerFast):
+        def _encode_plus(self, *args, **kwargs):
+            return super()._encode_plus(*args, **kwargs)
+
+    custom_tok = _CustomEncodeTokenizer(tokenizer_object=tokenizer._tokenizer)
+    assert _can_fast_tokenize_text(dataset, custom_tok, config) is False
+
+    proxy = GigatokenTokenizerProxy.__new__(GigatokenTokenizerProxy)
+    object.__setattr__(proxy, "_wrapped", tokenizer)
+    object.__setattr__(proxy, "_compat", None)
+    assert isinstance(proxy, PreTrainedTokenizerFast)
+    assert _can_fast_tokenize_text(dataset, proxy, config) is False
 
 
 def test_fast_tokenization_speedup_and_digest_on_medium_corpus(tmp_path, monkeypatch):
@@ -176,7 +249,9 @@ def test_fast_tokenization_speedup_and_digest_on_medium_corpus(tmp_path, monkeyp
     tokenizer = _build_fast_bpe_tokenizer(with_eos=True)
     n_docs = 10000
     docs = [
-        "" if i % 100 == 0 else f"Doc #{i}: " + " ".join(_CORPUS_SNIPPETS[(i + j) % len(_CORPUS_SNIPPETS)] for j in range(6))
+        ""
+        if i % 100 == 0
+        else f"Doc #{i}: " + " ".join(_CORPUS_SNIPPETS[(i + j) % len(_CORPUS_SNIPPETS)] for j in range(6))
         for i in range(n_docs)
     ]
     dataset = Dataset.from_dict({"text": docs})

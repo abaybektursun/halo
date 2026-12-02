@@ -8,7 +8,7 @@ CONFIG="${1:-scripts/benchmarks/meta/muse-glimmer-30b-sft-lora-1gpu.yaml}"
 export REF_SEQ="${REF_SEQ:-4096}"
 export REF_BATCH="${REF_BATCH:-1}"
 export REF_STEPS="${REF_STEPS:-25}"
-export REF_DATA="${REF_DATA:-HuggingFaceFW/fineweb-edu}"
+export REF_DATA="${REF_DATA:-HuggingFaceH4/ultrachat_200k@train_sft}"
 export REF_OUTPUT_DIR="${REF_OUTPUT_DIR:-/tmp/halo-muse-glimmer-bench}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 

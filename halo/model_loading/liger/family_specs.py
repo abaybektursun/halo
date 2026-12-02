@@ -94,10 +94,13 @@ class LigerFamilySpec:
                 f"LigerFamilySpec for {self.model_types} sets rms_norm_kernel={self.rms_norm_kernel!r}; "
                 f"expected one of {_RMS_NORM_KERNELS}"
             )
-        if self.rms_norm_kernel == "native" and self.rms_norm_offset:
+        if self.rms_norm_kernel == "native" and (
+            self.rms_norm_offset or any(offset != 0.0 for _, offset in self.rms_norm_class_offsets)
+        ):
             raise ValueError(
-                f"LigerFamilySpec for {self.model_types} pairs the native RMSNorm with offset "
-                f"{self.rms_norm_offset}; the native kernel implements offset 0 only"
+                f"LigerFamilySpec for {self.model_types} pairs the native RMSNorm with a non-zero offset "
+                f"(rms_norm_offset={self.rms_norm_offset}, rms_norm_class_offsets={self.rms_norm_class_offsets}); "
+                f"the native kernel implements offset 0 only"
             )
         unknown_offsets = sorted({name for name, _ in self.rms_norm_class_offsets} - set(self.rms_norm))
         if unknown_offsets:

@@ -8,6 +8,8 @@ gradients O(1) for maximum bf16/fp16 precision at long context lengths.
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import torch.nn.functional as F
 
@@ -33,6 +35,16 @@ def _choose_chunk_rows(vocab_size: int, n_tokens: int, elem_size: int = 2) -> in
     max_rows = _LARGE_MAX_CHUNK_ROWS if n_tokens > _BASE_MAX_CHUNK_ROWS else _BASE_MAX_CHUNK_ROWS
     rows = _CHUNK_BYTES // max(vocab_size * elem_size, 1)
     return max(_MIN_CHUNK_ROWS, min(max_rows, (rows // 64) * 64 or _MIN_CHUNK_ROWS))
+
+
+@functools.lru_cache(maxsize=16)
+def _device_num_sms(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _num_sms(device: torch.device) -> int:
+    device_index = device.index if device.index is not None else torch.cuda.current_device()
+    return _device_num_sms(device_index)
 
 
 if triton is not None:
@@ -93,7 +105,9 @@ if triton is not None:
                         best_idx = tl.where(better, blk_idx, best_idx)
                         best_val = tl.where(better, blk_max, best_val)
                     new_m = tl.maximum(m, blk_max)
-                    d = d * tl.exp(m - new_m) + tl.sum(tl.where(mask, tl.exp(z_masked - new_m), 0.0), axis=0)
+                    d_scale = tl.where(m == new_m, 1.0, tl.exp(m - new_m))
+                    z_exp = tl.where(mask & (z_masked != float("-inf")), tl.exp(z_masked - new_m), 0.0)
+                    d = d * d_scale + tl.sum(z_exp, axis=0)
                     m = new_m
                     y_val += tl.sum(tl.where(mask & (cols.to(tl.int64) == target), z, 0.0), axis=0)
 
@@ -136,100 +150,104 @@ class _SoftcapLinearCEFunction(torch.autograd.Function):
         ignore_index: int,
         return_token_accuracy: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        n_tokens, hidden_dim = hidden.shape
-        full_vocab = weight.shape[0]
-        w_eff = weight if vocab_size is None else weight[:vocab_size]
-        eff_vocab = w_eff.shape[0]
-        if w_eff.dtype != hidden.dtype:
-            w_eff = w_eff.to(hidden.dtype)
-        elif w_eff.numel() > 0 and min(w_eff.stride()) != 1:
-            w_eff = w_eff.contiguous()
+        with torch.autocast(hidden.device.type, enabled=False):
+            n_tokens, hidden_dim = hidden.shape
+            full_vocab = weight.shape[0]
+            w_eff = weight if vocab_size is None else weight[:vocab_size]
+            eff_vocab = w_eff.shape[0]
+            if w_eff.dtype != hidden.dtype:
+                w_eff = w_eff.to(hidden.dtype)
+            elif w_eff.numel() > 0 and min(w_eff.stride()) != 1:
+                w_eff = w_eff.contiguous()
 
-        need_h_grad = ctx.needs_input_grad[0]
-        need_w_grad = ctx.needs_input_grad[1]
-        needs_grad = need_h_grad or need_w_grad
+            need_h_grad = ctx.needs_input_grad[0]
+            need_w_grad = ctx.needs_input_grad[1]
+            needs_grad = need_h_grad or need_w_grad
 
-        grad_h = torch.empty_like(hidden) if need_h_grad else None
-        grad_w_fp32 = (
-            torch.zeros((eff_vocab, hidden_dim), device=hidden.device, dtype=torch.float32) if need_w_grad else None
-        )
-        loss_rows = torch.empty((n_tokens,), device=hidden.device, dtype=torch.float32)
-        correct_rows = (
-            torch.empty((n_tokens,), device=hidden.device, dtype=torch.int32)
-            if return_token_accuracy
-            else torch.empty((1,), device=hidden.device, dtype=torch.int32)
-        )
-
-        has_logit_scale = logit_scale is not None and logit_scale != 1.0
-        scale_val = float(logit_scale) if has_logit_scale else 1.0
-        has_softcap = softcap is not None
-        cap_val = float(softcap) if has_softcap else 1.0
-        inv_cap = 1.0 / cap_val
-        block_v = min(4096, max(256, triton.next_power_of_2(eff_vocab)))
-        chunk_rows = _choose_chunk_rows(eff_vocab, n_tokens, hidden.element_size())
-        buf_rows = min(n_tokens, chunk_rows)
-        logits_buf = torch.empty((buf_rows, eff_vocab), device=hidden.device, dtype=hidden.dtype)
-        num_sms = torch.cuda.get_device_properties(hidden.device).multi_processor_count
-
-        for start in range(0, n_tokens, chunk_rows):
-            end = min(start + chunk_rows, n_tokens)
-            m_rows = end - start
-            h_chunk = hidden[start:end]
-            h_in = h_chunk * scale_val if has_logit_scale else h_chunk
-            l_view = logits_buf[:m_rows]
-            torch.mm(h_in, w_eff.t(), out=l_view)
-            _softcap_ce_row_kernel[(min(m_rows, num_sms),)](
-                l_view,
-                targets[start:end],
-                loss_rows[start:end],
-                correct_rows[start:end] if return_token_accuracy else correct_rows,
-                l_view.stride(0),
-                m_rows,
-                eff_vocab,
-                ignore_index,
-                cap_val,
-                inv_cap,
-                HAS_SOFTCAP=has_softcap,
-                NEEDS_GRAD=needs_grad,
-                COMPUTE_ACCURACY=return_token_accuracy,
-                BLOCK_V=block_v,
-                num_warps=8,
+            grad_h = torch.empty_like(hidden) if need_h_grad else None
+            grad_w_fp32 = (
+                torch.zeros((eff_vocab, hidden_dim), device=hidden.device, dtype=torch.float32)
+                if need_w_grad
+                else None
             )
-            if need_h_grad:
-                torch.mm(l_view, w_eff, out=grad_h[start:end])
-            if need_w_grad:
-                mm_fp32(l_view.t(), h_in, out=grad_w_fp32)
+            loss_rows = torch.empty((n_tokens,), device=hidden.device, dtype=torch.float32)
+            correct_rows = (
+                torch.empty((n_tokens,), device=hidden.device, dtype=torch.int32)
+                if return_token_accuracy
+                else torch.empty((1,), device=hidden.device, dtype=torch.int32)
+            )
 
-        loss = loss_rows.sum() * inv_denom
-        if return_token_accuracy:
-            if valid_count is None:
-                valid_count = (targets != ignore_index).sum(dtype=torch.float32)
-            token_accuracy = correct_rows.sum(dtype=torch.float32) / valid_count.clamp_min(1.0)
-        else:
-            token_accuracy = hidden.new_zeros((), dtype=torch.float32)
+            has_logit_scale = logit_scale is not None and logit_scale != 1.0
+            scale_val = float(logit_scale) if has_logit_scale else 1.0
+            has_softcap = softcap is not None
+            cap_val = float(softcap) if has_softcap else 1.0
+            inv_cap = 1.0 / cap_val
+            block_v = min(4096, max(256, triton.next_power_of_2(eff_vocab)))
+            chunk_rows = _choose_chunk_rows(eff_vocab, n_tokens, hidden.element_size())
+            buf_rows = min(n_tokens, chunk_rows)
+            logits_buf = torch.empty((buf_rows, eff_vocab), device=hidden.device, dtype=hidden.dtype)
+            num_sms = _num_sms(hidden.device)
 
-        ctx.save_for_backward(grad_h, grad_w_fp32, inv_denom)
-        ctx.logit_scale = scale_val if has_logit_scale else None
-        ctx.weight_dtype = weight.dtype
-        ctx.full_vocab = full_vocab
-        ctx.eff_vocab = eff_vocab
-        return loss, token_accuracy.detach()
+            for start in range(0, n_tokens, chunk_rows):
+                end = min(start + chunk_rows, n_tokens)
+                m_rows = end - start
+                h_chunk = hidden[start:end]
+                h_in = h_chunk * scale_val if has_logit_scale else h_chunk
+                l_view = logits_buf[:m_rows]
+                torch.mm(h_in, w_eff.t(), out=l_view)
+                _softcap_ce_row_kernel[(min(m_rows, 4 * num_sms),)](
+                    l_view,
+                    targets[start:end],
+                    loss_rows[start:end],
+                    correct_rows[start:end] if return_token_accuracy else correct_rows,
+                    l_view.stride(0),
+                    m_rows,
+                    eff_vocab,
+                    ignore_index,
+                    cap_val,
+                    inv_cap,
+                    HAS_SOFTCAP=has_softcap,
+                    NEEDS_GRAD=needs_grad,
+                    COMPUTE_ACCURACY=return_token_accuracy,
+                    BLOCK_V=block_v,
+                    num_warps=8,
+                )
+                if need_h_grad:
+                    torch.mm(l_view, w_eff, out=grad_h[start:end])
+                if need_w_grad:
+                    mm_fp32(l_view.t(), h_in, out=grad_w_fp32)
+
+            loss = loss_rows.sum() * inv_denom
+            if return_token_accuracy:
+                if valid_count is None:
+                    valid_count = (targets != ignore_index).sum(dtype=torch.float32)
+                token_accuracy = correct_rows.sum(dtype=torch.float32) / valid_count.clamp_min(1.0)
+            else:
+                token_accuracy = hidden.new_zeros((), dtype=torch.float32)
+
+            ctx.save_for_backward(grad_h, grad_w_fp32, inv_denom)
+            ctx.logit_scale = scale_val if has_logit_scale else None
+            ctx.weight_dtype = weight.dtype
+            ctx.full_vocab = full_vocab
+            ctx.eff_vocab = eff_vocab
+            return loss, token_accuracy.detach()
 
     @staticmethod
     def backward(ctx, grad_loss: torch.Tensor, _grad_acc: torch.Tensor):
         grad_h, grad_w_fp32, inv_denom = ctx.saved_tensors
-        scale = grad_loss.float() * inv_denom
-        h_scale = scale * ctx.logit_scale if ctx.logit_scale is not None else scale
-        out_h = None if grad_h is None else grad_h * h_scale
-        out_w = None
-        if grad_w_fp32 is not None:
-            grad_w_eff = (grad_w_fp32 * scale).to(ctx.weight_dtype)
-            if ctx.eff_vocab < ctx.full_vocab:
-                out_w = grad_w_eff.new_zeros((ctx.full_vocab, grad_w_eff.shape[1]))
-                out_w[: ctx.eff_vocab] = grad_w_eff
-            else:
-                out_w = grad_w_eff
-        return out_h, out_w, None, None, None, None, None, None, None, None
+        with torch.autocast(inv_denom.device.type, enabled=False):
+            scale = grad_loss.float() * inv_denom
+            h_scale = scale * ctx.logit_scale if ctx.logit_scale is not None else scale
+            out_h = None if grad_h is None else (grad_h * h_scale).to(grad_h.dtype)
+            out_w = None
+            if grad_w_fp32 is not None:
+                grad_w_eff = (grad_w_fp32 * scale).to(ctx.weight_dtype)
+                if ctx.eff_vocab < ctx.full_vocab:
+                    out_w = grad_w_eff.new_zeros((ctx.full_vocab, grad_w_eff.shape[1]))
+                    out_w[: ctx.eff_vocab] = grad_w_eff
+                else:
+                    out_w = grad_w_eff
+            return out_h, out_w, None, None, None, None, None, None, None, None
 
 
 def _eager_chunked_softcap_ce(
@@ -305,17 +323,33 @@ def zero_sync_softcap_linear_ce(
         shift_targets = shift_labels.contiguous()
 
     hidden_dim = shift_hidden.shape[-1]
+    if lm_head_weight.ndim != 2 or lm_head_weight.shape[1] != hidden_dim:
+        raise ValueError(
+            f"zero_sync_softcap_linear_ce hidden_dim mismatch: hidden_states has last dim {hidden_dim}, "
+            f"but lm_head_weight has shape {tuple(lm_head_weight.shape)}."
+        )
+    if vocab_size is not None and (vocab_size <= 0 or vocab_size > lm_head_weight.shape[0]):
+        raise ValueError(
+            f"zero_sync_softcap_linear_ce invalid vocab_size={vocab_size} for lm_head_weight with "
+            f"{lm_head_weight.shape[0]} rows."
+        )
     flat_hidden = shift_hidden.reshape(-1, hidden_dim)
     flat_targets = shift_targets.reshape(-1).to(dtype=torch.long, device=flat_hidden.device)
+    if flat_hidden.shape[0] != flat_targets.shape[0]:
+        raise ValueError(
+            f"zero_sync_softcap_linear_ce token count mismatch: hidden_states has {flat_hidden.shape[0]} "
+            f"rows after shifting/flattening, but targets has {flat_targets.shape[0]} elements."
+        )
 
     if flat_hidden.shape[0] == 0:
-        zero = (flat_hidden.sum() * 0.0).float()
+        # Touch lm_head_weight in O(1) so DDP/FSDP2 still sees a zero gradient when a rank gets an empty batch.
+        zero = (flat_hidden.sum().float() + lm_head_weight[:1, :1].sum().float()) * 0.0
         return zero, (zero.detach() if return_token_accuracy else None)
 
     valid_count: torch.Tensor | None = None
     if num_items_in_batch is not None:
         denom = (
-            num_items_in_batch.to(device=flat_hidden.device, dtype=torch.float32)
+            num_items_in_batch.to(device=flat_hidden.device, dtype=torch.float32).reshape(())
             if isinstance(num_items_in_batch, torch.Tensor)
             else torch.tensor(float(num_items_in_batch), device=flat_hidden.device, dtype=torch.float32)
         )

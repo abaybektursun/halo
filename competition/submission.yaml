@@ -34,7 +34,7 @@ partner_tracks: []
 title: "Zero-sync Triton SoftcapLinearCE, hybrid RMSNorm, and Rayon single-pass text tokenization for Muse-Glimmer-30B"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Adds a zero-sync chunked Triton SoftcapLinearCE kernel (halo/kernels/softcap_linear_ce.py) supporting fp32 tanh softcapping, logit scaling, vocabulary truncation, exact in-register token_accuracy, and both LoRA and full-SFT gradients; registers muse_glimmer/muse_glimmer_text in LIGER_FAMILY_SPECS with flce_default=True, MuseGlimmerHeadTransform, and token-threshold hybrid RMSNorm (F.rms_norm for weightless norms and <=2048 tokens, LigerRMSNorm above 2048); and optimizes plain-text offline tokenization (halo/data/preprocessed/tokenization.py) with single-pass Rust Rayon encode_batch_fast, inline filtering, and zero-copy Arrow ListArray assembly."
+description: "Adds a zero-sync chunked Triton SoftcapLinearCE kernel (halo/kernels/softcap_linear_ce.py) supporting fp32 tanh softcapping, logit scaling, vocabulary truncation, exact in-register token_accuracy, bf16 autocast safety, 4x-SM persistent occupancy, and both LoRA and full-SFT gradients; registers muse_glimmer/muse_glimmer_text in LIGER_FAMILY_SPECS with flce_default=True, MuseGlimmerHeadTransform, multimodal MuseGlimmerForConditionalGeneration LCE forward preserving LigerMuseGlimmerCausalLMOutputWithPast, and token-threshold hybrid RMSNorm (fusing weightless MuseGlimmerRMSNorm(with_scale=False) layers—which upstream liger-kernel runs as unfused eager PyTorch—and <=2048-token batches via F.rms_norm while routing larger CUDA batches and centered norms to LigerRMSNorm); and optimizes plain-text offline tokenization (halo/data/preprocessed/tokenization.py) with single-pass Rust Rayon encode_batch_fast, PyArrow string_view support, inline C++ filtering, and streaming disk-backed ArrowWriter output for packed runs."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,8 +54,8 @@ base_commit: "e4048dd7cbbfbc71dacf58281fa0f9063675af9f"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "bash scripts/benchmarks/meta/reproduce.sh"
-  config: "scripts/benchmarks/meta/muse-glimmer-30b-sft-lora-1gpu.yaml"
+  command: 'PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/sft.py --model_name_or_path=meta-models/Muse-Glimmer-30B --dataset=HuggingFaceH4/ultrachat_200k@train_sft --conversation_field=messages --use_liger_kernel=true --use_peft=true --lora_r=16 --lora_alpha=32 --lora_dropout=0.0 --lora_target_modules q_proj k_proj v_proj o_proj --learning_rate=1e-4 --gradient_checkpointing=true --gradient_checkpointing_kwargs=''{"use_reentrant": false}'' --max_length=4096 --train_on_completions_only=false --remove_unused_columns=false --per_device_train_batch_size=1 --per_device_eval_batch_size=1 --gradient_accumulation_steps=1 --max_steps=25 --train_sampling_strategy=sequential --average_tokens_across_devices=true --optim=adamw_torch_fused --lr_scheduler_type=constant --warmup_steps=0 --weight_decay=0.0 --max_grad_norm=1.0 --seed=42 --data_seed=42 --save_strategy=no --eval_strategy=no --output_dir=/tmp/halo-muse-glimmer-bench --overwrite_output_dir=true --logging_steps=1 --logging_first_step=true --report_to=none --dataloader_num_workers=2 --enable_efficiency_metrics=true'
+  config: ""
   gpus: 1
   hardware: "H200"
   minutes: null
@@ -74,7 +74,7 @@ result:
   value: null
   repeats: 3
   seed: 42
-  conditions: "L40S 48 GB + 16-vCPU verified benchmarks (Muse-Glimmer-30B dims V=202048, H=5120, output_multiplier=0.196116, softcap=20.0, LoRA SFT): SoftcapLinearCE v2 is 2.53x faster at T=1024 (50.35->19.89 ms, -59% HBM), 2.50x faster & 6.1x less HBM at T=4096 (199.77->80.04 ms, 17.4->2.9 GiB), OOM->319.7 ms / 3.1 GiB at T=16384; uncached 16-vCPU Rayon v2 tokenization (50k docs, isolated HF cache) is 5.00x faster than Halo 12-proc default (6.66->1.33s, 37.5k docs/s, 14.73x vs 1-proc, 100% bit-exact); 101 CPU tests passed. Full H200 1k..32k E2E sweep pending partner GPU credits."
+  conditions: "True Muse-Glimmer-30B dims: V=202048, H=6656, output_multiplier=0.19611613513818404, softcap=20.0 (LoRA SFT, r16 on q/k/v/o_proj, UltraChat-200k train_sft, bf16, gradient checkpointing use_reentrant=false). Prior synthetic L40S 48 GB microbenchmark ran at H=5120 (SoftcapLinearCE v2 vs eager: 2.53x faster at T=1024, 2.50x faster & 6.1x less HBM at T=4096, OOM->319.7 ms / 3.1 GiB at T=16384); updated benchmark now uses exact H=6656, 4x-SM grid occupancy, bf16 autocast parity, and upstream LigerForCausalLMLoss comparison. Hybrid RMSNorm fuses weightless MuseGlimmerRMSNorm(with_scale=False) layers via F.rms_norm (upstream liger-kernel falls back to unfused eager PyTorch) plus <=2048-token batches. Uncached 16-vCPU Rayon v2 tokenization (50k docs, isolated HF cache) is 5.00x faster than Halo 12-proc default (6.66->1.33s, 37.5k docs/s, 14.73x vs 1-proc, bit-exact). Full H200 1k..32k E2E sweep and H=6656 kernel re-benchmark pending GPU run."
   points: []
 
 # ------------------------------------------------------------------------------------------------------------
@@ -82,9 +82,9 @@ result:
 # ------------------------------------------------------------------------------------------------------------
 optimization:
   category: "sft-step-time"
-  dataset: "HuggingFaceFW/fineweb-edu"
-  subset: "sample-10BT"
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "scripts/training/sft.py renders chat conversations (conversation_field: messages); UltraChat-200k train_sft is Halo's standard SFT reference dataset, while raw FineWeb-Edu text is benchmarked via prepare_dataset.py --mode text."
   post: ""
 
 # ------------------------------------------------------------------------------------------------------------

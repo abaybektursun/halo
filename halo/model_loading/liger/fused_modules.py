@@ -133,7 +133,12 @@ def hybrid_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         or not with_scale
         or (self.offset == 0.0 and n_tokens <= HYBRID_RMS_NORM_TOKEN_THRESHOLD)
     ):
-        if self.offset != 0.0:
+        if with_scale and self.offset != 0.0:
+            if self.native_rms_casting_mode == "llama":
+                normed = torch.nn.functional.rms_norm(
+                    hidden_states, (hidden_states.shape[-1],), None, self.variance_epsilon
+                )
+                return (self.offset + self.weight) * normed
             weight = self.offset + self.weight.float()
             return torch.nn.functional.rms_norm(
                 hidden_states.float(), (hidden_states.shape[-1],), weight, self.variance_epsilon
@@ -254,8 +259,8 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
         patched.append("RoPE")
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
-        lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits)
         for name in spec.causal_lm:
+            lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits, causal_lm_class=name)
             patch_layer_forward(_named_class(module, name, spec), lce_forward)
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.causal_lm)})")
 
@@ -304,4 +309,7 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
     if flags.get("fused_linear_cross_entropy") and type(model).__name__ in spec.causal_lm:
         # A bound method, not `_bind_forward`: the closure cannot be pickled by reference anyway, and
         # `_liger_fused_head_installed` detects the head by the function's module, which a partial hides.
-        model.forward = MethodType(build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits), model)
+        model.forward = MethodType(
+            build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits, causal_lm_class=type(model).__name__),
+            model,
+        )

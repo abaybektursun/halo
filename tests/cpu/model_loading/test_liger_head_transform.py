@@ -74,18 +74,47 @@ def test_fused_loss_trains_the_configured_logit_scale(family, monkeypatch):
     torch.testing.assert_close(unfused.loss, native.loss)
 
 
-def test_fused_loss_refuses_a_softcapped_head(monkeypatch):
+def test_fused_loss_trains_a_softcapped_head(monkeypatch):
     model = _tiny_fused_model("glm4_moe_lite", monkeypatch, final_logit_softcapping=30.0)
     input_ids, labels = _batch(model)
-    with pytest.raises(ValueError, match="fused_linear_cross_entropy: false"):
-        model(input_ids=input_ids, labels=labels)
+    with torch.no_grad():
+        fused = model(input_ids=input_ids, labels=labels)
+        unfused = model(input_ids=input_ids, labels=labels, skip_logits=False)
+    assert fused.logits is None, "the forward did not take the fused path"
+    torch.testing.assert_close(fused.loss, unfused.loss)
 
 
-def test_fused_loss_refuses_a_vocabulary_cut(monkeypatch):
+def test_fused_loss_trains_a_vocabulary_cut(monkeypatch):
     model = _tiny_fused_model("glm4_moe_lite", monkeypatch)
     truncating = types.SimpleNamespace(transform=lambda config: HeadTransform(vocab_size=config.vocab_size // 2))
     monkeypatch.setattr(cross_entropy, "resolve_head_transform_spec", lambda model_class: truncating)
     input_ids, labels = _batch(model)
+    labels = labels.clamp(max=model.config.vocab_size // 2 - 1)
+    with torch.no_grad():
+        fused = model(input_ids=input_ids, labels=labels)
+        unfused = model(input_ids=input_ids, labels=labels, skip_logits=False)
+    assert fused.logits is None, "the forward did not take the fused path"
+    torch.testing.assert_close(fused.loss, unfused.loss)
+
+
+def test_fused_loss_refuses_peft_wrapped_head_and_unsupported_softcap_kwargs(monkeypatch):
+    model = _tiny_fused_model("glm4_moe_lite", monkeypatch, final_logit_softcapping=30.0)
+    input_ids, labels = _batch(model)
+    with pytest.raises(NotImplementedError, match="label_smoothing"):
+        model(input_ids=input_ids, labels=labels, label_smoothing=0.1)
+    with pytest.raises(NotImplementedError, match="lse_square_scale"):
+        model(input_ids=input_ids, labels=labels, lse_square_scale=1e-4)
+
+    class _PeftLikeHead(torch.nn.Module):
+        def __init__(self, base_layer):
+            super().__init__()
+            self.base_layer = base_layer
+            self.weight = base_layer.weight
+
+        def forward(self, x):
+            return self.base_layer(x)
+
+    model.lm_head = _PeftLikeHead(model.lm_head)
     with pytest.raises(ValueError, match="fused_linear_cross_entropy: false"):
         model(input_ids=input_ids, labels=labels)
 

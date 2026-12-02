@@ -1,8 +1,11 @@
 """Offline tokenization of a corpus: text and VLM rows to input_ids, attention_mask and baked labels."""
 
+import contextlib
 import functools
+import hashlib
 import logging
 import os
+import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -12,6 +15,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import torch
 from datasets import Dataset, Features
+from datasets.arrow_writer import ArrowWriter
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
@@ -26,7 +30,13 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    coordinated_filter,
+    coordinated_map,
+    ensure_cache_dir,
+    resolve_map_num_proc,
+)
+from halo.data.pipeline.map_cache_key import kwargs_fingerprint, rank_stable_dataset_id, stamp_cache_key
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
@@ -41,13 +51,17 @@ from halo.data.vlm_render import (
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.model_preparation import find_generation_config
-from halo.model_loading.tokenizer_backend import install_processor_backend, resolve_tokenizer_backend
+from halo.model_loading.tokenizer_backend import (
+    GigatokenTokenizerProxy,
+    install_processor_backend,
+    resolve_tokenizer_backend,
+)
 from halo.model_loading.tokenizer_setup import (
     record_special_token_id,
     reject_unrendered_reasoning_effort,
     resolve_tokenizer,
 )
-from halo.runtime.ranks import get_global_rank
+from halo.runtime.ranks import get_global_rank, get_global_world_size, launcher_global_world_size
 
 logger = logging.getLogger(__name__)
 
@@ -235,11 +249,39 @@ def _can_fast_tokenize_text(dataset: Dataset, tokenizer: Any, config: Preprocess
         or config.train_on_completions_only
         or len(dataset) == 0
         or config.text_field not in dataset.column_names
+        or get_global_world_size() > 1
+        or launcher_global_world_size() > 1
+        # type(), not isinstance(): GigatokenTokenizerProxy spoofs __class__ to the wrapped tokenizer class.
+        or type(tokenizer) is GigatokenTokenizerProxy
         or not isinstance(tokenizer, PreTrainedTokenizerFast)
+        or type(tokenizer)._encode_plus is not PreTrainedTokenizerFast._encode_plus
+        or type(tokenizer).__call__ is not PreTrainedTokenizerFast.__call__
     ):
         return False
     backend = getattr(tokenizer, "_tokenizer", None)
     return backend is not None and hasattr(backend, "encode_batch_fast")
+
+
+def _fast_tokenize_fingerprint(
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizerFast,
+    config: PreprocessingConfig,
+    split_name: str,
+    id_type: pa.DataType,
+) -> str:
+    """Deterministic 16-hex fingerprint avoiding expensive whole-table hashing in ``Dataset.__init__``."""
+    extras = kwargs_fingerprint(
+        {
+            "tokenizer": tokenizer,
+            "text_field": config.text_field,
+            "max_length": config.max_length,
+            "append_eos": config.append_eos,
+            "pack_sequences": config.pack_sequences,
+            "id_type": str(id_type),
+        }
+    )
+    key = f"fast_text|{split_name}|{rank_stable_dataset_id(dataset)}|{len(dataset)}|{extras}"
+    return hashlib.md5(key.encode()).hexdigest()[:16]
 
 
 def _append_arrow_token_chunks(
@@ -354,16 +396,37 @@ def _fast_tokenize_text_dataset(
 
     op_label = f"[map operation (tokenizing {split_name})] Main (rank {get_global_rank()})"
     logger.info(f"{op_label}...")
+    fingerprint = _fast_tokenize_fingerprint(dataset, tokenizer, config, split_name, id_type)
+    schema = pa.schema([("input_ids", pa.list_(id_type)), ("attention_mask", pa.list_(pa.int8()))])
+
+    # When downstream ``coordinated_pack`` fans out over worker processes, stream directly to a disk-backed Arrow file
+    # so workers mmap a ~100B filename instead of pickling a multi-GB InMemoryTable across every worker.
+    cache_path: str | None = None
+    writer: ArrowWriter | None = None
+    if config.pack_sequences:
+        cache_path = os.path.join(ensure_cache_dir(), f"fast-tokenize-{fingerprint}-{uuid.uuid4().hex[:8]}.arrow")
+        writer = ArrowWriter(
+            schema=schema,
+            path=cache_path,
+            fingerprint=fingerprint,
+            writer_batch_size=_FAST_TEXT_CHUNK_ROWS,
+        )
+
     id_chunks: list[pa.Array] = []
     mask_chunks: list[pa.Array] = []
     ones_buf: np.ndarray | None = None
+    total_rows = 0
 
     text_col = dataset.data.column(config.text_field)
     text_type = text_col.type
     if pa.types.is_dictionary(text_type):
         text_col = text_col.cast(text_type.value_type)
         text_type = text_col.type
-    is_utf8 = pa.types.is_string(text_type) or pa.types.is_large_string(text_type)
+    is_utf8 = (
+        pa.types.is_string(text_type)
+        or pa.types.is_large_string(text_type)
+        or (hasattr(pa.types, "is_string_view") and pa.types.is_string_view(text_type))
+    )
     indices_col = dataset._indices.column(0) if getattr(dataset, "_indices", None) is not None else None
 
     def _iter_valid_text_chunks() -> Iterator[list[str]]:
@@ -377,19 +440,41 @@ def _fast_tokenize_text_dataset(
                 yield valid
 
     def _emit(encodings: list[Any]) -> None:
-        nonlocal ones_buf
-        ones_buf = _emit_encoded_chunk(
-            encodings,
-            id_chunks,
-            mask_chunks,
-            ones_buf,
-            id_type,
-            eos_id=eos_id,
-            add_eos=add_eos,
-            truncate=truncate,
-            cap=cap,
-        )
+        nonlocal ones_buf, total_rows
+        if writer is not None:
+            batch_ids: list[pa.Array] = []
+            batch_masks: list[pa.Array] = []
+            ones_buf = _emit_encoded_chunk(
+                encodings,
+                batch_ids,
+                batch_masks,
+                ones_buf,
+                id_type,
+                eos_id=eos_id,
+                add_eos=add_eos,
+                truncate=truncate,
+                cap=cap,
+            )
+            for ids_arr, mask_arr in zip(batch_ids, batch_masks, strict=True):
+                writer.write_table(pa.Table.from_arrays([ids_arr, mask_arr], names=["input_ids", "attention_mask"]))
+                total_rows += len(ids_arr)
+        else:
+            before = len(id_chunks)
+            ones_buf = _emit_encoded_chunk(
+                encodings,
+                id_chunks,
+                mask_chunks,
+                ones_buf,
+                id_type,
+                eos_id=eos_id,
+                add_eos=add_eos,
+                truncate=truncate,
+                cap=cap,
+            )
+            for arr in id_chunks[before:]:
+                total_rows += len(arr)
 
+    succeeded = False
     try:
         os.environ["TOKENIZERS_PARALLELISM"] = "true" if num_proc > 1 else "false"
         if num_proc > 1 and prev_rayon is None:
@@ -417,6 +502,7 @@ def _fast_tokenize_text_dataset(
                         future = pool.submit(backend.encode_batch_fast, next_texts, add_special_tokens=False)
                         _emit(encodings)
                     _emit(future.result())
+        succeeded = True
     finally:
         if prev_parallelism is None:
             os.environ.pop("TOKENIZERS_PARALLELISM", None)
@@ -432,9 +518,21 @@ def _fast_tokenize_text_dataset(
             backend.enable_truncation(**saved_truncation)
         if backend.encode_special_tokens != saved_encode_special:
             backend.encode_special_tokens = saved_encode_special
+        if not succeeded and writer is not None:
+            with contextlib.suppress(Exception):
+                writer.close()
+            if cache_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(cache_path)
     logger.info(f"{op_label} completed")
 
-    if not id_chunks:
+    if total_rows == 0:
+        if writer is not None:
+            with contextlib.suppress(Exception):
+                writer.close()
+            if cache_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(cache_path)
         raise ValueError(
             f"Every example in the '{split_name}' split was dropped during tokenization "
             f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / "
@@ -442,11 +540,24 @@ def _fast_tokenize_text_dataset(
             f"not max_length={config.max_length}. Inspect one raw example against the config."
         )
 
-    table = pa.Table.from_arrays(
-        [pa.chunked_array(id_chunks), pa.chunked_array(mask_chunks)],
-        names=["input_ids", "attention_mask"],
-    )
-    tokenized = Dataset(table)
+    if writer is not None:
+        assert cache_path is not None
+        try:
+            writer.finalize()
+            tokenized = Dataset.from_file(cache_path)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                writer.close()
+            with contextlib.suppress(OSError):
+                os.unlink(cache_path)
+            raise
+    else:
+        table = pa.Table.from_arrays(
+            [pa.chunked_array(id_chunks), pa.chunked_array(mask_chunks)],
+            names=["input_ids", "attention_mask"],
+        )
+        tokenized = Dataset(table, fingerprint=fingerprint)
+    stamp_cache_key(tokenized, f"fast_tokenize_{fingerprint}")
     report_rejected_rows(
         original_len, len(tokenized), f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
     )
