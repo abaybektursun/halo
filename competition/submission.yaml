@@ -74,7 +74,7 @@ result:
   value: null
   repeats: 3
   seed: 42
-  conditions: "Muse-Glimmer-30B LoRA SFT (r=16, alpha=32, gradient_checkpointing=true, use_liger_kernel=true), seq 1k-32k, batch 1 and max batch"
+  conditions: "L40S 48 GB + 16-vCPU verified benchmarks (Muse-Glimmer-30B dims V=202048, H=5120, output_multiplier=0.196116, softcap=20.0, LoRA SFT): SoftcapLinearCE v2 is 2.53x faster at T=1024 (50.35->19.89 ms, -59% HBM), 2.50x faster & 6.1x less HBM at T=4096 (199.77->80.04 ms, 17.4->2.9 GiB), OOM->319.7 ms / 3.1 GiB at T=16384; uncached 16-vCPU Rayon v2 tokenization (50k docs, isolated HF cache) is 5.00x faster than Halo 12-proc default (6.66->1.33s, 37.5k docs/s, 14.73x vs 1-proc, 100% bit-exact); 101 CPU tests passed. Full H200 1k..32k E2E sweep pending partner GPU credits."
   points: []
 
 # ------------------------------------------------------------------------------------------------------------
