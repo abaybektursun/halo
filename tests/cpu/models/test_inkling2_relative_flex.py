@@ -332,7 +332,7 @@ def _train_only_output_projections(model) -> None:
 @pytest.mark.parametrize("family", FAMILIES)
 @pytest.mark.parametrize("frozen", [False, True], ids=["full", "output projections only"])
 def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
-    """Training and scoring, on a packed ``[1, N]`` row and on a padded ``[B, L]`` batch."""
+    """Training and scoring, on packed ``[1, N]``, padded ``[B, L]``, and canonical unpadded ``[B, L]`` batches."""
     model = _model(torch.bfloat16, family).train()
     model.config._attn_implementation = INKLING2_RELATIVE_FLEX
     if frozen:
@@ -341,25 +341,26 @@ def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
     attention_mask = torch.ones_like(padded_ids)
     attention_mask[1, :9] = 0
     rows = (
-        {"input_ids": _ids(model, 1, 301, seed=2), "position_ids": _packed_positions((150, 111, 40))},
-        {"input_ids": padded_ids, "attention_mask": attention_mask},
-        {"input_ids": _ids(model, 1, 77, seed=3)},
+        ({"input_ids": _ids(model, 1, 301, seed=2), "position_ids": _packed_positions((150, 111, 40))}, 1),
+        ({"input_ids": padded_ids, "attention_mask": attention_mask}, 3),
+        ({"input_ids": _ids(model, 1, 77, seed=3)}, 1),
+        ({"input_ids": _ids(model, 2, 200, seed=4)}, 1),
     )
     calls: list = []
     with kernel_on_cpu(calls):
         warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
-        # Sliding and full layers share the tiny config's heads and relative extent: one signature, training and
-        # forward-only.
-        assert len(calls) == 2
+        # Sliding and full layers share the tiny config's heads and relative extent: one signature, single-row and
+        # batched, training and forward-only.
+        assert len(calls) == 4
         with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
-            for row in rows:
+            for row, expected_calls in rows:
                 for train in (True, False):
                     calls.clear()
                     with torch.set_grad_enabled(train):
                         logits = model(**row, use_cache=False).logits
                     if train:
                         logits.float().square().mean().backward()
-                    assert len(calls) == row["input_ids"].shape[0] * _layer_calls(model)
+                    assert len(calls) == expected_calls * _layer_calls(model)
 
 
 def test_the_warmup_skips_a_model_on_another_attention():

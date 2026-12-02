@@ -69,7 +69,7 @@ base_commit: "e4048dd7cbbfbc71dacf58281fa0f9063675af9f"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --seq 4096 --batch 1"
+  command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1"
   config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"
   gpus: 1
   hardware: ""
@@ -108,7 +108,7 @@ optimization:
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
   dataset: "HuggingFaceH4/ultrachat_200k"
-  subset: ""
+  subset: "train_sft"
   dataset_reason: "Matches Halo reference benchmark row inkling2-mini-sft-lora-1gpu."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.

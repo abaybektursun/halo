@@ -33,14 +33,6 @@ def _load_block_x(b_ptr, p_ptr, n, k, K_blocks, stride_bn, stride_bk, stride_pn,
     return x
 
 
-@triton.jit
-def _load_dy_k(dout_ptr, q_ptr, n, stride_on, stride_oq, stride_qq, q_offs, q_mask, offs, h_mask, wk, ds):
-    mask_2d = q_mask[:, None] & h_mask[None, :]
-    dout_t = tl.load(dout_ptr + n * stride_on + q_offs[:, None] * stride_oq + offs[None, :], mask=mask_2d, other=0.0)
-    q_t = tl.load(q_ptr + q_offs[:, None] * stride_qq + offs[None, :], mask=mask_2d, other=0.0)
-    return tl.sum(wk[:, None] * dout_t.to(tl.float32) + ds[:, None] * q_t.to(tl.float32), axis=0)
-
-
 @triton.jit(do_not_specialize=["n_tokens"])
 def _block_attn_res_fwd_reg_kernel(
     b_ptr, p_ptr, nw_ptr, q_ptr, out_ptr, w_ptr, rstd_ptr,
@@ -207,178 +199,6 @@ def _block_attn_res_bwd_fused_kernel(
             tl.atomic_add(dq_ptr + q_offs[:, None] * stride_qq + offs[None, :], dq_acc, mask=mask_2d)
 
 
-@triton.jit(do_not_specialize=["n_tokens"])
-def _block_attn_res_fwd_kernel(
-    b_ptr, p_ptr, nw_ptr, q_ptr, out_ptr, w_ptr, rstd_ptr,
-    n_tokens, K_blocks, H, stride_bn, stride_bk, stride_pn, stride_on, stride_oq, stride_qq, eps, inv_sqrt_h,
-    Q_NUM: tl.constexpr, Q_PAD: tl.constexpr, HAS_WEIGHT: tl.constexpr, BLOCK_H: tl.constexpr,
-):  # fmt: skip
-    """One program per token: RMSNorm + query dot products + softmax + weighted mix over ``K + 1`` blocks."""
-    n = tl.program_id(0).to(tl.int64)
-    if n >= n_tokens:
-        return
-    kp1 = K_blocks + 1
-    q_offs = tl.arange(0, Q_PAD)
-    q_mask = q_offs < Q_NUM
-
-    # Pass 1: single load of x_k per (k, h0) computes both sum(x^2) and all Q query dot products.
-    for k in range(kp1):
-        sum_sq, dots = 0.0, tl.zeros([Q_PAD], dtype=tl.float32)
-        for h0 in range(0, H, BLOCK_H):
-            offs = h0 + tl.arange(0, BLOCK_H)
-            h_mask = offs < H
-            x = _load_block_x(b_ptr, p_ptr, n, k, K_blocks, stride_bn, stride_bk, stride_pn, offs, h_mask)
-            sum_sq += tl.sum(x * x, axis=0)
-            xw = x * tl.load(nw_ptr + offs, mask=h_mask, other=0.0).to(tl.float32) if HAS_WEIGHT else x
-            q_tile = tl.load(
-                q_ptr + q_offs[:, None] * stride_qq + offs[None, :], mask=q_mask[:, None] & h_mask[None, :], other=0.0
-            ).to(tl.float32)
-            dots += tl.sum(q_tile * xw[None, :], axis=1)
-        rstd = tl.rsqrt(sum_sq / H + eps)
-        tl.store(rstd_ptr + n * kp1 + k, rstd)
-        tl.store(w_ptr + (n * kp1 + k) * Q_NUM + q_offs, dots * (rstd * inv_sqrt_h), mask=q_mask)
-
-    # Softmax over k in [0, K + 1) simultaneously for all Q queries.
-    mx = tl.where(q_mask, -float("inf"), 0.0)
-    for k in range(kp1):
-        v = tl.load(w_ptr + (n * kp1 + k) * Q_NUM + q_offs, mask=q_mask, other=0.0)
-        mx = tl.maximum(mx, tl.where(q_mask, v, -float("inf")))
-    se = tl.zeros([Q_PAD], dtype=tl.float32)
-    for k in range(kp1):
-        v = tl.load(w_ptr + (n * kp1 + k) * Q_NUM + q_offs, mask=q_mask, other=0.0)
-        e = tl.where(q_mask, tl.exp(v - mx), 0.0)
-        tl.store(w_ptr + (n * kp1 + k) * Q_NUM + q_offs, e, mask=q_mask)
-        se += e
-    inv_se = tl.where(q_mask, 1.0 / tl.where(q_mask, se, 1.0), 0.0)
-    for k in range(kp1):
-        e = tl.load(w_ptr + (n * kp1 + k) * Q_NUM + q_offs, mask=q_mask, other=0.0)
-        tl.store(w_ptr + (n * kp1 + k) * Q_NUM + q_offs, e * inv_se, mask=q_mask)
-
-    # Pass 2: weighted sum out[n, q, h] = sum_k w[n, k, q] * (x_k * rstd_k * nw).
-    for h0 in range(0, H, BLOCK_H):
-        offs = h0 + tl.arange(0, BLOCK_H)
-        h_mask = offs < H
-        acc = tl.zeros([Q_PAD, BLOCK_H], dtype=tl.float32)
-        for k in range(kp1):
-            x = _load_block_x(b_ptr, p_ptr, n, k, K_blocks, stride_bn, stride_bk, stride_pn, offs, h_mask)
-            rstd = tl.load(rstd_ptr + n * kp1 + k)
-            wk = tl.load(w_ptr + (n * kp1 + k) * Q_NUM + q_offs, mask=q_mask, other=0.0)
-            acc += wk[:, None] * (x * rstd)[None, :]
-        if HAS_WEIGHT:
-            acc = acc * tl.load(nw_ptr + offs, mask=h_mask, other=0.0).to(tl.float32)[None, :]
-        tl.store(
-            out_ptr + n * stride_on + q_offs[:, None] * stride_oq + offs[None, :],
-            acc,
-            mask=q_mask[:, None] & h_mask[None, :],
-        )
-
-
-@triton.jit(do_not_specialize=["n_tokens"])
-def _block_attn_res_bwd_dscore_kernel(
-    b_ptr, p_ptr, nw_ptr, w_ptr, rstd_ptr, dout_ptr, dscore_ptr,
-    n_tokens, K_blocks, H, stride_bn, stride_bk, stride_pn, stride_on, stride_oq, inv_sqrt_h,
-    Q_NUM: tl.constexpr, Q_PAD: tl.constexpr, HAS_WEIGHT: tl.constexpr, BLOCK_H: tl.constexpr,
-):  # fmt: skip
-    """Backward pass 1: ``dscore[n, k, q] = w * (dw - sum_j w * dw) * inv_sqrt_h``."""
-    n = tl.program_id(0).to(tl.int64)
-    if n >= n_tokens:
-        return
-    kp1 = K_blocks + 1
-    q_offs, q_mask = tl.arange(0, Q_PAD), tl.arange(0, Q_PAD) < Q_NUM
-
-    for k in range(kp1):
-        rstd, dw = tl.load(rstd_ptr + n * kp1 + k), tl.zeros([Q_PAD], dtype=tl.float32)
-        for h0 in range(0, H, BLOCK_H):
-            offs = h0 + tl.arange(0, BLOCK_H)
-            h_mask = offs < H
-            y_k = _load_block_x(b_ptr, p_ptr, n, k, K_blocks, stride_bn, stride_bk, stride_pn, offs, h_mask) * rstd
-            if HAS_WEIGHT:
-                y_k = y_k * tl.load(nw_ptr + offs, mask=h_mask, other=0.0).to(tl.float32)
-            dout_t = tl.load(
-                dout_ptr + n * stride_on + q_offs[:, None] * stride_oq + offs[None, :],
-                mask=q_mask[:, None] & h_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            dw += tl.sum(dout_t * y_k[None, :], axis=1)
-        tl.store(dscore_ptr + (n * kp1 + k) * Q_NUM + q_offs, dw, mask=q_mask)
-
-    dot_wdw = tl.zeros([Q_PAD], dtype=tl.float32)
-    for k in range(kp1):
-        w = tl.load(w_ptr + (n * kp1 + k) * Q_NUM + q_offs, mask=q_mask, other=0.0)
-        dw = tl.load(dscore_ptr + (n * kp1 + k) * Q_NUM + q_offs, mask=q_mask, other=0.0)
-        dot_wdw += w * dw
-    for k in range(kp1):
-        w = tl.load(w_ptr + (n * kp1 + k) * Q_NUM + q_offs, mask=q_mask, other=0.0)
-        dw = tl.load(dscore_ptr + (n * kp1 + k) * Q_NUM + q_offs, mask=q_mask, other=0.0)
-        tl.store(dscore_ptr + (n * kp1 + k) * Q_NUM + q_offs, w * (dw - dot_wdw) * inv_sqrt_h, mask=q_mask)
-
-
-@triton.jit(do_not_specialize=["n_tokens"])
-def _block_attn_res_bwd_dx_kernel(
-    b_ptr, p_ptr, nw_ptr, q_ptr, w_ptr, rstd_ptr, dout_ptr, dscore_ptr, db_ptr, dp_ptr, dnw_ptr, dq_ptr,
-    n_tokens, K_blocks, H, stride_bn, stride_bk, stride_pn, stride_on, stride_oq, stride_qq,
-    stride_dbn, stride_dbk, stride_dpn,
-    Q_NUM: tl.constexpr, Q_PAD: tl.constexpr, HAS_WEIGHT: tl.constexpr,
-    NEEDS_DB: tl.constexpr, NEEDS_DP: tl.constexpr, NEEDS_DNW: tl.constexpr, NEEDS_DQ: tl.constexpr,
-    BLOCK_H: tl.constexpr,
-):  # fmt: skip
-    """Backward pass 2: exact ``db``, ``dp``, and optional ``dq``/``dnw`` without allocating ``[N, K + 1, H]``."""
-    n = tl.program_id(0).to(tl.int64)
-    if n >= n_tokens:
-        return
-    kp1, inv_h = K_blocks + 1, 1.0 / H
-    q_offs = tl.arange(0, Q_PAD)
-    q_mask = q_offs < Q_NUM
-
-    for k in range(kp1):
-        rstd = tl.load(rstd_ptr + n * kp1 + k)
-        wk = tl.load(w_ptr + (n * kp1 + k) * Q_NUM + q_offs, mask=q_mask, other=0.0)
-        ds = tl.load(dscore_ptr + (n * kp1 + k) * Q_NUM + q_offs, mask=q_mask, other=0.0)
-
-        c_k = 0.0
-        for h0 in range(0, H, BLOCK_H):
-            offs = h0 + tl.arange(0, BLOCK_H)
-            h_mask = offs < H
-            x = _load_block_x(b_ptr, p_ptr, n, k, K_blocks, stride_bn, stride_bk, stride_pn, offs, h_mask)
-            dy_k = _load_dy_k(
-                dout_ptr, q_ptr, n, stride_on, stride_oq, stride_qq, q_offs, q_mask, offs, h_mask, wk, ds
-            )
-            if HAS_WEIGHT:
-                c_k += tl.sum(dy_k * tl.load(nw_ptr + offs, mask=h_mask, other=0.0).to(tl.float32) * x, axis=0)
-            else:
-                c_k += tl.sum(dy_k * x, axis=0)
-        c_k = c_k * (rstd * rstd * inv_h)
-
-        for h0 in range(0, H, BLOCK_H):
-            offs = h0 + tl.arange(0, BLOCK_H)
-            h_mask = offs < H
-            x = _load_block_x(b_ptr, p_ptr, n, k, K_blocks, stride_bn, stride_bk, stride_pn, offs, h_mask)
-            x_hat = x * rstd
-            dy_k = _load_dy_k(
-                dout_ptr, q_ptr, n, stride_on, stride_oq, stride_qq, q_offs, q_mask, offs, h_mask, wk, ds
-            )
-            if HAS_WEIGHT:
-                nw = tl.load(nw_ptr + offs, mask=h_mask, other=0.0).to(tl.float32)
-                y_k, dx_k = x_hat * nw, rstd * (dy_k * nw - x * c_k)
-                if NEEDS_DNW:
-                    tl.atomic_add(dnw_ptr + offs, dy_k * x_hat, mask=h_mask)
-            else:
-                y_k, dx_k = x_hat, rstd * (dy_k - x * c_k)
-            if NEEDS_DQ:
-                tl.atomic_add(
-                    dq_ptr + q_offs[:, None] * stride_qq + offs[None, :],
-                    ds[:, None] * y_k[None, :],
-                    mask=q_mask[:, None] & h_mask[None, :],
-                )
-            if k < K_blocks:
-                if NEEDS_DB:
-                    tl.store(
-                        db_ptr + n * stride_dbn + k * stride_dbk + offs, dx_k.to(db_ptr.dtype.element_ty), mask=h_mask
-                    )
-            elif NEEDS_DP:
-                tl.store(dp_ptr + n * stride_dpn + offs, dx_k.to(dp_ptr.dtype.element_ty), mask=h_mask)
-
-
 def _select_block_h(hidden_size: int, q_pad: int) -> int:
     return min(max(128, 2048 // q_pad), max(128, triton.next_power_of_2(hidden_size)))
 
@@ -405,7 +225,7 @@ def _eager_block_attention_residual(block_states, partial, queries, norm_weight,
 class _FusedBlockAttnResidual(torch.autograd.Function):
     @staticmethod
     def forward(ctx, block_states, partial, queries, norm_weight, eps: float) -> torch.Tensor:
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.autocast(partial.device.type, enabled=False):
             lead = partial.shape[:-1]
             b3d, p2d = _as_flat_blocks(block_states, partial)
             q2d = queries.contiguous()
@@ -415,47 +235,40 @@ class _FusedBlockAttnResidual(torch.autograd.Function):
             n_queries, kp1 = q2d.shape[0], k_blocks + 1
             q_pad = max(4, triton.next_power_of_2(n_queries))
             k_pad = max(4, triton.next_power_of_2(kp1))
-            use_reg = kp1 <= 16 and q_pad <= 16
             block_h = _select_block_h(hidden, q_pad)
             save_for_bwd = bool(any(ctx.needs_input_grad[:4]))
 
             out = torch.empty((n_tokens, n_queries, hidden), device=p2d.device, dtype=torch.float32)
-            need_bufs = save_for_bwd or not use_reg
-            w = torch.empty((n_tokens, kp1, n_queries), device=p2d.device, dtype=torch.float32) if need_bufs else p2d
-            rstd = torch.empty((n_tokens, kp1), device=p2d.device, dtype=torch.float32) if need_bufs else p2d
+            w = (
+                torch.empty((n_tokens, kp1, n_queries), device=p2d.device, dtype=torch.float32)
+                if save_for_bwd
+                else p2d
+            )
+            rstd = torch.empty((n_tokens, kp1), device=p2d.device, dtype=torch.float32) if save_for_bwd else p2d
             b_arg, nw_arg = (b3d if k_blocks > 0 else p2d), (nw1d if nw1d is not None else p2d)
             s_bn, s_bk = (b3d.stride(0), b3d.stride(1)) if k_blocks > 0 else (0, 0)
 
-            if use_reg:
-                _block_attn_res_fwd_reg_kernel[(n_tokens,)](
-                    b_arg, p2d, nw_arg, q2d, out, w, rstd,
-                    n_tokens, k_blocks, hidden, s_bn, s_bk, p2d.stride(0), out.stride(0), out.stride(1),
-                    q2d.stride(0), eps, hidden**-0.5,
-                    Q_NUM=n_queries, K_PAD=k_pad, Q_PAD=q_pad, HAS_WEIGHT=nw1d is not None,
-                    SAVE_FOR_BWD=save_for_bwd, BLOCK_H=block_h,
-                )  # fmt: skip
-            else:
-                _block_attn_res_fwd_kernel[(n_tokens,)](
-                    b_arg, p2d, nw_arg, q2d, out, w, rstd,
-                    n_tokens, k_blocks, hidden, s_bn, s_bk, p2d.stride(0), out.stride(0), out.stride(1),
-                    q2d.stride(0), eps, hidden**-0.5,
-                    Q_NUM=n_queries, Q_PAD=q_pad, HAS_WEIGHT=nw1d is not None, BLOCK_H=block_h,
-                )  # fmt: skip
+            _block_attn_res_fwd_reg_kernel[(n_tokens,)](
+                b_arg, p2d, nw_arg, q2d, out, w, rstd,
+                n_tokens, k_blocks, hidden, s_bn, s_bk, p2d.stride(0), out.stride(0), out.stride(1),
+                q2d.stride(0), eps, hidden**-0.5,
+                Q_NUM=n_queries, K_PAD=k_pad, Q_PAD=q_pad, HAS_WEIGHT=nw1d is not None,
+                SAVE_FOR_BWD=save_for_bwd, BLOCK_H=block_h,
+            )  # fmt: skip
 
         if save_for_bwd:
             ctx.save_for_backward(b3d, p2d, q2d, nw1d if nw1d is not None else p2d.new_empty(0), w, rstd)
-            ctx.meta = (lead, k_blocks, n_queries, k_pad, q_pad, block_h, nw1d is not None, use_reg)
+            ctx.meta = (lead, k_blocks, n_queries, k_pad, q_pad, block_h, nw1d is not None)
         return out.view(*lead, n_queries, hidden)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, dout: torch.Tensor):
         b3d, p2d, q2d, nw_saved, w, rstd = ctx.saved_tensors
-        lead, k_blocks, n_queries, k_pad, q_pad, block_h, has_weight, use_reg = ctx.meta
+        lead, k_blocks, n_queries, k_pad, q_pad, block_h, has_weight = ctx.meta
         n_tokens, _, hidden = b3d.shape
-        kp1 = k_blocks + 1
 
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.autocast(p2d.device.type, enabled=False):
             needs_db, needs_dp, needs_dq, needs_dnw = ctx.needs_input_grad[:4]
             needs_db_nonzero = bool(needs_db and k_blocks > 0)
             needs_dnw = bool(needs_dnw and has_weight)
@@ -470,31 +283,14 @@ class _FusedBlockAttnResidual(torch.autograd.Function):
             db_arg = db if needs_db_nonzero else p2d
             s_dbn, s_dbk = (db.stride(0), db.stride(1)) if needs_db_nonzero else (0, 0)
 
-            if use_reg:
-                _block_attn_res_bwd_fused_kernel[(n_tokens,)](
-                    b_arg, p2d, nw_arg, q2d, w, rstd, dout_c,
-                    db_arg, dp if needs_dp else p2d, dnw if dnw is not None else p2d, dq if dq is not None else p2d,
-                    n_tokens, k_blocks, hidden, s_bn, s_bk, p2d.stride(0), dout_c.stride(0), dout_c.stride(1),
-                    q2d.stride(0), s_dbn, s_dbk, dp.stride(0) if needs_dp else 0, hidden**-0.5,
-                    Q_NUM=n_queries, K_PAD=k_pad, Q_PAD=q_pad, HAS_WEIGHT=has_weight, NEEDS_DB=needs_db_nonzero,
-                    NEEDS_DP=bool(needs_dp), NEEDS_DNW=needs_dnw, NEEDS_DQ=bool(needs_dq), BLOCK_H=block_h,
-                )  # fmt: skip
-            else:
-                dscore = torch.empty((n_tokens, kp1, n_queries), device=p2d.device, dtype=torch.float32)
-                _block_attn_res_bwd_dscore_kernel[(n_tokens,)](
-                    b_arg, p2d, nw_arg, w, rstd, dout_c, dscore,
-                    n_tokens, k_blocks, hidden, s_bn, s_bk, p2d.stride(0), dout_c.stride(0), dout_c.stride(1),
-                    hidden**-0.5,
-                    Q_NUM=n_queries, Q_PAD=q_pad, HAS_WEIGHT=has_weight, BLOCK_H=block_h,
-                )  # fmt: skip
-                _block_attn_res_bwd_dx_kernel[(n_tokens,)](
-                    b_arg, p2d, nw_arg, q2d, w, rstd, dout_c, dscore,
-                    db_arg, dp if needs_dp else p2d, dnw if dnw is not None else p2d, dq if dq is not None else p2d,
-                    n_tokens, k_blocks, hidden, s_bn, s_bk, p2d.stride(0), dout_c.stride(0), dout_c.stride(1),
-                    q2d.stride(0), s_dbn, s_dbk, dp.stride(0) if needs_dp else 0,
-                    Q_NUM=n_queries, Q_PAD=q_pad, HAS_WEIGHT=has_weight, NEEDS_DB=needs_db_nonzero,
-                    NEEDS_DP=bool(needs_dp), NEEDS_DNW=needs_dnw, NEEDS_DQ=bool(needs_dq), BLOCK_H=block_h,
-                )  # fmt: skip
+            _block_attn_res_bwd_fused_kernel[(n_tokens,)](
+                b_arg, p2d, nw_arg, q2d, w, rstd, dout_c,
+                db_arg, dp if needs_dp else p2d, dnw if dnw is not None else p2d, dq if dq is not None else p2d,
+                n_tokens, k_blocks, hidden, s_bn, s_bk, p2d.stride(0), dout_c.stride(0), dout_c.stride(1),
+                q2d.stride(0), s_dbn, s_dbk, dp.stride(0) if needs_dp else 0, hidden**-0.5,
+                Q_NUM=n_queries, K_PAD=k_pad, Q_PAD=q_pad, HAS_WEIGHT=has_weight, NEEDS_DB=needs_db_nonzero,
+                NEEDS_DP=bool(needs_dp), NEEDS_DNW=needs_dnw, NEEDS_DQ=bool(needs_dq), BLOCK_H=block_h,
+            )  # fmt: skip
 
         return (
             None if db is None else db.view(*lead, k_blocks, hidden),
@@ -514,21 +310,34 @@ def fused_block_attention_residual(
     eps: float = 1e-6,
 ) -> torch.Tensor:
     """Fused zero-stack attention over ``[block_states, partial_block_states]`` returning ``[..., Q, H]`` fp32."""
-    if partial_block_states.numel() == 0:
-        return torch.empty(
+    if partial_block_states.numel() == 0 or queries.shape[0] == 0:
+        out = partial_block_states.new_zeros(
             (*partial_block_states.shape[:-1], queries.shape[0], partial_block_states.shape[-1]),
-            device=partial_block_states.device,
             dtype=torch.float32,
         )
+        if torch.is_grad_enabled():
+            terms = [
+                t
+                for t in (block_states, partial_block_states, queries, norm_weight)
+                if t is not None and t.requires_grad
+            ]
+            if terms:
+                out = out + sum(t.reshape(-1)[:1].sum().float() * 0.0 for t in terms)
+        return out
+    kp1 = block_states.shape[-2] + 1
+    q_pad = max(4, triton.next_power_of_2(queries.shape[0]))
+    dev = partial_block_states.device
     can_fuse = (
         fused_block_attn_residual_enabled()
+        and kp1 <= 16
+        and q_pad <= 16
         and partial_block_states.is_cuda
-        and block_states.is_cuda
-        and queries.is_cuda
+        and block_states.device == dev
+        and queries.device == dev
         and partial_block_states.dtype in _TRITON_DTYPES
         and block_states.dtype in _TRITON_DTYPES
         and queries.dtype in _TRITON_DTYPES
-        and (norm_weight is None or (norm_weight.is_cuda and norm_weight.dtype in _TRITON_DTYPES))
+        and (norm_weight is None or (norm_weight.device == dev and norm_weight.dtype in _TRITON_DTYPES))
     )
     if not can_fuse:
         return _eager_block_attention_residual(block_states, partial_block_states, queries, norm_weight, eps)

@@ -65,18 +65,15 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     return (weights.transpose(-1, -2) @ stacked_states).unbind(-2)
 
 
+def _is_positive_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
 def _softcapped_swiglu_forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     """Fused Triton softcapped SwiGLU on CUDA for non-EP expert paths; exact eager fp32 on CPU."""
     gate_cap = getattr(self.gate_softcap, "softcap", self.gate_softcap)
     up_cap = getattr(self.up_softcap, "softcap", self.up_softcap)
-    if (
-        gate.is_cuda
-        and fused_glu_enabled()
-        and isinstance(gate_cap, (int, float))
-        and isinstance(up_cap, (int, float))
-        and gate_cap > 0
-        and up_cap > 0
-    ):
+    if gate.is_cuda and fused_glu_enabled() and _is_positive_number(gate_cap) and _is_positive_number(up_cap):
         return SoftcappedSwiGLUCombine(gate_cap, up_cap)(gate, up)
     input_dtype = gate.dtype
     g, u = gate.float(), up.float()
@@ -84,6 +81,7 @@ def _softcapped_swiglu_forward(self, gate: torch.Tensor, up: torch.Tensor) -> to
 
 
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+_CONCAT_GATE_CACHE_ATTR = "_halo_concat_gate_cache"
 
 
 def _unweighted_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -92,26 +90,52 @@ def _unweighted_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Ten
     return F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, eps)
 
 
-def _can_concat_gate_linears(fg: nn.Module, mg: nn.Module) -> bool:
-    """True when ``fg`` and ``mg`` are plain unsharded ``nn.Linear`` layers with no bias and identical weight dtype."""
+def _is_plain_unhooked_linear(module: nn.Module) -> bool:
     return (
-        type(fg) is nn.Linear
-        and type(mg) is nn.Linear
-        and fg.bias is None
-        and mg.bias is None
-        and not hasattr(fg, "_fsdp_state")
-        and not hasattr(mg, "_fsdp_state")
-        and fg.weight.dtype == mg.weight.dtype
-        and type(fg.weight.data) is torch.Tensor
-        and type(mg.weight.data) is torch.Tensor
+        type(module) is nn.Linear
+        and module.bias is None
+        and not hasattr(module, "_fsdp_state")
+        and not type(module).__name__.startswith("FSDP")
+        and not module._forward_hooks
+        and not module._forward_pre_hooks
+        and not module._backward_hooks
+        and not getattr(module, "_backward_pre_hooks", None)
+        and type(module.weight.data) is torch.Tensor
     )
+
+
+def _can_concat_gate_linears(fg: nn.Module, mg: nn.Module) -> bool:
+    """True when ``fg`` and ``mg`` are plain unsharded, unhooked ``nn.Linear`` layers with identical weight dtype."""
+    return (
+        _is_plain_unhooked_linear(fg)
+        and _is_plain_unhooked_linear(mg)
+        and fg.weight.dtype == mg.weight.dtype
+        and fg.weight.device == mg.weight.device
+    )
+
+
+def _concat_gate_weights(module: nn.Module, fg: nn.Linear, mg: nn.Linear) -> torch.Tensor:
+    """Concatenate ``[W_fg; W_mg]``, caching the packed tensor on ``module`` while both gate weights stay frozen."""
+    fw, mw = fg.weight, mg.weight
+    if fw.requires_grad or mw.requires_grad:
+        if hasattr(module, _CONCAT_GATE_CACHE_ATTR):
+            delattr(module, _CONCAT_GATE_CACHE_ATTR)
+        return torch.cat([fw, mw], dim=0)
+    key = (fw._version, mw._version, fw.data_ptr(), mw.data_ptr(), fw.dtype, fw.device)
+    cached = getattr(module, _CONCAT_GATE_CACHE_ATTR, None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    packed = torch.cat([fw, mw], dim=0).detach()
+    setattr(module, _CONCAT_GATE_CACHE_ATTR, (key, packed))
+    return packed
 
 
 def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
     """``linear`` through its own call, which FSDP2's unshard hooks and a PEFT adapter wrap, on input at its weight's
     dtype: fp32 where the run keeps the pin (fp32 masters), the run dtype where it casts it, which upstream's fp32
     input would not meet."""
-    return linear(inputs.to(linear.weight.dtype)).float()
+    target_dtype = linear.weight.dtype
+    return linear(inputs if inputs.dtype == target_dtype else inputs.to(target_dtype)).float()
 
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
@@ -120,6 +144,7 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     fp32 tanh gate mix in one Triton kernel."""
     if (
         fused_message_gate_enabled()
+        and getattr(self.norm, "weight", None) is None
         and hidden_states.is_cuda
         and message.is_cuda
         and hidden_states.device == message.device
@@ -132,13 +157,14 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
             down_w = getattr(self.down_proj.base_layer, "weight", None)
         down_dtype = down_w.dtype if down_w is not None else hidden_states.dtype
         gate_hidden_states = fused_dual_rmsnorm_cat(hidden_states, message, eps=eps, out_dtype=down_dtype)
-        gate_hidden_states = self.down_proj(gate_hidden_states).float()
+        down_out = self.down_proj(gate_hidden_states)
         fg, mg = self.forget_gate_proj, self.message_gate_proj
         if _can_concat_gate_linears(fg, mg):
-            gates_2h = F.linear(gate_hidden_states.to(fg.weight.dtype), torch.cat([fg.weight, mg.weight], dim=0))
+            gate_in = down_out if down_out.dtype == fg.weight.dtype else down_out.to(fg.weight.dtype)
+            gates_2h = F.linear(gate_in, _concat_gate_weights(self, fg, mg))
             return fused_tanh_gate_mix(hidden_states, message, gates_2h=gates_2h)
-        fg_raw = _gate_projection(fg, gate_hidden_states)
-        mg_raw = _gate_projection(mg, gate_hidden_states)
+        fg_raw = _gate_projection(fg, down_out)
+        mg_raw = _gate_projection(mg, down_out)
         return fused_tanh_gate_mix(hidden_states, message, fg_raw=fg_raw, mg_raw=mg_raw)
 
     hidden_states, message = hidden_states.float(), message.float()

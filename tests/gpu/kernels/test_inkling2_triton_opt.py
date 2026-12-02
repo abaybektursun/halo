@@ -36,6 +36,7 @@ from halo.models.attention.inkling2_relative_flex import (
     register_inkling2_relative_flex,
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
+from tests.common.composite_rows import composite_model_and_rows
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
 from tests.common.parallelism import single_process_ep_config
@@ -308,6 +309,57 @@ def test_zero_sync_softcap_linear_ce_parity() -> None:
         torch.testing.assert_close(a2, a1, atol=0.0, rtol=0.0)
         torch.testing.assert_close(h2.grad.float(), h1.grad.float(), atol=5e-3, rtol=2e-2)
 
+    # 4) Active HF Trainer bf16 autocast (both train_w=False and train_w=True), retain_graph=True, and empty batch.
+    h_ac_src = torch.randn(128, 256, device=DEV, dtype=torch.float32, generator=gen) * 0.5
+    w_ac_src = torch.randn(512, 256, device=DEV, dtype=torch.float32, generator=gen) * 0.1
+    t_ac = torch.randint(0, 500, (128,), device=DEV, dtype=torch.long, generator=gen)
+    t_ac[:16] = -100
+    for train_w in (False, True):
+        for h_dt in (torch.bfloat16, torch.float32):
+            h_in = h_ac_src.to(h_dt)
+            h1, w1 = h_in.clone().requires_grad_(True), w_ac_src.clone().requires_grad_(train_w)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                l1, acc1 = _eager_softcap_ce(h1, w1, t_ac, softcap=30.0, vocab_size=500)
+            l1.backward()
+
+            h2, w2 = h_in.clone().requires_grad_(True), w_ac_src.clone().requires_grad_(train_w)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                l2, acc2 = zero_sync_softcap_linear_ce(
+                    h2, w2, t_ac, softcap=30.0, vocab_size=500, chunk_size=64, return_token_accuracy=True
+                )
+            l2.backward(retain_graph=True)
+            gh_first = h2.grad.clone()
+            gw_first = w2.grad.clone() if train_w else None
+            h2.grad = None
+            if train_w:
+                w2.grad = None
+            l2.backward()
+            torch.testing.assert_close(h2.grad, gh_first, atol=0.0, rtol=0.0)
+            if train_w:
+                torch.testing.assert_close(w2.grad, gw_first, atol=0.0, rtol=0.0)
+
+            assert h2.grad.dtype == h_dt
+            torch.testing.assert_close(l2, l1, atol=2e-2, rtol=2e-2)
+            if h_dt == torch.bfloat16:
+                torch.testing.assert_close(acc2, acc1, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(h2.grad.float(), h1.grad.float(), atol=2e-2, rtol=2e-2)
+            if train_w:
+                assert w2.grad.dtype == w_ac_src.dtype
+                torch.testing.assert_close(w2.grad.float(), w1.grad.float(), atol=2e-2, rtol=2e-2)
+            else:
+                assert w2.grad is None
+
+    h_empty = torch.empty((0, 256), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    w_empty = w_ac_src.clone().requires_grad_(True)
+    t_empty = torch.empty((0,), device=DEV, dtype=torch.long)
+    l_empty, acc_empty = zero_sync_softcap_linear_ce(
+        h_empty, w_empty, t_empty, softcap=30.0, vocab_size=500, return_token_accuracy=True
+    )
+    l_empty.backward()
+    assert l_empty.item() == 0.0 and acc_empty.item() == 0.0
+    assert h_empty.grad is not None and h_empty.grad.shape == h_empty.shape
+    assert w_empty.grad is not None and torch.equal(w_empty.grad, torch.zeros_like(w_empty))
+
 
 def _eager_message_gate(gate: Inkling2LoopMessageGate, hidden: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     with patch.object(message_gate, "_FUSED_MESSAGE_GATE_ENABLED", False):
@@ -388,10 +440,14 @@ def test_fused_message_gate_parity() -> None:
                 torch.cat([fg3.grad, mg3.grad], dim=-1).float(), g1.grad.float(), atol=2e-2, rtol=2e-2
             )
 
-    # 2) Full Inkling2LoopMessageGate parity: plain nn.Linear (bf16 & fp32 gate weights) AND PEFT LoRA-wrapped.
+    # 2) Full Inkling2LoopMessageGate parity: plain nn.Linear (bf16, mixed, & full fp32) AND PEFT LoRA-wrapped.
     cfg = Inkling2LoopTextConfig(**{**TINY_INKLING2_LOOP_TEXT, "hidden_size": 384, "loop_gate_rank": 64})
-    for gate_dtype in (torch.bfloat16, torch.float32):
-        gate = Inkling2LoopMessageGate(cfg).to(device=DEV, dtype=torch.bfloat16)
+    for down_dtype, gate_dtype in (
+        (torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float32),
+        (torch.float32, torch.float32),
+    ):
+        gate = Inkling2LoopMessageGate(cfg).to(device=DEV, dtype=down_dtype)
         gate.forget_gate_proj.to(dtype=gate_dtype)
         gate.message_gate_proj.to(dtype=gate_dtype)
         with torch.no_grad():
@@ -400,7 +456,9 @@ def test_fused_message_gate_parity() -> None:
 
         h_in = torch.randn(2, 64, 384, device=DEV, dtype=torch.float32, generator=gen)
         m_in = torch.randn(2, 64, 384, device=DEV, dtype=torch.float32, generator=gen)
-        dy = torch.randn(2, 64, 384, device=DEV, dtype=torch.float32, generator=gen) * (1.0 / (2 * 64) ** 0.5)
+        dy = torch.randn(2, 64, 384, device=DEV, dtype=torch.float32, generator=gen) * (
+            1.0 / (2 * 64 * 2 * 384) ** 0.5
+        )
 
         gate_e, gate_t = copy.deepcopy(gate), copy.deepcopy(gate)
         h1, m1 = h_in.clone().requires_grad_(True), m_in.clone().requires_grad_(True)
@@ -418,12 +476,39 @@ def test_fused_message_gate_parity() -> None:
         finally:
             torch.cuda.set_sync_debug_mode("default")
 
-        tol = 2e-2 if gate_dtype == torch.bfloat16 else 2e-3
+        if down_dtype == torch.float32 and gate_dtype == torch.float32:
+            tol = 1e-4
+        elif gate_dtype == torch.float32:
+            tol = 2e-3
+        else:
+            tol = 2e-2
         torch.testing.assert_close(out_t, out_e, atol=tol, rtol=tol)
         torch.testing.assert_close(h2.grad, h1.grad, atol=tol, rtol=tol)
         torch.testing.assert_close(m2.grad, m1.grad, atol=tol, rtol=tol)
-        for (_, pe), (_, pt) in zip(gate_e.named_parameters(), gate_t.named_parameters(), strict=True):
-            torch.testing.assert_close(pt.grad.float(), pe.grad.float(), atol=2e-2, rtol=2e-2)
+        for (name, pe), (_, pt) in zip(gate_e.named_parameters(), gate_t.named_parameters(), strict=True):
+            p_tol = 1e-4 if (gate_dtype == torch.float32 and pe.dtype == torch.float32) else 2e-2
+            torch.testing.assert_close(pt.grad.float(), pe.grad.float(), atol=p_tol, rtol=p_tol, msg=name)
+
+    # Frozen gate weights cache [W_fg; W_mg] across calls and invalidate on weight update.
+    gate_frz = Inkling2LoopMessageGate(cfg).to(device=DEV, dtype=torch.bfloat16)
+    with torch.no_grad():
+        gate_frz.forget_gate_proj.weight.normal_(std=0.2)
+        gate_frz.message_gate_proj.weight.normal_(std=0.2)
+    gate_frz.forget_gate_proj.weight.requires_grad_(False)
+    gate_frz.message_gate_proj.weight.requires_grad_(False)
+    out_f1 = gate_frz(h_in.clone().requires_grad_(True), m_in.clone().requires_grad_(True))
+    out_f1.backward(dy)
+    cache_1 = getattr(gate_frz, "_halo_concat_gate_cache", None)
+    assert cache_1 is not None
+    out_f2 = gate_frz(h_in.clone().requires_grad_(True), m_in.clone().requires_grad_(True))
+    out_f2.backward(dy)
+    assert gate_frz._halo_concat_gate_cache[1] is cache_1[1]
+    torch.testing.assert_close(out_f2, out_f1, atol=0.0, rtol=0.0)
+    with torch.no_grad():
+        gate_frz.forget_gate_proj.weight.add_(0.1)
+    out_f3 = gate_frz(h_in.clone(), m_in.clone())
+    assert gate_frz._halo_concat_gate_cache[1] is not cache_1[1]
+    torch.testing.assert_close(out_f3, _eager_message_gate(gate_frz, h_in, m_in), atol=2e-2, rtol=2e-2)
 
     # PEFT LoRA-wrapped projections (exercises non-concat fallback + fused_tanh_gate_mix).
     gate_base = Inkling2LoopMessageGate(cfg).to(device=DEV, dtype=torch.bfloat16)
@@ -656,6 +741,59 @@ def test_inkling2_loop_10step_sft_lora_parity() -> None:
     )
 
 
+def test_inkling2_loop_vlm_lce_parity() -> None:
+    """Inkling2LoopForConditionalGeneration fused LCE matches native on image rows (skip_logits=True & False)."""
+    apply_inkling2_patches()
+    torch.manual_seed(0)
+    ref_model, image_row, _ = composite_model_and_rows("inkling2_loop")
+    excite_messages(ref_model)
+    ref_model = ref_model.to(device=DEV, dtype=torch.bfloat16).train()
+    ref_model.config._attn_implementation = "eager"
+
+    fused_model = copy.deepcopy(ref_model)
+    fused_model.forward = MethodType(build_lce_forward(router_aux_loss_in_head=False, fp32_logits=True), fused_model)
+
+    batch = {k: v.to(device=DEV) for k, v in image_row.items()}
+    with (
+        patch.object(fused_glu, "_FUSED_GLU_ENABLED", False),
+        patch.object(block_attn_residual, "_FUSED_BLOCK_ATTN_RESIDUAL_ENABLED", False),
+        patch.object(message_gate, "_FUSED_MESSAGE_GATE_ENABLED", False),
+    ):
+        ref_out = ref_model(**batch, use_cache=False)
+        ref_out.loss.backward()
+    ref_grads = {n: p.grad.clone() for n, p in ref_model.named_parameters() if p.grad is not None}
+
+    # 1) skip_logits=True: fused softcap CE, token_accuracy, VLM kwargs, and preserved image_hidden_states.
+    fused_model.zero_grad(set_to_none=True)
+    fused_out = fused_model(**batch, use_cache=False, skip_logits=True, return_token_accuracy=True)
+    assert fused_out.logits is None
+    assert fused_out.token_accuracy is not None
+    if hasattr(ref_out, "image_hidden_states") and ref_out.image_hidden_states is not None:
+        assert getattr(fused_out, "image_hidden_states", None) is not None
+        torch.testing.assert_close(
+            fused_out.image_hidden_states.float(), ref_out.image_hidden_states.float(), atol=1e-2, rtol=1e-2
+        )
+    fused_out.loss.backward()
+    torch.testing.assert_close(fused_out.loss, ref_out.loss, atol=2e-2, rtol=1e-2)
+    for name, p in fused_model.named_parameters():
+        if name in ref_grads:
+            assert p.grad is not None, f"missing grad on {name}"
+
+    # 2) skip_logits=False: unfused fp32 logits and non-loss VLM/TRL kwargs stripped before loss_function.
+    fused_model.zero_grad(set_to_none=True)
+    unfused_out = fused_model(
+        **batch,
+        use_cache=False,
+        skip_logits=False,
+        return_token_accuracy=True,
+        use_token_scaling=False,
+    )
+    assert unfused_out.logits is not None and unfused_out.logits.dtype == torch.float32
+    torch.testing.assert_close(unfused_out.loss, ref_out.loss, atol=2e-2, rtol=1e-2)
+    torch.testing.assert_close(unfused_out.logits, ref_out.logits, atol=5e-2, rtol=2e-2)
+    unfused_out.loss.backward()
+
+
 def _measure_fwd_bwd(fn, clear_fn, warmup: int = 2, iters: int = 5) -> tuple[float, float] | None:
     """Returns ``(mean_ms, peak_gib)`` or ``None`` if CUDA OOMs."""
     try:
@@ -713,7 +851,7 @@ def _bench_res(T: int, K: int, Q: int, H: int) -> float | None:
     return None if t_res is None else t_res[0]
 
 
-def _bench_mg(T: int, H: int, r: int, gate: Inkling2LoopMessageGate) -> float | None:
+def _bench_mg(T: int, H: int, r: int, gate: Inkling2LoopMessageGate) -> tuple[float | None, float | None]:
     h_mg = torch.randn(1, T, H, device=DEV, dtype=torch.float32, requires_grad=True)
     m_mg = torch.randn(1, T, H, device=DEV, dtype=torch.float32, requires_grad=True)
     dy_mg = torch.randn(1, T, H, device=DEV, dtype=torch.float32)
@@ -722,12 +860,22 @@ def _bench_mg(T: int, H: int, r: int, gate: Inkling2LoopMessageGate) -> float | 
         h_mg.grad = m_mg.grad = None
         gate.zero_grad(set_to_none=True)
 
+    for p in gate.parameters():
+        p.requires_grad_(True)
     e_mg = _measure_fwd_bwd(lambda: _eager_message_gate(gate, h_mg, m_mg).backward(dy_mg), _clr)
     t_mg = _measure_fwd_bwd(lambda: gate(h_mg, m_mg).backward(dy_mg), _clr)
     e_str = "OOM" if e_mg is None else f"{e_mg[0]:.2f}ms/{e_mg[1]:.2f}GiB"
     t_str = "OOM" if t_mg is None else f"{t_mg[0]:.2f}ms/{t_mg[1]:.2f}GiB"
-    log(f"  MessageGate H={H} r={r} T={T}: eager={e_str}, triton={t_str}")
-    return None if t_mg is None else t_mg[0]
+    log(f"  MessageGate (trainable) H={H} r={r} T={T}: eager={e_str}, triton={t_str}")
+
+    for p in gate.parameters():
+        p.requires_grad_(False)
+    ef_mg = _measure_fwd_bwd(lambda: _eager_message_gate(gate, h_mg, m_mg).backward(dy_mg), _clr)
+    tf_mg = _measure_fwd_bwd(lambda: gate(h_mg, m_mg).backward(dy_mg), _clr)
+    ef_str = "OOM" if ef_mg is None else f"{ef_mg[0]:.2f}ms/{ef_mg[1]:.2f}GiB"
+    tf_str = "OOM" if tf_mg is None else f"{tf_mg[0]:.2f}ms/{tf_mg[1]:.2f}GiB"
+    log(f"  MessageGate (frozen LoRA) H={H} r={r} T={T}: eager={ef_str}, triton={tf_str}")
+    return (None if t_mg is None else t_mg[0]), (None if tf_mg is None else tf_mg[0])
 
 
 def run_microbenchmarks() -> dict[str, float]:
@@ -746,8 +894,11 @@ def run_microbenchmarks() -> dict[str, float]:
         for Q in (1, 4):
             if (ms := _bench_res(T, K, Q, H)) is not None:
                 metrics[f"res_q{Q}_triton_ms_{T}"] = ms
-        if (ms := _bench_mg(T, H, r, gate)) is not None:
-            metrics[f"mg_triton_ms_{T}"] = ms
+        t_ms, tf_ms = _bench_mg(T, H, r, gate)
+        if t_ms is not None:
+            metrics[f"mg_triton_ms_{T}"] = t_ms
+        if tf_ms is not None:
+            metrics[f"mg_frozen_triton_ms_{T}"] = tf_ms
     return metrics
 
 
@@ -765,6 +916,7 @@ def run(ctx) -> dict:
     record_check(checks, "fused_message_gate_parity", test_fused_message_gate_parity)
     record_check(checks, "batched_inkling2_relative_flex_parity", test_batched_inkling2_relative_flex_parity)
     record_check(checks, "inkling2_loop_10step_sft_lora_parity", test_inkling2_loop_10step_sft_lora_parity)
+    record_check(checks, "inkling2_loop_vlm_lce_parity", test_inkling2_loop_vlm_lce_parity)
     if args.bench:
         record_check(checks, "microbenchmarks", lambda: metrics.update(run_microbenchmarks()))
     return {"checks": checks, "metrics": metrics}

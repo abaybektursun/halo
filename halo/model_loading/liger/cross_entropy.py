@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -24,6 +25,33 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+
+_VLM_KWARGS = frozenset(
+    {
+        "pixel_values",
+        "image_grid_thw",
+        "pixel_values_videos",
+        "video_grid_thw",
+        "mm_encoder_outputs",
+    }
+)
+_NON_LOSS_KWARGS = _VLM_KWARGS | frozenset(
+    {
+        "return_token_accuracy",
+        "use_token_scaling",
+        "lse_square_scale",
+        "output_router_logits",
+    }
+)
+
+
+@dataclass
+class _LigerVlmMoeCausalLMOutputWithPast(LigerMoeCausalLMOutputWithPast):
+    image_hidden_states: torch.FloatTensor | None = None
+
+
+def _loss_function_kwargs(kwargs: dict) -> dict:
+    return {k: v for k, v in kwargs.items() if k not in _NON_LOSS_KWARGS}
 
 
 @functools.lru_cache(maxsize=1)
@@ -121,12 +149,93 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+def _eager_head_loss(
+    model: nn.Module,
+    transform: HeadTransform,
+    fused_hidden_states: torch.Tensor,
+    labels,
+    shift_labels,
+    kwargs: dict,
+    fp32_logits: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Unfused fallback when ``lm_head`` is PEFT-wrapped or loss options exceed the fused kernel's contract."""
+    logits = model.lm_head(fused_hidden_states)
+    if transform.vocab_size is not None:
+        logits = logits[..., : transform.vocab_size]
+    if fp32_logits or transform.softcap is not None:
+        logits = logits.float()
+    logits = transform.scale_logits(logits)
+
+    ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+    label_smoothing = float(kwargs.get("label_smoothing", 0.0) or 0.0)
+    lse_square_scale = float(kwargs.get("lse_square_scale", 0.0) or 0.0)
+    if shift_labels is None:
+        shift_logits, shift_targets = logits[..., :-1, :], labels[..., 1:]
+    else:
+        shift_logits, shift_targets = logits, shift_labels
+    valid = shift_targets != ignore_index
+    n_valid = valid.sum().to(torch.float32)
+    num_items = kwargs.get("num_items_in_batch")
+    denom = (
+        n_valid.clamp_min(1.0)
+        if num_items is None
+        else torch.as_tensor(num_items, device=logits.device, dtype=torch.float32).reshape(()).clamp_min(1.0)
+    )
+    if label_smoothing > 0.0:
+        loss = (
+            F.cross_entropy(
+                shift_logits.reshape(-1, shift_logits.shape[-1]).float(),
+                shift_targets.reshape(-1).to(torch.long),
+                ignore_index=ignore_index,
+                reduction="sum",
+                label_smoothing=label_smoothing,
+            )
+            / denom
+        )
+    else:
+        loss = model.loss_function(
+            logits=logits,
+            labels=labels,
+            shift_labels=shift_labels,
+            vocab_size=logits.shape[-1],
+            **_loss_function_kwargs(kwargs),
+        )
+    if lse_square_scale > 0.0:
+        lse = torch.logsumexp(shift_logits.reshape(-1, shift_logits.shape[-1]).float(), dim=-1)
+        loss = loss + lse_square_scale * (lse.square() * valid.reshape(-1).to(torch.float32)).sum() / denom
+    token_accuracy = None
+    if kwargs.get("return_token_accuracy"):
+        with torch.no_grad():
+            token_accuracy = ((shift_logits.argmax(dim=-1) == shift_targets) & valid).sum().to(
+                torch.float32
+            ) / n_valid.clamp_min(1.0)
+    return loss, token_accuracy
+
+
 def _fused_causal_lm_loss(
-    model: nn.Module, transform: HeadTransform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+    model: nn.Module,
+    transform: HeadTransform,
+    hidden_states: torch.Tensor,
+    labels,
+    shift_labels,
+    kwargs: dict,
+    fp32_logits: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states, applying the family's head transform."""
     fused_hidden_states = transform.scale_hidden(hidden_states)
-    if transform.softcap is not None or transform.vocab_size is not None:
+    is_peft_head = hasattr(model.lm_head, "base_layer") or not isinstance(model.lm_head, nn.Linear)
+    label_smoothing = float(kwargs.get("label_smoothing", 0.0) or 0.0)
+    lse_square_scale = float(kwargs.get("lse_square_scale", 0.0) or 0.0)
+    needs_softcap_ce = transform.softcap is not None or transform.vocab_size is not None
+    if is_peft_head or (needs_softcap_ce and (label_smoothing > 0.0 or lse_square_scale > 0.0)):
+        if kwargs.get("use_token_scaling"):
+            raise ValueError(
+                f"Unfused head-loss fallback on {type(model).__name__} does not support use_token_scaling (DFT loss). "
+                f"Set fused_linear_cross_entropy: false in liger_kernel_config."
+            )
+        return _eager_head_loss(model, transform, fused_hidden_states, labels, shift_labels, kwargs, fp32_logits)
+
+    if needs_softcap_ce:
         if kwargs.get("use_token_scaling"):
             raise ValueError(
                 f"ZeroSyncSoftcapLinearCE on {type(model).__name__} does not support use_token_scaling (DFT loss). "
@@ -170,6 +279,7 @@ def _fused_causal_lm_loss(
     # use_liger_kernel.
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    liger_kwargs = {k: v for k, v in kwargs.items() if k not in _VLM_KWARGS}
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
@@ -177,7 +287,7 @@ def _fused_causal_lm_loss(
         shift_labels=shift_labels,
         # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
         hidden_size=model.lm_head.weight.shape[-1],
-        **kwargs,
+        **liger_kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
     return loss, token_accuracy
@@ -232,7 +342,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         logits = loss = token_accuracy = None
         if skip_logits:
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self, transform, kept_hidden_states, labels, shift_labels, kwargs, fp32_logits
             )
         else:
             logits = self.lm_head(transform.scale_hidden(kept_hidden_states))
@@ -243,9 +353,25 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             logits = transform.scale_logits(logits)
             if labels is not None or shift_labels is not None:
                 loss = self.loss_function(
-                    logits=logits, labels=labels, shift_labels=shift_labels, vocab_size=logits.shape[-1], **kwargs
+                    logits=logits,
+                    labels=labels,
+                    shift_labels=shift_labels,
+                    vocab_size=logits.shape[-1],
+                    **_loss_function_kwargs(kwargs),
                 )
 
+        if hasattr(outputs, "image_hidden_states"):
+            return _LigerVlmMoeCausalLMOutputWithPast(
+                loss=loss,
+                aux_loss=None,
+                token_accuracy=token_accuracy,
+                logits=logits,
+                cache=getattr(outputs, cache_name),
+                hidden_states=outputs.hidden_states,
+                attentions=outputs.attentions,
+                router_logits=getattr(outputs, "router_logits", None),
+                image_hidden_states=outputs.image_hidden_states,
+            )
         # Liger's own output class: TRL reads token_accuracy off it whenever use_liger_kernel is on.
         return LigerMoeCausalLMOutputWithPast(
             loss=loss,

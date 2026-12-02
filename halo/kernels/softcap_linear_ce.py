@@ -138,7 +138,7 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
         chunk_size,
         return_token_accuracy,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.autocast(hidden.device.type, enabled=False):
             hidden, weight = hidden.contiguous(), weight.contiguous()
             targets = targets.contiguous().to(torch.int64)
             bias_c = None if bias is None else bias.contiguous()
@@ -153,7 +153,7 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
             compute_grad = bool(req_h or req_w or req_b)
 
             n_valid = (targets != ignore_index).sum().to(torch.float32)
-            denom = _resolve_denom(n_valid, num_items_in_batch, device)
+            denom = _resolve_denom(n_valid, num_items_in_batch, device).reshape(())
 
             d_hidden = torch.empty_like(hidden) if req_h else None
             d_weight = torch.zeros_like(weight, dtype=torch.float32) if req_w else None
@@ -179,7 +179,7 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
                 torch.mm(h_c, w_gemm.t(), out=l_view)
                 if b_gemm is not None:
                     l_view.add_(b_gemm)
-                grid_size = min(n, num_sms)
+                grid_size = min(n, 4 * num_sms)
                 _softcap_ce_row_kernel[(grid_size,)](
                     l_view, targets[start:end], loss_rows[start:end], correct_rows[start:end], l_view,
                     n, vocab_size, l_view.stride(0), l_view.stride(0), cap_val, inv_cap, ignore_index,
@@ -220,11 +220,12 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
     def backward(ctx, grad_loss: torch.Tensor, _grad_acc: torch.Tensor):
         d_hidden, d_weight, d_bias, denom = ctx.saved_tensors
         req_h, req_w, req_b = ctx.flags
-        with torch.amp.autocast("cuda", enabled=False):
-            g_out = grad_loss.float()
-            gh = d_hidden.mul_(g_out / denom) if req_h else None
-            gw = d_weight.mul_(g_out) if req_w else None
-            gb = d_bias.mul_(g_out) if req_b else None
+        with torch.autocast(grad_loss.device.type, enabled=False):
+            g_out = grad_loss.float().reshape(())
+            scale_h = g_out / denom.reshape(())
+            gh = d_hidden.mul(scale_h).to(d_hidden.dtype) if req_h else None
+            gw = d_weight.mul(g_out).to(d_weight.dtype) if req_w else None
+            gb = d_bias.mul(g_out).to(d_bias.dtype) if req_b else None
         return gh, gw, None, gb, None, None, None, None, None
 
 
@@ -254,9 +255,15 @@ def zero_sync_softcap_linear_ce(
         raise ValueError(f"hidden rows {hidden_2d.shape[0]} != targets count {targets_1d.shape[0]}")
     if hidden_2d.shape[1] != weight.shape[1]:
         raise ValueError(f"hidden dim {hidden_2d.shape[1]} != weight in_features {weight.shape[1]}")
+    if bias is not None and bias.shape[0] != weight.shape[0]:
+        raise ValueError(f"bias len {bias.shape[0]} != weight out_features {weight.shape[0]}")
 
     if targets_1d.numel() == 0:
         zero = hidden_2d.sum().float() * 0.0
+        if weight.requires_grad:
+            zero = zero + weight[:1, :1].sum().float() * 0.0
+        if bias is not None and bias.requires_grad:
+            zero = zero + bias[:1].sum().float() * 0.0
         return (zero, torch.zeros((), device=hidden.device, dtype=torch.float32)) if return_token_accuracy else zero
 
     if not hidden_2d.is_cuda:

@@ -189,7 +189,7 @@ def _tanh_gate_mix_bwd_kernel(
 class _DualRMSNormCat(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden: torch.Tensor, message: torch.Tensor, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.autocast(hidden.device.type, enabled=False):
             h2d, lead = _as_2d_rows(hidden)
             m2d, _ = _as_2d_rows(message)
             n_rows, hidden_size = h2d.shape
@@ -216,7 +216,7 @@ class _DualRMSNormCat(torch.autograd.Function):
         lead, single_tile, block_h, num_warps = ctx.meta
         n_rows, hidden_size = h2d.shape
         needs_dh, needs_dm = ctx.needs_input_grad[:2]
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.autocast(h2d.device.type, enabled=False):
             dout2d = dout.contiguous().view(n_rows, 2 * hidden_size)
             dh = torch.empty(h2d.shape, device=h2d.device, dtype=h2d.dtype) if needs_dh else None
             dm = torch.empty(m2d.shape, device=m2d.device, dtype=m2d.dtype) if needs_dm else None
@@ -280,7 +280,7 @@ def _launch_tanh_mix_bwd(
 class _TanhGateMixPacked(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden: torch.Tensor, message: torch.Tensor, gates_2h: torch.Tensor) -> torch.Tensor:
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.autocast(hidden.device.type, enabled=False):
             h2d, lead = _as_2d_rows(hidden)
             m2d, _ = _as_2d_rows(message)
             g2d, _ = _as_2d_rows(gates_2h)
@@ -297,8 +297,8 @@ class _TanhGateMixPacked(torch.autograd.Function):
         h2d, m2d, g2d = ctx.saved_tensors
         lead, hidden_size = ctx.lead, h2d.shape[1]
         needs_dh, needs_dm, needs_dg = ctx.needs_input_grad
-        with torch.amp.autocast("cuda", enabled=False):
-            dgates = torch.empty_like(g2d) if needs_dg else None
+        with torch.autocast(h2d.device.type, enabled=False):
+            dgates = torch.empty(g2d.shape, device=g2d.device, dtype=g2d.dtype) if needs_dg else None
             dfg2d = dgates[:, :hidden_size] if dgates is not None else None
             dmg2d = dgates[:, hidden_size:] if dgates is not None else None
             dh, dm = _launch_tanh_mix_bwd(
@@ -314,7 +314,7 @@ class _TanhGateMixPacked(torch.autograd.Function):
 class _TanhGateMixSeparate(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden: torch.Tensor, message: torch.Tensor, fg_raw: torch.Tensor, mg_raw: torch.Tensor):
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.autocast(hidden.device.type, enabled=False):
             h2d, lead = _as_2d_rows(hidden)
             m2d, _ = _as_2d_rows(message)
             fg2d, _ = _as_2d_rows(fg_raw)
@@ -332,7 +332,7 @@ class _TanhGateMixSeparate(torch.autograd.Function):
         h2d, m2d, fg2d, mg2d = ctx.saved_tensors
         lead, hidden_size = ctx.lead, h2d.shape[1]
         needs_dh, needs_dm, needs_dfg, needs_dmg = ctx.needs_input_grad
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.autocast(h2d.device.type, enabled=False):
             dfg = torch.empty(fg2d.shape, device=fg2d.device, dtype=fg2d.dtype) if needs_dfg else None
             dmg = torch.empty(mg2d.shape, device=mg2d.device, dtype=mg2d.dtype) if needs_dmg else None
             dh, dm = _launch_tanh_mix_bwd(h2d, m2d, fg2d, mg2d, dout, dfg, dmg, needs_dh, needs_dm)
@@ -344,6 +344,17 @@ class _TanhGateMixSeparate(torch.autograd.Function):
         )
 
 
+def _empty_connected_zeros(
+    shape: tuple[int, ...], device: torch.device, dtype: torch.dtype, inputs: tuple[torch.Tensor, ...]
+) -> torch.Tensor:
+    out = torch.zeros(shape, device=device, dtype=dtype)
+    if torch.is_grad_enabled():
+        terms = [t for t in inputs if t.requires_grad]
+        if terms:
+            out = out + sum(t.reshape(-1)[:1].sum().to(dtype) * 0.0 for t in terms)
+    return out
+
+
 def fused_dual_rmsnorm_cat(
     hidden: torch.Tensor,
     message: torch.Tensor,
@@ -352,9 +363,13 @@ def fused_dual_rmsnorm_cat(
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Dual unweighted fp32 RMSNorm of ``hidden`` and ``message`` concatenated into ``[..., 2H]`` at ``out_dtype``."""
+    if hidden.shape != message.shape:
+        raise ValueError(f"hidden shape {tuple(hidden.shape)} != message shape {tuple(message.shape)}")
     target_dtype = hidden.dtype if out_dtype is None else out_dtype
     if hidden.numel() == 0:
-        return torch.empty((*hidden.shape[:-1], 2 * hidden.shape[-1]), device=hidden.device, dtype=target_dtype)
+        return _empty_connected_zeros(
+            (*hidden.shape[:-1], 2 * hidden.shape[-1]), hidden.device, target_dtype, (hidden, message)
+        )
     can_fuse = (
         fused_message_gate_enabled()
         and hidden.is_cuda
@@ -381,11 +396,26 @@ def fused_tanh_gate_mix(
     mg_raw: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused fp32 ``(1 - tanh(fg_raw)) * hidden + tanh(mg_raw) * message`` from packed or separate gate logits."""
-    if (gates_2h is None) == (fg_raw is None or mg_raw is None):
+    if hidden.shape != message.shape:
+        raise ValueError(f"hidden shape {tuple(hidden.shape)} != message shape {tuple(message.shape)}")
+    has_packed = gates_2h is not None
+    has_separate = fg_raw is not None and mg_raw is not None
+    if has_packed == has_separate or (not has_separate and (fg_raw is not None or mg_raw is not None)):
         raise ValueError("Pass exactly one of gates_2h or (fg_raw, mg_raw)")
+    if gates_2h is not None:
+        expected_gates = (*hidden.shape[:-1], 2 * hidden.shape[-1])
+        if gates_2h.shape != expected_gates:
+            raise ValueError(f"gates_2h shape {tuple(gates_2h.shape)} != expected {expected_gates}")
+        gate_tensors: tuple[torch.Tensor, ...] = (gates_2h,)
+    else:
+        assert fg_raw is not None and mg_raw is not None
+        if fg_raw.shape != hidden.shape or mg_raw.shape != hidden.shape:
+            raise ValueError(
+                f"fg_raw {tuple(fg_raw.shape)} and mg_raw {tuple(mg_raw.shape)} must match hidden {tuple(hidden.shape)}"
+            )
+        gate_tensors = (fg_raw, mg_raw)
     if hidden.numel() == 0:
-        return torch.empty(hidden.shape, device=hidden.device, dtype=torch.float32)
-    gate_tensors = (gates_2h,) if gates_2h is not None else (fg_raw, mg_raw)
+        return _empty_connected_zeros(hidden.shape, hidden.device, torch.float32, (hidden, message, *gate_tensors))
     can_fuse = (
         fused_message_gate_enabled()
         and hidden.is_cuda
@@ -398,6 +428,7 @@ def fused_tanh_gate_mix(
     if not can_fuse:
         if gates_2h is not None:
             fg_raw, mg_raw = gates_2h.chunk(2, dim=-1)
+        assert fg_raw is not None and mg_raw is not None
         return (1.0 - torch.tanh(fg_raw.float())) * hidden.float() + torch.tanh(mg_raw.float()) * message.float()
     if gates_2h is not None:
         return _TanhGateMixPacked.apply(hidden, message, gates_2h)
