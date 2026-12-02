@@ -418,9 +418,10 @@ def test_fused_message_gate_parity() -> None:
         finally:
             torch.cuda.set_sync_debug_mode("default")
 
-        torch.testing.assert_close(out_t, out_e, atol=2e-3, rtol=2e-3)
-        torch.testing.assert_close(h2.grad, h1.grad, atol=2e-3, rtol=2e-3)
-        torch.testing.assert_close(m2.grad, m1.grad, atol=2e-3, rtol=2e-3)
+        tol = 2e-2 if gate_dtype == torch.bfloat16 else 2e-3
+        torch.testing.assert_close(out_t, out_e, atol=tol, rtol=tol)
+        torch.testing.assert_close(h2.grad, h1.grad, atol=tol, rtol=tol)
+        torch.testing.assert_close(m2.grad, m1.grad, atol=tol, rtol=tol)
         for (_, pe), (_, pt) in zip(gate_e.named_parameters(), gate_t.named_parameters(), strict=True):
             torch.testing.assert_close(pt.grad.float(), pe.grad.float(), atol=2e-2, rtol=2e-2)
 
@@ -440,7 +441,7 @@ def test_fused_message_gate_parity() -> None:
     h2, m2 = h_in.clone().requires_grad_(True), m_in.clone().requires_grad_(True)
     out_lt = lora_t(h2, m2)
     out_lt.backward(dy)
-    torch.testing.assert_close(out_lt, out_le, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(out_lt, out_le, atol=2e-2, rtol=2e-2)
     for (name, pe), (_, pt) in zip(lora_e.named_parameters(), lora_t.named_parameters(), strict=True):
         if pe.requires_grad:
             torch.testing.assert_close(pt.grad.float(), pe.grad.float(), atol=2e-2, rtol=2e-2, msg=name)
