@@ -6,14 +6,20 @@ and trainable Full-SFT heads (fp32-accumulated ``dW`` via :func:`mm_fp32`)."""
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
-from triton.language.extra.libdevice import tanh as _tl_tanh
 
 from halo.kernels.fp32_matmul import mm_fp32
+
+
+@functools.lru_cache(maxsize=16)
+def _num_sms(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -22,61 +28,63 @@ def _softcap_ce_row_kernel(
     n_rows, vocab_size, stride_l, stride_dl, softcap, inv_softcap, ignore_index,
     HAS_SOFTCAP: tl.constexpr, COMPUTE_ACC: tl.constexpr, COMPUTE_GRAD: tl.constexpr, BLOCK_V: tl.constexpr,
 ):  # fmt: skip
-    """Per-row online softmax + optional softcap + analytical backward written in place to ``dlogits_ptr``."""
-    row = tl.program_id(0).to(tl.int64)
-    if row >= n_rows:
-        return
+    """Persistent-CTA per-row online softmax + fast sigmoid-tanh softcap + analytical backward written in place."""
+    pid = tl.program_id(0)
+    grid_size = tl.num_programs(0)
+    for row in range(pid, n_rows, grid_size):
+        row_i64 = row.to(tl.int64)
+        y = tl.load(targets_ptr + row_i64).to(tl.int64)
+        l_base, dl_base = logits_ptr + row_i64 * stride_l, dlogits_ptr + row_i64 * stride_dl
 
-    y = tl.load(targets_ptr + row).to(tl.int64)
-    l_base, dl_base = logits_ptr + row * stride_l, dlogits_ptr + row * stride_dl
-
-    if y == ignore_index:
-        tl.store(loss_ptr + row, 0.0)
-        if COMPUTE_ACC:
-            tl.store(correct_ptr + row, 0.0)
-        if COMPUTE_GRAD:
-            zeros = tl.zeros([BLOCK_V], dtype=tl.float32).to(dlogits_ptr.dtype.element_ty)
+        if y == ignore_index:
+            tl.store(loss_ptr + row_i64, 0.0)
+            if COMPUTE_ACC:
+                tl.store(correct_ptr + row_i64, 0.0)
+            if COMPUTE_GRAD:
+                zeros = tl.zeros([BLOCK_V], dtype=tl.float32).to(dlogits_ptr.dtype.element_ty)
+                for v0 in range(0, vocab_size, BLOCK_V):
+                    offs = v0 + tl.arange(0, BLOCK_V)
+                    tl.store(dl_base + offs, zeros, mask=offs < vocab_size)
+        else:
+            # Pass 1: online max, sum_exp, target logit, and exact first-index argmax (matching torch.argmax).
+            m, s_exp, y_val, best_idx = -float("inf"), 0.0, 0.0, y * 0
             for v0 in range(0, vocab_size, BLOCK_V):
                 offs = v0 + tl.arange(0, BLOCK_V)
-                tl.store(dl_base + offs, zeros, mask=offs < vocab_size)
-        return
+                mask = offs < vocab_size
+                z = tl.load(l_base + offs, mask=mask, other=0.0).to(tl.float32)
+                if HAS_SOFTCAP:
+                    sig = tl.sigmoid(2.0 * z * inv_softcap)
+                    sc = softcap * (2.0 * sig - 1.0)
+                else:
+                    sc = z
+                sc_masked = tl.where(mask, sc, -float("inf"))
+                blk_m = tl.max(sc_masked, axis=0)
+                if COMPUTE_ACC:
+                    blk_arg = tl.min(tl.where((sc_masked == blk_m) & mask, offs, vocab_size), axis=0).to(tl.int64)
+                    best_idx = tl.where(blk_m > m, blk_arg, best_idx)
+                new_m = tl.maximum(m, blk_m)
+                s_exp = s_exp * tl.exp(m - new_m) + tl.sum(tl.where(mask, tl.exp(sc_masked - new_m), 0.0), axis=0)
+                m = new_m
+                y_val += tl.sum(tl.where((offs == y) & mask, sc, 0.0), axis=0)
 
-    # Pass 1: online max, sum_exp, target logit, and exact first-index argmax (matching torch.argmax).
-    m, s_exp, y_val, best_idx = -float("inf"), 0.0, 0.0, y * 0
-    for v0 in range(0, vocab_size, BLOCK_V):
-        offs = v0 + tl.arange(0, BLOCK_V)
-        mask = offs < vocab_size
-        z = tl.load(l_base + offs, mask=mask, other=0.0).to(tl.float32)
-        sc = softcap * _tl_tanh(z * inv_softcap) if HAS_SOFTCAP else z
-        sc_masked = tl.where(mask, sc, -float("inf"))
-        blk_m = tl.max(sc_masked, axis=0)
-        if COMPUTE_ACC:
-            blk_arg = tl.min(tl.where((sc_masked == blk_m) & mask, offs, vocab_size), axis=0).to(tl.int64)
-            best_idx = tl.where(blk_m > m, blk_arg, best_idx)
-        new_m = tl.maximum(m, blk_m)
-        s_exp = s_exp * tl.exp(m - new_m) + tl.sum(tl.where(mask, tl.exp(sc_masked - new_m), 0.0), axis=0)
-        m = new_m
-        y_val += tl.sum(tl.where((offs == y) & mask, sc, 0.0), axis=0)
+            lse = m + tl.log(s_exp)
+            tl.store(loss_ptr + row_i64, lse - y_val)
+            if COMPUTE_ACC:
+                tl.store(correct_ptr + row_i64, tl.where(best_idx == y, 1.0, 0.0))
 
-    lse = m + tl.log(s_exp)
-    tl.store(loss_ptr + row, lse - y_val)
-    if COMPUTE_ACC:
-        tl.store(correct_ptr + row, tl.where(best_idx == y, 1.0, 0.0))
-
-    if not COMPUTE_GRAD:
-        return
-
-    # Pass 2: dZ = (softmax(S) - e_y) * (1 - tanh(Z / softcap)^2), overwriting l_base in place.
-    for v0 in range(0, vocab_size, BLOCK_V):
-        offs = v0 + tl.arange(0, BLOCK_V)
-        mask = offs < vocab_size
-        z = tl.load(l_base + offs, mask=mask, other=0.0).to(tl.float32)
-        if HAS_SOFTCAP:
-            t = _tl_tanh(z * inv_softcap)
-            dz = (tl.exp(softcap * t - lse) - tl.where(offs == y, 1.0, 0.0)) * (1.0 - t * t)
-        else:
-            dz = tl.exp(z - lse) - tl.where(offs == y, 1.0, 0.0)
-        tl.store(dl_base + offs, dz.to(dlogits_ptr.dtype.element_ty), mask=mask)
+            if COMPUTE_GRAD:
+                # Pass 2: dZ = (softmax(S) - e_y) * (1 - tanh(Z / softcap)^2), overwriting l_base in place.
+                for v0 in range(0, vocab_size, BLOCK_V):
+                    offs = v0 + tl.arange(0, BLOCK_V)
+                    mask = offs < vocab_size
+                    z = tl.load(l_base + offs, mask=mask, other=0.0).to(tl.float32)
+                    if HAS_SOFTCAP:
+                        sig = tl.sigmoid(2.0 * z * inv_softcap)
+                        t = 2.0 * sig - 1.0
+                        dz = (tl.exp(softcap * t - lse) - tl.where(offs == y, 1.0, 0.0)) * (4.0 * sig * (1.0 - sig))
+                    else:
+                        dz = tl.exp(z - lse) - tl.where(offs == y, 1.0, 0.0)
+                    tl.store(dl_base + offs, dz.to(dlogits_ptr.dtype.element_ty), mask=mask)
 
 
 def _resolve_denom(
@@ -153,17 +161,16 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
 
             buf_rows = min(chunk_size, n_tokens)
             logits_buf = torch.empty((buf_rows, vocab_size), device=device, dtype=dtype)
-            loss_buf = torch.empty((buf_rows,), device=device, dtype=torch.float32)
-            correct_buf = (
-                torch.empty((buf_rows,), device=device, dtype=torch.float32) if return_token_accuracy else loss_buf
+            loss_rows = torch.empty((n_tokens,), device=device, dtype=torch.float32)
+            correct_rows = (
+                torch.empty((n_tokens,), device=device, dtype=torch.float32) if return_token_accuracy else loss_rows
             )
-            total_loss = torch.zeros((), device=device, dtype=torch.float32)
-            total_correct = torch.zeros((), device=device, dtype=torch.float32)
 
             has_softcap = softcap is not None
             cap_val = float(softcap) if has_softcap else 1.0
             inv_cap = (1.0 / cap_val) if has_softcap else 1.0
             block_v = min(4096, max(128, triton.next_power_of_2(vocab_size)))
+            num_sms = _num_sms(device.index if device.index is not None else torch.cuda.current_device())
 
             for start in range(0, n_tokens, chunk_size):
                 end = min(start + chunk_size, n_tokens)
@@ -172,25 +179,23 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
                 torch.mm(h_c, w_gemm.t(), out=l_view)
                 if b_gemm is not None:
                     l_view.add_(b_gemm)
-                _softcap_ce_row_kernel[(n,)](
-                    l_view, targets[start:end], loss_buf[:n], correct_buf[:n], l_view,
+                grid_size = min(n, num_sms)
+                _softcap_ce_row_kernel[(grid_size,)](
+                    l_view, targets[start:end], loss_rows[start:end], correct_rows[start:end], l_view,
                     n, vocab_size, l_view.stride(0), l_view.stride(0), cap_val, inv_cap, ignore_index,
                     HAS_SOFTCAP=has_softcap, COMPUTE_ACC=return_token_accuracy, COMPUTE_GRAD=compute_grad,
-                    BLOCK_V=block_v,
+                    BLOCK_V=block_v, num_warps=8,
                 )  # fmt: skip
-                total_loss.add_(loss_buf[:n].sum())
-                if return_token_accuracy:
-                    total_correct.add_(correct_buf[:n].sum())
                 if d_hidden is not None:
                     torch.mm(l_view, w_gemm, out=d_hidden[start:end])
                 if d_weight is not None:
                     mm_fp32(l_view.t(), h_c, out=d_weight)
                 if d_bias is not None:
-                    d_bias.add_(l_view.float().sum(dim=0))
+                    d_bias.add_(l_view.sum(dim=0, dtype=torch.float32))
 
-            loss = total_loss / denom
+            loss = loss_rows.sum() / denom
             token_accuracy = (
-                total_correct / n_valid.clamp_min(1.0)
+                correct_rows.sum() / n_valid.clamp_min(1.0)
                 if return_token_accuracy
                 else torch.empty(0, device=device, dtype=torch.float32)
             )
@@ -217,9 +222,9 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
         req_h, req_w, req_b = ctx.flags
         with torch.amp.autocast("cuda", enabled=False):
             g_out = grad_loss.float()
-            gh = (d_hidden.float() * (g_out / denom)).to(d_hidden.dtype) if req_h else None
-            gw = d_weight.mul_(g_out.to(d_weight.dtype)) if req_w else None
-            gb = d_bias.mul_(g_out.to(d_bias.dtype)) if req_b else None
+            gh = d_hidden.mul_(g_out / denom) if req_h else None
+            gw = d_weight.mul_(g_out) if req_w else None
+            gb = d_bias.mul_(g_out) if req_b else None
         return gh, gw, None, gb, None, None, None, None, None
 
 
@@ -233,7 +238,7 @@ def zero_sync_softcap_linear_ce(
     vocab_size: int | None = None,
     ignore_index: int = -100,
     num_items_in_batch: torch.Tensor | int | None = None,
-    chunk_size: int = 1024,
+    chunk_size: int | None = None,
     return_token_accuracy: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Chunked fused linear + optional logit softcap + cross-entropy with zero host syncs."""
@@ -260,6 +265,13 @@ def zero_sync_softcap_linear_ce(
         )
         return (loss, acc) if return_token_accuracy else loss
 
+    if chunk_size is None:
+        resolved_chunk_size = 1024 if hidden_2d.shape[0] <= 1024 else 2048
+    elif chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    else:
+        resolved_chunk_size = chunk_size
+
     loss, acc = _ZeroSyncSoftcapLinearCE.apply(
         hidden_2d,
         weight,
@@ -268,7 +280,7 @@ def zero_sync_softcap_linear_ce(
         softcap,
         ignore_index,
         num_items_in_batch,
-        chunk_size,
+        resolved_chunk_size,
         return_token_accuracy,
     )
     return (loss, acc) if return_token_accuracy else loss

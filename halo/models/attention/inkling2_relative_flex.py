@@ -22,6 +22,7 @@ INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 # Set on the forward's ``position_ids``, so every layer and the checkpoint recompute share the masks and they are freed
 # with the forward.
 _BLOCK_MASKS_ATTR = "_inkling2_relative_flex_block_masks"
+_UNIFORM_POS_ATTR = "_inkling2_uniform_positions"
 
 # Inkling-2-Mini's are transformers' copies of Inkling 2's, classes of their own.
 _ATTENTION_CLASSES = (
@@ -82,6 +83,19 @@ def _row_block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
         return _compiled_block_mask(mask_mod, B=1, H=None, Q_LEN=length, KV_LEN=length, device=first.device)
 
 
+def _rows_share_mask(position_ids: torch.Tensor, padding_mask: torch.Tensor | None) -> bool:
+    """True when every batch row has the identical layout (no padding mask, and shared or equal ``position_ids``)."""
+    if padding_mask is not None:
+        return False
+    if position_ids.shape[0] == 1 or position_ids.stride(0) == 0:
+        return True
+    uniform = getattr(position_ids, _UNIFORM_POS_ATTR, None)
+    if uniform is None:
+        uniform = bool((position_ids == position_ids[:1]).all())
+        setattr(position_ids, _UNIFORM_POS_ATTR, uniform)
+    return uniform
+
+
 def _row_block_masks(
     position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
 ) -> list[BlockMask]:
@@ -96,20 +110,24 @@ def _row_block_masks(
     if entry is not None and entry[0] is padding_mask:
         return entry[1]
 
-    first = _first_keys(position_ids, window, batch, length)
+    shared = batch > 1 and _rows_share_mask(position_ids, padding_mask)
+    rows = 1 if shared else batch
+    first = _first_keys(position_ids[:1] if shared else position_ids, window, rows, length)
     if padding_mask is None:
-        valid = torch.ones(batch, length, dtype=torch.int32, device=first.device)
+        valid = torch.ones(rows, length, dtype=torch.int32, device=first.device)
     else:
         valid = padding_mask.bool().to(torch.int32)
     if length < _MIN_ROW_LENGTH:
         tail = torch.arange(length, _MIN_ROW_LENGTH, device=first.device, dtype=first.dtype)
-        first = torch.cat([first, tail.expand(batch, -1)], dim=-1)
+        first = torch.cat([first, tail.expand(rows, -1)], dim=-1)
         valid = torch.nn.functional.pad(valid, (0, _MIN_ROW_LENGTH - length), value=1)
     # Each row's bounds as tensors of their own: the compiled graph guards on the batch size of a view's base.
     block_masks = [
         _row_block_mask(row_first.clone(), row_valid.clone())
         for row_first, row_valid in zip(first, valid, strict=True)
     ]
+    if shared:
+        block_masks = block_masks * batch
     cache[key] = (padding_mask, block_masks)
     return block_masks
 
@@ -210,24 +228,43 @@ def inkling2_relative_flex_attention(
         query, key, value, position_bias = (
             t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value, position_bias)
         )
-    outputs, normalizers = [], []
+    batched = batch > 1 and _rows_share_mask(position_ids, attention_mask)
+    flex_kwargs = {
+        "scale": scaling,
+        "enable_gqa": key.shape[1] != query.shape[1],
+        "return_aux": AuxRequest(lse=True),
+        "kernel_options": None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
+    }
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
-        for row, block_mask in enumerate(block_masks):
+        if batched:
+            for tensor in (query, key, value, position_bias):
+                torch._dynamo.mark_dynamic(tensor, 0)
+                if not padding:
+                    torch._dynamo.mark_dynamic(tensor, 2)
             out, aux = _compiled_flex(
-                query[row : row + 1],
-                key[row : row + 1],
-                value[row : row + 1],
-                score_mod=_relative_score_mod(position_bias[row : row + 1]),
-                block_mask=block_mask,
-                scale=scaling,
-                enable_gqa=key.shape[1] != query.shape[1],
-                return_aux=AuxRequest(lse=True),
-                kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
+                query,
+                key,
+                value,
+                score_mod=_relative_score_mod(position_bias),
+                block_mask=block_masks[0],
+                **flex_kwargs,
             )
-            outputs.append(out)
-            normalizers.append(aux.lse)
-    out = torch.cat(outputs)[:, :, :length]
-    lse = torch.cat(normalizers)[:, :, :length]
+            out, lse = out[:, :, :length], aux.lse[:, :, :length]
+        else:
+            outputs, normalizers = [], []
+            for row, block_mask in enumerate(block_masks):
+                out_r, aux_r = _compiled_flex(
+                    query[row : row + 1],
+                    key[row : row + 1],
+                    value[row : row + 1],
+                    score_mod=_relative_score_mod(position_bias[row : row + 1]),
+                    block_mask=block_mask,
+                    **flex_kwargs,
+                )
+                outputs.append(out_r)
+                normalizers.append(aux_r.lse)
+            out = torch.cat(outputs)[:, :, :length]
+            lse = torch.cat(normalizers)[:, :, :length]
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
     sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
     out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)

@@ -15,6 +15,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.kernels.block_attn_residual import fused_block_attention_residual
 from halo.kernels.fused_glu import SoftcappedSwiGLUCombine, fused_glu_enabled
+from halo.kernels.message_gate import fused_dual_rmsnorm_cat, fused_message_gate_enabled, fused_tanh_gate_mix
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -82,6 +83,29 @@ def _softcapped_swiglu_forward(self, gate: torch.Tensor, up: torch.Tensor) -> to
     return (self.gate_softcap(g) * torch.sigmoid(g) * self.up_softcap(u)).to(input_dtype)
 
 
+_TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+
+
+def _unweighted_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Fused ATen RMSNorm for Inkling 2's weightless ``UnweightedRMSNorm`` (``v_norm`` in every attention layer)."""
+    return F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, self.variance_epsilon)
+
+
+def _can_concat_gate_linears(fg: nn.Module, mg: nn.Module) -> bool:
+    """True when ``fg`` and ``mg`` are plain unsharded ``nn.Linear`` layers with no bias and identical weight dtype."""
+    return (
+        type(fg) is nn.Linear
+        and type(mg) is nn.Linear
+        and fg.bias is None
+        and mg.bias is None
+        and not hasattr(fg, "_fsdp_state")
+        and not hasattr(mg, "_fsdp_state")
+        and fg.weight.dtype == mg.weight.dtype
+        and type(fg.weight.data) is torch.Tensor
+        and type(mg.weight.data) is torch.Tensor
+    )
+
+
 def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
     """``linear`` through its own call, which FSDP2's unshard hooks and a PEFT adapter wrap, on input at its weight's
     dtype: fp32 where the run keeps the pin (fp32 masters), the run dtype where it casts it, which upstream's fp32
@@ -90,8 +114,32 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
-    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
-    inputs against the weights it pins to fp32, which the run dtype casts."""
+    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. On CUDA when enabled, fuses dual unweighted
+    RMSNorm + concat, runs one GEMM over concatenated ``[W_fg; W_mg]`` when plain ``nn.Linear``s, and computes the
+    fp32 tanh gate mix in one Triton kernel."""
+    if (
+        fused_message_gate_enabled()
+        and hidden_states.is_cuda
+        and message.is_cuda
+        and hidden_states.device == message.device
+        and hidden_states.dtype in _TRITON_DTYPES
+        and message.dtype in _TRITON_DTYPES
+    ):
+        eps = getattr(self.norm, "eps", getattr(self.norm, "variance_epsilon", 1e-6))
+        down_w = getattr(self.down_proj, "weight", None)
+        if down_w is None and hasattr(self.down_proj, "base_layer"):
+            down_w = getattr(self.down_proj.base_layer, "weight", None)
+        down_dtype = down_w.dtype if down_w is not None else hidden_states.dtype
+        gate_hidden_states = fused_dual_rmsnorm_cat(hidden_states, message, eps=eps, out_dtype=down_dtype)
+        gate_hidden_states = self.down_proj(gate_hidden_states).float()
+        fg, mg = self.forget_gate_proj, self.message_gate_proj
+        if _can_concat_gate_linears(fg, mg):
+            gates_2h = F.linear(gate_hidden_states.to(fg.weight.dtype), torch.cat([fg.weight, mg.weight], dim=0))
+            return fused_tanh_gate_mix(hidden_states, message, gates_2h=gates_2h)
+        fg_raw = _gate_projection(fg, gate_hidden_states)
+        mg_raw = _gate_projection(mg, gate_hidden_states)
+        return fused_tanh_gate_mix(hidden_states, message, fg_raw=fg_raw, mg_raw=mg_raw)
+
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
@@ -342,10 +390,16 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "gate", "up"),
         "_softcapped_swiglu_forward",
     )
+    verify_upstream_parameters(
+        cls("UnweightedRMSNorm").forward,
+        ("self", "hidden_states"),
+        "_unweighted_rms_norm_forward",
+    )
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
     patch_layer_forward(cls("SoftcappedSwiGLU"), _softcapped_swiglu_forward)
+    patch_layer_forward(cls("UnweightedRMSNorm"), _unweighted_rms_norm_forward)
     patch_layer_forward(
         cls("RelativePositionBias"), _relative_position_bias_forward(upstream["relative_position_bias"])
     )

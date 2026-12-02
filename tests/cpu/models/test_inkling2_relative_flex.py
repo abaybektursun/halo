@@ -285,9 +285,11 @@ def test_a_batch_with_one_document_per_row_runs_with_per_row_positions():
     model = _model()
     input_ids = _ids(model, 2, LENGTH)
     position_ids = torch.arange(LENGTH).unsqueeze(0).expand(2, -1).contiguous()
-    with kernel_on_cpu():
+    calls: list = []
+    with kernel_on_cpu(calls):
         with_positions = _logits(model, INKLING2_RELATIVE_FLEX, input_ids, position_ids=position_ids)
         without = _logits(model, INKLING2_RELATIVE_FLEX, input_ids)
+    assert len(calls) == 2 * _layer_calls(model), "canonical multi-row batches run one batched FlexAttention call"
     assert torch.equal(with_positions, without)
 
 
