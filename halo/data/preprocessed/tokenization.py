@@ -3,11 +3,13 @@
 import functools
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import torch
 from datasets import Dataset, Features
 from jinja2 import TemplateError
@@ -49,8 +51,9 @@ from halo.runtime.ranks import get_global_rank
 
 logger = logging.getLogger(__name__)
 
-# Documents encoded per Rust Rayon batch in plain text mode; bounds transient Python-list memory while saturating cores.
-_FAST_TEXT_CHUNK_ROWS = 16_384
+# Documents encoded per Rust Rayon batch in plain text mode; bounds transient Python-list memory while saturating cores
+# and pipelining Arrow/Python conversion behind GIL-free Rust tokenization.
+_FAST_TEXT_CHUNK_ROWS = 8_192
 # Maximum token count per 32-bit Arrow ListArray chunk (leaves headroom well below 2^31 - 1).
 _MAX_ARROW_LIST_TOKENS = 1 << 30
 
@@ -244,19 +247,85 @@ def _append_arrow_token_chunks(
     mask_chunks: list[pa.Array],
     ids_batch: list[list[int]],
     id_type: pa.DataType,
-) -> None:
-    """Append ``ids_batch`` and its all-ones ``attention_mask`` as Arrow ListArrays, splitting if a chunk would
-    approach the 32-bit ListArray offset ceiling."""
+    ones_buf: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Append ``ids_batch`` and its all-ones ``attention_mask`` as Arrow ListArrays, reusing a preallocated int8 ones
+    buffer and splitting if a chunk would approach the 32-bit ListArray offset ceiling."""
     total_tokens = sum(map(len, ids_batch))
     if total_tokens > _MAX_ARROW_LIST_TOKENS and len(ids_batch) > 1:
         mid = len(ids_batch) // 2
-        _append_arrow_token_chunks(id_chunks, mask_chunks, ids_batch[:mid], id_type)
-        _append_arrow_token_chunks(id_chunks, mask_chunks, ids_batch[mid:], id_type)
-        return
+        ones_buf = _append_arrow_token_chunks(id_chunks, mask_chunks, ids_batch[:mid], id_type, ones_buf)
+        return _append_arrow_token_chunks(id_chunks, mask_chunks, ids_batch[mid:], id_type, ones_buf)
+    if ones_buf is None or total_tokens > len(ones_buf):
+        ones_buf = np.ones(max(total_tokens, total_tokens + total_tokens // 4), dtype=np.int8)
     ids_arr = pa.array(ids_batch, type=pa.list_(id_type))
-    mask_values = pa.array(np.ones(total_tokens, dtype=np.int8))
+    mask_values = pa.array(ones_buf[:total_tokens])
     mask_chunks.append(pa.ListArray.from_arrays(ids_arr.offsets, mask_values))
     id_chunks.append(ids_arr)
+    return ones_buf
+
+
+def _extract_valid_text_chunk(
+    text_col: pa.ChunkedArray,
+    indices_col: pa.ChunkedArray | None,
+    start: int,
+    length: int,
+) -> list[str]:
+    """Slice ``text_col`` (respecting ``_indices`` when present) and filter null/empty UTF-8 rows in C++."""
+    chunk = text_col.slice(start, length) if indices_col is None else text_col.take(indices_col.slice(start, length))
+    if chunk.null_count == length:
+        return []
+    non_empty = pc.greater(pc.binary_length(chunk), 0)
+    if chunk.null_count == 0 and pc.all(non_empty).as_py():
+        return chunk.to_pylist()
+    return pc.filter(chunk, non_empty).to_pylist()
+
+
+def _extract_ids_batch(
+    encodings: list[Any],
+    *,
+    eos_id: int | None,
+    add_eos: bool,
+    truncate: bool,
+    cap: int,
+) -> list[list[int]]:
+    """Apply ``build_text_row_processor`` truncation, EOS append, and empty-sequence filtering to ``encodings``."""
+    if not truncate and add_eos:
+        ids_batch = [enc.ids for enc in encodings]
+        for ids in ids_batch:
+            ids.append(eos_id)
+        return ids_batch
+    if not truncate:
+        return [ids for enc in encodings if (ids := enc.ids)]
+    ids_batch: list[list[int]] = []
+    for enc in encodings:
+        ids = enc.ids
+        if len(ids) > cap:
+            ids = ids[:cap]
+        if add_eos:
+            ids.append(eos_id)
+            ids_batch.append(ids)
+        elif ids:
+            ids_batch.append(ids)
+    return ids_batch
+
+
+def _emit_encoded_chunk(
+    encodings: list[Any],
+    id_chunks: list[pa.Array],
+    mask_chunks: list[pa.Array],
+    ones_buf: np.ndarray | None,
+    id_type: pa.DataType,
+    *,
+    eos_id: int | None,
+    add_eos: bool,
+    truncate: bool,
+    cap: int,
+) -> np.ndarray | None:
+    ids_batch = _extract_ids_batch(encodings, eos_id=eos_id, add_eos=add_eos, truncate=truncate, cap=cap)
+    if not ids_batch:
+        return ones_buf
+    return _append_arrow_token_chunks(id_chunks, mask_chunks, ids_batch, id_type, ones_buf)
 
 
 def _fast_tokenize_text_dataset(
@@ -265,8 +334,8 @@ def _fast_tokenize_text_dataset(
     config: PreprocessingConfig,
     split_name: str,
 ) -> Dataset:
-    """Bit-exact single-pass text tokenization over PyArrow chunks using Rust Rayon ``encode_batch_fast``, inline
-    rejected-row dropping, and zero-copy Arrow ``ListArray`` assembly."""
+    """Bit-exact single-pass text tokenization over PyArrow chunks using Rust Rayon ``encode_batch_fast``, C++
+    Arrow filtering, pipelined Arrow ``ListArray`` assembly, and reused attention-mask storage."""
     original_len = len(dataset)
     num_proc = resolve_map_num_proc(config.num_proc)
     backend = tokenizer._tokenizer
@@ -287,6 +356,40 @@ def _fast_tokenize_text_dataset(
     logger.info(f"{op_label}...")
     id_chunks: list[pa.Array] = []
     mask_chunks: list[pa.Array] = []
+    ones_buf: np.ndarray | None = None
+
+    text_col = dataset.data.column(config.text_field)
+    text_type = text_col.type
+    if pa.types.is_dictionary(text_type):
+        text_col = text_col.cast(text_type.value_type)
+        text_type = text_col.type
+    is_utf8 = pa.types.is_string(text_type) or pa.types.is_large_string(text_type)
+    indices_col = dataset._indices.column(0) if getattr(dataset, "_indices", None) is not None else None
+
+    def _iter_valid_text_chunks() -> Iterator[list[str]]:
+        if not is_utf8:
+            return
+        for start in range(0, original_len, _FAST_TEXT_CHUNK_ROWS):
+            valid = _extract_valid_text_chunk(
+                text_col, indices_col, start, min(_FAST_TEXT_CHUNK_ROWS, original_len - start)
+            )
+            if valid:
+                yield valid
+
+    def _emit(encodings: list[Any]) -> None:
+        nonlocal ones_buf
+        ones_buf = _emit_encoded_chunk(
+            encodings,
+            id_chunks,
+            mask_chunks,
+            ones_buf,
+            id_type,
+            eos_id=eos_id,
+            add_eos=add_eos,
+            truncate=truncate,
+            cap=cap,
+        )
+
     try:
         os.environ["TOKENIZERS_PARALLELISM"] = "true" if num_proc > 1 else "false"
         if num_proc > 1 and prev_rayon is None:
@@ -298,29 +401,22 @@ def _fast_tokenize_text_dataset(
         if saved_encode_special != split_special:
             backend.encode_special_tokens = split_special
 
-        text_col = dataset.data.column(config.text_field)
-        for start in range(0, original_len, _FAST_TEXT_CHUNK_ROWS):
-            raw_chunk = text_col.slice(start, min(_FAST_TEXT_CHUNK_ROWS, original_len - start)).to_pylist()
-            valid_texts = [text for text in raw_chunk if isinstance(text, str) and text]
-            if not valid_texts:
-                continue
-            encodings = backend.encode_batch_fast(valid_texts, add_special_tokens=False)
-            if not truncate and add_eos:
-                ids_batch = [enc.ids for enc in encodings]
-                for ids in ids_batch:
-                    ids.append(eos_id)
+        chunk_iter = _iter_valid_text_chunks()
+        first_texts = next(chunk_iter, None)
+        if first_texts is not None:
+            if num_proc <= 1 or original_len <= _FAST_TEXT_CHUNK_ROWS:
+                _emit(backend.encode_batch_fast(first_texts, add_special_tokens=False))
+                for valid_texts in chunk_iter:
+                    _emit(backend.encode_batch_fast(valid_texts, add_special_tokens=False))
             else:
-                ids_batch = []
-                for enc in encodings:
-                    ids = enc.ids
-                    if truncate and len(ids) > cap:
-                        ids = ids[:cap]
-                    if add_eos:
-                        ids.append(eos_id)
-                    if ids:
-                        ids_batch.append(ids)
-            if ids_batch:
-                _append_arrow_token_chunks(id_chunks, mask_chunks, ids_batch, id_type)
+                # Overlap GIL-free Rust Rayon tokenization with Arrow C++ filtering and ListArray assembly.
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(backend.encode_batch_fast, first_texts, add_special_tokens=False)
+                    for next_texts in chunk_iter:
+                        encodings = future.result()
+                        future = pool.submit(backend.encode_batch_fast, next_texts, add_special_tokens=False)
+                        _emit(encodings)
+                    _emit(future.result())
     finally:
         if prev_parallelism is None:
             os.environ.pop("TOKENIZERS_PARALLELISM", None)

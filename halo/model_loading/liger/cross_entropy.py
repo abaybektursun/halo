@@ -124,7 +124,7 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
 def _fused_causal_lm_loss(
     model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
+    """The fused loss and token accuracy over the kept hidden states, folding any logit scale inside the kernel."""
     if getattr(model.lm_head, "bias", None) is not None:
         raise ValueError(
             f"Liger fused_linear_cross_entropy computes logits from lm_head.weight alone, but "
@@ -136,8 +136,6 @@ def _fused_causal_lm_loss(
     # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
     # use_liger_kernel.
     fused_hidden_states = transform.scale_hidden(hidden_states)
-    if transform.logit_scale is not None:
-        fused_hidden_states = fused_hidden_states * transform.logit_scale
     if transform.softcap is not None or transform.vocab_size is not None:
         if kwargs.get("use_token_scaling"):
             raise NotImplementedError(
@@ -149,12 +147,15 @@ def _fused_causal_lm_loss(
             lm_head_weight=model.lm_head.weight,
             labels=labels,
             shift_labels=shift_labels,
+            logit_scale=transform.logit_scale,
             softcap=transform.softcap,
             vocab_size=transform.vocab_size,
             ignore_index=kwargs.get("ignore_index", LABEL_IGNORE_INDEX),
             num_items_in_batch=kwargs.get("num_items_in_batch"),
             return_token_accuracy=bool(kwargs.get("return_token_accuracy", False)),
         )
+    if transform.logit_scale is not None:
+        fused_hidden_states = fused_hidden_states * transform.logit_scale
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,

@@ -3,6 +3,10 @@
 
 from __future__ import annotations
 
+import argparse
+import gc
+import statistics
+
 import torch
 import torch.nn.functional as F
 from transformers.models.muse_glimmer.modeling_muse_glimmer import (
@@ -38,7 +42,7 @@ def _reference_softcap_ce(
     else:
         h = hidden.reshape(-1, hidden.shape[-1])
         t = shift_labels.reshape(-1)
-    logits = (h.float() @ w_eff.float().t())
+    logits = h.float() @ w_eff.float().t()
     if logit_scale is not None:
         logits = logits * logit_scale
     if softcap is not None:
@@ -49,7 +53,9 @@ def _reference_softcap_ce(
     denom = (
         num_items_in_batch.to(device=hidden.device, dtype=torch.float32)
         if isinstance(num_items_in_batch, torch.Tensor)
-        else (torch.tensor(float(num_items_in_batch), device=hidden.device) if num_items_in_batch is not None else valid)
+        else (
+            torch.tensor(float(num_items_in_batch), device=hidden.device) if num_items_in_batch is not None else valid
+        )
     )
     loss = loss_sum / denom.clamp_min(1.0)
     with torch.no_grad():
@@ -67,6 +73,7 @@ def test_softcap_linear_ce_parity_lora_and_full_sft():
         (2, 128, 256, 8192, None, torch.bfloat16, False, 20.0, 0.19611613513818404, None),
         (2, 128, 256, 8192, None, torch.bfloat16, True, 20.0, 0.19611613513818404, None),
         (1, 1536, 128, 4096, 3900, torch.bfloat16, True, 30.0, None, 2048),
+        (1, 3072, 128, 4096, None, torch.bfloat16, True, 20.0, 0.19611613513818404, None),
         (2, 64, 128, 2048, None, torch.float32, True, 20.0, 0.25, torch.tensor(100, device=device)),
         (2, 64, 128, 2048, None, torch.bfloat16, False, None, None, None),
     ]
@@ -91,31 +98,34 @@ def test_softcap_linear_ce_parity_lora_and_full_sft():
         )
         loss_ref.backward()
 
-        x_opt = x.clone().requires_grad_(True)
-        w_opt = w.clone().requires_grad_(train_w)
-        h_in = x_opt * scale if scale is not None else x_opt
-        loss_opt, acc_opt = zero_sync_softcap_linear_ce(
-            h_in,
-            w_opt,
-            labels=labels,
-            softcap=softcap,
-            vocab_size=cut_v,
-            num_items_in_batch=num_items,
-            return_token_accuracy=True,
-        )
-        loss_opt.backward()
-
         atol = 1e-4 if dtype == torch.float32 else 2e-2
         rtol = 1e-4 if dtype == torch.float32 else 2e-2
-        torch.testing.assert_close(loss_opt, loss_ref, atol=atol, rtol=rtol)
-        torch.testing.assert_close(acc_opt, acc_ref, atol=1e-2, rtol=1e-2)
-        torch.testing.assert_close(x_opt.grad, x_ref.grad, atol=atol, rtol=rtol)
-        if train_w:
-            torch.testing.assert_close(w_opt.grad, w_ref.grad, atol=atol, rtol=rtol)
-            if cut_v is not None:
-                assert torch.equal(w_opt.grad[cut_v:], torch.zeros_like(w_opt.grad[cut_v:]))
-        else:
-            assert w_opt.grad is None
+
+        for fold_in_kernel in (True,) if scale is None else (False, True):
+            x_opt = x.clone().requires_grad_(True)
+            w_opt = w.clone().requires_grad_(train_w)
+            h_in = x_opt if (fold_in_kernel or scale is None) else x_opt * scale
+            loss_opt, acc_opt = zero_sync_softcap_linear_ce(
+                h_in,
+                w_opt,
+                labels=labels,
+                logit_scale=scale if fold_in_kernel else None,
+                softcap=softcap,
+                vocab_size=cut_v,
+                num_items_in_batch=num_items,
+                return_token_accuracy=True,
+            )
+            loss_opt.backward()
+
+            torch.testing.assert_close(loss_opt, loss_ref, atol=atol, rtol=rtol)
+            torch.testing.assert_close(acc_opt, acc_ref, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(x_opt.grad, x_ref.grad, atol=atol, rtol=rtol)
+            if train_w:
+                torch.testing.assert_close(w_opt.grad, w_ref.grad, atol=atol, rtol=rtol)
+                if cut_v is not None:
+                    assert torch.equal(w_opt.grad[cut_v:], torch.zeros_like(w_opt.grad[cut_v:]))
+            else:
+                assert w_opt.grad is None
 
 
 def test_softcap_linear_ce_all_ignored_and_zero_host_sync():
@@ -136,17 +146,24 @@ def test_softcap_linear_ce_all_ignored_and_zero_host_sync():
     # Warm up Triton compilation before enabling strict CUDA sync-error mode.
     h2 = torch.randn(1, 64, 128, device=device, dtype=torch.bfloat16, requires_grad=True)
     w2 = torch.randn(2048, 128, device=device, dtype=torch.bfloat16, requires_grad=False)
+    w2_train = w2.detach().clone().requires_grad_(True)
     labels = torch.randint(0, 2048, (1, 64), device=device, dtype=torch.long)
-    loss_w, _ = zero_sync_softcap_linear_ce(h2, w2, labels=labels, softcap=20.0, return_token_accuracy=True)
-    loss_w.backward()
+    for w_cur in (w2, w2_train):
+        loss_w, _ = zero_sync_softcap_linear_ce(
+            h2, w_cur, labels=labels, logit_scale=0.19611613513818404, softcap=20.0, return_token_accuracy=True
+        )
+        loss_w.backward()
     torch.cuda.synchronize()
 
     # Strict zero-host-sync check: any implicit .item() or D2H copy raises RuntimeError.
-    h3 = torch.randn(1, 64, 128, device=device, dtype=torch.bfloat16, requires_grad=True)
     torch.cuda.set_sync_debug_mode("error")
     try:
-        loss_z, acc_z = zero_sync_softcap_linear_ce(h3, w2, labels=labels, softcap=20.0, return_token_accuracy=True)
-        loss_z.backward()
+        for w_cur in (w2, w2_train):
+            h3 = torch.randn(1, 64, 128, device=device, dtype=torch.bfloat16, requires_grad=True)
+            loss_z, acc_z = zero_sync_softcap_linear_ce(
+                h3, w_cur, labels=labels, logit_scale=0.19611613513818404, softcap=20.0, return_token_accuracy=True
+            )
+            loss_z.backward()
     finally:
         torch.cuda.set_sync_debug_mode("default")
     assert torch.isfinite(loss_z).item() and torch.isfinite(acc_z).item()
@@ -204,8 +221,158 @@ def test_muse_glimmer_hybrid_rms_norm_both_regimes():
         torch.testing.assert_close(patched_c.weight.grad, eager_c.weight.grad, atol=3e-2, rtol=3e-2)
 
 
+def _measure_fwd_bwd(fn, warmup: int, iters: int) -> tuple[float, float]:
+    """Return ``(median_ms, peak_allocated_mib)`` for a forward+backward step, or raise OOM cleanly."""
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    times: list[float] = []
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    for _ in range(iters):
+        start.record()
+        fn()
+        end.record()
+        torch.cuda.synchronize()
+        times.append(start.elapsed_time(end))
+    peak_mib = torch.cuda.max_memory_allocated() / (1024 * 1024)
+    return statistics.median(times), peak_mib
+
+
+def _bench_case(
+    n_tokens: int,
+    weight: torch.Tensor,
+    hidden_size: int,
+    vocab_size: int,
+    output_multiplier: float,
+    softcap: float,
+    *,
+    warmup: int,
+    iters: int,
+    train_w: bool,
+) -> None:
+    device = weight.device
+    hidden = (torch.randn(1, n_tokens, hidden_size, device=device, dtype=torch.bfloat16) * 0.5).detach()
+    labels = torch.randint(0, vocab_size, (1, n_tokens), device=device, dtype=torch.long)
+    labels[:, : max(1, n_tokens // 16)] = -100
+    shift_t = labels[..., 1:].reshape(-1)
+
+    def run_eager() -> tuple[torch.Tensor, torch.Tensor]:
+        if train_w:
+            weight.grad = None
+        x = hidden.detach().requires_grad_(True)
+        logits = F.linear(x[..., :-1, :], weight) * output_multiplier
+        logits = torch.tanh(logits.float() / softcap) * softcap
+        loss = F.cross_entropy(logits.reshape(-1, vocab_size), shift_t, ignore_index=-100)
+        loss.backward()
+        return loss.detach(), x.grad.detach()
+
+    def run_triton() -> tuple[torch.Tensor, torch.Tensor]:
+        if train_w:
+            weight.grad = None
+        x = hidden.detach().requires_grad_(True)
+        loss, _ = zero_sync_softcap_linear_ce(
+            x,
+            weight,
+            labels=labels,
+            logit_scale=output_multiplier,
+            softcap=softcap,
+            return_token_accuracy=True,
+        )
+        loss.backward()
+        return loss.detach(), x.grad.detach()
+
+    eager_ms: float | None = None
+    eager_mib: float | None = None
+    eager_ref: tuple[torch.Tensor, torch.Tensor] | None = None
+    try:
+        eager_ms, eager_mib = _measure_fwd_bwd(run_eager, warmup=warmup, iters=iters)
+        eager_ref = run_eager()
+    except torch.OutOfMemoryError:
+        if train_w:
+            weight.grad = None
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    triton_ms, triton_mib = _measure_fwd_bwd(run_triton, warmup=warmup, iters=iters)
+    triton_out = run_triton()
+
+    if eager_ref is not None and eager_ms is not None and eager_mib is not None:
+        loss_diff = float((triton_out[0] - eager_ref[0]).abs().max().item())
+        dh_diff = float((triton_out[1] - eager_ref[1]).abs().max().item())
+        assert loss_diff < 2e-2 and dh_diff < 2e-2, f"Parity mismatch at T={n_tokens}: loss={loss_diff}, dh={dh_diff}"
+        speedup = f"{eager_ms / max(triton_ms, 1e-6):.2f}x"
+        print(
+            f"{n_tokens:>7} | {eager_ms:>10.2f} | {triton_ms:>10.2f} | {speedup:>8} | "
+            f"{eager_mib:>10.1f} | {triton_mib:>10.1f} | {loss_diff:>9.2e} | {dh_diff:>9.2e}"
+        )
+    else:
+        print(
+            f"{n_tokens:>7} | {'OOM':>10} | {triton_ms:>10.2f} | {'N/A':>8} | "
+            f"{'OOM':>10} | {triton_mib:>10.1f} | {'N/A':>9} | {'N/A':>9}"
+        )
+
+
+def bench_muse_glimmer_softcap_ce(
+    token_counts: tuple[int, ...] = (1024, 4096, 16384),
+    *,
+    warmup: int = 5,
+    iters: int = 20,
+    train_w: bool = False,
+) -> None:
+    """Measure eager vs zero-sync Triton SoftcapLinearCE wall-clock ms, peak HBM, and parity at Muse-Glimmer-30B shape."""
+    assert torch.cuda.is_available(), "CUDA GPU required"
+    device = torch.device("cuda")
+    torch.manual_seed(42)
+
+    vocab_size = 202_048
+    hidden_size = 5120
+    output_multiplier = 0.19611613513818404
+    softcap = 20.0
+    weight = (torch.randn(vocab_size, hidden_size, device=device, dtype=torch.bfloat16) * 0.02).requires_grad_(train_w)
+
+    gpu_name = torch.cuda.get_device_name(device)
+    mode = "Full-SFT (train_w=True)" if train_w else "LoRA-SFT (train_w=False)"
+    print(
+        f"\n=== Muse-Glimmer-30B SoftcapLinearCE Benchmark ({gpu_name}, V={vocab_size}, H={hidden_size}, {mode}) ==="
+    )
+    print(
+        f"{'T':>7} | {'Eager ms':>10} | {'Triton ms':>10} | {'Speedup':>8} | "
+        f"{'Eager MiB':>10} | {'Triton MiB':>10} | {'Loss d':>9} | {'dH max':>9}"
+    )
+    print("-" * 92)
+
+    for n_tokens in token_counts:
+        _bench_case(
+            n_tokens,
+            weight,
+            hidden_size,
+            vocab_size,
+            output_multiplier,
+            softcap,
+            warmup=warmup,
+            iters=iters,
+            train_w=train_w,
+        )
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Muse-Glimmer GPU kernel tests and benchmark.")
+    parser.add_argument("--bench", action="store_true", help="Run Muse-Glimmer-30B SoftcapLinearCE speed & HBM bench.")
+    parser.add_argument(
+        "--tokens", type=int, nargs="+", default=[1024, 4096, 16384], help="Sequence lengths for --bench."
+    )
+    parser.add_argument("--warmup", type=int, default=5, help="Warmup iterations for --bench.")
+    parser.add_argument("--iters", type=int, default=20, help="Timed iterations for --bench.")
+    parser.add_argument("--full-sft", action="store_true", help="Enable lm_head weight grad in --bench.")
+    args = parser.parse_args()
+
     test_softcap_linear_ce_parity_lora_and_full_sft()
     test_softcap_linear_ce_all_ignored_and_zero_host_sync()
     test_muse_glimmer_hybrid_rms_norm_both_regimes()
     print("ALL MUSE-GLIMMER GPU KERNEL TESTS PASSED")
+    if args.bench:
+        bench_muse_glimmer_softcap_ce(tuple(args.tokens), warmup=args.warmup, iters=args.iters, train_w=args.full_sft)
