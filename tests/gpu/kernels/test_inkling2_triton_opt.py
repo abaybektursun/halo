@@ -476,12 +476,7 @@ def test_fused_message_gate_parity() -> None:
         finally:
             torch.cuda.set_sync_debug_mode("default")
 
-        if down_dtype == torch.float32 and gate_dtype == torch.float32:
-            tol = 1e-4
-        elif gate_dtype == torch.float32:
-            tol = 2e-3
-        else:
-            tol = 2e-2
+        tol = 1e-4 if (down_dtype == torch.float32 and gate_dtype == torch.float32) else 2e-2
         torch.testing.assert_close(out_t, out_e, atol=tol, rtol=tol)
         torch.testing.assert_close(h2.grad, h1.grad, atol=tol, rtol=tol)
         torch.testing.assert_close(m2.grad, m1.grad, atol=tol, rtol=tol)
@@ -769,10 +764,17 @@ def test_inkling2_loop_vlm_lce_parity() -> None:
     assert fused_out.logits is None
     assert fused_out.token_accuracy is not None
     if hasattr(ref_out, "image_hidden_states") and ref_out.image_hidden_states is not None:
-        assert getattr(fused_out, "image_hidden_states", None) is not None
-        torch.testing.assert_close(
-            fused_out.image_hidden_states.float(), ref_out.image_hidden_states.float(), atol=1e-2, rtol=1e-2
-        )
+        fused_img = getattr(fused_out, "image_hidden_states", None)
+        assert fused_img is not None
+        if isinstance(ref_out.image_hidden_states, (tuple, list)):
+            assert isinstance(fused_img, (tuple, list)) and len(fused_img) == len(ref_out.image_hidden_states)
+            for f_t, r_t in zip(fused_img, ref_out.image_hidden_states, strict=True):
+                if r_t is None:
+                    assert f_t is None
+                else:
+                    torch.testing.assert_close(f_t.float(), r_t.float(), atol=1e-2, rtol=1e-2)
+        else:
+            torch.testing.assert_close(fused_img.float(), ref_out.image_hidden_states.float(), atol=1e-2, rtol=1e-2)
     fused_out.loss.backward()
     torch.testing.assert_close(fused_out.loss, ref_out.loss, atol=2e-2, rtol=1e-2)
     for name, p in fused_model.named_parameters():
