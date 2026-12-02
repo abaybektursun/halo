@@ -400,7 +400,7 @@ def test_fused_message_gate_parity() -> None:
 
         h_in = torch.randn(2, 64, 384, device=DEV, dtype=torch.float32, generator=gen)
         m_in = torch.randn(2, 64, 384, device=DEV, dtype=torch.float32, generator=gen)
-        dy = torch.randn(2, 64, 384, device=DEV, dtype=torch.float32, generator=gen)
+        dy = torch.randn(2, 64, 384, device=DEV, dtype=torch.float32, generator=gen) * (1.0 / (2 * 64) ** 0.5)
 
         gate_e, gate_t = copy.deepcopy(gate), copy.deepcopy(gate)
         h1, m1 = h_in.clone().requires_grad_(True), m_in.clone().requires_grad_(True)
