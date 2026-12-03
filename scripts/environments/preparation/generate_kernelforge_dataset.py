@@ -219,15 +219,15 @@ def _load_verified_overrides(path: str | None) -> dict[str, dict[str, Any]]:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Generate KernelForge TorchInductor blind-spot PyTorch Op-DAG datasets.")
-    p.add_argument("--train_seed_start", type=int, default=1000)
-    p.add_argument("--train_count", type=int, default=240)
-    p.add_argument("--eval_seed_start", type=int, default=50000)
-    p.add_argument("--eval_count", type=int, default=60)
-    p.add_argument("--target_arch", default="SM89", choices=["SM89", "SM90"])
-    p.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
-    p.add_argument("--scale_profile", default="bench", choices=["bench", "small"])
-    p.add_argument("--format", default="env", choices=["env", "self_distill", "offline_grpo"])
-    p.add_argument("--families", nargs="*", default=None, choices=list(DAG_FAMILIES))
+    p.add_argument("--train_seed_start", type=int, default=1000, help="Starting procedural RNG seed for train problems.")
+    p.add_argument("--train_count", type=int, default=240, help="Number of training problems to generate.")
+    p.add_argument("--eval_seed_start", type=int, default=50000, help="Starting procedural RNG seed for disjoint eval problems.")
+    p.add_argument("--eval_count", type=int, default=60, help="Number of eval problems to generate.")
+    p.add_argument("--target_arch", default="SM89", choices=["SM89", "SM90"], help="Target GPU architecture (SM89 or SM90).")
+    p.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"], help="Tensor precision for generated Op-DAG tasks.")
+    p.add_argument("--scale_profile", default="bench", choices=["bench", "small"], help="Problem tensor shape scale ('bench' or lightweight 'small').")
+    p.add_argument("--format", default="env", choices=["env", "self_distill", "offline_grpo"], help="Output row schema format.")
+    p.add_argument("--families", nargs="*", default=None, choices=list(DAG_FAMILIES), help="Optional subset of TorchInductor blind-spot Op-DAG families.")
     p.add_argument(
         "--trajectories_jsonl",
         default=None,

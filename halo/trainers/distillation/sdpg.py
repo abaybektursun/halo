@@ -8,11 +8,18 @@ import torch
 
 from halo.configs.distillation import SDPGArguments
 from halo.data.collators.self_distill import format_field_names, hint_literal_bytes, privileged_hint
+from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
 from halo.log import warn_once
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.trainers.distillation.divergences import pooled_token_mean, projected_divergence, token_divergence
 from halo.trainers.distillation.opd_term import OPDTermMixin, privileged_teacher_pass
+from halo.trainers.distillation.prefix_cache import (
+    SHARED_PREFIX_MIN_TOKENS,
+    grouped_prefix_completion_logits,
+    grouped_prefix_hidden_states,
+)
 from halo.trainers.grpo.logprob_scoring import FULL_LOGITS_BYTES_PER_LOGIT, CompletionTerm, rows_forward_densely
 from halo.trainers.grpo.online import DistributedOnlineGRPOTrainer
 from halo.trainers.grpo.rounds.rank_balance import PROMPT_ROWS
@@ -41,6 +48,8 @@ def positive_advantage_gate(
 
 class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnlineGRPOTrainer):
     _tag_names = ["trl", "grpo", "sdpg"]
+    enable_prefix_cache: bool = True
+    prefix_cache_min_tokens: int = SHARED_PREFIX_MIN_TOKENS
 
     PP_REFUSAL = (
         "it inherits online GRPO's cross-stage weight-sync and rollout-phase blockers, and adds a "
@@ -252,9 +261,21 @@ class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnline
         """``[B, C, H]`` at the positions predicting the completion, run inside the redirected forward where FSDP2 has
         gathered the root parameters. The head is applied inside the GRPO loss forward, at the positions the gate
         keeps. Under ``dense``, each row trims its pads and forwards alone, matching the student's dense scorer."""
+        completion_width = completion_ids.size(1)
+        if not dense and self.enable_prefix_cache:
+            cached = grouped_prefix_hidden_states(
+                hidden_state_backbone(unwrapped_model),
+                prefix_ids,
+                prefix_mask,
+                completion_ids,
+                completion_mask,
+                min_prefix_tokens=self.prefix_cache_min_tokens,
+                before_forward=bump_forward_generation,
+            )
+            if cached is not None:
+                return cached
         input_ids = torch.cat([prefix_ids, completion_ids], dim=1)
         attention_mask = torch.cat([prefix_mask, completion_mask], dim=1)
-        completion_width = completion_ids.size(1)
         if not dense:
             return self._backbone_hidden_state(unwrapped_model, input_ids, attention_mask, completion_width)
         return self._dense_completion_hidden_state(unwrapped_model, input_ids, attention_mask, completion_width)
@@ -262,9 +283,22 @@ class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnline
     def _completion_logits(self, model, prefix_ids, prefix_mask, completion_ids, completion_mask):
         """``[B, C, V]``. Where the forward takes ``logits_to_keep`` the prompt's rows are never built. The prefixes
         differ in length; aligning on the sequence end pairs these rows with the loss forward's."""
+        supports_keep = "logits_to_keep" in getattr(self, "model_kwarg_keys", set())
+        if self.enable_prefix_cache:
+            cached = grouped_prefix_completion_logits(
+                model,
+                prefix_ids,
+                prefix_mask,
+                completion_ids,
+                completion_mask,
+                min_prefix_tokens=self.prefix_cache_min_tokens,
+                supports_logits_to_keep=supports_keep,
+            )
+            if cached is not None:
+                return cached
         keep = completion_ids.size(1) + 1
         input_ids = torch.cat([prefix_ids, completion_ids], dim=1)
         attention_mask = torch.cat([prefix_mask, completion_mask], dim=1)
-        trim = {"logits_to_keep": keep} if "logits_to_keep" in self.model_kwarg_keys else {}
+        trim = {"logits_to_keep": keep} if supports_keep else {}
         logits = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **trim).logits
         return logits[:, -keep:-1, :]

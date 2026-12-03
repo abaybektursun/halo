@@ -13,6 +13,8 @@ import asyncio
 import json
 import logging
 import math
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -20,9 +22,23 @@ from halo.entrypoints.eval_contract import load_training_contract, resolve_traje
 from halo.environments.episodes.episode_keys import ANSWER_KEY, SOLVE_RATE_KEY
 from halo.environments.rollout_config import RolloutConfig
 from halo.environments.rollouts.eval_runner import collect_results, report
-from halo.environments.tasks.kernelforge.environment import KernelForgeEnvironment
-from halo.environments.tasks.kernelforge.search_space import resolve_hardware_spec
-from halo.inference.openai_client import build_openai_client
+from halo.environments.tasks.kernelforge.environment import (
+    CODER_GENERATION_PARAMS,
+    PRESCRIBER_GENERATION_PARAMS,
+    KernelForgeEnvironment,
+    _parse_problem_spec,
+    extract_json_payload,
+    extract_python_source,
+    format_coder_turn0_prompt,
+    format_prescriber_turn0_prompt,
+)
+from halo.environments.tasks.kernelforge.search_space import (
+    StrategistPlan,
+    StrategistPortfolio,
+    build_prescriber_coder_prefix,
+    resolve_hardware_spec,
+)
+from halo.inference.openai_client import build_openai_client, chat_completion
 from halo.log import configure_cli_logging
 from scripts.cli_arguments import add_openai_endpoint_args
 
@@ -149,28 +165,215 @@ def evaluate_predictions_offline(
     return summarize_kernelforge_outcomes(records), records
 
 
+def _row_to_spec(row: dict[str, Any], arch: str, idx: int) -> dict[str, Any]:
+    ans = row.get(ANSWER_KEY)
+    raw = dict(row)
+    if isinstance(ans, dict):
+        raw = {**ans, **raw}
+    elif isinstance(ans, str) and ans.strip().startswith("{"):
+        try:
+            loaded = json.loads(ans)
+            if isinstance(loaded, dict):
+                raw = {**loaded, **raw}
+        except json.JSONDecodeError:
+            pass
+    raw.setdefault("problem_id", str(raw.get("id") or f"row_{idx}"))
+    raw.setdefault("seed", idx)
+    raw.setdefault("target_arch", arch)
+    return raw
+
+
+def _summarize_worker_record(pid: str, env: KernelForgeEnvironment, spec: dict[str, Any], code: str, elapsed_ms: float) -> dict[str, Any]:
+    ver = env.verify_source_for_spec(spec, code)
+    rb = env._compute_breakdown_from_result(spec, ver)
+    kms = ver.get("kernels_metadata") or []
+    n_spills = sum(int(km.get("n_spills", 0) or 0) for km in kms)
+    solved = (
+        bool(ver.get("ast_passed"))
+        and bool(ver.get("correctness_passed"))
+        and float(rb.get("speedup_vs_compile", 0.0)) >= env.solve_speedup_threshold
+    )
+    return {
+        "id": pid,
+        "reward": float(rb.get("reward", 0.0)),
+        "solve_rate": 1.0 if solved else 0.0,
+        "ast_passed": bool(ver.get("ast_passed", False)),
+        "correctness_passed": bool(ver.get("correctness_passed", False)),
+        "n_spills": n_spills,
+        "fast_1_0": bool(rb.get("fast_1_0", False)),
+        "fast_1_2": bool(rb.get("fast_1_2", False)),
+        "fast_1_5": bool(rb.get("fast_1_5", False)),
+        "speedup_vs_compile": float(rb.get("speedup_vs_compile", 0.0)),
+        "selection_ms": round(elapsed_ms, 3),
+    }
+
+
+def evaluate_prescriber_coder_mode(
+    env: KernelForgeEnvironment,
+    dataset_rows: list[dict[str, Any]],
+    *,
+    mode: str,
+    generate_fn: Callable[[list[str]], list[str]],
+    num_plans: int = 3,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Zero-confound Prescriber-Coder evaluation: ``oneshot`` (0 retries) vs ``swarm`` (k plans + NULL_PLAN)."""
+    if mode not in ("oneshot", "swarm", "single_agent"):
+        raise ValueError(f"Expected mode in ('oneshot', 'swarm', 'single_agent'), got {mode!r}")
+
+    records: list[dict[str, Any]] = []
+    for idx, row in enumerate(dataset_rows):
+        raw_spec = _row_to_spec(row, env.target_arch, idx)
+        parsed_spec = _parse_problem_spec({ANSWER_KEY: raw_spec}, env.target_arch)
+        pid = str(raw_spec["problem_id"])
+        prefix = build_prescriber_coder_prefix(raw_spec)
+
+        if mode == "single_agent" or (mode == "swarm" and int(num_plans) == 0):
+            c_prompt = format_coder_turn0_prompt(prefix, None)
+            c_reply = generate_fn([c_prompt])[0]
+            t0 = time.perf_counter_ns()
+            best = _summarize_worker_record(
+                pid, env, parsed_spec, extract_python_source(c_reply) or c_reply, (time.perf_counter_ns() - t0) / 1e6
+            )
+            best["eval_mode"] = "single_agent"
+            records.append(best)
+            continue
+
+        k_port = 1 if mode == "oneshot" else max(1, int(num_plans))
+        pr_prompt = format_prescriber_turn0_prompt(prefix, num_plans=k_port)
+        pr_reply = generate_fn([pr_prompt])[0]
+        raw_json = extract_json_payload(pr_reply)
+        plans: list[StrategistPlan] = []
+        try:
+            plans = StrategistPortfolio.from_json(raw_json).plans[:k_port]
+        except Exception:
+            try:
+                plans = [StrategistPlan.from_json(raw_json)]
+            except Exception:
+                plans = []
+
+        if mode == "oneshot" and not plans:
+            records.append(
+                {
+                    "id": pid,
+                    "reward": -1.0,
+                    "solve_rate": 0.0,
+                    "ast_passed": False,
+                    "correctness_passed": False,
+                    "n_spills": 0,
+                    "fast_1_0": False,
+                    "fast_1_2": False,
+                    "fast_1_5": False,
+                    "speedup_vs_compile": 0.0,
+                    "selection_ms": 0.0,
+                    "eval_mode": mode,
+                }
+            )
+            continue
+
+        c_prompts: list[str] = [format_coder_turn0_prompt(prefix, plan) for plan in plans]
+        if mode == "swarm":
+            c_prompts.append(format_coder_turn0_prompt(prefix, None))  # +1 NULL_PLAN slot
+        c_replies = generate_fn(c_prompts)
+        t0 = time.perf_counter_ns()
+        if mode == "oneshot":
+            code = extract_python_source(c_replies[0]) or c_replies[0]
+            best = _summarize_worker_record(pid, env, parsed_spec, code, (time.perf_counter_ns() - t0) / 1e6)
+        else:
+            candidates = [
+                _summarize_worker_record(
+                    pid, env, parsed_spec, extract_python_source(rep) or rep, (time.perf_counter_ns() - t0) / 1e6
+                )
+                for rep in c_replies
+            ]
+            best = max(
+                candidates,
+                key=lambda r: (
+                    1 if (r["ast_passed"] and r["correctness_passed"]) else 0,
+                    -int(r["n_spills"]),
+                    float(r["speedup_vs_compile"]),
+                    float(r["reward"]),
+                ),
+            )
+            best["selection_ms"] = round((time.perf_counter_ns() - t0) / 1e6, 3)
+        best["eval_mode"] = mode
+        records.append(best)
+    return summarize_kernelforge_outcomes(records), records
+
+
+def role_generation_params(prompt: str, *, max_tokens_override: int | None = None) -> dict[str, Any]:
+    """Select locked Prescriber/Coder reasoning_effort & token budgets (never reasoning_effort='none' for Coder)."""
+    base = PRESCRIBER_GENERATION_PARAMS if "[ROLE: PRESCRIBER]" in prompt else CODER_GENERATION_PARAMS
+    return {
+        "reasoning_effort": str(base["reasoning_effort"]),
+        "max_tokens": int(max_tokens_override) if max_tokens_override is not None else int(base["max_new_tokens"]),
+    }
+
+
+def _openai_batch_generator(
+    client: Any,
+    *,
+    model: str,
+    rollout: RolloutConfig,
+    max_tokens_override: int | None = None,
+) -> Callable[[list[str]], list[str]]:
+    async def _run_all(prompts: list[str]) -> list[str]:
+        tasks = []
+        for p in prompts:
+            rp = role_generation_params(p, max_tokens_override=max_tokens_override)
+            tasks.append(
+                chat_completion(
+                    client,
+                    model=model,
+                    messages=[{"role": "user", "content": p}],
+                    temperature=rollout.temperature,
+                    top_p=rollout.top_p,
+                    max_tokens=rp["max_tokens"],
+                    reasoning_effort=rp["reasoning_effort"],
+                )
+            )
+        resps = await asyncio.gather(*tasks)
+        return [str(r.choices[0].message.content or "") for r in resps]
+
+    return lambda prompts: asyncio.run(_run_all(prompts))
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Evaluate KernelForge-SDPG policies on PyTorch Op-DAG tasks.")
     p.add_argument("--dataset", required=True, help="JSONL eval split produced by generate_kernelforge_dataset.py.")
     add_openai_endpoint_args(p, model_help=None)
     p.add_argument("--model", default=None, help="Served model name (required unless --predictions_jsonl is set).")
     p.add_argument("--training_config", default=None, help="Optional YAML contract for rollout sampling defaults.")
-    p.add_argument("--target_arch", default="SM89", choices=["SM89", "SM90"])
-    p.add_argument("--solve_speedup_threshold", type=float, default=1.0)
-    p.add_argument("--l2_flush_mb", type=int, default=160)
-    p.add_argument("--max_turns", type=int, default=None)
-    p.add_argument("--num_examples", type=int, default=60)
-    p.add_argument("--num_samples", type=int, default=1)
-    p.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44])
-    p.add_argument("--temperature", type=float, default=None)
-    p.add_argument("--top_p", type=float, default=None)
-    p.add_argument("--max_tokens", type=int, default=None)
-    p.add_argument("--request_timeout", type=float, default=None)
-    p.add_argument("--max_workers", type=int, default=16)
+    p.add_argument(
+        "--mode",
+        default="oneshot",
+        choices=["oneshot", "swarm", "single_agent", "both", "endpoint", "offline"],
+        help="Evaluation mode: 0-retry oneshot, Prescriber+Coder+NULL_PLAN swarm, single_agent, or legacy endpoint/offline.",
+    )
+    p.add_argument(
+        "--portfolio_size",
+        "--num_plans",
+        dest="portfolio_size",
+        type=int,
+        default=3,
+        choices=[0, 3],
+        help="Prescriber plan count in {0, 3} (0 toggles single-agent Markovian baseline, 3 enables k=3 + NULL_PLAN).",
+    )
+    p.add_argument("--target_arch", default="SM89", choices=["SM89", "SM90"], help="Target GPU architecture (SM89 or SM90).")
+    p.add_argument("--solve_speedup_threshold", type=float, default=1.0, help="Minimum speedup vs torch.compile required to count as solved.")
+    p.add_argument("--l2_flush_mb", type=int, default=160, help="Cold L2 cache flush buffer size in MiB (must exceed L2 capacity).")
+    p.add_argument("--max_turns", type=int, default=None, help="Maximum tool interaction turns per episode in endpoint mode.")
+    p.add_argument("--num_examples", type=int, default=60, help="Maximum number of dataset problems to evaluate.")
+    p.add_argument("--num_samples", type=int, default=1, help="Rollout samples per problem in endpoint mode.")
+    p.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44], help="Evaluation seeds reported in endpoint mode.")
+    p.add_argument("--temperature", type=float, default=None, help="Sampling temperature override.")
+    p.add_argument("--top_p", type=float, default=None, help="Nucleus top-p sampling override.")
+    p.add_argument("--max_tokens", type=int, default=None, help="Maximum generated tokens override per completion.")
+    p.add_argument("--request_timeout", type=float, default=None, help="Per-request HTTP timeout in seconds.")
+    p.add_argument("--max_workers", type=int, default=16, help="Maximum concurrent evaluation workers.")
     p.add_argument("--output_path", default=None, help="Optional JSON file for evaluation summary and records.")
     trajectories = p.add_mutually_exclusive_group()
-    trajectories.add_argument("--save_trajectories", default=None)
-    trajectories.add_argument("--trajectory_dir", default=None)
+    trajectories.add_argument("--save_trajectories", default=None, help="Output JSONL file path for collected trajectories.")
+    trajectories.add_argument("--trajectory_dir", default=None, help="Directory to write per-episode trajectory JSON files.")
     p.add_argument("--predictions_jsonl", default=None, help="Optional JSONL {id, code} for offline verification.")
     return p.parse_args()
 
@@ -178,7 +381,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     configure_cli_logging()
     args = parse_args()
-    if not args.predictions_jsonl and not args.model:
+    if not args.predictions_jsonl and args.mode != "offline" and not args.model:
         raise SystemExit("--model is required when running live endpoint rollouts (without --predictions_jsonl).")
     arch = resolve_hardware_spec(args.target_arch).arch_key
     dataset_rows = _load_jsonl(Path(args.dataset), limit=args.num_examples)
@@ -189,7 +392,7 @@ def main() -> None:
         **(({"max_turns": args.max_turns}) if args.max_turns is not None else {}),
     )
     try:
-        if args.predictions_jsonl:
+        if args.predictions_jsonl or args.mode == "offline":
             preds = {
                 str(r["id"]): str(r.get("code") or r.get("completion") or "")
                 for r in _load_jsonl(Path(args.predictions_jsonl))
@@ -200,6 +403,34 @@ def main() -> None:
                 "mode": "offline_predictions",
                 "summary": summary,
                 "records": records,
+            }
+        elif args.mode in ("oneshot", "swarm", "single_agent", "both"):
+            contract = load_training_contract(args.training_config)
+            rollout = rollout_config_from_args(args, contract, env, default_temperature=RolloutConfig.temperature)
+            client = build_openai_client(base_url=args.base_url, api_key_override=args.api_key)
+            gen_fn = _openai_batch_generator(
+                client, model=args.model, rollout=rollout, max_tokens_override=args.max_tokens
+            )
+            modes = ["oneshot", "swarm"] if args.mode == "both" else [args.mode]
+            results_by_mode: dict[str, Any] = {}
+            for m in modes:
+                summary_m, recs_m = evaluate_prescriber_coder_mode(
+                    env,
+                    dataset_rows,
+                    mode=m,
+                    generate_fn=gen_fn,
+                    num_plans=args.portfolio_size,
+                )
+                results_by_mode[m] = {"summary": summary_m, "records": recs_m}
+            payload = {
+                "target_arch": arch,
+                "mode": args.mode,
+                "num_plans": args.portfolio_size,
+                "generation_params": {
+                    "prescriber": PRESCRIBER_GENERATION_PARAMS,
+                    "coder": CODER_GENERATION_PARAMS,
+                },
+                "results": results_by_mode,
             }
         else:
             examples = [
@@ -252,7 +483,10 @@ def main() -> None:
             out_path = Path(args.output_path)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        logger.info("KernelForge evaluation complete: %s", json.dumps(payload.get("summary") or payload.get("per_seed")))
+        logger.info(
+            "KernelForge evaluation complete: %s",
+            json.dumps(payload.get("summary") or payload.get("results") or payload.get("per_seed")),
+        )
     finally:
         env.close()
 

@@ -18,6 +18,12 @@ from halo.models.introspection.module_tree import embedding_module
 from halo.models.introspection.param_roles import EMBEDDING_HEAD_MARKERS
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.optimizers.param_groups import decay_groups
+from halo.optimizers.spectral_polar import (
+    gram_polar_orthogonalize,
+    nulled_polar_subspace,
+    sr_chain_rect,
+    thin_polar_eigh,
+)
 from halo.optimizers.step_skip import DeviceStepSkipMixin
 from halo.optimizers.stochastic_rounding import (
     SR_BLOCK_SIZE,
@@ -38,6 +44,8 @@ _SR_KEY = 0xC0FFEE
 DEFAULT_SCALAR_BETAS: tuple[float, float] = (0.9, 0.95)
 # Same-shape params are stacked for the batched Newton-Schulz; the chunk size bounds that peak.
 _GNS_CHUNK_SIZE = 32
+# Streaming cap (8M elements ~ 16 MiB bf16) keeps peak update/stack buffers O(chunk) rather than +2P..+4.35P.
+_STREAM_CHUNK_MAX_ELEMENTS = 8 * 1024 * 1024
 
 
 def _muon_kernels_available() -> bool:
@@ -73,7 +81,7 @@ def _momentum_nesterov_kernel(
     mask = offsets < n_elements
     m_mask = mask
     if HAS_SKIP:
-        m_mask = mask & (tl.load(skip_ptr) == 0)
+        m_mask = tl.where(tl.load(skip_ptr), False, mask)
 
     m = tl.load(m_ptr + offsets, mask=mask).to(tl.float32)
     g = tl.load(g_ptr + offsets, mask=mask).to(tl.float32)
@@ -105,7 +113,7 @@ def _weight_decay_update_kernel(
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
     if HAS_SKIP:
-        mask = mask & (tl.load(skip_ptr) == 0)
+        mask = tl.where(tl.load(skip_ptr), False, mask)
 
     p = tl.load(p_ptr + offsets, mask=mask).to(tl.float32)
     u = tl.load(u_ptr + offsets, mask=mask).to(tl.float32)
@@ -171,6 +179,9 @@ class Muon(DeviceStepSkipMixin, UpstreamMuon):
     ``OptimizerStateFingerprint`` records the class name, and a resume whose recorded class differs is rejected."""
 
     def __init__(self, *args, **kwargs):
+        self.use_spectral_polar = bool(kwargs.pop("use_spectral_polar", False))
+        self.spectral_kappa = float(kwargs.pop("spectral_kappa", 10.0))
+        self.spectral_steps = int(kwargs.pop("spectral_steps", 4))
         super().__init__(*args, **kwargs)
         require_param_names(self.param_groups, type(self).__name__)
         if self.scalar_optimizer is not None:
@@ -187,6 +198,59 @@ class Muon(DeviceStepSkipMixin, UpstreamMuon):
         if self.scalar_optimizer is not None:
             self.scalar_optimizer.settle_step(skipped)
 
+    @staticmethod
+    def _iter_streaming_chunks(params: list, seeds: list[int]):
+        """Yield bounded same-shape ``(chunk_params, chunk_seeds)`` buckets capped at ``_GNS_CHUNK_SIZE`` tensors
+        and ``_STREAM_CHUNK_MAX_ELEMENTS`` elements so temporary update buffers never reach ``O(P)`` HBM."""
+        buckets: dict[tuple[tuple[int, ...], bool], tuple[list, list[int]]] = {}
+        for p, seed in zip(params, seeds, strict=True):
+            local = to_local(p.detach())
+            key = (tuple(local.shape), bool(getattr(self_dt := p, "device_mesh", None) is not None and self_dt is not local))
+            bucket = buckets.setdefault(key, ([], []))
+            bucket[0].append(p)
+            bucket[1].append(seed)
+
+        for bucket_params, bucket_seeds in buckets.values():
+            chunk_p, chunk_s, chunk_el = [], [], 0
+            for p, seed in zip(bucket_params, bucket_seeds, strict=True):
+                el = to_local(p.detach()).numel()
+                if chunk_p and (len(chunk_p) >= _GNS_CHUNK_SIZE or chunk_el + el > _STREAM_CHUNK_MAX_ELEMENTS):
+                    yield chunk_p, chunk_s
+                    chunk_p, chunk_s, chunk_el = [], [], 0
+                chunk_p.append(p)
+                chunk_s.append(seed)
+                chunk_el += el
+            if chunk_p:
+                yield chunk_p, chunk_s
+
+    def _spectral_orthogonalize_chunk(
+        self,
+        chunk_params: list,
+        chunk_updates: list[torch.Tensor],
+        lr: float,
+        adjust_lr_fn,
+        nulled_subspaces: dict | None,
+    ) -> None:
+        """Orthogonalize one bounded chunk using Thin-Polar, 2-GEMM Gram-Polar, or Compact-WY THM-B3 nulling."""
+        null_map = nulled_subspaces or {}
+        for p, u in zip(chunk_params, chunk_updates, strict=True):
+            scale = lr if adjust_lr_fn is None else adjust_lr_fn(lr, u.shape)
+            null_dirs = null_map.get(p)
+            if null_dirs is not None and u.ndim == 2:
+                u_k, v_k = null_dirs
+                out = nulled_polar_subspace(
+                    u, u_k, v_k, kappa=max(self.spectral_kappa, 20.0), steps=max(self.spectral_steps, 5), out_dtype=u.dtype
+                )
+            elif min(u.shape[-2:]) <= 64:
+                out = thin_polar_eigh(u, two_pass=(self.spectral_kappa > 50.0), out_dtype=u.dtype)
+            elif max(u.shape[-2:]) >= 1.5 * min(u.shape[-2:]):
+                out = gram_polar_orthogonalize(
+                    u, kappa=self.spectral_kappa, steps=self.spectral_steps, out_dtype=u.dtype
+                )
+            else:
+                out = sr_chain_rect(u, kappa=self.spectral_kappa, steps=self.spectral_steps, out_dtype=u.dtype)
+            u.copy_(out.mul_(scale))
+
     def _muon_step(self, param_groups: list[dict]) -> None:
         skip = self._take_step_skip(param_groups)
         for group in param_groups:
@@ -200,25 +264,36 @@ class Muon(DeviceStepSkipMixin, UpstreamMuon):
             )
             if not group_params:
                 continue
-            updates = self._nesterov_updates(group_params, group["momentum"], group["nesterov"], skip)
-            self._orthogonalize_in_place(
-                updates, group["lr"], _resolve_adjust_lr_fn(group.get("adjust_lr", "rms_norm"))
-            )
+            adjust_lr_fn = _resolve_adjust_lr_fn(group.get("adjust_lr", "rms_norm"))
             decay_factor = 1.0 - group["lr"] * group["weight_decay"]
-            for p, u, seed in zip(group_params, updates, sr_seeds, strict=True):
-                p_local = to_local(p.detach())
-                n = p_local.numel()
-                _weight_decay_update_kernel[(triton.cdiv(n, SR_BLOCK_SIZE),)](
-                    p_local.view(-1),
-                    u.view(-1),
-                    decay_factor,
-                    n,
-                    seed,
-                    skip if skip is not None else p_local,
-                    HAS_SKIP=skip is not None,
-                    BLOCK_SIZE=SR_BLOCK_SIZE,
-                )
-                torch.autograd.graph.increment_version(p)  # the raw-pointer store above is invisible to ATen
+            nulled_subspaces = group.get("nulled_subspaces")
+            use_spectral = self.use_spectral_polar or bool(group.get("use_spectral_polar", False))
+
+            # Stream one bounded same-shape chunk through Nesterov -> orthogonalization -> fused weight update so peak
+            # temporary HBM stays O(chunk) rather than holding +1P..+4.35P across the whole parameter group.
+            for chunk_params, chunk_seeds in self._iter_streaming_chunks(group_params, sr_seeds):
+                chunk_updates = self._nesterov_updates(chunk_params, group["momentum"], group["nesterov"], skip)
+                if use_spectral or (nulled_subspaces and any(p in nulled_subspaces for p in chunk_params)):
+                    self._spectral_orthogonalize_chunk(
+                        chunk_params, chunk_updates, group["lr"], adjust_lr_fn, nulled_subspaces
+                    )
+                else:
+                    self._orthogonalize_in_place(chunk_updates, group["lr"], adjust_lr_fn)
+                for p, u, seed in zip(chunk_params, chunk_updates, chunk_seeds, strict=True):
+                    p_local = to_local(p.detach())
+                    n = p_local.numel()
+                    _weight_decay_update_kernel[(triton.cdiv(n, SR_BLOCK_SIZE),)](
+                        p_local.view(-1),
+                        u.view(-1),
+                        decay_factor,
+                        n,
+                        seed,
+                        skip if skip is not None else p_local,
+                        HAS_SKIP=skip is not None,
+                        BLOCK_SIZE=SR_BLOCK_SIZE,
+                    )
+                    torch.autograd.graph.increment_version(p)  # the raw-pointer store above is invisible to ATen
+                del chunk_updates
 
     def _nesterov_updates(
         self, params: list, momentum: float, nesterov: bool, skip: torch.Tensor | None

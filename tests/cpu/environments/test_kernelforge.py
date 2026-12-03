@@ -14,21 +14,41 @@ import torch
 
 from halo.environments.episodes.episode_keys import EPISODE_SLICES_KEY, SOLVE_RATE_KEY
 from halo.environments.registry import build_environment
-from halo.environments.tasks.kernelforge.environment import KernelForgeEnvironment
+from halo.environments.tasks.kernelforge.environment import (
+    CODER_GENERATION_PARAMS,
+    CODER_LOSS_WEIGHT,
+    PRESCRIBER_GENERATION_PARAMS,
+    PRESCRIBER_LOSS_WEIGHT,
+    KernelForgeEnvironment,
+    PrescriberCoderCollector,
+    compile_baseline_reward,
+    format_coder_turn0_prompt,
+    format_coder_turn1_prompt,
+    format_prescriber_teacher_prompt,
+    format_prescriber_turn0_prompt,
+    format_prescriber_turn1_prompt,
+    loo_group_advantages,
+    normalize_group_advantages,
+)
 from halo.environments.tasks.kernelforge.search_space import (
     DAG_FAMILIES,
     HARDWARE_SPECS,
+    NULL_PLAN_ID,
     STRATEGIST_PLAN_JSON_SCHEMA,
     DoNotSpecializeContract,
+    LayoutFamily,
     StrategistPlan,
+    StrategistPortfolio,
     TargetHardware,
     TileBudget,
     build_op_dag,
+    build_prescriber_coder_prefix,
     compute_roofline_reward,
     normalize_episode_objective,
     resolve_hardware_spec,
     validate_kernel_ast,
     validate_strategist_plan,
+    validate_strategist_portfolio,
 )
 from halo.environments.tasks.kernelforge.zygote_verifier import (
     AutotuneBombReport,
@@ -37,10 +57,15 @@ from halo.environments.tasks.kernelforge.zygote_verifier import (
     check_tensor_parity,
     compute_theoretical_occupancy,
     extract_kernel_metadata,
+    format_privileged_swarm_table,
     format_privileged_teacher_feedback,
     runtime_cap_autotune_configs,
 )
-from scripts.environments.inference.eval_kernelforge import evaluate_predictions_offline
+from scripts.environments.inference.eval_kernelforge import (
+    evaluate_predictions_offline,
+    evaluate_prescriber_coder_mode,
+    role_generation_params,
+)
 from scripts.environments.preparation.generate_kernelforge_dataset import (
     assert_disjoint_seed_ranges,
     build_dataset_splits,
@@ -452,6 +477,293 @@ def test_kernelforge_environment_lifecycle_dataset_prep_and_eval(tmp_path: Path,
         eval_env.close()
     assert summary["count"] == 2 and summary["ast_pass_rate"] == 1.0 and summary["fast_1_2"] == 1.0
     assert len(recs) == 2
+
+
+def test_prescriber_portfolio_orthogonality_shared_prefix_and_group_normalization():
+    prob = build_op_dag(seed=303, target_arch="SM90", family="online_softcap_kl_reduction", scale_profile="bench")
+    base_plan = prob.recommended_plan
+    p0 = StrategistPlan(**{**base_plan.to_dict(), "tile_budget": TileBudget(block_size=512, num_warps=4, num_stages=2), "do_not_specialize_contract": base_plan.do_not_specialize_contract, "layout_family": LayoutFamily.PERSISTENT_ROWSWEEP.value})
+    p1 = StrategistPlan(**{**base_plan.to_dict(), "tile_budget": TileBudget(block_size=1024, num_warps=8, num_stages=2), "do_not_specialize_contract": base_plan.do_not_specialize_contract, "layout_family": LayoutFamily.SPLIT_K_REDUCTION.value})
+    p2 = StrategistPlan(**{**base_plan.to_dict(), "tile_budget": TileBudget(block_m=64, block_n=64, num_warps=4, num_stages=3), "do_not_specialize_contract": base_plan.do_not_specialize_contract, "layout_family": LayoutFamily.L2_SWIZZLE_GROUPED.value})
+
+    good_portfolio = StrategistPortfolio(problem_id=prob.problem_id, target_hardware="SM90", plans=[p0, p1, p2])
+    val_ok = validate_strategist_portfolio(good_portfolio.to_json(), expected_k=3)
+    assert val_ok.valid and val_ok.distinct_layout_count == 3 and val_ok.diversity_ratio == 1.0 and val_ok.elapsed_ms < 25.0
+
+    dup_portfolio = StrategistPortfolio(problem_id=prob.problem_id, target_hardware="SM90", plans=[p0, p0, p2])
+    val_dup = validate_strategist_portfolio(dup_portfolio, expected_k=3)
+    assert not val_dup.valid and any("Duplicate layout_family" in e for e in val_dup.errors)
+
+    prefix = build_prescriber_coder_prefix(prob)
+    assert len(prefix) > 2000  # clears L_P >= 512 token shared-prefix threshold
+    swarm_xml = format_privileged_swarm_table(
+        [
+            {"worker_id": "t0_plan_0_c0", "layout_family": "persistent_rowsweep", "ast_passed": True, "correctness_passed": True, "speedup_vs_compile": 1.6, "reward": 1.9, "bottleneck_regime": "healthy", "n_regs": 48, "n_spills": 0},
+            {"worker_id": "t0_NULL_PLAN_c6", "layout_family": NULL_PLAN_ID, "ast_passed": True, "correctness_passed": True, "speedup_vs_compile": 1.2, "reward": 1.5, "bottleneck_regime": "healthy", "n_regs": 48, "n_spills": 0},
+        ],
+        target_arch="SM90",
+        problem_id=prob.problem_id,
+    )
+    assert "<privileged_swarm_table" in swarm_xml and NULL_PLAN_ID in swarm_xml
+
+    prompts = [
+        format_prescriber_turn0_prompt(prefix, num_plans=3),
+        format_prescriber_turn1_prompt(prefix, CLEAN_TRITON_KERNEL, "<zygote_diag_60tok>spills=0</zygote_diag_60tok>"),
+        format_prescriber_teacher_prompt(prefix, swarm_xml, turn=0, num_plans=3),
+        format_coder_turn0_prompt(prefix, p0),
+        format_coder_turn0_prompt(prefix, None),
+        format_coder_turn1_prompt(prefix, CLEAN_TRITON_KERNEL, plan_1=p1),
+    ]
+    assert all(p.startswith(prefix) for p in prompts)
+    assert "[ROLE: PRESCRIBER]" in prompts[0] and "[ROLE: CODER]" in prompts[3] and NULL_PLAN_ID in prompts[4]
+
+    assert PRESCRIBER_GENERATION_PARAMS == {"reasoning_effort": "high", "max_new_tokens": 1024}
+    assert CODER_GENERATION_PARAMS == {"reasoning_effort": "medium", "max_new_tokens": 2048}
+    assert role_generation_params(prompts[0]) == {"reasoning_effort": "high", "max_tokens": 1024}
+    assert role_generation_params(prompts[3]) == {"reasoning_effort": "medium", "max_tokens": 2048}
+
+    advs, gates = loo_group_advantages([1.9, -1.0, 0.2])
+    assert sum(advs) == pytest.approx(0.0, abs=1e-4)
+    assert gates == [1, 0, 0]
+    assert normalize_group_advantages([1.9, -1.0, 0.2]) == (advs, gates)
+
+
+def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset():
+    prob = build_op_dag(seed=404, target_arch="SM89", family="online_softcap_kl_reduction", scale_profile="small")
+    bp = prob.recommended_plan
+    p0 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=512, num_warps=4, num_stages=2), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.PERSISTENT_ROWSWEEP.value})
+    p1 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=1024, num_warps=8, num_stages=2), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.SPLIT_K_REDUCTION.value})
+    p2 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=256, num_warps=4, num_stages=3), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.BLOCK_2D_TILED.value})
+    portfolio = StrategistPortfolio(problem_id=prob.problem_id, target_hardware="SM89", plans=[p0, p1, p2])
+
+    code_plan0_fast = CLEAN_TRITON_KERNEL                                                # 0.08 ms (beats compile 0.15 ms)
+    code_plan0_mid = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=3072")         # 0.12 ms (beats compile 0.15 ms)
+    code_plan1_slow = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=512")         # 0.19 ms (passes, slower than compile)
+    code_plan2_fail = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=256")         # parity fail
+    code_null_mid = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=2048")          # 0.16 ms (passes, R_bar_null < p0 yet > p1!)
+    code_turn1_fix = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=4096")         # 0.06 ms (fastest Turn-1 uplift!)
+
+    def _verifier(payload: dict) -> dict:
+        cand = payload["raw_candidate_code"]
+        if "BLOCK_V=4096" in cand:
+            cand_ms, corr = 0.06, True
+        elif "BLOCK_V=1024" in cand:
+            cand_ms, corr = 0.08, True
+        elif "BLOCK_V=3072" in cand:
+            cand_ms, corr = 0.12, True
+        elif "BLOCK_V=2048" in cand:
+            cand_ms, corr = 0.16, True
+        elif "BLOCK_V=512" in cand:
+            cand_ms, corr = 0.19, True
+        else:
+            cand_ms, corr = 0.30, False
+        return {
+            "ast_passed": True,
+            "correctness_passed": corr,
+            "case_reports": [{"case": "nominal", "passed": corr, "max_abs": 0.0 if corr else 0.5, "rel_l2": 0.0 if corr else 0.2}],
+            "candidate_timing": {"median_ms": cand_ms},
+            "compile_timing": {"median_ms": 0.15},
+            "eager_timing": {"median_ms": 1.00},
+            "kernels_metadata": [{"kernel_name": "_k", "n_regs": 40, "n_spills": 0, "ptx": {"vec4_load_ratio": 1.0}}],
+            "privileged_feedback": f"<privileged_compiler_feedback arch='SM89'>\ncand_ms={cand_ms}\n</privileged_compiler_feedback>",
+        }
+
+    env = KernelForgeEnvironment(target_arch="SM89", verifier_fn=_verifier)
+    try:
+        # ------------------------------------------------------------------
+        # (a) k=3 + NULL_PLAN, n=3 (12 Turn-0 Coders), mean-return LOO, non-canceling m_presc & m_coder,
+        #     and top-2 distinct parents (Code_0^(0) != Code_0^(1)) Turn-1 Delta R refinement
+        # ------------------------------------------------------------------
+        collector = PrescriberCoderCollector(env)  # verifies locked defaults: k=3, n=3, turn1_branches=2
+        assert collector.num_plans == 3 and collector.coders_per_slot == 3 and collector.turn1_branches == 2
+
+        turn0_counts: dict[str, int] = {}
+
+        def _prescriber_gen(prompts: list[str]) -> list[str]:
+            outs = []
+            for idx, p in enumerate(prompts):
+                assert "[ROLE: PRESCRIBER]" in p
+                if "[TURN: 0]" in p:
+                    outs.append(f"```json\n{portfolio.to_json()}\n```")
+                else:
+                    # Distinct parents passed to branch 0 vs branch 1; Turn-0 failure code never leaks in.
+                    assert "<zygote_diag_60tok>" in p and "BLOCK_V=256" not in p
+                    expected_marker = "BLOCK_V=1024" if idx == 0 else "BLOCK_V=3072"
+                    assert expected_marker in p
+                    chosen = p0 if idx == 0 else p1
+                    outs.append(f"```json\n{chosen.to_json()}\n```")
+            return outs
+
+        def _coder_gen(prompts: list[str]) -> list[str]:
+            outs = []
+            for p in prompts:
+                assert "[ROLE: CODER]" in p
+                if "[TURN: 0]" in p:
+                    if NULL_PLAN_ID in p:
+                        outs.append(f"```python\n{code_null_mid}\n```")
+                    elif "persistent_rowsweep" in p:
+                        c = turn0_counts.get("p0", 0)
+                        turn0_counts["p0"] = c + 1
+                        # Mean across [fast, fast, mid] differs from max! Ensures mean-child LOO.
+                        outs.append(f"```python\n{code_plan0_fast if c < 2 else code_plan0_mid}\n```")
+                    elif "split_k_reduction" in p:
+                        outs.append(f"```python\n{code_plan1_slow}\n```")
+                    else:
+                        outs.append(f"```python\n{code_plan2_fail}\n```")
+                else:
+                    # Fresh Turn-1 Coder conditioned only on parent_b + Plan_1^(b), never failing Turn-0 drafts!
+                    assert "BLOCK_V=256" not in p
+                    # Emit the SAME fast code on branch 0 and 1! Because parent_0 != parent_1, Delta R differs!
+                    code_out = code_turn1_fix if "persistent_rowsweep" in p else code_plan1_slow
+                    outs.append(f"```python\n{code_out}\n```")
+            return outs
+
+        batch = collector.collect(prob, prescriber_generate_fn=_prescriber_gen, coder_generate_fn=_coder_gen)
+        assert batch.mode == "prescriber_coder_sdpg"
+        t0_presc = [p for p in batch.prescribers if p.turn == 0]
+        t1_presc = [p for p in batch.prescribers if p.turn == 1]
+        t0_coders = [c for c in batch.coders if c.turn == 0]
+        t1_coders = [c for c in batch.coders if c.turn == 1]
+        assert len(t0_presc) == 3 and len(t1_presc) == 2 and len(t0_coders) == 12 and len(t1_coders) == 2
+
+        # Turn-0 Prescriber raw_reward = mean child return (NOT max, zero - R_null inside LOO)
+        p0_child_r = [c.reward for c in t0_coders if c.slot_id == "plan_0"]
+        p1_child_r = [c.reward for c in t0_coders if c.slot_id == "plan_1"]
+        p2_child_r = [c.reward for c in t0_coders if c.slot_id == "plan_2"]
+        null_child_r = [c.reward for c in t0_coders if c.is_null_plan]
+        r_bar_null = sum(null_child_r) / len(null_child_r)
+        assert t0_presc[0].raw_reward == pytest.approx(sum(p0_child_r) / 3, abs=1e-5)
+        assert t0_presc[1].raw_reward == pytest.approx(sum(p1_child_r) / 3, abs=1e-5)
+        assert t0_presc[2].raw_reward == pytest.approx(sum(p2_child_r) / 3, abs=1e-5)
+        assert t0_presc[0].raw_reward > r_bar_null and t0_presc[0].advantage > 0.0 and t0_presc[0].sdpg_gate == 1
+        assert t0_presc[1].raw_reward < r_bar_null and t0_presc[1].sdpg_gate == 0
+        assert t0_presc[2].raw_reward < r_bar_null and t0_presc[2].sdpg_gate == 0
+
+        # Non-canceling gate test: even if plan beats weaker siblings (A_presc > 0), trailing R_bar_null => gate=0!
+        # Verify by making NULL_PLAN fastest across a fresh collector run:
+        batch_null_wins = collector.collect(
+            prob,
+            prescriber_generate_fn=lambda prompts: [
+                f"```json\n{portfolio.to_json()}\n```"
+                if "[TURN: 0]" in p
+                else f"```json\n{p0.to_json()}\n```"
+                for p in prompts
+            ],
+            coder_generate_fn=lambda prompts: [
+                f"```python\n{code_turn1_fix if NULL_PLAN_ID in p else (code_null_mid if 'persistent_rowsweep' in p else code_plan2_fail)}\n```"
+                if "[TURN: 0]" in p
+                else f"```python\n{code_turn1_fix}\n```"
+                for p in prompts
+            ],
+        )
+        t0_presc_nw = [p for p in batch_null_wins.prescribers if p.turn == 0]
+        assert t0_presc_nw[0].advantage > 0.0  # relative LOO winner among the 3 plans
+        assert t0_presc_nw[0].raw_reward < batch_null_wins.null_plan_mean_reward  # yet trails NULL_PLAN!
+        assert all(p.sdpg_gate == 0 for p in t0_presc_nw)  # non-canceling gate blocks bad-plan distillation!
+
+        # Exact R_compile gate on Coder: m_coder = 1[A_coder > 0 and R > R_compile]
+        assert batch.compile_baseline_reward == pytest.approx(
+            compile_baseline_reward(prob.to_dict(), {"compile_timing": {"median_ms": 0.15}, "eager_timing": {"median_ms": 1.0}}),
+            abs=1e-5,
+        )
+        assert all(
+            c.sdpg_gate == (1 if (c.advantage > 0.0 and c.reward > batch.compile_baseline_reward) else 0)
+            for c in batch.coders
+        )
+        assert all(c.sdpg_gate == 0 for c in t0_coders if c.slot_id == "plan_1")
+
+        # Top-2 distinct Turn-0 parents (Code_0^(0) != Code_0^(1)) prevent Turn-1 Delta R cancellation!
+        assert len(batch.turn1_parent_codes) == 2
+        assert batch.turn1_parent_codes[0].strip() != batch.turn1_parent_codes[1].strip()
+        assert batch.turn1_parent_rewards[0] != batch.turn1_parent_rewards[1]
+        assert t1_presc[0].raw_reward == pytest.approx(t1_coders[0].reward - batch.turn1_parent_rewards[0], abs=1e-5)
+        assert t1_presc[1].raw_reward == pytest.approx(t1_coders[1].reward - batch.turn1_parent_rewards[1], abs=1e-5)
+        assert t1_presc[0].advantage > 0.0 and t1_presc[0].sdpg_gate == 1
+        assert t1_presc[1].advantage < 0.0 and t1_presc[1].sdpg_gate == 0
+
+        # Non-cancellation proof when BOTH Turn-1 children reach IDENTICAL R(Code_1), differing ONLY by R(Code_0^(b)):
+        batch_tie_t1 = collector.collect(
+            prob,
+            prescriber_generate_fn=_prescriber_gen,
+            coder_generate_fn=lambda prompts: (
+                [
+                    f"```python\n{(code_plan0_fast if i == 0 else code_plan0_mid) if 'persistent_rowsweep' in p else (code_null_mid if NULL_PLAN_ID in p else code_plan1_slow)}\n```"
+                    if "[TURN: 0]" in p
+                    else f"```python\n{code_turn1_fix}\n```"
+                    for i, p in enumerate(prompts)
+                ]
+            ),
+        )
+        t1_tie_presc = [p for p in batch_tie_t1.prescribers if p.turn == 1]
+        assert t1_tie_presc[0].raw_reward < t1_tie_presc[1].raw_reward  # Delta R differs cleanly across distinct parents!
+        assert t1_tie_presc[1].advantage > 0.0 and t1_tie_presc[1].sdpg_gate == 1
+
+        # Strict w_prescriber == 0.25, w_coder == 1.0 + per-(problem_id, role, turn) LOO groups + prefix sharing
+        assert all(p.loss_weight == PRESCRIBER_LOSS_WEIGHT == 0.25 for p in batch.prescribers)
+        assert all(c.loss_weight == CODER_LOSS_WEIGHT == 1.0 for c in batch.coders)
+        for group_objs in (t0_presc, t1_presc, t0_coders, t1_coders):
+            assert {o.norm_group for o in group_objs} == {(prob.problem_id, group_objs[0].norm_group[1], group_objs[0].turn)}
+            assert sum(o.advantage for o in group_objs) == pytest.approx(0.0, abs=1e-4)
+
+        train_rows = batch.to_training_rows()
+        assert len(train_rows) == 19  # 3 t0_presc + 2 t1_presc + 12 t0_coders + 2 t1_coders
+        assert all(r["student_prompt"].startswith(batch.shared_prefix) and r["teacher_prompt"].startswith(batch.shared_prefix) for r in train_rows)
+
+        # ------------------------------------------------------------------
+        # (b) num_plans=0: Pure Single-Agent Markovian Reset SDPG special case (top-2 distinct parents)
+        # ------------------------------------------------------------------
+        prescriber_called = []
+        sa_collector = PrescriberCoderCollector(
+            env, num_plans=0, coders_per_slot=3, include_null_plan=True, enable_turn1=True, turn1_branches=2
+        )
+        sa_t0 = [code_null_mid, code_plan1_slow, code_null_mid]
+        sa_idx = 0
+
+        def _sa_coder_gen(prompts: list[str]) -> list[str]:
+            nonlocal sa_idx
+            outs = []
+            for p in prompts:
+                if "[TURN: 1]" in p:
+                    outs.append(f"```python\n{code_turn1_fix}\n```")
+                else:
+                    outs.append(f"```python\n{sa_t0[sa_idx % len(sa_t0)]}\n```")
+                    sa_idx += 1
+            return outs
+
+        sa_batch = sa_collector.collect(
+            prob,
+            prescriber_generate_fn=lambda prompts: prescriber_called.append(prompts) or [],
+            coder_generate_fn=_sa_coder_gen,
+        )
+        assert not prescriber_called and len(sa_batch.prescribers) == 0
+        assert sa_batch.mode == "single_agent_markov"
+        assert len(sa_batch.coders) == 5  # 3 Turn-0 direct + 2 Turn-1 top-distinct resets
+        assert all(c.is_null_plan and c.student_prompt.startswith(sa_batch.shared_prefix) for c in sa_batch.coders)
+
+        # Dual eval modes (oneshot 0 retries vs swarm k=3+NULL_PLAN vs single_agent / num_plans=0)
+        rows = [{"id": prob.problem_id, "answer": {**prob.to_dict()}}]
+        port_swap = StrategistPortfolio(problem_id=prob.problem_id, target_hardware="SM89", plans=[p2, p0, p1])
+
+        def _eval_gen(prompts: list[str]) -> list[str]:
+            return [
+                port_swap.to_json()
+                if "[ROLE: PRESCRIBER]" in p
+                else (
+                    f"```python\n{code_plan0_fast}\n```"
+                    if "persistent_rowsweep" in p
+                    else (f"```python\n{code_plan2_fail}\n```" if "block_2d_tiled" in p else f"```python\n{code_null_mid}\n```")
+                )
+                for p in prompts
+            ]
+
+        oneshot_sum, _ = evaluate_prescriber_coder_mode(env, rows, mode="oneshot", generate_fn=_eval_gen, num_plans=3)
+        swarm_sum, _ = evaluate_prescriber_coder_mode(env, rows, mode="swarm", generate_fn=_eval_gen, num_plans=3)
+        sa_sum, _ = evaluate_prescriber_coder_mode(env, rows, mode="swarm", generate_fn=_eval_gen, num_plans=0)
+        assert oneshot_sum["correctness_rate"] == 0.0
+        assert swarm_sum["correctness_rate"] == 1.0 and swarm_sum["fast_1_5"] == 1.0
+        assert sa_sum["correctness_rate"] == 1.0 and sa_sum["fast_1_5"] == 0.0
+    finally:
+        env.close()
 
 
 if __name__ == "__main__":

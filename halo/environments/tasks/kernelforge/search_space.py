@@ -13,9 +13,32 @@ import random
 import re
 import time
 from dataclasses import asdict, dataclass, field
+from enum import Enum
 from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
+
+
+class LayoutFamily(str, Enum):
+    """Structurally orthogonal Triton scheduling families to prevent Strategist portfolio collapse."""
+
+    PERSISTENT_ROWSWEEP = "persistent_rowsweep"
+    BLOCK_2D_TILED = "block_2d_tiled"
+    SPLIT_K_REDUCTION = "split_k_reduction"
+    L2_SWIZZLE_GROUPED = "l2_swizzle_grouped"
+    PREDICATED_GEMM_EPILOGUE = "predicated_gemm_epilogue"
+    SCAN_SEGMENTED = "scan_segmented"
+
+
+LAYOUT_FAMILIES: tuple[str, ...] = tuple(member.value for member in LayoutFamily)
+
+
+def normalize_layout_family(value: LayoutFamily | str) -> str:
+    """Normalize a LayoutFamily enum or string token to its canonical value."""
+    raw = value.value if isinstance(value, LayoutFamily) else str(value).strip().lower()
+    if raw not in LAYOUT_FAMILIES:
+        raise ValueError(f"Unknown layout_family {value!r}; expected one of {LAYOUT_FAMILIES}")
+    return raw
 
 BottleneckClass = Literal[
     "memory_bound_fusion",
@@ -142,6 +165,7 @@ STRATEGIST_PLAN_JSON_SCHEMA: dict[str, Any] = {
             ],
         },
         "target_hardware": {"type": "string", "enum": ["SM89", "SM90"]},
+        "layout_family": {"type": "string", "enum": list(LAYOUT_FAMILIES)},
         "uses_tl_dot": {"type": "boolean"},
         "math_transform": {"type": "string"},
         "tile_budget": {
@@ -234,6 +258,7 @@ class StrategistPlan:
     target_hardware: TargetHardware
     tile_budget: TileBudget
     do_not_specialize_contract: DoNotSpecializeContract
+    layout_family: str = LayoutFamily.PERSISTENT_ROWSWEEP.value
     uses_tl_dot: bool = False
     math_transform: str = ""
     invariant_checks: list[str] = field(
@@ -266,6 +291,7 @@ class StrategistPlan:
             target_hardware=data["target_hardware"],
             tile_budget=TileBudget(**tb),
             do_not_specialize_contract=DoNotSpecializeContract(**dns),
+            layout_family=str(data.get("layout_family", LayoutFamily.PERSISTENT_ROWSWEEP.value)),
             uses_tl_dot=bool(data.get("uses_tl_dot", False)),
             math_transform=str(data.get("math_transform", "")),
             invariant_checks=list(data.get("invariant_checks", [])),
@@ -319,6 +345,10 @@ def validate_strategist_plan(plan: StrategistPlan | dict[str, Any] | str) -> Pla
         "grouped_gemm_epilogue",
     ):
         errors.append(f"Invalid bottleneck_class {plan.bottleneck_class!r}")
+    try:
+        normalize_layout_family(plan.layout_family)
+    except ValueError as exc:
+        errors.append(str(exc))
 
     try:
         hw = resolve_hardware_spec(plan.target_hardware)
@@ -1525,3 +1555,189 @@ def normalize_episode_objective(breakdown: RewardBreakdown) -> float:
         + 0.10 * min(max(breakdown.achieved_roofline_frac, 0.0), 1.0)
     )
     return round(min(1.0, max(0.0, objective)), 4)
+
+
+@dataclass
+class StrategistPortfolio:
+    """Portfolio of K structurally orthogonal StrategistPlan candidates for Prescriber-Coder exploration."""
+
+    problem_id: str
+    target_hardware: TargetHardware
+    plans: list[StrategistPlan]
+    schema_version: str = "kernelforge.portfolio.v1"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "problem_id": self.problem_id,
+            "target_hardware": self.target_hardware,
+            "plans": [plan.to_dict() for plan in self.plans],
+        }
+
+    def to_json(self, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> StrategistPortfolio:
+        plans = [p if isinstance(p, StrategistPlan) else StrategistPlan.from_dict(p) for p in data["plans"]]
+        return cls(
+            schema_version=str(data.get("schema_version", "kernelforge.portfolio.v1")),
+            problem_id=str(data["problem_id"]),
+            target_hardware=resolve_hardware_spec(data["target_hardware"]).arch_key,
+            plans=plans,
+        )
+
+    @classmethod
+    def from_json(cls, raw_json: str) -> StrategistPortfolio:
+        def _reject_non_finite(val: str) -> Any:
+            raise ValueError(f"Non-finite constant {val!r} in StrategistPortfolio JSON")
+
+        return cls.from_dict(json.loads(raw_json, parse_constant=_reject_non_finite))
+
+
+@dataclass
+class PortfolioValidationResult:
+    """Validation verdict for a K-plan StrategistPortfolio including distinct-family orthogonality."""
+
+    valid: bool
+    errors: list[str]
+    warnings: list[str]
+    distinct_layout_count: int
+    total_plans: int
+    diversity_ratio: float
+    elapsed_ms: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def validate_strategist_portfolio(
+    portfolio: StrategistPortfolio | dict[str, Any] | str,
+    *,
+    expected_k: int = 3,
+) -> PortfolioValidationResult:
+    """Validate K orthogonal StrategistPlan entries and distinct LayoutFamily assignment in < 1.7 ms."""
+    t0 = time.perf_counter_ns()
+    if isinstance(portfolio, str):
+        try:
+            portfolio = StrategistPortfolio.from_json(portfolio)
+        except Exception as exc:
+            elapsed = (time.perf_counter_ns() - t0) / 1e6
+            return PortfolioValidationResult(False, [f"Invalid JSON: {exc}"], [], 0, 0, 0.0, round(elapsed, 4))
+    elif isinstance(portfolio, dict):
+        try:
+            portfolio = StrategistPortfolio.from_dict(portfolio)
+        except Exception as exc:
+            elapsed = (time.perf_counter_ns() - t0) / 1e6
+            return PortfolioValidationResult(False, [f"Invalid schema fields: {exc}"], [], 0, 0, 0.0, round(elapsed, 4))
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    if portfolio.schema_version != "kernelforge.portfolio.v1":
+        errors.append(f"Unsupported portfolio schema_version {portfolio.schema_version!r}")
+    if len(portfolio.plans) != expected_k:
+        errors.append(f"Expected portfolio of K={expected_k} plans, got {len(portfolio.plans)}")
+
+    seen_families: set[str] = set()
+    for idx, plan in enumerate(portfolio.plans):
+        res = validate_strategist_plan(plan)
+        if not res.valid:
+            errors.extend(f"plan[{idx}]: {err}" for err in res.errors)
+        warnings.extend(f"plan[{idx}]: {warn}" for warn in res.warnings)
+        try:
+            fam = normalize_layout_family(plan.layout_family)
+            if fam in seen_families:
+                errors.append(f"Duplicate layout_family {fam!r} in portfolio; K plans must be structurally orthogonal")
+            seen_families.add(fam)
+        except ValueError:
+            pass
+        if plan.target_hardware != portfolio.target_hardware:
+            errors.append(
+                f"plan[{idx}].target_hardware={plan.target_hardware!r} differs from portfolio {portfolio.target_hardware!r}"
+            )
+
+    total = max(1, len(portfolio.plans))
+    diversity = len(seen_families) / total if portfolio.plans else 0.0
+    elapsed = (time.perf_counter_ns() - t0) / 1e6
+    return PortfolioValidationResult(
+        valid=len(errors) == 0,
+        errors=errors,
+        warnings=warnings,
+        distinct_layout_count=len(seen_families),
+        total_plans=len(portfolio.plans),
+        diversity_ratio=round(diversity, 4),
+        elapsed_ms=round(elapsed, 4),
+    )
+
+
+NULL_PLAN_ID = "NULL_PLAN"
+PrescriberPlan = StrategistPlan
+PrescriberPortfolio = StrategistPortfolio
+
+
+def build_prescriber_coder_prefix(problem: OpDAGProblem | dict[str, Any]) -> str:
+    """Build byte-identical shared prefix P(x) (>= 512 tokens) anchored at position 0 across Prescriber/Coder roles."""
+    if isinstance(problem, OpDAGProblem):
+        pid = problem.problem_id
+        arch = problem.target_arch
+        dtype = problem.dtype
+        family = problem.family
+        bottleneck = problem.bottleneck_class
+        min_bytes = problem.min_bytes_moved
+        flops = problem.flops
+        shapes = problem.shape_params
+        blind_spot = problem.inductor_blind_spot
+        ref_code = problem.reference_code.strip()
+        math_xf = problem.recommended_plan.math_transform
+    else:
+        pid = str(problem.get("problem_id", problem.get("id", "kernelforge_task")))
+        arch = resolve_hardware_spec(problem.get("target_arch", "SM89")).arch_key
+        dtype = str(problem.get("dtype", "bfloat16"))
+        family = str(problem.get("family", "custom"))
+        bottleneck = str(problem.get("bottleneck_class", "memory_bound_fusion"))
+        min_bytes = int(problem.get("min_bytes_moved", 0) or 0)
+        flops = int(problem.get("flops", 0) or 0)
+        shapes = dict(problem.get("shape_params", {}))
+        blind_spot = str(problem.get("inductor_blind_spot", "Unfused TorchInductor HBM round-trips"))
+        ref_code = str(problem.get("reference_code", "")).strip()
+        math_xf = str(problem.get("math_transform", ""))
+
+    hw = resolve_hardware_spec(arch)
+    ai = flops / max(min_bytes, 1)
+    shapes_json = json.dumps(shapes, sort_keys=True)
+    return (
+        "<kernelforge_shared_prefix>\n"
+        f"problem_id: {pid} | family: {family} | bottleneck: {bottleneck} | dtype: {dtype}\n"
+        f"shapes_strides_contract: {shapes_json} (must also pass odd/unaligned M, heavy-tail outliers, non-contiguous strides)\n"
+        f"silicon_roofline_spec: arch={hw.arch_key} ({hw.device_name}) sms={hw.sm_count} "
+        f"l2={hw.l2_cache_bytes // (1024 * 1024)}MiB hbm_bw={hw.hbm_bw_gbps:.0f}GB/s "
+        f"tc_tflops={hw.fp16_bf16_tc_tflops:.1f} fp64_ratio={hw.fp64_ratio:.4f} "
+        f"max_smem={hw.max_shared_bytes_per_sm}B ridge_ai={hw.ridge_arithmetic_intensity:.1f} FLOP/B\n"
+        f"task_roofline_bound: min_bytes_moved={min_bytes}B flops={flops} arith_intensity={ai:.2f} "
+        f"inductor_blind_spot={blind_spot!r} target_transform={math_xf!r}\n"
+        "\n"
+        "[SECTION-3 TRITON INVARIANT CONTRACT]\n"
+        "1. Hopper/Ada Matrix Tile Contract (Lesson #2/#7): on SM90 every tl.dot MUST satisfy BLOCK_M >= 64 "
+        "to emit wgmma.mma_async (BLOCK_M < 64 silently degrades to slow mma.sync). On SM89 keep hot reductions "
+        "and softcaps in fp32/bf16 (1:64 FP64 penalty). Choose power-of-two tiles preserving high occupancy without spills.\n"
+        "2. Vectorized Memory & Alignment Proof (Lesson #1/#16): KEEP all stride_* and inner hidden dimension args "
+        "(H, D, K, stride_*) OUT of do_not_specialize so Triton preserves % 16 alignment proofs and emits ld.global.v4 / "
+        "st.global.v4 instead of scalar ld.global.b16/b32. Keep dynamic row counts and vocab size (B, M, V) in "
+        "do_not_specialize (never tl.constexpr on %64==0 vocab dims).\n"
+        "3. Decoupled Softcap Epilogue & Numerically Exact Monoid (Lesson #3/#12): apply tanh softcap and RMS/LSE "
+        "normalizers directly in registers inside single-pass online reduction loops before epilogue writeback; avoid "
+        "runtime branches around tl.dot that create LLVM SSA PHI-diamond spills.\n"
+        "4. Loop-Based SMEM Reuse & Scalar Pointer Bases (Lesson #18/#19): iterate inner slices with runtime "
+        "'for s in range(0, K):' rather than unrolled tl.static_range tl.load slices under num_stages >= 2 so Triton "
+        "aliases a single shared-memory buffer instead of exploding to >100 KiB SMEM. Compute int64 batch/head base "
+        "offsets ONCE as scalars before loops; never hold multiple [BLOCK] int64 row-pointer vectors inside inner loops.\n"
+        "5. Zero Fallbacks & Bounded Autotune: emit pure @triton.jit kernels + class ModelNew(nn.Module) with zero "
+        "torch.matmul/F.softmax/RMSNorm/@ fallbacks, zero host syncs (.item()/.cpu()/.numpy()), and <= 4 autotune configs.\n"
+        "\n"
+        "Reference PyTorch Op-DAG:\n"
+        f"```python\n{ref_code}\n```\n"
+        "</kernelforge_shared_prefix>"
+    )
+
+
+# Byte-identical prefix P(x) entrypoint: build_prescriber_coder_prefix

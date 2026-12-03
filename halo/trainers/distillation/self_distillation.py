@@ -12,6 +12,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from halo.configs.distillation import SelfDistillScriptArguments
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS
+from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import ReferenceAlternatives, warn_unparallelized_reference
@@ -30,6 +31,11 @@ from halo.trainers.distillation.divergences import (
     token_divergence,
 )
 from halo.trainers.distillation.opd_term import OPDTermMixin, privileged_teacher_pass
+from halo.trainers.distillation.prefix_cache import (
+    SHARED_PREFIX_MIN_TOKENS,
+    common_prefix_full_logits,
+    common_prefix_last_hidden_state,
+)
 from halo.trainers.full_logits_memory import LogitsWidth, warn_if_full_logits_large
 from halo.trainers.hidden_state_forward import HiddenStateForwardMixin, ProjectedModel, reject_metrics_reading_logits
 from halo.trainers.loop.evaluation import split_rows_head
@@ -96,6 +102,8 @@ class DistributedSelfDistillationTrainer(
     LOSS_READS_LOGITS = True
     # Its loss stores its terms through StoredMetricsMixin and records none of the SFT loss metrics.
     RECORDS_LOSS_METRICS = False
+    enable_prefix_cache: bool = True
+    prefix_cache_min_tokens: int = SHARED_PREFIX_MIN_TOKENS
     _chunked_loss_modules: _ChunkedLossModules | None = None
     PP_REFUSAL = (
         "the privileged-teacher term needs a second, no-grad forward of the WHOLE model per batch on "
@@ -263,7 +271,10 @@ class DistributedSelfDistillationTrainer(
         if self.sdpg.sdpg_beta_base != 0.0:
             self._vision_replay = reuse
             with privileged_teacher_pass(model):
-                teacher_logits = split_rows_head(model(**_teacher_inputs(model_inputs, teacher)).logits, real)
+                teacher_full_logits = self._forward_teacher_with_prefix_cache(
+                    model, _teacher_inputs(model_inputs, teacher), reuse, hidden_only=False
+                )
+                teacher_logits = split_rows_head(teacher_full_logits, real)
             self._vision_replay = False
             self._vision_cache = None
             # Each branch's response rows are gathered by its own mask, which the collators align
@@ -377,7 +388,9 @@ class DistributedSelfDistillationTrainer(
             self._vision_replay = reuse
             # Eval mode turns the adapters' dropout off for the teacher's head inputs too.
             with privileged_teacher_pass(model):
-                teacher_hidden = self._backbone_last_hidden_state(backbone, **teacher_inputs)
+                teacher_hidden = self._forward_teacher_with_prefix_cache(
+                    backbone, teacher_inputs, reuse, hidden_only=True
+                )
                 teacher_rows = head.head_inputs_at(teacher_hidden, teacher_positions)
             self._vision_replay = False
             self._vision_cache = None
@@ -393,6 +406,38 @@ class DistributedSelfDistillationTrainer(
             vocab=head.width,
             trains_cross_entropy=True,
         )
+
+    def _forward_teacher_with_prefix_cache(
+        self, target: torch.nn.Module, teacher_inputs: dict, reuse: bool, *, hidden_only: bool
+    ) -> torch.Tensor:
+        if (
+            self.enable_prefix_cache
+            and not reuse
+            and set(teacher_inputs) <= {"input_ids", "attention_mask", "use_cache"}
+            and "input_ids" in teacher_inputs
+            and "attention_mask" in teacher_inputs
+        ):
+            cached = (
+                common_prefix_last_hidden_state(
+                    target,
+                    teacher_inputs["input_ids"],
+                    teacher_inputs["attention_mask"],
+                    min_prefix_tokens=self.prefix_cache_min_tokens,
+                    before_forward=bump_forward_generation,
+                )
+                if hidden_only
+                else common_prefix_full_logits(
+                    target,
+                    teacher_inputs["input_ids"],
+                    teacher_inputs["attention_mask"],
+                    min_prefix_tokens=self.prefix_cache_min_tokens,
+                )
+            )
+            if cached is not None:
+                return cached
+        if hidden_only:
+            return self._backbone_last_hidden_state(target, **teacher_inputs)
+        return target(**teacher_inputs).logits
 
     def _install_vision_reuse(self, model) -> bool:
         """Cache the student's image features and replay them on the teacher pass; returns whether reuse is active."""

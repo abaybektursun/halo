@@ -32,10 +32,10 @@ partner_tracks:
   - "modal"
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "KernelForge-SDPG: Persistent CUDA Zygote Verifier, Zero-ncu PTX Teacher Feedback, and Roofline Self-Distillation for Triton Synthesis"
+title: "Prescriber-Coder SDPG (MPC-SDPG): Zero-ncu Counterfactual Self-Distillation, Loop Selective Checkpointing, Prefix KV Reuse, and Streaming Muon for Inkling-2-Mini"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Added KernelForgeEnvironment (halo/environments/tasks/kernelforge/) registered as 'kernelforge': a forkserver persistent CUDAZygotePool with warm standby failover and >=128 MiB L2 cache scrubbers, pre-JIT @triton.autotune config capper, zero-ncu CompiledKernel register/spill/occupancy/PTX <privileged_compiler_feedback> extractor, sub-ms AST safety and silicon-hygiene gate, StrategistPlan schema, TorchInductor blind-spot Op-DAG dataset generator, and roofline reward shaper. Added 2-GEMM Gram-Polar/THM-B3 Compact-WY subspace primitives (halo/optimizers/spectral_polar.py), Bregman-compensated non-negative OPD divergence helpers (halo/trainers/distillation/divergences.py), CLI dataset prep/eval scripts, and Inkling-2-Mini SDPG/Offline-GRPO recipes."
+description: "Implemented KernelForge Prescriber-Coder SDPG (MPC-SDPG) under halo/environments/tasks/kernelforge/ and Halo-core framework optimizations across halo/optimizers/, halo/models/, and halo/trainers/distillation/. Uses single-weight hierarchical roles ([ROLE: PRESCRIBER] high/1024 w=0.25, [ROLE: CODER] medium/2048 w=1.0) sharing a byte-identical >=512-token prefix P(x) to stay inside Inkling-2-Mini's W=1024 sliding window, a counterfactual NULL_PLAN slot (num_plans in {0, 3}) with unbiased TRLOO/LOO and non-canceling SDPG distillation gates (m_coder = 1[A>0 and R>R_compile], m_presc = 1[A>0 and R_bar>R_bar_null]), top-2 distinct-parent Turn-1 Delta R refinement, zero-ncu CUDAZygotePool PTX/spill teacher feedback, streaming chunked Muon + THM-B3 spectral polar, unrolled Inkling2Loop selective checkpointing DP, and shared-prefix KV cache deduplication."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -62,7 +62,7 @@ result:
   value: null
   repeats: null
   seed: null
-  conditions: "Post-trained Inkling-2-Mini model eval fields (baseline, value, points) remain null until full Inkling-2-Mini fine-tuning completes; never fabricated. Verified silicon harness & 6-kernel benchmarks measured on Modal L40S (Ada SM89, 96 MiB L2) and H100! (Hopper SM90, 50 MiB L2) with 160 MiB L2 cache flush: (1) L40S SM89 — ZygotePool 35.05 ms/cand (7.628 cand/s) vs subprocess single 2921.49 ms (83.35x) & 15-replay 2954.48 ms (84.30x); standby illegal-memory recovery 0.667 ms, watchdog recovery 0.408 ms; 32->4 autotune capper 1371.27 ms vs 10272.26 ms (7.49x); 6 Strategist kernels: 6/6 5-case parity, 3/6 Fast@1.0, 2/6 Fast@1.2 (1.254x l2_tile_reuse, 1.476x grouped_segmented_reduction), geomean 1.038x vs torch.compile (8.339x vs eager). (2) H100! SM90 — ZygotePool 30.70 ms/cand (7.78 cand/s) vs subprocess single 3328.88 ms (108.44x) & 15-replay 3342.11 ms (108.87x); standby crash recovery 1.048 ms, watchdog 0.739 ms; 32->4 autotune capper 1489.60 ms vs 11035.46 ms (7.41x); 6 kernels: 6/6 5-case parity, 5/6 Fast@1.0, 3/6 Fast@1.2 (1.251x online_softcap_kl, 1.243x grouped_segmented_reduction, 1.281x dual_proj_swiglu with wgmma=4 mma=0), geomean 1.148x vs torch.compile (6.852x vs eager)."
+  conditions: "Post-trained Inkling-2-Mini model eval fields (baseline, value, points) remain null pending full 100-120 step bakeoff fine-tuning; zero fabricated model eval numbers. Verified on Modal L40S (Ada SM89, 96 MiB L2) & H100! (Hopper SM90, 50 MiB L2): (1) Halo-core optimizations on L40S — Muon bounded streaming 448.0 -> 58.0 MiB peak temp HBM (7.72x reduction) & 2.8e-5 CUDA THM-B3 orth error; Inkling2Loop unrolled selective checkpointing 383.67 -> 299.87 ms (1.279x faster than full GC, 0.0 loss & grad-norm diff); shared-prefix KV cache at 24L hidden=2048 L_P=2048 L_C=128 G=8: 391.96 -> 72.28 ms (5.423x speedup; tiny 6L hidden=512 is dispatch-bound 7.47 vs 23.36 ms). (2) ZygotePool & 6 Strategist kernels — L40S 35.05 ms/cand (84.30x vs subprocess), 0.667 ms crash failover, 7.49x autotune capper, 6/6 parity, 3/6 Fast@1.0, 2/6 Fast@1.2 (geomean 1.038x vs compile / 8.339x vs eager); H100! 30.70 ms/cand (108.87x), 6/6 parity, 5/6 Fast@1.0, 3/6 Fast@1.2 with wgmma=4 mma=0 (geomean 1.148x vs compile / 6.852x vs eager); post-final-edit L40S Zygote smoke 0.0809 ms vs 0.1096 ms compile."
   points: []
 
 # ------------------------------------------------------------------------------------------------------------
@@ -105,10 +105,11 @@ trajectories: []
 builds_on:
   - "whitecircle/halo"
   - "thinkingmachines/Inkling-2-Mini"
+  - "GAIR-NLP/daVinci-kernel"
 writeup: ""
 artifacts: []
 agents:
   - {name: "Antigravity", model: "Gemini / Pro"}
-notes: "Initial timestamp commit locking KernelForge-SDPG Workstreams 2 & 3, Halo environment registration, spectral_polar 2-GEMM/THM-B3 helpers, compensated OPD helpers, CLI dataset/eval tooling, and Inkling-2-Mini training recipes."
+notes: "Milestone-2 + Locked Prescriber-Coder SDPG (MPC-SDPG) commit integrating zero-ncu counterfactual NULL_PLAN SDPG, non-canceling TRLOO/LOO gates, top-2 distinct-parent Turn-1 refinement, plus 3 Halo-core optimizations (muon streaming + THM-B3, Inkling2Loop selective checkpointing DP, shared-prefix KV deduplication in sdpg.py/self_distillation.py)."
 limitations: "Full Inkling-2-Mini fine-tuning checkpoint and end-to-end policy evaluation scores are not yet populated in this initial timestamp commit; baseline and post-trained policy result fields remain null until post-training runs finish."
 extra: {model: "thinkingmachines/Inkling-2-Mini"}

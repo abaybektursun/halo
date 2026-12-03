@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import threading
 from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from typing import Any
 
 from halo.config_validation import present, require_bool, require_callable, require_finite, require_int
@@ -26,17 +28,26 @@ from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.episodes.messages import StepOutcome, Trajectory
 from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
 from halo.environments.tasks.kernelforge.search_space import (
+    NULL_PLAN_ID,
+    OpDAGProblem,
+    PrescriberPlan,
+    PrescriberPortfolio,
     RewardBreakdown,
+    StrategistPlan,
     TargetHardware,
+    build_prescriber_coder_prefix,
     compute_roofline_reward,
     normalize_episode_objective,
     resolve_hardware_spec,
     validate_kernel_ast,
     validate_strategist_plan,
+    validate_strategist_portfolio,
 )
 from halo.environments.tasks.kernelforge.zygote_verifier import (
     CUDAZygotePool,
     cap_autotune_configs,
+    format_privileged_swarm_table,
+    format_zygote_repair_diag,
 )
 from halo.environments.tools.definitions import (
     NativeTool,
@@ -47,6 +58,7 @@ from halo.environments.tools.definitions import (
 logger = logging.getLogger(__name__)
 
 _PYTHON_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
 KERNELFORGE_SYSTEM_PROMPT = """You are an expert GPU kernel engineer targeting Triton on NVIDIA Ada (SM89) and Hopper (SM90).
 
@@ -62,6 +74,18 @@ Hardware rules:
 Use `validate_strategist_plan` and `check_kernel_ast` before `profile_kernel`, inspect `<privileged_compiler_feedback>`, and finalize with `submit_kernel`."""
 
 
+PRESCRIBER_LOSS_WEIGHT = 0.25
+CODER_LOSS_WEIGHT = 1.0
+PRESCRIBER_GENERATION_PARAMS: dict[str, Any] = {
+    "reasoning_effort": "high",
+    "max_new_tokens": 1024,
+}
+CODER_GENERATION_PARAMS: dict[str, Any] = {
+    "reasoning_effort": "medium",
+    "max_new_tokens": 2048,
+}
+
+
 def extract_python_source(text: str) -> str | None:
     """Extract the last fenced Python block (or raw kernel source) from a model response."""
     if not text:
@@ -72,6 +96,193 @@ def extract_python_source(text: str) -> str | None:
     if "class ModelNew" in text and "@triton.jit" in text:
         return text.strip()
     return None
+
+
+def extract_json_payload(text: str) -> str:
+    """Extract the last JSON block or raw JSON object from a Prescriber completion."""
+    if not text:
+        return "{}"
+    matches = _JSON_BLOCK_RE.findall(text)
+    if matches:
+        return matches[-1].strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        return text[start : end + 1].strip()
+    return text.strip()
+
+
+def format_prescriber_turn0_prompt(prefix: str, *, num_plans: int = 3) -> str:
+    """Render Turn-0 Prescriber student prompt anchored at byte-identical ``P(x)``."""
+    return (
+        f"{prefix}\n\n"
+        f"[ROLE: PRESCRIBER]\n"
+        f"[TURN: 0]\n"
+        f"Emit a compact JSON `StrategistPortfolio` (`kernelforge.portfolio.v1`) with `{num_plans}` concise "
+        f"structurally distinct `layout_family` plans (~150 tokens each) optimizing the target bottleneck.\n"
+    )
+
+
+def format_prescriber_turn1_prompt(prefix: str, code_0: str, diag_0: str) -> str:
+    """Render closed-loop Markovian Turn-1 Prescriber prompt conditioned strictly on ``(P(x), Code_0, Diag_0)``."""
+    return (
+        f"{prefix}\n\n"
+        f"[ROLE: PRESCRIBER]\n"
+        f"[TURN: 1]\n"
+        f"Turn-0 Best Kernel (`Code_0`):\n```python\n{code_0.strip()}\n```\n"
+        f"Turn-0 Zygote Struct (`Diag_0`):\n{diag_0}\n"
+        "Prescribe 1 targeted JSON `StrategistPlan` (`kernelforge.plan.v1`) resolving remaining bottlenecks or spills.\n"
+    )
+
+
+def format_prescriber_teacher_prompt(
+    prefix: str,
+    swarm_table_xml: str,
+    *,
+    turn: int = 0,
+    num_plans: int = 3,
+    code_0: str | None = None,
+    diag_0: str | None = None,
+) -> str:
+    """Render Prescriber SDPG teacher prompt placing ``<privileged_swarm_table>`` immediately after ``P(x)``."""
+    if turn == 0:
+        return (
+            f"{prefix}\n\n"
+            f"{swarm_table_xml}\n\n"
+            f"[ROLE: PRESCRIBER]\n"
+            f"[TURN: 0]\n"
+            f"Emit a compact JSON `StrategistPortfolio` (`kernelforge.portfolio.v1`) with `{num_plans}` concise "
+            f"structurally distinct `layout_family` plans (~150 tokens each) optimizing the target bottleneck.\n"
+        )
+    return (
+        f"{prefix}\n\n"
+        f"{swarm_table_xml}\n\n"
+        f"[ROLE: PRESCRIBER]\n"
+        f"[TURN: 1]\n"
+        f"Turn-0 Best Kernel (`Code_0`):\n```python\n{(code_0 or '').strip()}\n```\n"
+        f"Turn-0 Zygote Struct (`Diag_0`):\n{diag_0 or ''}\n"
+        "Prescribe 1 targeted JSON `StrategistPlan` (`kernelforge.plan.v1`) resolving remaining bottlenecks or spills.\n"
+    )
+
+
+def format_coder_turn0_prompt(prefix: str, plan: StrategistPlan | dict[str, Any] | str | None = None) -> str:
+    """Render Turn-0 Coder prompt anchored at ``P(x)``, either plan-conditioned or ``NULL_PLAN`` direct synthesis."""
+    if plan is None:
+        return (
+            f"{prefix}\n\n"
+            f"[ROLE: CODER]\n"
+            f"[TURN: 0]\n"
+            f"[PRESCRIPTION: {NULL_PLAN_ID}]\n"
+            "Synthesize `class ModelNew(nn.Module)` directly using `@triton.jit` kernel(s).\n"
+        )
+    plan_json = (
+        plan.to_json(indent=2)
+        if isinstance(plan, StrategistPlan)
+        else (plan if isinstance(plan, str) else json.dumps(plan, indent=2))
+    )
+    return (
+        f"{prefix}\n\n"
+        f"[ROLE: CODER]\n"
+        f"[TURN: 0]\n"
+        f"Prescription:\n```json\n{plan_json}\n```\n"
+        "Synthesize `class ModelNew(nn.Module)` using `@triton.jit` kernel(s) implementing this prescription.\n"
+    )
+
+
+def format_coder_turn1_prompt(
+    prefix: str,
+    code_0: str,
+    *,
+    plan_1: StrategistPlan | dict[str, Any] | str | None = None,
+    diag_0: str | None = None,
+) -> str:
+    """Render fresh-window Markovian Turn-1 Coder prompt keeping ``P(x)`` at position 0 inside W=1024."""
+    if plan_1 is not None:
+        plan_json = (
+            plan_1.to_json(indent=2)
+            if isinstance(plan_1, StrategistPlan)
+            else (plan_1 if isinstance(plan_1, str) else json.dumps(plan_1, indent=2))
+        )
+        return (
+            f"{prefix}\n\n"
+            f"[ROLE: CODER]\n"
+            f"[TURN: 1]\n"
+            f"Turn-0 Best Kernel (`Code_0`):\n```python\n{code_0.strip()}\n```\n"
+            f"Turn-1 Prescription (`Plan_1`):\n```json\n{plan_json}\n```\n"
+            "Rewrite `ModelNew` in a clean single-turn `@triton.jit` pass applying `Plan_1`.\n"
+        )
+    return (
+        f"{prefix}\n\n"
+        f"[ROLE: CODER]\n"
+        f"[TURN: 1]\n"
+        f"Turn-0 Best Kernel (`Code_0`):\n```python\n{code_0.strip()}\n```\n"
+        f"Turn-0 Zygote Struct (`Diag_0`):\n{diag_0 or ''}\n"
+        "Rewrite `ModelNew` in a clean single-turn `@triton.jit` pass fixing every bottleneck or defect.\n"
+    )
+
+
+def format_coder_teacher_prompt(
+    prefix: str,
+    compiler_feedback_xml: str,
+    *,
+    turn: int = 0,
+    plan: StrategistPlan | dict[str, Any] | str | None = None,
+    code_0: str | None = None,
+    diag_0: str | None = None,
+) -> str:
+    """Render Coder SDPG teacher prompt placing ``<privileged_compiler_feedback>`` right after ``P(x)``."""
+    student = (
+        format_coder_turn0_prompt(prefix, plan)
+        if turn == 0
+        else format_coder_turn1_prompt(prefix, code_0 or "", plan_1=plan, diag_0=diag_0)
+    )
+    role_marker = "\n\n[ROLE: CODER]"
+    _, tail = student.split(role_marker, maxsplit=1)
+    return f"{prefix}\n\n{compiler_feedback_xml}{role_marker}{tail}"
+
+
+def compile_baseline_reward(spec: dict[str, Any], ver: dict[str, Any] | None = None) -> float:
+    """Compute exact roofline reward achieved at ``torch.compile`` parity (0 spills, no vec4/wgmma bonus)."""
+    compile_ms = ((ver or {}).get("compile_timing") or {}).get("median_ms")
+    eager_ms = ((ver or {}).get("eager_timing") or {}).get("median_ms")
+    if compile_ms and float(compile_ms) > 0.0:
+        return float(
+            compute_roofline_reward(
+                ast_passed=True,
+                correctness_passed=True,
+                candidate_ms=float(compile_ms),
+                compile_ms=float(compile_ms),
+                eager_ms=float(eager_ms) if eager_ms else float(compile_ms),
+                min_bytes_moved=int(spec.get("min_bytes_moved", 0)),
+                flops=int(spec.get("flops", 0)),
+                target_arch=resolve_hardware_spec(spec.get("target_arch", "SM89")).arch_key,
+                n_spills=0,
+                local_mem_ops=0,
+                vec4_load_ratio=0.0,
+                uses_dot=False,
+            ).reward
+        )
+    return 1.30
+
+
+def loo_group_advantages(raw_rewards: list[float], *, eps: float = 1e-6) -> tuple[list[float], list[int]]:
+    """Unbiased Leave-One-Out (TRLOO / LOO) advantages and positive indicators within ``(problem_id, role, turn)``."""
+    n = len(raw_rewards)
+    if n == 0:
+        return [], []
+    if n == 1:
+        return [0.0], [0]
+    vals = [float(r) for r in raw_rewards]
+    total = sum(vals)
+    mu = total / n
+    std = math.sqrt(sum((v - mu) ** 2 for v in vals) / n)
+    denom = std + eps
+    advs = [round((v - (total - v) / (n - 1)) / denom, 6) for v in vals]
+    gates = [1 if a > 0.0 else 0 for a in advs]
+    return advs, gates
+
+
+normalize_group_advantages = loo_group_advantages
 
 
 def _parse_problem_spec(ctx: dict[str, Any], default_arch: TargetHardware) -> dict[str, Any]:
@@ -281,18 +492,13 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
                 )
             return self._pool
 
-    def _evaluate_candidate(self, trajectory: Trajectory, code: str) -> dict[str, Any]:
-        ctx = trajectory.info.get(CONTEXT_KEY) or {}
-        spec = _parse_problem_spec(ctx, self.target_arch)
+    def verify_source_for_spec(self, spec: dict[str, Any], code: str) -> dict[str, Any]:
+        """Run AST vetting and isolated verification for a parsed problem spec without duplicating evaluation paths."""
         ref_code = spec.get("reference_code")
         if not ref_code:
             raise ValueError(
                 f"{type(self).__name__} has no reference_code in row context['answer'] or context['reference_code']"
             )
-
-        cached = trajectory.info.get("_eval_cache") or {}
-        if code in cached:
-            return cached[code]
 
         arch = spec["target_arch"]
         ast_res = validate_kernel_ast(
@@ -303,7 +509,7 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
             strict_silicon_lessons=self.strict_silicon_lessons,
         )
         if not ast_res.passed:
-            res = {
+            return {
                 "ast_passed": False,
                 "ast_result": ast_res.to_dict(),
                 "correctness_passed": False,
@@ -314,7 +520,7 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
                     "</privileged_compiler_feedback>"
                 ),
             }
-        elif self._verifier_fn is not None:
+        if self._verifier_fn is not None:
             capped_code, at_report = cap_autotune_configs(
                 code,
                 target_arch=arch,
@@ -341,19 +547,26 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
             res.setdefault("ast_passed", True)
             res.setdefault("ast_result", ast_res.to_dict())
             res.setdefault("autotune_report", at_report.to_dict())
-        else:
-            res = self._get_pool().evaluate(
-                reference_code=ref_code,
-                candidate_code=code,
-                seed=int(spec["seed"]),
-                min_bytes_moved=int(spec["min_bytes_moved"]),
-                flops=int(spec["flops"]),
-                warmup_iters=self.warmup_iters,
-                bench_iters=self.bench_iters,
-                max_autotune_configs=self.max_autotune_configs,
-                bypass_ast_gate=not self.strict_silicon_lessons,
-            )
+            return res
+        return self._get_pool().evaluate(
+            reference_code=ref_code,
+            candidate_code=code,
+            seed=int(spec["seed"]),
+            min_bytes_moved=int(spec["min_bytes_moved"]),
+            flops=int(spec["flops"]),
+            warmup_iters=self.warmup_iters,
+            bench_iters=self.bench_iters,
+            max_autotune_configs=self.max_autotune_configs,
+            bypass_ast_gate=not self.strict_silicon_lessons,
+        )
 
+    def _evaluate_candidate(self, trajectory: Trajectory, code: str) -> dict[str, Any]:
+        ctx = trajectory.info.get(CONTEXT_KEY) or {}
+        spec = _parse_problem_spec(ctx, self.target_arch)
+        cached = trajectory.info.get("_eval_cache") or {}
+        if code in cached:
+            return cached[code]
+        res = self.verify_source_for_spec(spec, code)
         trajectory.info.setdefault("_eval_cache", {})[code] = res
         return res
 
@@ -532,3 +745,647 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
         ast_shaping = 0.0 if rb.ast_passed else -0.25
         hygiene_shaping = round(rb.vectorization_bonus + rb.wgmma_bonus - rb.spill_penalty, 4)
         return EpisodeGrade(objective, {"ast_gate": ast_shaping, "silicon_hygiene": hygiene_shaping})
+
+
+def _worker_telemetry_flags(ver: dict[str, Any], target_arch: TargetHardware) -> tuple[bool, dict[str, Any]]:
+    """Inspect verification telemetry for compile/parity fails, spills, v4 drop, or SM90 wgmma fallback."""
+    hw = resolve_hardware_spec(target_arch)
+    ast_ok = bool(ver.get("ast_passed", False))
+    corr_ok = bool(ver.get("correctness_passed", False))
+    crashed = bool(ver.get("crashed", False) or ver.get("timed_out", False))
+    kms = ver.get("kernels_metadata") or []
+    n_spills = sum(int(km.get("n_spills", 0) or 0) for km in kms)
+    max_regs = max((int(km.get("n_regs", 0) or 0) for km in kms), default=0)
+    min_v4 = min((float((km.get("ptx") or {}).get("vec4_load_ratio", 1.0) or 0.0) for km in kms), default=1.0)
+    has_mma = any((km.get("ptx") or {}).get("mma_sync_count", 0) > 0 for km in kms)
+    has_wgmma = any((km.get("ptx") or {}).get("wgmma_count", 0) > 0 for km in kms)
+    dropped_wgmma = hw.supports_wgmma and has_mma and not has_wgmma
+    dropped_v4 = bool(kms) and min_v4 < 0.25 and not (has_wgmma or has_mma)
+    needs_repair = (not ast_ok) or (not corr_ok) or crashed or (n_spills > 0) or dropped_wgmma or dropped_v4
+    summary = {
+        "n_spills": n_spills,
+        "n_regs": max_regs,
+        "min_v4_ratio": round(min_v4, 3),
+        "dropped_wgmma": dropped_wgmma,
+        "dropped_v4": dropped_v4,
+        "ptx_status": f"regs={max_regs},spills={n_spills},v4={min_v4:.2f},wgmma={int(has_wgmma)}",
+        "bottleneck_regime": (
+            "ast_reject"
+            if not ast_ok
+            else "crash_or_timeout"
+            if crashed
+            else "parity_fail"
+            if not corr_ok
+            else "reg_spill"
+            if n_spills > 0
+            else "wgmma_fallback"
+            if dropped_wgmma
+            else "scalar_mem"
+            if dropped_v4
+            else "healthy"
+        ),
+    }
+    return needs_repair, summary
+
+
+@dataclass
+class CoderOutcome:
+    """Evaluated Markovian Coder outcome with role/turn-isolated advantage, loss_weight, and SDPG feedback."""
+
+    coder_id: str
+    slot_id: str
+    turn: int
+    layout_family: str
+    norm_group: tuple[str, str, int]
+    loss_weight: float
+    student_prompt: str
+    teacher_prompt: str
+    completion: str
+    code: str
+    reward: float
+    advantage: float
+    sdpg_gate: int
+    is_null_plan: bool
+    verification: dict[str, Any]
+    reward_breakdown: dict[str, Any]
+    summary_flags: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class PrescriberOutcome:
+    """Evaluated Prescriber outcome scored strictly by counterfactual (Turn 0) or repair delta (Turn 1) uplift."""
+
+    prescriber_id: str
+    slot_id: str
+    turn: int
+    layout_family: str
+    norm_group: tuple[str, str, int]
+    loss_weight: float
+    student_prompt: str
+    teacher_prompt: str
+    completion: str
+    plan_valid: bool
+    raw_reward: float
+    advantage: float
+    sdpg_gate: int
+    validation_errors: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _select_top_distinct_parents(coders_out: list[CoderOutcome], k: int = 2) -> list[CoderOutcome]:
+    """Select up to ``k`` distinct Turn-0 source kernels ranked by reward, correctness, and speedup."""
+    if k <= 0 or not coders_out:
+        return []
+    ordered = sorted(
+        coders_out,
+        key=lambda c: (
+            float(c.reward),
+            1 if c.verification.get("correctness_passed") else 0,
+            float(c.reward_breakdown.get("speedup_vs_compile", 0.0)),
+        ),
+        reverse=True,
+    )
+    parents: list[CoderOutcome] = []
+    seen_sources: set[str] = set()
+    for cand in ordered:
+        norm_src = cand.code.strip()
+        if norm_src not in seen_sources:
+            seen_sources.add(norm_src)
+            parents.append(cand)
+            if len(parents) >= k:
+                break
+    return parents
+
+
+@dataclass
+class PrescriberCoderRolloutBatch:
+    """Closed-loop Markovian Prescriber-Coder SDPG batch anchored at byte-identical P(x) across roles/turns."""
+
+    problem_id: str
+    shared_prefix: str
+    mode: str
+    null_plan_mean_reward: float | None
+    null_plan_best_reward: float | None
+    compile_baseline_reward: float
+    best_turn0_code: str
+    best_turn0_reward: float
+    diag_0: str
+    turn1_parent_codes: list[str]
+    turn1_parent_rewards: list[float]
+    turn0_swarm_table_xml: str
+    turn1_swarm_table_xml: str | None
+    prescribers: list[PrescriberOutcome]
+    coders: list[CoderOutcome]
+    metrics: dict[str, float]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def to_training_rows(self) -> list[dict[str, Any]]:
+        """Flatten Prescriber and Coder outcomes into loss_weight-scaled SDPG training rows."""
+        rows: list[dict[str, Any]] = []
+        for p in self.prescribers:
+            rows.append(
+                {
+                    "id": p.prescriber_id,
+                    "problem_id": self.problem_id,
+                    "role": "prescriber",
+                    "turn": p.turn,
+                    "norm_group": list(p.norm_group),
+                    "loss_weight": p.loss_weight,
+                    "advantage": p.advantage,
+                    "sdpg_gate": p.sdpg_gate,
+                    "student_prompt": p.student_prompt,
+                    "teacher_prompt": p.teacher_prompt,
+                    "completion": p.completion,
+                    "reward": p.raw_reward,
+                }
+            )
+        for c in self.coders:
+            rows.append(
+                {
+                    "id": c.coder_id,
+                    "problem_id": self.problem_id,
+                    "role": "coder",
+                    "turn": c.turn,
+                    "norm_group": list(c.norm_group),
+                    "loss_weight": c.loss_weight,
+                    "advantage": c.advantage,
+                    "sdpg_gate": c.sdpg_gate,
+                    "student_prompt": c.student_prompt,
+                    "teacher_prompt": c.teacher_prompt,
+                    "completion": c.completion,
+                    "reward": c.reward,
+                }
+            )
+        return rows
+
+
+class PrescriberCoderCollector:
+    """Markovian Prescriber-Coder SDPG collector supporting counterfactual NULL_PLAN and single-agent num_plans=0."""
+
+    def __init__(
+        self,
+        env: KernelForgeEnvironment,
+        *,
+        num_plans: int = 3,
+        coders_per_slot: int = 3,
+        include_null_plan: bool = True,
+        enable_turn1: bool = True,
+        turn1_branches: int = 2,
+        prescriber_loss_weight: float = PRESCRIBER_LOSS_WEIGHT,
+        coder_loss_weight: float = CODER_LOSS_WEIGHT,
+    ):
+        require_int(type(self).__name__, ge=0, num_plans=num_plans, turn1_branches=turn1_branches)
+        require_int(type(self).__name__, ge=1, coders_per_slot=coders_per_slot)
+        require_finite(
+            type(self).__name__,
+            gt=0,
+            prescriber_loss_weight=prescriber_loss_weight,
+            coder_loss_weight=coder_loss_weight,
+        )
+        if num_plans == 0 and not include_null_plan:
+            raise ValueError("num_plans=0 requires include_null_plan=True to generate direct Coders.")
+        self.env = env
+        self.num_plans = int(num_plans)
+        self.coders_per_slot = int(coders_per_slot)
+        self.include_null_plan = bool(include_null_plan)
+        self.enable_turn1 = bool(enable_turn1)
+        self.turn1_branches = int(turn1_branches)
+        self.prescriber_loss_weight = float(prescriber_loss_weight)
+        self.coder_loss_weight = float(coder_loss_weight)
+
+    @staticmethod
+    def _parse_portfolio_plans(
+        raw_text: str,
+        *,
+        expected_k: int,
+    ) -> tuple[list[PrescriberPlan], bool, list[str]]:
+        raw_json = extract_json_payload(raw_text)
+        val = validate_strategist_portfolio(raw_json, expected_k=expected_k)
+        try:
+            parsed = PrescriberPortfolio.from_json(raw_json)
+            return parsed.plans[:expected_k], val.valid, val.errors
+        except Exception:
+            return [], False, val.errors or ["Unparseable PrescriberPortfolio JSON"]
+
+    @staticmethod
+    def _parse_single_plan(raw_text: str) -> tuple[PrescriberPlan | None, bool, list[str]]:
+        raw_json = extract_json_payload(raw_text)
+        val = validate_strategist_plan(raw_json)
+        try:
+            plan = PrescriberPlan.from_json(raw_json)
+            return plan, val.valid, val.errors
+        except Exception:
+            return None, False, val.errors or ["Unparseable PrescriberPlan JSON"]
+
+    def _evaluate_coders(
+        self,
+        spec: dict[str, Any],
+        prefix: str,
+        prompts: list[str],
+        completions: list[str],
+        *,
+        slot_ids: list[str],
+        layout_families: list[str],
+        plans: list[PrescriberPlan | None],
+        turn: int,
+        code_0: str | None = None,
+        diag_0: str | None = None,
+        code_0_list: list[str | None] | None = None,
+        diag_0_list: list[str | None] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        arch = spec["target_arch"]
+        entries: list[dict[str, Any]] = []
+        swarm_rows: list[dict[str, Any]] = []
+        c0_items = code_0_list if code_0_list is not None else [code_0] * len(prompts)
+        d0_items = diag_0_list if diag_0_list is not None else [diag_0] * len(prompts)
+        for idx, (prompt, comp, sid, fam, plan, c0, d0) in enumerate(
+            zip(prompts, completions, slot_ids, layout_families, plans, c0_items, d0_items, strict=True)
+        ):
+            code = extract_python_source(comp) or comp
+            ver = self.env.verify_source_for_spec(spec, code)
+            rb = self.env._compute_breakdown_from_result(spec, ver)
+            _, flags = _worker_telemetry_flags(ver, arch)
+            feedback_xml = str(ver.get("privileged_feedback", "")).strip()
+            if not feedback_xml:
+                feedback_xml = (
+                    f"<privileged_compiler_feedback arch={arch!r}>\n"
+                    f"status={flags['bottleneck_regime']}\n"
+                    "</privileged_compiler_feedback>"
+                )
+            teacher_prompt = format_coder_teacher_prompt(
+                prefix,
+                feedback_xml,
+                turn=turn,
+                plan=plan,
+                code_0=c0,
+                diag_0=d0,
+            )
+            cid = f"t{turn}_{sid}_c{idx}"
+            entries.append(
+                {
+                    "coder_id": cid,
+                    "slot_id": sid,
+                    "turn": turn,
+                    "layout_family": fam,
+                    "student_prompt": prompt,
+                    "teacher_prompt": teacher_prompt,
+                    "completion": comp,
+                    "code": code,
+                    "reward": float(rb["reward"]),
+                    "is_null_plan": sid == NULL_PLAN_ID,
+                    "ver": ver,
+                    "rb": rb,
+                    "flags": flags,
+                }
+            )
+            swarm_rows.append(
+                {
+                    "worker_id": cid,
+                    "layout_family": fam,
+                    "ast_passed": bool(ver.get("ast_passed", False)),
+                    "correctness_passed": bool(ver.get("correctness_passed", False)),
+                    "speedup_vs_compile": float(rb.get("speedup_vs_compile", 0.0)),
+                    "bottleneck_regime": flags["bottleneck_regime"],
+                    "ptx_status": flags["ptx_status"],
+                    "reward": float(rb["reward"]),
+                    "repaired": turn > 0,
+                }
+            )
+        return entries, swarm_rows
+
+    def collect(
+        self,
+        problem: OpDAGProblem | dict[str, Any],
+        *,
+        prescriber_generate_fn: Callable[[list[str]], list[str]] | None,
+        coder_generate_fn: Callable[[list[str]], list[str]],
+    ) -> PrescriberCoderRolloutBatch:
+        """Execute Turn-0 Prescriber (+ NULL_PLAN counterfactual) -> top-2 distinct Turn-1 Markovian reset."""
+        spec = _parse_problem_spec(
+            problem.to_dict() if isinstance(problem, OpDAGProblem) else dict(problem),
+            self.env.target_arch,
+        )
+        prefix = build_prescriber_coder_prefix(problem)
+        pid = problem.problem_id if isinstance(problem, OpDAGProblem) else str(problem.get("problem_id", "task"))
+        arch = spec["target_arch"]
+        mode = "single_agent_markov" if self.num_plans == 0 else "prescriber_coder_sdpg"
+
+        # ------------------------------------------------------------------
+        # Turn 0: Prescriber k-portfolio + optional +1 NULL_PLAN counterfactual
+        # ------------------------------------------------------------------
+        t0_prescriber_raw_comp = ""
+        t0_plans: list[PrescriberPlan] = []
+        t0_port_valid = False
+        t0_port_errs: list[str] = []
+        t0_prescriber_prompt = ""
+
+        if self.num_plans > 0:
+            if prescriber_generate_fn is None:
+                raise ValueError("prescriber_generate_fn is required when num_plans > 0.")
+            t0_prescriber_prompt = format_prescriber_turn0_prompt(prefix, num_plans=self.num_plans)
+            t0_prescriber_raw_comp = list(prescriber_generate_fn([t0_prescriber_prompt]))[0]
+            t0_plans, t0_port_valid, t0_port_errs = self._parse_portfolio_plans(
+                t0_prescriber_raw_comp, expected_k=self.num_plans
+            )
+
+        t0_prompts: list[str] = []
+        t0_slot_ids: list[str] = []
+        t0_fams: list[str] = []
+        t0_plan_refs: list[PrescriberPlan | None] = []
+        for j, plan in enumerate(t0_plans):
+            for _ in range(self.coders_per_slot):
+                t0_prompts.append(format_coder_turn0_prompt(prefix, plan))
+                t0_slot_ids.append(f"plan_{j}")
+                t0_fams.append(str(plan.layout_family))
+                t0_plan_refs.append(plan)
+
+        if self.include_null_plan:
+            for _ in range(self.coders_per_slot):
+                t0_prompts.append(format_coder_turn0_prompt(prefix, None))
+                t0_slot_ids.append(NULL_PLAN_ID)
+                t0_fams.append(NULL_PLAN_ID)
+                t0_plan_refs.append(None)
+
+        t0_completions = list(coder_generate_fn(t0_prompts)) if t0_prompts else []
+        if len(t0_completions) != len(t0_prompts):
+            raise ValueError(f"Expected {len(t0_prompts)} Turn-0 Coder outputs, got {len(t0_completions)}")
+
+        t0_entries, t0_swarm_rows = self._evaluate_coders(
+            spec,
+            prefix,
+            t0_prompts,
+            t0_completions,
+            slot_ids=t0_slot_ids,
+            layout_families=t0_fams,
+            plans=t0_plan_refs,
+            turn=0,
+        )
+        t0_swarm_xml = format_privileged_swarm_table(t0_swarm_rows, target_arch=arch, problem_id=pid)
+
+        ref_compile_ver = next(
+            (e["ver"] for e in t0_entries if ((e["ver"].get("compile_timing") or {}).get("median_ms") or 0) > 0),
+            None,
+        )
+        r_compile = compile_baseline_reward(spec, ref_compile_ver)
+
+        # Shared LOO across all (k + 1) * n Turn-0 Coder rollouts; gate m_coder = 1[A_coder > 0 and R > R_compile]
+        t0_coder_advs, _ = loo_group_advantages([e["reward"] for e in t0_entries])
+        t0_coder_gates = [
+            1 if (adv > 0.0 and float(e["reward"]) > r_compile) else 0
+            for e, adv in zip(t0_entries, t0_coder_advs, strict=True)
+        ]
+        coders_out: list[CoderOutcome] = [
+            CoderOutcome(
+                coder_id=e["coder_id"],
+                slot_id=e["slot_id"],
+                turn=0,
+                layout_family=e["layout_family"],
+                norm_group=(pid, "coder", 0),
+                loss_weight=self.coder_loss_weight,
+                student_prompt=e["student_prompt"],
+                teacher_prompt=e["teacher_prompt"],
+                completion=e["completion"],
+                code=e["code"],
+                reward=e["reward"],
+                advantage=adv,
+                sdpg_gate=gate,
+                is_null_plan=e["is_null_plan"],
+                verification=e["ver"],
+                reward_breakdown=e["rb"],
+                summary_flags=e["flags"],
+            )
+            for e, adv, gate in zip(t0_entries, t0_coder_advs, t0_coder_gates, strict=True)
+        ]
+
+        # Turn-0 Prescriber: LOO over MEAN child returns (zero linear subtraction) + non-canceling R_bar > R_bar_null gate
+        null_rewards = [c.reward for c in coders_out if c.is_null_plan]
+        null_best = max(null_rewards) if null_rewards else None
+        null_mean = (sum(null_rewards) / len(null_rewards)) if null_rewards else None
+
+        prescribers_out: list[PrescriberOutcome] = []
+        if t0_plans:
+            t0_p_raw: list[float] = []
+            for j in range(len(t0_plans)):
+                slot_r = [c.reward for c in coders_out if c.slot_id == f"plan_{j}"]
+                r_bar = (sum(slot_r) / len(slot_r)) if slot_r else -1.0
+                t0_p_raw.append(round(r_bar, 6))
+            t0_p_advs, _ = loo_group_advantages(t0_p_raw)
+            t0_p_gates = [
+                1 if (adv > 0.0 and (null_mean is None or r_bar > null_mean)) else 0
+                for r_bar, adv in zip(t0_p_raw, t0_p_advs, strict=True)
+            ]
+            t0_p_teacher = format_prescriber_teacher_prompt(
+                prefix, t0_swarm_xml, turn=0, num_plans=self.num_plans
+            )
+            for j, (plan, raw_r, adv, gate) in enumerate(
+                zip(t0_plans, t0_p_raw, t0_p_advs, t0_p_gates, strict=True)
+            ):
+                p_val = validate_strategist_plan(plan)
+                prescribers_out.append(
+                    PrescriberOutcome(
+                        prescriber_id=f"t0_plan_{j}",
+                        slot_id=f"plan_{j}",
+                        turn=0,
+                        layout_family=str(plan.layout_family),
+                        norm_group=(pid, "prescriber", 0),
+                        loss_weight=self.prescriber_loss_weight,
+                        student_prompt=t0_prescriber_prompt,
+                        teacher_prompt=t0_p_teacher,
+                        completion=plan.to_json(indent=2),
+                        plan_valid=t0_port_valid and p_val.valid,
+                        raw_reward=raw_r,
+                        advantage=adv,
+                        sdpg_gate=gate,
+                        validation_errors=t0_port_errs if not t0_port_valid else p_val.errors,
+                    )
+                )
+
+        # ------------------------------------------------------------------
+        # Turn 1: Top-2 distinct parents (Code_0^(0) != Code_0^(1)) Markovian reset
+        # ------------------------------------------------------------------
+        top_parents = _select_top_distinct_parents(coders_out, k=max(1, self.turn1_branches))
+        best_t0 = top_parents[0]
+        code_0 = best_t0.code
+        r_code_0 = float(best_t0.reward)
+        diag_0 = format_zygote_repair_diag(best_t0.verification, max_chars=200)
+        parent_diags = [format_zygote_repair_diag(p.verification, max_chars=200) for p in top_parents]
+        t1_swarm_xml: str | None = None
+
+        if self.enable_turn1 and top_parents and self.turn1_branches > 0:
+            t1_prompts: list[str] = []
+            t1_slot_ids: list[str] = []
+            t1_fams: list[str] = []
+            t1_plans: list[PrescriberPlan | None] = []
+            t1_p_prompts: list[str] = []
+            t1_p_comps: list[str] = []
+            t1_p_valids: list[bool] = []
+            t1_p_errs: list[list[str]] = []
+
+            if self.num_plans > 0:
+                if prescriber_generate_fn is None:
+                    raise ValueError("prescriber_generate_fn is required for Turn 1 when num_plans > 0.")
+                t1_p_prompts = [
+                    format_prescriber_turn1_prompt(prefix, p.code, d)
+                    for p, d in zip(top_parents, parent_diags, strict=True)
+                ]
+                t1_p_comps = list(prescriber_generate_fn(t1_p_prompts))
+                if len(t1_p_comps) != len(t1_p_prompts):
+                    raise ValueError(f"Expected {len(t1_p_prompts)} Turn-1 Prescriber outputs, got {len(t1_p_comps)}")
+                for b_idx, (parent_b, p_comp) in enumerate(zip(top_parents, t1_p_comps, strict=True)):
+                    plan_1, ok_1, err_1 = self._parse_single_plan(p_comp)
+                    t1_p_valids.append(ok_1)
+                    t1_p_errs.append(err_1)
+                    t1_slot_ids.append(f"turn1_plan_{b_idx}")
+                    t1_fams.append(str(plan_1.layout_family) if plan_1 is not None else "unparsed")
+                    t1_plans.append(plan_1)
+                    t1_prompts.append(format_coder_turn1_prompt(prefix, parent_b.code, plan_1=plan_1))
+            else:
+                for b_idx, (parent_b, diag_b) in enumerate(zip(top_parents, parent_diags, strict=True)):
+                    t1_slot_ids.append(f"turn1_{NULL_PLAN_ID}_{b_idx}")
+                    t1_fams.append(NULL_PLAN_ID)
+                    t1_plans.append(None)
+                    t1_prompts.append(format_coder_turn1_prompt(prefix, parent_b.code, plan_1=None, diag_0=diag_b))
+
+            t1_completions = list(coder_generate_fn(t1_prompts))
+            if len(t1_completions) != len(t1_prompts):
+                raise ValueError(f"Expected {len(t1_prompts)} Turn-1 Coder outputs, got {len(t1_completions)}")
+
+            t1_entries, t1_swarm_rows = self._evaluate_coders(
+                spec,
+                prefix,
+                t1_prompts,
+                t1_completions,
+                slot_ids=t1_slot_ids,
+                layout_families=t1_fams,
+                plans=t1_plans,
+                turn=1,
+                code_0_list=[p.code for p in top_parents],
+                diag_0_list=parent_diags if self.num_plans == 0 else [None] * len(top_parents),
+            )
+            t1_swarm_xml = format_privileged_swarm_table(t1_swarm_rows, target_arch=arch, problem_id=pid)
+
+            if ref_compile_ver is None:
+                ref_compile_ver = next(
+                    (e["ver"] for e in t1_entries if ((e["ver"].get("compile_timing") or {}).get("median_ms") or 0) > 0),
+                    None,
+                )
+                r_compile = compile_baseline_reward(spec, ref_compile_ver)
+
+            t1_c_advs, _ = loo_group_advantages([e["reward"] for e in t1_entries])
+            t1_c_gates = [
+                1 if (adv > 0.0 and float(e["reward"]) > r_compile) else 0
+                for e, adv in zip(t1_entries, t1_c_advs, strict=True)
+            ]
+            for e, adv, gate in zip(t1_entries, t1_c_advs, t1_c_gates, strict=True):
+                coders_out.append(
+                    CoderOutcome(
+                        coder_id=e["coder_id"],
+                        slot_id=e["slot_id"],
+                        turn=1,
+                        layout_family=e["layout_family"],
+                        norm_group=(pid, "coder", 1),
+                        loss_weight=self.coder_loss_weight,
+                        student_prompt=e["student_prompt"],
+                        teacher_prompt=e["teacher_prompt"],
+                        completion=e["completion"],
+                        code=e["code"],
+                        reward=e["reward"],
+                        advantage=adv,
+                        sdpg_gate=gate,
+                        is_null_plan=self.num_plans == 0,
+                        verification=e["ver"],
+                        reward_breakdown=e["rb"],
+                        summary_flags=e["flags"],
+                    )
+                )
+
+            if self.num_plans > 0:
+                # Non-canceling Turn-1 Prescriber Delta R across distinct parents: R(Code_1^(b)) - R(Code_0^(b))
+                delta_rs = [
+                    round(float(e["reward"]) - float(parent_b.reward), 6)
+                    for e, parent_b in zip(t1_entries, top_parents, strict=True)
+                ]
+                t1_p_advs, _ = loo_group_advantages(delta_rs)
+                t1_p_gates = [1 if (adv > 0.0 and dr > 0.0) else 0 for dr, adv in zip(delta_rs, t1_p_advs, strict=True)]
+                for b_idx, (parent_b, diag_b, p_prompt_b, sid, fam, ok_1, err_1, comp_1, dr, adv, gate) in enumerate(
+                    zip(
+                        top_parents,
+                        parent_diags,
+                        t1_p_prompts,
+                        t1_slot_ids,
+                        t1_fams,
+                        t1_p_valids,
+                        t1_p_errs,
+                        t1_p_comps,
+                        delta_rs,
+                        t1_p_advs,
+                        t1_p_gates,
+                        strict=True,
+                    )
+                ):
+                    t1_p_teacher = format_prescriber_teacher_prompt(
+                        prefix, t1_swarm_xml, turn=1, code_0=parent_b.code, diag_0=diag_b
+                    )
+                    prescribers_out.append(
+                        PrescriberOutcome(
+                            prescriber_id=f"t1_plan_{b_idx}",
+                            slot_id=sid,
+                            turn=1,
+                            layout_family=fam,
+                            norm_group=(pid, "prescriber", 1),
+                            loss_weight=self.prescriber_loss_weight,
+                            student_prompt=p_prompt_b,
+                            teacher_prompt=t1_p_teacher,
+                            completion=comp_1,
+                            plan_valid=ok_1,
+                            raw_reward=dr,
+                            advantage=adv,
+                            sdpg_gate=gate,
+                            validation_errors=err_1,
+                        )
+                    )
+
+        n_c = len(coders_out)
+        n_p = len(prescribers_out)
+        metrics = {
+            "num_prescribers": float(n_p),
+            "num_coders": float(n_c),
+            "turn0_best_reward": r_code_0,
+            "null_plan_mean_reward": float(null_mean) if null_mean is not None else 0.0,
+            "null_plan_best_reward": float(null_best) if null_best is not None else 0.0,
+            "compile_baseline_reward": float(r_compile),
+            "turn1_distinct_parents": float(len(top_parents)),
+            "best_coder_reward": max((c.reward for c in coders_out), default=-1.0),
+            "best_speedup_vs_compile": max(
+                (float(c.reward_breakdown.get("speedup_vs_compile", 0.0)) for c in coders_out),
+                default=0.0,
+            ),
+            "coder_pass_rate": sum(1.0 for c in coders_out if c.verification.get("correctness_passed")) / max(1, n_c),
+            "coder_positive_gate_rate": sum(float(c.sdpg_gate) for c in coders_out) / max(1, n_c),
+            "prescriber_positive_gate_rate": sum(float(p.sdpg_gate) for p in prescribers_out) / max(1, n_p),
+        }
+        return PrescriberCoderRolloutBatch(
+            problem_id=pid,
+            shared_prefix=prefix,
+            mode=mode,
+            null_plan_mean_reward=null_mean,
+            null_plan_best_reward=null_best,
+            compile_baseline_reward=r_compile,
+            best_turn0_code=code_0,
+            best_turn0_reward=r_code_0,
+            diag_0=diag_0,
+            turn1_parent_codes=[p.code for p in top_parents],
+            turn1_parent_rewards=[float(p.reward) for p in top_parents],
+            turn0_swarm_table_xml=t0_swarm_xml,
+            turn1_swarm_table_xml=t1_swarm_xml,
+            prescribers=prescribers_out,
+            coders=coders_out,
+            metrics=metrics,
+        )

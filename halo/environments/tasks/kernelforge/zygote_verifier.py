@@ -725,6 +725,69 @@ def format_privileged_teacher_feedback(
     return "\n".join(lines)
 
 
+def format_privileged_swarm_table(
+    worker_outcomes: list[dict[str, Any]],
+    *,
+    target_arch: str = "SM89",
+    problem_id: str = "",
+) -> str:
+    """Format compact <privileged_swarm_table> summarizing evaluated workers for Strategist SDPG teacher passes."""
+    hw = resolve_hardware_spec(target_arch)
+    header_pid = f" problem_id={problem_id!r}" if problem_id else ""
+    lines: list[str] = [f"<privileged_swarm_table arch={hw.arch_key!r}{header_pid}>"]
+    for idx, rec in enumerate(worker_outcomes):
+        wid = rec.get("worker_id", f"w_{idx}")
+        layout = rec.get("layout_family", "unknown")
+        passed = bool(rec.get("correctness_passed") and rec.get("ast_passed", True))
+        speedup = float(rec.get("speedup_vs_compile", 0.0) or 0.0)
+        reward = float(rec.get("reward", 0.0) or 0.0)
+        regime = rec.get("bottleneck_regime", "unknown")
+        n_spills = int(rec.get("n_spills", 0) or 0)
+        n_regs = int(rec.get("n_regs", 0) or 0)
+        ptx_status = str(rec.get("ptx_status", f"regs={n_regs},spills={n_spills}"))
+        repaired = " repaired=yes" if rec.get("repaired") else ""
+        lines.append(
+            f"worker={wid} layout={layout} pass={'PASS' if passed else 'FAIL'} "
+            f"speedup={speedup:.3f}x reward={reward:.4f} regime={regime} ptx=[{ptx_status}]{repaired}"
+        )
+    lines.append("</privileged_swarm_table>")
+    return "\n".join(lines)
+
+
+def format_zygote_repair_diag(
+    verification: dict[str, Any],
+    *,
+    max_chars: int = 240,
+) -> str:
+    """Format compact ~60-token Zygote diagnostic block for single-turn isolated worker repair."""
+    parts: list[str] = []
+    if not verification.get("ast_passed", True):
+        viols = (verification.get("ast_result") or {}).get("violations") or []
+        parts.append(f"ast_fail={viols[:2]}")
+    elif verification.get("crashed") or verification.get("timed_out"):
+        err = verification.get("error") or verification.get("crash_info") or "worker_crash_or_timeout"
+        parts.append(f"crash={str(err)[:90]}")
+    elif not verification.get("correctness_passed", False):
+        cases = verification.get("case_reports") or []
+        failed = [c for c in cases if not c.get("passed", False)]
+        if failed:
+            fc = failed[0]
+            parts.append(f"parity_fail={fc.get('case')} max_abs={fc.get('max_abs')} rel_l2={fc.get('rel_l2')}")
+        else:
+            parts.append("parity_fail=mismatch")
+    kernels_meta = verification.get("kernels_metadata") or []
+    for km in kernels_meta[:2]:
+        ptx = km.get("ptx") or {}
+        parts.append(
+            f"k={km.get('kernel_name', '?')} regs={km.get('n_regs', 0)} spills={km.get('n_spills', 0)} "
+            f"v4={ptx.get('vec4_load_ratio', 0.0):.2f} wgmma={ptx.get('wgmma_count', 0)} mma={ptx.get('mma_sync_count', 0)}"
+        )
+    body = " | ".join(parts) if parts else "status=ok"
+    if len(body) > max_chars:
+        body = body[: max_chars - 3] + "..."
+    return f"<zygote_diag_60tok>{body}</zygote_diag_60tok>"
+
+
 def _perturb_tensor_for_case(t: Any, case_idx: int, seed: int) -> Any:
     if not isinstance(t, torch.Tensor):
         return t
