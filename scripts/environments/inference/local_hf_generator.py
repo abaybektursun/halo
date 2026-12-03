@@ -82,11 +82,11 @@ def load_local_hf_model_and_tokenizer(
     use_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
 
     cfg_source = model_id
-    cfg_rev = revision
+    cfg_rev = None if (cfg_source and Path(cfg_source).is_dir()) else revision
     if adapter_path and not model_id:
         peft_cfg = PeftConfig.from_pretrained(adapter_path)
         cfg_source = peft_cfg.base_model_name_or_path
-        cfg_rev = peft_cfg.revision or revision
+        cfg_rev = None if (cfg_source and Path(cfg_source).is_dir()) else (peft_cfg.revision or revision)
 
     build_attn: str | None = None
     if use_cuda and cfg_source:
@@ -111,7 +111,7 @@ def load_local_hf_model_and_tokenizer(
             model_id,
             "causal_lm",
             is_peft=False,
-            revision=revision,
+            revision=cfg_rev,
             trust_remote_code=False,
             dtype=torch_dtype,
             device_map=device,
@@ -129,7 +129,8 @@ def load_local_hf_model_and_tokenizer(
     finalize_loaded_model(model)
     model.eval()
 
-    tokenizer = AutoTokenizer.from_pretrained(tok_source, revision=revision if not adapter_path else None)
+    tok_rev = None if (adapter_path or Path(tok_source).is_dir()) else cfg_rev
+    tokenizer = AutoTokenizer.from_pretrained(tok_source, revision=tok_rev)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = "<|endoftext|>" if "<|endoftext|>" in tokenizer.get_vocab() else tokenizer.eos_token
     return model, tokenizer
