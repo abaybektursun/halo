@@ -15,11 +15,21 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Replaced TRL's per-batch Python segment-tree BFD packing loop in `halo/data/pipeline/coordinated_map.py` with a zero-copy PyArrow C++17 `IS-BFD-FIFO` sequence packer (`halo/data/pipeline/bfd_packer.py` and `halo/data/pipeline/is_bfd_fifo.cpp`). Reading PyArrow list offset and value buffers directly in C++ eliminates Python list boxing and multi-worker dataset pickling, while intrusive FIFO queues over a 64-ary hierarchical successor bitmap preserve TRL's exact tie-breaking and bin assignment bit-for-bit across single-threaded, multi-threaded, and overflow modes (`bfd`, `bfd_split`), with an automatic TRL fallback when `g++` or compatible buffer types are unavailable.
+1. **Batched Rust fast text tokenization (`halo/data/pipeline/text_rows.py`, `halo/data/preprocessed/tokenization.py`)**: Replaced per-row `tokenizer(...)` Python calls and per-token `[1]` attention-mask Python lists with `build_text_batch_processor` (`batch_size=1000`), invoking `backend_tokenizer.encode_batch(..., add_special_tokens=False)` and building typed `list<int32>` / `list<int8>` PyArrow tables directly (with guards excluding `GigatokenTokenizerProxy` and slow/non-backend tokenizers, plus `split_special_tokens` handling).
+2. **Vectorized Arrow rejection filtering (`halo/data/pipeline/coordinated_map.py`)**: Added a zero-boxing PyArrow/NumPy predicate (`_filter_valid_arrow_batch`, `batched=True`, `batch_size=10_000`) for `coordinated_filter(..., is_valid_example)` on integer-list `input_ids` and `attention_mask` columns while preserving dataset format, column projections, and cache keys.
+3. **Zero-copy C++17 `IS-BFD-FIFO` sequence packer (`halo/data/pipeline/bfd_packer.py`, `halo/data/pipeline/is_bfd_fifo.cpp`)**: Replaced per-batch Python TRL BFD loops in `coordinated_pack` with a zero-copy PyArrow C++17 `IS-BFD-FIFO` packer using `std::thread` parallelism (respecting `os.sched_getaffinity`), intrusive FIFO queues over a 64-ary hierarchical successor bitmap (`O(D log_64 C)`), `TMPDIR`-only `.so` compilation via atomic rename, and automatic TRL `_pack_bfd` fallback.
 
 ## Result
 
-Pending official `compare.py run qwen3-4b-data-processing-cpu16 --base 2e91de0e3aab1387d608845ecc3ec119c7924775` measurement (Milestone 1 correctness and convention push).
+Measured via official `scripts/benchmarks/reference/compare.py run qwen3-4b-data-processing-cpu16 --base 2e91de0e3aab1387d608845ecc3ec119c7924775` (3 interleaved repeats per side + 1 discarded warm-up per side, CPU only on 16 pinned CPUs `0-15` over `HuggingFaceFW/fineweb-edu` `sample-10BT` 100k sample):
+
+- **Baseline (`2e91de0e3aab`)**: `2650.2` rows/s (median clock `37.733s`, launch `45.7s`, `474.943` CPU-s)
+- **Head (`9ef0eb7ffa1c`)**: `3855.6` rows/s (median clock `25.936s`, launch `36.1s`, warm-up `36.2s`, `304.349` CPU-s)
+- **Speedup**: **1.4549x (+45.49%)**, saving **11.8s** in the clock and **9.6s** from launch to exit (`noise_margin = 0.0316`), all `judging.py` checks passed (`inputs`, `batch_digests`, `cold_launches`, `whole_launch`).
+- **Bit-exactness**: Identical `content_sha256` (`f96a80787a9fa0b95ae2d88fb1ee81558235df3e703c5043fb928f9cd61f4211`) across all `22199` packed rows and `90590358` tokens (`batch_digests` match with zero differences).
+- **Median stage breakdown (`base-3` -> `head-3`)**: `load` `2.287s -> 2.334s`, `tokenize` `27.336s -> 22.523s`, `filter` `6.890s -> 0.139s`, `pack` `0.927s -> 0.672s`, `write` `0.284s -> 0.250s`.
+
+Artifacts in [`competition/artifacts/qwen3-4b-data-processing-cpu16/result.json`](artifacts/qwen3-4b-data-processing-cpu16/result.json), [`base-3-launch.log`](artifacts/qwen3-4b-data-processing-cpu16/base-3-launch.log), and [`head-3-launch.log`](artifacts/qwen3-4b-data-processing-cpu16/head-3-launch.log).
 
 ## How to reproduce
 
@@ -27,7 +37,7 @@ Pending official `compare.py run qwen3-4b-data-processing-cpu16 --base 2e91de0e3
 python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-cpu16
 ```
 
-1 GPU nominal field in manifest for CPU preparation row (runs CPU-only on 16 pinned CPUs using `scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml`).
+Runs CPU-only on 16 pinned CPUs using `scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml` (`0.6` minutes per head launch; `gpus: 1` nominal manifest field).
 
 ## What it builds on
 
@@ -35,7 +45,8 @@ python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-
 
 ## Limits
 
-Native C++ acceleration handles `ListArray` and `LargeListArray` columns with fixed-width non-boolean primitive elements and no child nulls; unsupported columns or environments without `g++` fall back automatically to TRL `_pack_bfd`. Compilation uses `TMPDIR` only, never modifying interpreter or checkout directories.
+- Native C++ BFD packing handles `ListArray` and `LargeListArray` columns with fixed-width non-boolean primitive elements and no child nulls; unsupported schemas or absent `g++` fall back automatically to TRL `_pack_bfd`. Compilation uses `TMPDIR` only, never writing into the interpreter or checkout directory.
+- Batched text tokenization requires a fast tokenizer (`is_fast=True` with `backend_tokenizer.encode_batch`) and excludes `GigatokenTokenizerProxy`.
 
 ## Acknowledgment
 
