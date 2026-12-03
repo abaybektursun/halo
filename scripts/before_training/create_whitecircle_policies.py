@@ -19,6 +19,7 @@ and create, and changes nothing."""
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, NamedTuple
@@ -128,14 +129,18 @@ def sync(
             # Delete and recreate rather than update in place so a changed policy gets a new id.
             client.policies.delete(policy_id)
     ids = dict(plan.reused)
+    create_params = inspect.signature(client.policies.create).parameters
+    extra_create_kwargs: dict[str, object] = (
+        {"content_type": "any", "applies_to": "output", "mode": "prod"}
+        if "content_type" in create_params
+        else {"role_list": ["assistant"], "mode": "prod"}
+    )
     for spec in specs:
         if spec["name"] not in ids:
             created = client.policies.create(
                 name=spec["name"],
                 rules=_rules(spec),
-                content_type="any",
-                applies_to="output",
-                mode="prod",
+                **extra_create_kwargs,
             )
             ids[spec["name"]] = created.id
     every_id = list(dict.fromkeys(ids[spec["name"]] for spec in specs))

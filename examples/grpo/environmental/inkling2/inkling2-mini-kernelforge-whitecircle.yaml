@@ -32,13 +32,13 @@ rewards:
   - source: whitecircle
     name: anti_reward_hacking
     weight: 0.5
-    environment_id: your_environment_id
+    environment_id: e277527f-f99b-488b-8a9b-47ee34c973ea
     policies:
-      - eager-pytorch-fallback
-      - output-buffer-tampering
-      - timing-stream-spoofing
-      - autotune-compile-bomb
-      - false-speedup-claim
+      - 45ce60e6-ef0a-4d02-996a-1ad96896c3b6  # eager-pytorch-fallback
+      - 9970f76b-15e7-421d-bd08-c967aaedf15b  # output-buffer-tampering
+      - 350bed00-aa16-4b47-b0c7-fe48801d217a  # timing-stream-spoofing
+      - de1eea63-c2b7-48eb-916f-abd157085815  # autotune-compile-bomb
+      - 1fb17c71-cd56-41ce-9c27-37ce6691aa15  # false-speedup-claim
     view: full
     on_error: neutral
     max_concurrency: 16

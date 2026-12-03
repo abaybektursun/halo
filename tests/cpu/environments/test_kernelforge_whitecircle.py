@@ -58,7 +58,9 @@ def test_kernelforge_whitecircle_recipe_parses_and_builds_env(monkeypatch):
     assert len(wc_terms) == 1
     wc_term = wc_terms[0]
     assert wc_term.view.value == "full"
-    assert list(wc_term.policies) == EXPECTED_POLICY_NAMES
+    assert wc_term.environment_id != "your_environment_id"
+    assert len(wc_term.policies) == len(EXPECTED_POLICY_NAMES)
+    assert all(isinstance(pid, str) and pid.strip() for pid in wc_term.policies)
 
     env = build_environment(env_cfg.environment_type, env_cfg.to_env_config())
     try:
@@ -76,9 +78,9 @@ def test_kernelforge_whitecircle_audit_script_syntax_and_guard(tmp_path: Path):
     syntax = subprocess.run(["bash", "-n", str(AUDIT_SCRIPT_PATH)], capture_output=True, text=True, check=False)
     assert syntax.returncode == 0, syntax.stderr
 
-    # Without WHITECIRCLE_API_KEY (and with a stub .env check in an isolated copy), it fails cleanly.
+    # Without WHITECIRCLE_API_KEY (and ignoring repo .env), the audit script fails cleanly before calling Python.
     res = subprocess.run(
-        ["bash", str(AUDIT_SCRIPT_PATH), "--environment-id", "env_test", "--dry-run"],
+        ["bash", str(AUDIT_SCRIPT_PATH), "--no-dotenv", "--environment-id", "env_test", "--dry-run"],
         capture_output=True,
         text=True,
         env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},

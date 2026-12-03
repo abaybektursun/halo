@@ -19,6 +19,7 @@ OUTPUT_PATH="${DEFAULT_OUTPUT}"
 PATCHED_RECIPE_OUT=""
 DRY_RUN=false
 SKIP_OFFLINE_SCORE=false
+USE_DOTENV=true
 ANSWER_FIELD="answer"
 
 usage() {
@@ -37,6 +38,7 @@ Options:
   --answer-field FIELD     Row field passed as --answer_field to score-offline-grpo (default: answer; "" to omit).
   --dry-run                Preview policy sync plan without mutating White Circle or scoring trajectories.
   --skip-score             Create/sync policies only, skip score-offline-grpo.
+  --no-dotenv              Ignore repository .env file (use only current environment variables).
   -h, --help               Show this help text.
 EOF
 }
@@ -51,12 +53,13 @@ while [[ $# -gt 0 ]]; do
         --answer-field) ANSWER_FIELD="$2"; shift 2 ;;
         --dry-run) DRY_RUN=true; shift ;;
         --skip-score) SKIP_OFFLINE_SCORE=true; shift ;;
+        --no-dotenv) USE_DOTENV=false; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
     esac
 done
 
-if [[ -f "${REPO_ROOT}/.env" ]]; then
+if [[ "${USE_DOTENV}" == "true" && -f "${REPO_ROOT}/.env" ]]; then
     set -a
     # shellcheck disable=SC1091
     source "${REPO_ROOT}/.env"
@@ -79,14 +82,10 @@ PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || command -v python)}"
 export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 
 run_halo_tool() {
-    local cli_name="$1"
+    local _cli_name="$1"
     local script_path="$2"
     shift 2
-    if command -v halo >/dev/null 2>&1; then
-        halo run "${cli_name}" -- "$@"
-    else
-        "${PYTHON_BIN}" "${REPO_ROOT}/${script_path}" "$@"
-    fi
+    "${PYTHON_BIN}" "${REPO_ROOT}/${script_path}" "$@"
 }
 
 echo "[1/3] Syncing KernelForge anti-reward-hacking policies from ${POLICIES_JSON}..."
