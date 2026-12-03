@@ -62,10 +62,12 @@ from halo.environments.tasks.kernelforge.zygote_verifier import (
     runtime_cap_autotune_configs,
 )
 from scripts.environments.inference.eval_kernelforge import (
+    _aggregate_seed_summaries,
     evaluate_predictions_offline,
     evaluate_prescriber_coder_mode,
     role_generation_params,
 )
+from scripts.environments.inference.local_hf_generator import parse_inkling_raw_completion
 from scripts.environments.preparation.generate_kernelforge_dataset import (
     assert_disjoint_seed_ranges,
     build_dataset_splits,
@@ -73,6 +75,8 @@ from scripts.environments.preparation.generate_kernelforge_dataset import (
 from scripts.environments.preparation.generate_kernelforge_dataset import (
     main as generate_dataset_main,
 )
+from scripts.environments.preparation.kernelforge_sdpg_bakeoff import batches_to_self_distill_rows
+from scripts.environments.preparation.prepare_kernelforge_suites import _estimate_kb_roofline
 
 CLEAN_TRITON_KERNEL = """import torch
 import torch.nn as nn
@@ -757,13 +761,44 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
             ]
 
         oneshot_sum, _ = evaluate_prescriber_coder_mode(env, rows, mode="oneshot", generate_fn=_eval_gen, num_plans=3)
+        trajs_out: list[dict] = []
+        oneshot_sa_sum, _ = evaluate_prescriber_coder_mode(
+            env, rows, mode="oneshot", generate_fn=_eval_gen, num_plans=0, prompt_batch_size=2, trajectories_out=trajs_out
+        )
         swarm_sum, _ = evaluate_prescriber_coder_mode(env, rows, mode="swarm", generate_fn=_eval_gen, num_plans=3)
         sa_sum, _ = evaluate_prescriber_coder_mode(env, rows, mode="swarm", generate_fn=_eval_gen, num_plans=0)
         assert oneshot_sum["correctness_rate"] == 0.0
+        assert oneshot_sa_sum["correctness_rate"] == 1.0 and oneshot_sa_sum["fast_1_5"] == 0.0 and len(trajs_out) == 1
+        assert "completions" in trajs_out[0] and "prompt" in trajs_out[0]
         assert swarm_sum["correctness_rate"] == 1.0 and swarm_sum["fast_1_5"] == 1.0
         assert sa_sum["correctness_rate"] == 1.0 and sa_sum["fast_1_5"] == 0.0
+
+        agg = _aggregate_seed_summaries({42: swarm_sum, 43: sa_sum})
+        assert agg["num_seeds"] == 2 and agg["fast_1_5_mean"] == pytest.approx(0.5, abs=1e-4)
+
+        sd_rows, offline_t, sd_stats = batches_to_self_distill_rows(
+            [batch],
+            {(batch.coders[0].student_prompt, batch.coders[0].completion): ("think_0", batch.coders[0].completion, "")},
+            num_plans=3,
+        )
+        assert sd_stats["problems"] == 1 and len(offline_t) == len(batch.coders)
+        assert any(r["role"] == "prescriber" and r["reasoning_effort"] == "high" for r in sd_rows)
+        assert any(r["role"] == "coder" and r["reasoning_effort"] == "medium" for r in sd_rows)
     finally:
         env.close()
+
+
+def test_inkling_raw_parser_and_kernelbench_roofline_estimator():
+    reasoning, content = parse_inkling_raw_completion(
+        "<|message_model|><|content_thinking|>plan X<|end_message|>"
+        "<|message_model|><|content_text|>```python\npass\n```<|end_message|><|content_model_end_sampling|>"
+    )
+    assert reasoning == "plan X" and "pass" in content
+    _, clipped = parse_inkling_raw_completion("<|message_model|><|content_thinking|>partial code")
+    assert "partial code" in clipped
+
+    shapes, mb, fl = _estimate_kb_roofline("batch_size = 1024\nin_features = 4096\nout_features = 2048\n", "grouped_gemm_epilogue")
+    assert shapes["batch_size"] == 1024 and mb > 0 and fl > 0
 
 
 if __name__ == "__main__":

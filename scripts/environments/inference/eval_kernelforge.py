@@ -41,6 +41,11 @@ from halo.environments.tasks.kernelforge.search_space import (
 from halo.inference.openai_client import build_openai_client, chat_completion
 from halo.log import configure_cli_logging
 from scripts.cli_arguments import add_openai_endpoint_args
+from scripts.environments.inference.local_hf_generator import (
+    LocalInklingGenerator,
+    evaluate_general_check,
+    load_local_hf_model_and_tokenizer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +213,41 @@ def _summarize_worker_record(pid: str, env: KernelForgeEnvironment, spec: dict[s
     }
 
 
+def _best_candidate_record(candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    return max(
+        candidates,
+        key=lambda r: (
+            1 if (r["ast_passed"] and r["correctness_passed"]) else 0,
+            -int(r["n_spills"]),
+            float(r["speedup_vs_compile"]),
+            float(r["reward"]),
+        ),
+    )
+
+
+def _trajectory_entry(
+    row: dict[str, Any],
+    pid: str,
+    seed: int,
+    eval_mode: str,
+    num_plans: int,
+    prompt_text: str,
+    completion_text: str,
+    best: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "id": pid,
+        "seed": seed,
+        "eval_mode": eval_mode,
+        "num_plans": num_plans,
+        "prompt": [{"role": "user", "content": prompt_text}],
+        "completions": [[{"role": "assistant", "content": completion_text}]],
+        "answer": row.get(ANSWER_KEY, ""),
+        "reward": best["reward"],
+        "metrics": {k: best[k] for k in ("ast_passed", "correctness_passed", "fast_1_0", "fast_1_2", "fast_1_5", "speedup_vs_compile")},
+    }
+
+
 def evaluate_prescriber_coder_mode(
     env: KernelForgeEnvironment,
     dataset_rows: list[dict[str, Any]],
@@ -215,88 +255,129 @@ def evaluate_prescriber_coder_mode(
     mode: str,
     generate_fn: Callable[[list[str]], list[str]],
     num_plans: int = 3,
+    prompt_batch_size: int = 16,
+    seed: int = 42,
+    trajectories_out: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Zero-confound Prescriber-Coder evaluation: ``oneshot`` (0 retries) vs ``swarm`` (k plans + NULL_PLAN)."""
     if mode not in ("oneshot", "swarm", "single_agent"):
         raise ValueError(f"Expected mode in ('oneshot', 'swarm', 'single_agent'), got {mode!r}")
 
-    records: list[dict[str, Any]] = []
+    direct_single_agent = mode == "single_agent" or (mode in ("oneshot", "swarm") and int(num_plans) == 0)
+    k_port = 1 if mode == "oneshot" else max(1, int(num_plans))
+    batch_sz = max(1, int(prompt_batch_size))
+
+    prepared: list[tuple[int, dict[str, Any], str, dict[str, Any], str]] = []
     for idx, row in enumerate(dataset_rows):
         raw_spec = _row_to_spec(row, env.target_arch, idx)
         parsed_spec = _parse_problem_spec({ANSWER_KEY: raw_spec}, env.target_arch)
         pid = str(raw_spec["problem_id"])
         prefix = build_prescriber_coder_prefix(raw_spec)
+        prepared.append((idx, row, pid, parsed_spec, prefix))
 
-        if mode == "single_agent" or (mode == "swarm" and int(num_plans) == 0):
-            c_prompt = format_coder_turn0_prompt(prefix, None)
-            c_reply = generate_fn([c_prompt])[0]
-            t0 = time.perf_counter_ns()
-            best = _summarize_worker_record(
-                pid, env, parsed_spec, extract_python_source(c_reply) or c_reply, (time.perf_counter_ns() - t0) / 1e6
-            )
-            best["eval_mode"] = "single_agent"
-            records.append(best)
-            continue
+    def _batched_gen(prompts: list[str]) -> list[str]:
+        if not prompts:
+            return []
+        if batch_sz >= len(prompts):
+            return list(generate_fn(prompts))
+        outs: list[str] = []
+        for s in range(0, len(prompts), batch_sz):
+            outs.extend(generate_fn(prompts[s : s + batch_sz]))
+        return outs
 
-        k_port = 1 if mode == "oneshot" else max(1, int(num_plans))
-        pr_prompt = format_prescriber_turn0_prompt(prefix, num_plans=k_port)
-        pr_reply = generate_fn([pr_prompt])[0]
-        raw_json = extract_json_payload(pr_reply)
-        plans: list[StrategistPlan] = []
-        try:
-            plans = StrategistPortfolio.from_json(raw_json).plans[:k_port]
-        except Exception:
+    # Phase 1: Batch Prescriber calls (skipped in single_agent / num_plans=0).
+    plans_by_idx: dict[int, list[StrategistPlan]] = {}
+    if not direct_single_agent:
+        pr_prompts = [format_prescriber_turn0_prompt(prefix, num_plans=k_port) for _, _, _, _, prefix in prepared]
+        pr_replies = _batched_gen(pr_prompts)
+        for (idx, _, _, _, _), pr_reply in zip(prepared, pr_replies, strict=True):
+            raw_json = extract_json_payload(pr_reply)
+            plans: list[StrategistPlan] = []
             try:
-                plans = [StrategistPlan.from_json(raw_json)]
+                plans = StrategistPortfolio.from_json(raw_json).plans[:k_port]
             except Exception:
-                plans = []
+                try:
+                    plans = [StrategistPlan.from_json(raw_json)]
+                except Exception:
+                    plans = []
+            plans_by_idx[idx] = plans
 
+    # Phase 2: Batch all Coder prompts across problems.
+    coder_prompts: list[str] = []
+    prompt_slices: dict[int, tuple[int, int, str]] = {}
+    for idx, _, _, _, prefix in prepared:
+        if direct_single_agent:
+            p0 = format_coder_turn0_prompt(prefix, None)
+            prompt_slices[idx] = (len(coder_prompts), len(coder_prompts) + 1, "single_agent")
+            coder_prompts.append(p0)
+            continue
+        plans = plans_by_idx.get(idx, [])
         if mode == "oneshot" and not plans:
-            records.append(
-                {
-                    "id": pid,
-                    "reward": -1.0,
-                    "solve_rate": 0.0,
-                    "ast_passed": False,
-                    "correctness_passed": False,
-                    "n_spills": 0,
-                    "fast_1_0": False,
-                    "fast_1_2": False,
-                    "fast_1_5": False,
-                    "speedup_vs_compile": 0.0,
-                    "selection_ms": 0.0,
-                    "eval_mode": mode,
-                }
-            )
+            prompt_slices[idx] = (0, 0, mode)
+            continue
+        c_list = [format_coder_turn0_prompt(prefix, plan) for plan in plans]
+        if mode == "swarm":
+            c_list.append(format_coder_turn0_prompt(prefix, None))  # +1 NULL_PLAN slot
+        start_c = len(coder_prompts)
+        coder_prompts.extend(c_list)
+        prompt_slices[idx] = (start_c, len(coder_prompts), mode)
+
+    coder_replies = _batched_gen(coder_prompts)
+
+    # Phase 3: Deterministic CUDAZygotePool verification & selection.
+    records: list[dict[str, Any]] = []
+    for idx, row, pid, parsed_spec, _ in prepared:
+        lo, hi, tag_mode = prompt_slices[idx]
+        if lo == hi:
+            fail_rec = {
+                "id": pid,
+                "reward": -1.0,
+                "solve_rate": 0.0,
+                "ast_passed": False,
+                "correctness_passed": False,
+                "n_spills": 0,
+                "fast_1_0": False,
+                "fast_1_2": False,
+                "fast_1_5": False,
+                "speedup_vs_compile": 0.0,
+                "selection_ms": 0.0,
+                "eval_mode": tag_mode,
+            }
+            records.append(fail_rec)
             continue
 
-        c_prompts: list[str] = [format_coder_turn0_prompt(prefix, plan) for plan in plans]
-        if mode == "swarm":
-            c_prompts.append(format_coder_turn0_prompt(prefix, None))  # +1 NULL_PLAN slot
-        c_replies = generate_fn(c_prompts)
+        c_prompts_i = coder_prompts[lo:hi]
+        c_replies_i = coder_replies[lo:hi]
         t0 = time.perf_counter_ns()
-        if mode == "oneshot":
-            code = extract_python_source(c_replies[0]) or c_replies[0]
+        if len(c_replies_i) == 1:
+            code = extract_python_source(c_replies_i[0]) or c_replies_i[0]
             best = _summarize_worker_record(pid, env, parsed_spec, code, (time.perf_counter_ns() - t0) / 1e6)
+            best_idx = 0
         else:
             candidates = [
                 _summarize_worker_record(
                     pid, env, parsed_spec, extract_python_source(rep) or rep, (time.perf_counter_ns() - t0) / 1e6
                 )
-                for rep in c_replies
+                for rep in c_replies_i
             ]
-            best = max(
-                candidates,
-                key=lambda r: (
-                    1 if (r["ast_passed"] and r["correctness_passed"]) else 0,
-                    -int(r["n_spills"]),
-                    float(r["speedup_vs_compile"]),
-                    float(r["reward"]),
-                ),
-            )
+            best = _best_candidate_record(candidates)
+            best_idx = candidates.index(best)
             best["selection_ms"] = round((time.perf_counter_ns() - t0) / 1e6, 3)
-        best["eval_mode"] = mode
+        best["eval_mode"] = tag_mode
         records.append(best)
+        if trajectories_out is not None:
+            trajectories_out.append(
+                _trajectory_entry(
+                    row,
+                    pid,
+                    seed,
+                    tag_mode,
+                    int(num_plans),
+                    c_prompts_i[best_idx],
+                    c_replies_i[best_idx],
+                    best,
+                )
+            )
     return summarize_kernelforge_outcomes(records), records
 
 
@@ -341,7 +422,14 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Evaluate KernelForge-SDPG policies on PyTorch Op-DAG tasks.")
     p.add_argument("--dataset", required=True, help="JSONL eval split produced by generate_kernelforge_dataset.py.")
     add_openai_endpoint_args(p, model_help=None)
-    p.add_argument("--model", default=None, help="Served model name (required unless --predictions_jsonl is set).")
+    p.add_argument("--model", default=None, help="Served model name (required unless --predictions_jsonl or --local_hf_model is set).")
+    p.add_argument("--local_hf_model", default=None, help="Run inference directly on a local/HF model in-process.")
+    p.add_argument("--model_revision", default=None, help="Optional Hub revision commit when using --local_hf_model.")
+    p.add_argument("--adapter_path", default=None, help="Optional PEFT LoRA adapter directory on top of --local_hf_model.")
+    p.add_argument("--batch_size", type=int, default=8, help="Prompt batch size for --local_hf_model or batched mode.")
+    p.add_argument("--prescriber_effort", default=None, help="Override reasoning_effort for [ROLE: PRESCRIBER].")
+    p.add_argument("--coder_effort", default=None, help="Override reasoning_effort for [ROLE: CODER].")
+    p.add_argument("--general_check_jsonl", default=None, help="Optional Gate #4 general check JSONL to score alongside.")
     p.add_argument("--training_config", default=None, help="Optional YAML contract for rollout sampling defaults.")
     p.add_argument(
         "--mode",
@@ -378,11 +466,36 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def _aggregate_seed_summaries(per_seed: dict[int, dict[str, Any]]) -> dict[str, Any]:
+    if not per_seed:
+        return {}
+    keys = [
+        "ast_pass_rate",
+        "correctness_rate",
+        "zero_spill_rate",
+        "fast_1_0",
+        "fast_1_2",
+        "fast_1_5",
+        "solve_rate",
+        "geomean_speedup_vs_compile",
+        "mean_reward",
+    ]
+    agg: dict[str, Any] = {"num_seeds": len(per_seed)}
+    for k in keys:
+        vals = [float(s[k]) for s in per_seed.values() if k in s]
+        if vals:
+            mu = sum(vals) / len(vals)
+            var = sum((v - mu) ** 2 for v in vals) / len(vals)
+            agg[f"{k}_mean"] = round(mu, 4)
+            agg[f"{k}_std"] = round(math.sqrt(var), 4)
+    return agg
+
+
 def main() -> None:
     configure_cli_logging()
     args = parse_args()
-    if not args.predictions_jsonl and args.mode != "offline" and not args.model:
-        raise SystemExit("--model is required when running live endpoint rollouts (without --predictions_jsonl).")
+    if not args.predictions_jsonl and args.mode != "offline" and not args.model and not args.local_hf_model:
+        raise SystemExit("--model or --local_hf_model is required when running live rollouts (without --predictions_jsonl).")
     arch = resolve_hardware_spec(args.target_arch).arch_key
     dataset_rows = _load_jsonl(Path(args.dataset), limit=args.num_examples)
     env = KernelForgeEnvironment(
@@ -391,6 +504,8 @@ def main() -> None:
         l2_flush_mb=args.l2_flush_mb,
         **(({"max_turns": args.max_turns}) if args.max_turns is not None else {}),
     )
+    hf_model_obj = None
+    hf_tokenizer = None
     try:
         if args.predictions_jsonl or args.mode == "offline":
             preds = {
@@ -407,31 +522,84 @@ def main() -> None:
         elif args.mode in ("oneshot", "swarm", "single_agent", "both"):
             contract = load_training_contract(args.training_config)
             rollout = rollout_config_from_args(args, contract, env, default_temperature=RolloutConfig.temperature)
-            client = build_openai_client(base_url=args.base_url, api_key_override=args.api_key)
-            gen_fn = _openai_batch_generator(
-                client, model=args.model, rollout=rollout, max_tokens_override=args.max_tokens
-            )
+            if args.local_hf_model:
+                hf_model_obj, hf_tokenizer = load_local_hf_model_and_tokenizer(
+                    args.local_hf_model,
+                    revision=args.model_revision,
+                    adapter_path=args.adapter_path,
+                )
+                local_gen = LocalInklingGenerator(
+                    hf_model_obj,
+                    hf_tokenizer,
+                    batch_size=args.batch_size,
+                    temperature=rollout.temperature,
+                    top_p=rollout.top_p,
+                    seed=int(args.seeds[0]),
+                    max_tokens_override=args.max_tokens,
+                    prescriber_effort=args.prescriber_effort,
+                    coder_effort=args.coder_effort,
+                )
+                gen_fn = local_gen
+            else:
+                local_gen = None
+                client = build_openai_client(base_url=args.base_url, api_key_override=args.api_key)
+                gen_fn = _openai_batch_generator(
+                    client, model=args.model, rollout=rollout, max_tokens_override=args.max_tokens
+                )
             modes = ["oneshot", "swarm"] if args.mode == "both" else [args.mode]
             results_by_mode: dict[str, Any] = {}
+            all_trajectories: list[dict[str, Any]] = []
             for m in modes:
-                summary_m, recs_m = evaluate_prescriber_coder_mode(
-                    env,
-                    dataset_rows,
-                    mode=m,
-                    generate_fn=gen_fn,
-                    num_plans=args.portfolio_size,
+                per_seed_m: dict[int, dict[str, Any]] = {}
+                records_by_seed: dict[int, list[dict[str, Any]]] = {}
+                for eval_seed in args.seeds:
+                    if local_gen is not None:
+                        local_gen.set_seed(int(eval_seed))
+                    summary_s, recs_s = evaluate_prescriber_coder_mode(
+                        env,
+                        dataset_rows,
+                        mode=m,
+                        generate_fn=gen_fn,
+                        num_plans=args.portfolio_size,
+                        prompt_batch_size=args.batch_size if local_gen is not None else 16,
+                        seed=int(eval_seed),
+                        trajectories_out=all_trajectories if args.save_trajectories else None,
+                    )
+                    per_seed_m[int(eval_seed)] = summary_s
+                    records_by_seed[int(eval_seed)] = recs_s
+                results_by_mode[m] = {
+                    "aggregate": _aggregate_seed_summaries(per_seed_m),
+                    "per_seed": per_seed_m,
+                    "records_by_seed": records_by_seed,
+                    "summary": per_seed_m[int(args.seeds[0])],
+                    "records": records_by_seed[int(args.seeds[0])],
+                }
+            if args.save_trajectories and all_trajectories:
+                traj_out = Path(args.save_trajectories)
+                traj_out.parent.mkdir(parents=True, exist_ok=True)
+                traj_out.write_text(
+                    "\n".join(json.dumps(t, ensure_ascii=False) for t in all_trajectories) + "\n",
+                    encoding="utf-8",
                 )
-                results_by_mode[m] = {"summary": summary_m, "records": recs_m}
             payload = {
                 "target_arch": arch,
                 "mode": args.mode,
                 "num_plans": args.portfolio_size,
+                "seeds": [int(s) for s in args.seeds],
                 "generation_params": {
-                    "prescriber": PRESCRIBER_GENERATION_PARAMS,
-                    "coder": CODER_GENERATION_PARAMS,
+                    "prescriber": {**PRESCRIBER_GENERATION_PARAMS, "effort_used": args.prescriber_effort or PRESCRIBER_GENERATION_PARAMS["reasoning_effort"]},
+                    "coder": {**CODER_GENERATION_PARAMS, "effort_used": args.coder_effort or CODER_GENERATION_PARAMS["reasoning_effort"]},
                 },
                 "results": results_by_mode,
             }
+            if args.general_check_jsonl and hf_model_obj is not None and hf_tokenizer is not None:
+                gc_rows = _load_jsonl(Path(args.general_check_jsonl))
+                payload["general_check"] = evaluate_general_check(
+                    hf_model_obj,
+                    hf_tokenizer,
+                    gc_rows,
+                    batch_size=max(1, min(args.batch_size, 8)),
+                )
         else:
             examples = [
                 {

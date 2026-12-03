@@ -1058,6 +1058,14 @@ def _worker_main_loop(sock_path: str, worker_id: int, l2_flush_mb: int) -> None:
         eval_dir = None
         ref_mod_name = None
         cand_mod_name = None
+        ref_mod = None
+        cand_mod = None
+        compiled_ref = None
+        base_inputs = None
+        cases = None
+        case_inputs = None
+        ref_out = None
+        cand_out = None
         must_exit = False
         try:
             ref_src = req["reference_code"]
@@ -1110,15 +1118,22 @@ def _worker_main_loop(sock_path: str, worker_id: int, l2_flush_mb: int) -> None:
                 spec.loader.exec_module(mod)
                 return mod
 
+            def _to_device_inputs(items: Any) -> list[Any]:
+                seq = list(items) if isinstance(items, (list, tuple)) else [items]
+                return [t.to(device) if isinstance(t, torch.Tensor) else t for t in seq]
+
             ref_mod_name = f"_kf_ref_{os.getpid()}_{seed}_{time.time_ns()}"
             cand_mod_name = f"_kf_cand_{os.getpid()}_{seed}_{time.time_ns()}"
             ref_module = _load_mod(ref_mod_name, ref_path)
-            ref_init_args = ref_module.get_init_inputs() if hasattr(ref_module, "get_init_inputs") else []
+            ref_init_args = _to_device_inputs(ref_module.get_init_inputs()) if hasattr(ref_module, "get_init_inputs") else []
+            torch.manual_seed(seed)
             ref_mod = ref_module.Model(*ref_init_args).to(device).eval()
-            base_inputs = ref_module.get_inputs()
+            torch.manual_seed(seed)
+            base_inputs = _to_device_inputs(ref_module.get_inputs())
 
             cand_module = _load_mod(cand_mod_name, cand_path)
-            cand_init_args = cand_module.get_init_inputs() if hasattr(cand_module, "get_init_inputs") else ref_init_args
+            cand_init_args = _to_device_inputs(cand_module.get_init_inputs()) if hasattr(cand_module, "get_init_inputs") else ref_init_args
+            torch.manual_seed(seed)
             cand_mod = cand_module.ModelNew(*cand_init_args).to(device).eval()
 
             ref_sd = ref_mod.state_dict()
@@ -1269,12 +1284,15 @@ def _worker_main_loop(sock_path: str, worker_id: int, l2_flush_mb: int) -> None:
             if not healthy:
                 must_exit = True
         finally:
+            del ref_mod, cand_mod, compiled_ref, base_inputs, cases, case_inputs, ref_out, cand_out
             if ref_mod_name:
                 sys.modules.pop(ref_mod_name, None)
             if cand_mod_name:
                 sys.modules.pop(cand_mod_name, None)
             if eval_dir:
                 shutil.rmtree(eval_dir, ignore_errors=True)
+            gc.collect()
+            torch.cuda.empty_cache()
             if must_exit:
                 os._exit(99)
 
