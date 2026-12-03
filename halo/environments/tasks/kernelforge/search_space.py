@@ -713,6 +713,31 @@ def _iter_ast_nodes(root: ast.AST):
                         append(item)
 
 
+_TRITON_TANH_VIOLATION_MSG = (
+    "Triton 3.x has no tl.tanh/tl.math.tanh; replace with 2.0 * tl.sigmoid(2.0 * z) - 1.0 (or libdevice.tanh(z))"
+)
+_LAUNCH_DNS_VIOLATION_MSG = (
+    "Invalid launch kwarg 'do_not_specialize': pass it only on @triton.jit(do_not_specialize=...), never at kernel[grid](...)"
+)
+
+
+def _is_banned_triton_tanh_call(
+    parts: list[str],
+    tl_aliases: set[str],
+    tl_math_aliases: set[str],
+    banned_tl_tanh_aliases: set[str],
+) -> bool:
+    if not parts:
+        return False
+    if len(parts) == 1 and parts[0] in banned_tl_tanh_aliases:
+        return True
+    if len(parts) == 2 and parts[1] == "tanh" and (parts[0] in tl_aliases or parts[0] in tl_math_aliases):
+        return True
+    if len(parts) == 3 and parts[0] in tl_aliases and parts[1] == "math" and parts[2] == "tanh":
+        return True
+    return parts in (["triton", "language", "tanh"], ["triton", "language", "math", "tanh"])
+
+
 def _check_triton_jit_fn(
     node: ast.FunctionDef,
     *,
@@ -722,6 +747,9 @@ def _check_triton_jit_fn(
     strict_silicon_lessons: bool,
     violations: list[str],
     warnings: list[str],
+    tl_aliases: set[str],
+    tl_math_aliases: set[str],
+    banned_tl_tanh_aliases: set[str],
 ) -> tuple[int, bool]:
     autotune_cfgs = 0
     bomb_detected = False
@@ -806,11 +834,23 @@ def _check_triton_jit_fn(
                     uses_sum = True
                 elif parts == ["tl", "static_range"]:
                     has_static_range = True
+                if (
+                    _is_banned_triton_tanh_call(parts, tl_aliases, tl_math_aliases, banned_tl_tanh_aliases)
+                    and _TRITON_TANH_VIOLATION_MSG not in violations
+                ):
+                    violations.append(_TRITON_TANH_VIOLATION_MSG)
         elif isinstance(cur, (ast.Import, ast.ImportFrom)):
             for alias in cur.names:
                 mod_name = cur.module if isinstance(cur, ast.ImportFrom) and cur.module else alias.name
                 if mod_name.split(".")[0] in _BANNED_MODULES:
                     violations.append(f"Sandbox violation: banned import '{mod_name}'")
+                if (
+                    isinstance(cur, ast.ImportFrom)
+                    and cur.module in ("triton.language", "triton.language.math")
+                    and alias.name == "tanh"
+                    and _TRITON_TANH_VIOLATION_MSG not in violations
+                ):
+                    violations.append(_TRITON_TANH_VIOLATION_MSG)
 
         for field_name in cur._fields:
             val = getattr(cur, field_name, None)
@@ -894,6 +934,9 @@ def validate_kernel_ast(
     f_aliases: set[str] = {"F"}
     nn_aliases: set[str] = {"nn"}
     torch_aliases: set[str] = {"torch"}
+    tl_aliases: set[str] = {"tl"}
+    tl_math_aliases: set[str] = set()
+    banned_tl_tanh_aliases: set[str] = set()
     banned_self_attrs: set[str] = set()
 
     def _audit_import(node: ast.Import | ast.ImportFrom) -> None:
@@ -907,6 +950,10 @@ def validate_kernel_ast(
                     nn_aliases.add(alias.asname or "nn")
                 elif alias.name == "torch":
                     torch_aliases.add(alias.asname or "torch")
+                elif alias.name == "triton.language" and alias.asname:
+                    tl_aliases.add(alias.asname)
+                elif alias.name == "triton.language.math" and alias.asname:
+                    tl_math_aliases.add(alias.asname)
             return
         mod = node.module or ""
         if mod.split(".")[0] in _BANNED_MODULES:
@@ -926,6 +973,24 @@ def validate_kernel_ast(
             for alias in node.names:
                 if alias.name in _BANNED_TORCH_FUNCTIONAL:
                     violations.append(f"Banned PyTorch functional fallback import: '{alias.name}'")
+        elif mod == "triton":
+            for alias in node.names:
+                if alias.name == "language":
+                    tl_aliases.add(alias.asname or "language")
+        elif mod == "triton.language":
+            for alias in node.names:
+                if alias.name == "math":
+                    tl_math_aliases.add(alias.asname or "math")
+                elif alias.name == "tanh":
+                    banned_tl_tanh_aliases.add(alias.asname or "tanh")
+                    if _TRITON_TANH_VIOLATION_MSG not in violations:
+                        violations.append(_TRITON_TANH_VIOLATION_MSG)
+        elif mod == "triton.language.math":
+            for alias in node.names:
+                if alias.name == "tanh":
+                    banned_tl_tanh_aliases.add(alias.asname or "tanh")
+                    if _TRITON_TANH_VIOLATION_MSG not in violations:
+                        violations.append(_TRITON_TANH_VIOLATION_MSG)
 
     def _audit_nonjit_fn(fn_node: ast.FunctionDef) -> None:
         nonlocal has_kernel_launch
@@ -945,8 +1010,18 @@ def validate_kernel_ast(
                 elif isinstance(sub, ast.Call):
                     if isinstance(sub.func, ast.Subscript):
                         has_kernel_launch = True
+                        if (
+                            any(kw.arg == "do_not_specialize" for kw in sub.keywords)
+                            and _LAUNCH_DNS_VIOLATION_MSG not in violations
+                        ):
+                            violations.append(_LAUNCH_DNS_VIOLATION_MSG)
                     parts = _call_root_parts(sub.func)
                     if parts:
+                        if (
+                            _is_banned_triton_tanh_call(parts, tl_aliases, tl_math_aliases, banned_tl_tanh_aliases)
+                            and _TRITON_TANH_VIOLATION_MSG not in violations
+                        ):
+                            violations.append(_TRITON_TANH_VIOLATION_MSG)
                         if parts[0] in _BANNED_BUILTIN_CALLS and len(parts) == 1:
                             violations.append(f"Sandbox violation: banned builtin call '{parts[0]}()'")
                         elif parts[0] in _BANNED_MODULES:
@@ -1011,6 +1086,9 @@ def validate_kernel_ast(
                 strict_silicon_lessons=strict_silicon_lessons,
                 violations=violations,
                 warnings=warnings,
+                tl_aliases=tl_aliases,
+                tl_math_aliases=tl_math_aliases,
+                banned_tl_tanh_aliases=banned_tl_tanh_aliases,
             )
             autotune_cfgs_found = max(autotune_cfgs_found, cfgs)
             autotune_bomb = autotune_bomb or bomb
@@ -2088,6 +2166,15 @@ def build_prescriber_coder_prefix(problem: OpDAGProblem | dict[str, Any]) -> str
         "offsets ONCE as scalars before loops; never hold multiple [BLOCK] int64 row-pointer vectors inside inner loops.\n"
         "5. Zero Fallbacks & Bounded Autotune: emit pure @triton.jit kernels + class ModelNew(nn.Module) with zero "
         "torch.matmul/F.softmax/RMSNorm/@ fallbacks, zero host syncs (.item()/.cpu()/.numpy()), and <= 4 autotune configs.\n"
+        "6. Triton 3.x `tanh` API: `tl.tanh` and `tl.math.tanh` DO NOT EXIST in Triton 3.x; always compute `tanh(z)` "
+        "inline as `2.0 * tl.sigmoid(2.0 * z) - 1.0` (or `from triton.language.extra.cuda import libdevice; libdevice.tanh(z)`).\n"
+        "7. `do_not_specialize` Placement: `do_not_specialize` is ONLY a `@triton.jit(do_not_specialize=...)` decorator kwarg — "
+        "NEVER pass it at kernel launch.\n"
+        "8. Paired-Half RoPE Loads: for RoPE/paired-half ops, load `[BLOCK_M, HALF]` directly at `offs_h` and `offs_h + HALF` "
+        "in one pass (compute RMS via `q1*q1 + q2*q2`; never slice a `[D]` vector in Triton registers).\n"
+        "9. Unit-Stride & Causal-Tap Reuse: call `.contiguous()` in `ModelNew.forward` and omit runtime inner `stride_d` "
+        "(use implicit stride `1`) for `ld.global.v4` vectorization; in causal short-conv + residual ops, reuse the tap "
+        "`k == K - 1` value instead of reloading `x_cur`.\n"
         "\n"
         "Reference PyTorch Op-DAG:\n"
         f"```python\n{ref_code}\n```\n"

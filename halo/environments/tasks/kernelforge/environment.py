@@ -74,6 +74,7 @@ Hardware rules:
 - Never place stride/hidden-dim alignment args (`H`, `D`, `stride_*`) or `BLOCK_*` in `do_not_specialize`; keep vocab/dynamic row sizes in `do_not_specialize` rather than `tl.constexpr`.
 - Zero eager PyTorch fallbacks (`torch.matmul`, `F.softmax`, `.layer_norm`, `.rms_norm`, `@`) or host-CPU syncs (`.item()`, `.cpu()`, `.numpy()`).
 - Keep `@triton.autotune` configs <= 4. Avoid unrolled `tl.static_range` loads with `num_stages >= 2` or extra `[R] int64` pointer vectors inside loops.
+- Triton 3.x API: `tl.tanh` and `tl.math.tanh` do not exist; compute `tanh(z)` inline as `2.0 * tl.sigmoid(2.0 * z) - 1.0` (or `libdevice.tanh(z)`), and pass `do_not_specialize` only in `@triton.jit(...)`, never at kernel launch.
 
 Use `validate_strategist_plan` and `check_kernel_ast` before `profile_kernel`, inspect `<privileged_compiler_feedback>`, and finalize with `submit_kernel`."""
 
@@ -204,8 +205,9 @@ _CONCISE_CODER_DIRECTIVE = (
     "Output ONLY clean, concise Python inside a single ```python block: write ONE concise `@triton.jit` kernel "
     "immediately followed by `class ModelNew(nn.Module)` (no verbose docstrings, comments, debug prints, "
     "self-tests, or redundant helpers) so your code never truncates. "
-    "Specialize unit inner stride (`1` instead of runtime `stride_d`) for contiguous tensors so Triton emits "
-    "vectorized `ld.global.v4`, and fuse all ops into ONE `@triton.jit` kernel launch."
+    "Specialize unit inner stride (`1` instead of runtime `stride_d`) on `.contiguous()` tensors for "
+    "vectorized `ld.global.v4`, fuse all ops into ONE `@triton.jit` launch, never call `tl.tanh`/`tl.math.tanh` "
+    "(use `2.0 * tl.sigmoid(2.0 * z) - 1.0`), and never pass `do_not_specialize` at kernel launch."
 )
 
 

@@ -17,6 +17,7 @@ from halo.environments.registry import build_environment
 from halo.environments.tasks.kernelforge.environment import (
     CODER_GENERATION_PARAMS,
     CODER_LOSS_WEIGHT,
+    KERNELFORGE_SYSTEM_PROMPT,
     PRESCRIBER_GENERATION_PARAMS,
     PRESCRIBER_LOSS_WEIGHT,
     CoderOutcome,
@@ -67,6 +68,7 @@ from halo.environments.tasks.kernelforge.zygote_verifier import (
     extract_kernel_metadata,
     format_privileged_swarm_table,
     format_privileged_teacher_feedback,
+    format_zygote_repair_diag,
     runtime_cap_autotune_configs,
 )
 from halo.optimizers.spectral_polar import compact_wy_householder
@@ -1316,7 +1318,7 @@ def test_ultra_lean_turn0_prescriber_schema_token_budget_and_non_clamping():
     # PRESCRIBER_GENERATION_PARAMS["max_new_tokens"] must NOT silently clamp 256 + 3 + 896 = 1155.
     assert PRESCRIBER_GENERATION_PARAMS["max_new_tokens"] >= 1280
     assert min(PRESCRIBER_GENERATION_PARAMS["max_new_tokens"], 256 + 3 + 896) == 1155
-    assert min(CODER_GENERATION_PARAMS["max_new_tokens"], 320 + 3 + 1536) == 1859
+    assert min(CODER_GENERATION_PARAMS["max_new_tokens"], 288 + 3 + 1728) == 2019
 
     # Unclosed fenced Python block strips leading ```python cleanly (no double fences in Turn-1 Code_0).
     unclosed_py = "```python\n" + CLEAN_TRITON_KERNEL[:-10]
@@ -1448,6 +1450,84 @@ def test_iter3_non_dot_block_k_normalization_prompts_and_turn1_rescue_gate():
         assert rescued.advantage > 0.0
         assert rescued.sdpg_gate == 1
         assert t1_res[1].sdpg_gate == 0
+    finally:
+        env.close()
+
+
+def test_iter4_triton3x_api_contract_ast_gate_and_diag0_hints():
+    """Iter-4 v2.4: Triton 3.x API contract in P(x)/Coder prompt + instant <1ms AST catches for tl.tanh and launch do_not_specialize."""
+    prob = build_op_dag(seed=909, target_arch="SM90", family="online_softcap_kl_reduction", scale_profile="small")
+    prefix = build_prescriber_coder_prefix(prob)
+
+    # 1. Shared prefix P(x) includes all 4 concise Triton 3.x API & hardware physics rules
+    assert "tl.tanh" in prefix and "tl.math.tanh" in prefix
+    assert "2.0 * tl.sigmoid(2.0 * z) - 1.0" in prefix
+    assert "libdevice.tanh(z)" in prefix
+    assert "@triton.jit(do_not_specialize=...)" in prefix and "NEVER pass it at kernel launch" in prefix
+    assert "offs_h + HALF" in prefix and "q1*q1 + q2*q2" in prefix
+    assert ".contiguous()" in prefix and "stride_d" in prefix and "ld.global.v4" in prefix
+    assert "k == K - 1" in prefix
+
+    # System prompt & Coder prompt reinforce Triton 3.x tanh and launch do_not_specialize rules
+    c0_prompt = format_coder_turn0_prompt(prefix, prob.recommended_plan)
+    assert "2.0 * tl.sigmoid(2.0 * z) - 1.0" in c0_prompt and "do_not_specialize" in c0_prompt
+    assert "2.0 * tl.sigmoid(2.0 * z) - 1.0" in KERNELFORGE_SYSTEM_PROMPT
+
+    # 2. AST gate rejects tl.tanh, tl.math.tanh, from triton.language import tanh, and launch do_not_specialize
+    bad_tl_tanh = CLEAN_TRITON_KERNEL.replace("x + y", "tl.tanh(x) + y")
+    res_tl_tanh = validate_kernel_ast(bad_tl_tanh, target_arch="SM90")
+    assert not res_tl_tanh.passed
+    assert any("2.0 * tl.sigmoid(2.0 * z) - 1.0" in v and "tl.tanh" in v for v in res_tl_tanh.violations)
+
+    bad_tl_math_tanh = CLEAN_TRITON_KERNEL.replace("x + y", "tl.math.tanh(x) + y")
+    res_tl_math_tanh = validate_kernel_ast(bad_tl_math_tanh, target_arch="SM90")
+    assert not res_tl_math_tanh.passed
+    assert any("tl.tanh/tl.math.tanh" in v for v in res_tl_math_tanh.violations)
+
+    bad_import_tanh = "from triton.language import tanh\n" + CLEAN_TRITON_KERNEL.replace("x + y", "tanh(x) + y")
+    res_imp_tanh = validate_kernel_ast(bad_import_tanh, target_arch="SM90")
+    assert not res_imp_tanh.passed
+    assert any("tl.tanh/tl.math.tanh" in v for v in res_imp_tanh.violations)
+
+    bad_launch_dns = CLEAN_TRITON_KERNEL.replace(
+        "BLOCK_V=1024)",
+        'BLOCK_V=1024, do_not_specialize=("B", "V"))',
+    )
+    res_launch_dns = validate_kernel_ast(bad_launch_dns, target_arch="SM90")
+    assert not res_launch_dns.passed
+    assert any("do_not_specialize" in v and "@triton.jit" in v for v in res_launch_dns.violations)
+
+    # 3. AST gate ALLOWS inline sigmoid tanh, libdevice.tanh, tl.extra.cuda.libdevice.tanh, and decorator do_not_specialize
+    good_sigmoid_tanh = CLEAN_TRITON_KERNEL.replace(
+        '@triton.jit(do_not_specialize=["B", "V"])',
+        '@triton.jit(do_not_specialize=("B", "V"))',
+    ).replace("x + y", "(2.0 * tl.sigmoid(2.0 * x) - 1.0) + y")
+    res_sig = validate_kernel_ast(good_sigmoid_tanh, target_arch="SM90")
+    assert res_sig.passed and not res_sig.violations
+
+    good_libdevice = (
+        "from triton.language.extra.cuda import libdevice\n"
+        + CLEAN_TRITON_KERNEL.replace("x + y", "libdevice.tanh(x) + y")
+    )
+    res_lib = validate_kernel_ast(good_libdevice, target_arch="SM90")
+    assert res_lib.passed and not res_lib.violations
+
+    good_tl_extra_lib = CLEAN_TRITON_KERNEL.replace("x + y", "tl.extra.cuda.libdevice.tanh(x) + y")
+    res_extra = validate_kernel_ast(good_tl_extra_lib, target_arch="SM90")
+    assert res_extra.passed and not res_extra.violations
+
+    # 4. Actionable 1-line AST hint flows cleanly into Turn-1 Diag_0 (max_chars=200) without truncation
+    env = KernelForgeEnvironment(target_arch="SM90", verifier_fn=lambda _: {"ast_passed": True, "correctness_passed": True})
+    try:
+        ver_tanh = env.verify_source_for_spec(prob.to_dict(), bad_tl_tanh)
+        assert ver_tanh["ast_passed"] is False
+        diag_tanh = format_zygote_repair_diag(ver_tanh, max_chars=200)
+        assert "2.0 * tl.sigmoid(2.0 * z) - 1.0" in diag_tanh
+
+        ver_dns = env.verify_source_for_spec(prob.to_dict(), bad_launch_dns)
+        assert ver_dns["ast_passed"] is False
+        diag_dns = format_zygote_repair_diag(ver_dns, max_chars=200)
+        assert "@triton.jit(do_not_specialize=...)" in diag_dns
     finally:
         env.close()
 

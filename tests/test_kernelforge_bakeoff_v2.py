@@ -801,8 +801,8 @@ def test_build_coder_scoring_samples_uses_parent_coder_id_and_cli_defaults():
     assert b_args.turn1_coders_per_parent == 2
     assert b_args.prescriber_think_cap == 256
     assert b_args.prescriber_code_cap == 896
-    assert b_args.coder_think_cap == 320
-    assert b_args.coder_code_cap == 1536
+    assert b_args.coder_think_cap == 288
+    assert b_args.coder_code_cap == 1728
 
     # Default caps fit cleanly under PRESCRIBER_GENERATION_PARAMS (1280) and CODER_GENERATION_PARAMS (2048);
     # custom oversized caps auto-lift role max_tokens so think_cap + code_cap is never silently clamped.

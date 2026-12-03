@@ -1392,8 +1392,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--prescriber_think_cap", type=int, default=256)
     p.add_argument("--prescriber_code_cap", type=int, default=896)
-    p.add_argument("--coder_think_cap", type=int, default=320)
-    p.add_argument("--coder_code_cap", type=int, default=1536)
+    p.add_argument("--coder_think_cap", type=int, default=288)
+    p.add_argument("--coder_code_cap", type=int, default=1728)
     p.add_argument("--compile_decode", default=None, help="Optional transformers CompileConfig mode for StaticCache decode.")
     p.add_argument(
         "--compile_buckets",
