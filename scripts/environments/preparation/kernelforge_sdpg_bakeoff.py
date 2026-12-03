@@ -223,7 +223,7 @@ def score_batches_with_whitecircle(
         try:
             for idx, sample in enumerate(uniq_samples):
                 if idx > 0:
-                    await asyncio.sleep(0.4)
+                    await asyncio.sleep(0.65)
                 out_res.append(await scorer.score_one(sample))
             return out_res
         finally:
@@ -258,6 +258,8 @@ def batches_to_self_distill_rows(
     whitecircle_scores: dict[str, dict[str, Any]] | None = None,
     whitecircle_penalty_weight: float = 0.5,
     whitecircle_filter: bool = True,
+    prescriber_effort: str = "high",
+    coder_effort: str = "medium",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Build verified Halo self_distill rows + offline trajectories preserving reasoning_content."""
     selected: list[dict[str, Any]] = []
@@ -295,7 +297,7 @@ def batches_to_self_distill_rows(
                 problem_id=b.problem_id,
                 role="prescriber",
                 turn=p.turn,
-                effort="high",
+                effort=prescriber_effort,
                 student_prompt=p.student_prompt,
                 teacher_xml=_extract_privileged_xml(p.teacher_prompt, "prescriber"),
                 reasoning=reasoning,
@@ -409,7 +411,7 @@ def batches_to_self_distill_rows(
                 problem_id=b.problem_id,
                 role="coder",
                 turn=c.turn,
-                effort="medium",
+                effort=coder_effort,
                 student_prompt=c.student_prompt,
                 teacher_xml=_extract_privileged_xml(c.teacher_prompt, "coder"),
                 reasoning=reasoning,
@@ -791,6 +793,8 @@ def main() -> None:
                 whitecircle_scores=wc_scores,
                 whitecircle_penalty_weight=args.whitecircle_penalty_weight,
                 whitecircle_filter=not args.no_whitecircle_filter,
+                prescriber_effort=args.prescriber_effort or "high",
+                coder_effort=args.coder_effort or "medium",
             )
             prior_wins = [r for r in cumulative_sd_rows if r.get("sdpg_gate") == 1]
             all_trajectories.extend(round_trajs)
