@@ -806,6 +806,8 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
             whitecircle_filter=True,
         )
         flagged_traj = next(t for t in wc_trajs if t["id"] == win_tid)
+        t1_traj = next(t for t in wc_trajs if t["turn"] == 1)
+        assert any(m.get("role") == "tool" and m.get("name") == "submit_kernel" for m in t1_traj["prompt"])
         assert flagged_traj["sdpg_gate"] == 0
         assert flagged_traj["reward_wc_adjusted"] < flagged_traj["reward"]
         assert not any(r["id"] == win_tid for r in wc_rows)

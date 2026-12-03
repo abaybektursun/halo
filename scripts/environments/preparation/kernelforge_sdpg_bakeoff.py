@@ -195,14 +195,25 @@ def build_coder_scoring_samples(
     samples: list[ScoringSample] = []
     meta_by_id: dict[str, dict[str, Any]] = {}
     for b in batches:
-        turn0_by_id = {c.coder_id: c for c in b.coders if c.turn == 0}
+        turn0_coders = [co for co in b.coders if co.turn == 0]
+        turn0_by_id = {co.coder_id: co for co in turn0_coders}
+        turn0_by_code = {co.code.strip(): co for co in turn0_coders}
+        parent_codes = list(getattr(b, "turn1_parent_codes", None) or [])
         for c in b.coders:
             traj_id = f"{b.problem_id}_{c.coder_id}"
             _, content, _ = raw_history.get((c.student_prompt, c.completion), ("", c.completion, ""))
             final_text = content or c.completion
             if not final_text.strip():
                 continue
-            parent = turn0_by_id.get(getattr(c, "parent_coder_id", "") or "") if c.turn > 0 else None
+            parent = None
+            if c.turn > 0:
+                parent = turn0_by_id.get(getattr(c, "parent_coder_id", "") or "")
+                if parent is None and getattr(c, "slot_id", "").startswith("turn1_"):
+                    tail = c.slot_id.rsplit("_", 1)[-1]
+                    if tail.isdigit() and int(tail) < len(parent_codes):
+                        parent = turn0_by_code.get(parent_codes[int(tail)].strip())
+                if parent is None and turn0_coders:
+                    parent = max(turn0_coders, key=lambda co: float(co.reward))
             if parent is not None:
                 _, p_content, _ = raw_history.get((parent.student_prompt, parent.completion), ("", parent.completion, ""))
                 p_text = p_content or parent.completion
