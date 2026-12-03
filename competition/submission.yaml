@@ -31,27 +31,25 @@ track: "opt-inkling"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Zero-sync Triton SoftcapCE, register-softmax BlockAttnRes, fused MessageGate, packed SwiGLU, and batched FlexAttention for Inkling 2"
+title: "Zero-sync Triton kernels, conditional grouped GEMM saves, SM89 grouped MoE, K=1152 dequant, and coalesced adapter pack for Inkling 2"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
-  Adds a 5-part Triton & attention optimization stack targeting Inkling 2 / Inkling-2-Mini SFT memory and throughput:
-  (1) halo/kernels/softcap_linear_ce.py — zero-sync chunked Triton SoftcapLinearCE with dynamic 1024/2048 chunking,
-  4x-SM persistent occupancy, bf16 autocast safety, fast sigmoid tanh, unpadded_vocab_size slicing, frozen-head LoRA
-  (skipping dW GEMMs) and full-SFT fp32 dW accumulation, wired into Halo Liger FLCE dispatch (flce_default=True) —
-  3.35x faster at T=1024 (42.36 -> 12.64 ms, 8.0x less HBM), 3.19x faster and 16.0x less HBM at T=4096
-  (168.79 -> 52.94 ms, 12.19 -> 0.76 GiB), OOM -> 216.41 ms / 0.76 GiB at T=16384 on L40S;
-  (2) halo/kernels/block_attn_residual.py — zero-stack register-resident softmax + fused 1-pass backward BlockAttnRes
-  and MessageAttnRes (K+1<=16) — 6.47x faster at T=1024, 13.95x faster and 34x less HBM at T=4096 Q=1
-  (13.53 -> 0.97 ms, 1.37 -> 0.04 GiB), 13.04x faster at T=16384 Q=1;
-  (3) halo/kernels/message_gate.py — fused dual unweighted RMSNorm + concat, cached frozen [W_fg; W_mg] GEMM, and
-  fp32 tanh gate mix — 1.05x faster at T=1024 (1.04 -> 0.99 ms, zero 1k regression), 2.09x faster at T=4096
-  (3.28 -> 1.57 ms), 2.56x faster and -33% HBM at T=16384 (17.38 -> 6.78 ms) under frozen-LoRA gates;
-  (4) halo/kernels/fused_glu.py — packed SoftcappedSwiGLUCombine with exact uncapped sigmoid(g) math and F.rms_norm
-  for UnweightedRMSNorm;
-  (5) halo/models/attention/inkling2_relative_flex.py — single batched compiled FlexAttention call for canonical
-  unpacked batches (warmed for both batch=1 and batch>=2) with adaptive SMEM tile fallback. Verified GPU parity
-  (incl. VLM Inkling2LoopForConditionalGeneration & 10-step Inkling2Loop LoRA SFT max_rel_diff=0.0422%) on L40S.
+  Adds a modular Triton and MoE optimization stack for thinkingmachines/Inkling-2-Mini and Halo's MoE runtime:
+  (1) halo/kernels/softcap_linear_ce.py — zero-sync chunked Triton SoftcapLinearCE with compacted active-row
+  predicated forward/backward GEMMs skipping masked ignore_index rows;
+  (2) halo/kernels/block_attn_residual.py — register-resident softmax and fused 1-pass backward BlockAttnRes /
+  MessageAttnRes;
+  (3) halo/kernels/message_gate.py — fused dual unweighted RMSNorm + concat, cached frozen gate GEMM, and fp32 tanh
+  gate mix;
+  (4) halo/kernels/fused_glu.py, halo/models/attention/inkling2_relative_flex.py, and
+  halo/kernels/short_conv.py / halo/models/families/inkling2.py — packed SoftcappedSwiGLUCombine, batched
+  FlexAttention, and zero-sync Triton ShortConvolution / DynamicShortConvolution with cached document seq_idx;
+  (5) halo/kernels/grouped_mm.py and halo/distributed/expert_parallel/moe_layer/compute.py — conditional backward
+  operand saving avoiding activation saves under frozen experts, plus SM89 Triton grouped GEMM;
+  (6) halo/kernels/lowp/dequant_triton.py, halo/kernels/grad_norm.py, and halo/kernels/adapter_pack.py /
+  halo/distributed/expert_parallel/moe_layer/expert_lora.py — BLOCK_K=128 NVFP4/MXFP8 dequant (K=1152),
+  single-pass Triton L2 grad clipping, coalesced GPU adapter export, and opt-in vLLM adapter sync.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -91,7 +89,7 @@ result:
   value: null
   repeats: null
   seed: 42
-  conditions: "L40S 48 GB verified kernel microbenchmarks (Inkling-2-Mini dims H=2304, V=200058, r=64, K=6) + 10-step Inkling2Loop LoRA SFT parity (max_rel_diff=0.0422%) + 126 CPU tests passed; full H100/H200 reference compare.py 1k..32k sweep pending partner GPU credits."
+  conditions: "CPU convention, kernel, and Inkling2 model suites verified in halo:hopper-1.3.0; H100 and L40S GPU parity and step-time measurements vs base_commit pending."
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
@@ -173,9 +171,10 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
+agents:
+  - {name: "Antigravity", model: "gemini-3.1-pro"}
 notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+limitations: "Full H100 and L40S multi-point end-to-end benchmarks pending measurement run; SM89 Triton grouped GEMM supports bf16/fp16 when supports_grouped_mm() is False and falls back when lowp fake-quant or a subclass override applies."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

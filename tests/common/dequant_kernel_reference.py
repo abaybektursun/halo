@@ -10,8 +10,8 @@ from halo.kernels.lowp import dequant_triton
 
 # e2m1 codes 0..15, low nibble first, bit 3 the sign.
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
-# (experts, rows, K, global-scale groups); 0 groups is a per-expert ``[E]`` global.
-_CASES = ((3, 8, 256, 0), (3, 8, 256, 1), (3, 8, 256, 2), (2, 8, 512, 4))
+# (experts, rows, K, global-scale groups); 0 groups is a per-expert ``[E]`` global. Includes K%256!=0 (128, 384).
+_CASES = ((3, 8, 256, 0), (3, 8, 256, 1), (3, 8, 256, 2), (2, 8, 512, 4), (2, 8, 128, 0), (2, 12, 384, 2))
 
 
 @triton.jit
@@ -45,8 +45,8 @@ def interpreted_dequant_findings() -> list[str]:
     and a gate/up bank with its two globals swapped decodes to something else."""
     dequant_triton.mul_rn = _multiply
     # The launcher's CUDA gate, with the width rule it keeps.
-    dequant_triton.supports_fused_dequant = (
-        lambda data, in_features: in_features % dequant_triton.FUSED_DEQUANT_BLOCK == 0
+    dequant_triton.supports_fused_dequant = lambda data, in_features: (
+        in_features % dequant_triton.FUSED_DEQUANT_BLOCK == 0
     )
     findings = []
     for seed, (experts, rows, k, groups) in enumerate(_CASES):

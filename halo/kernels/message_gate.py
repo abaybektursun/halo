@@ -1,10 +1,5 @@
-"""Fused Triton kernels for Inkling-2-Mini's :class:`Inkling2LoopMessageGate`:
-
-1. ``fused_dual_rmsnorm_cat(hidden, message, eps, out_dtype)`` reads ``hidden`` and ``message`` (zero-copy even on
-   strided ``messages.unbind(-2)`` views), computes unweighted fp32 RMSNorm of both, and writes concatenated
-   ``[..., 2H]`` in ``out_dtype`` with exact autograd backward.
-2. ``fused_tanh_gate_mix(hidden, message, ...)`` computes ``(1 - tanh(fg_raw)) * hidden + tanh(mg_raw) * message`` in
-   fp32 from either packed ``gates_2h [..., 2H]`` or separate ``(fg_raw, mg_raw)`` with exact autograd backward."""
+"""Fused Triton kernels for Inkling-2-Mini's :class:`Inkling2LoopMessageGate`: zero-copy dual RMSNorm+concat
+(``fused_dual_rmsnorm_cat``) and fp32 tanh gate mix (``fused_tanh_gate_mix``) with exact autograd backward."""
 
 from __future__ import annotations
 

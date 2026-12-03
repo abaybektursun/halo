@@ -19,8 +19,8 @@ from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
 
 DEV = "cuda"
-# Inkling-2-Small's expert projections: gate/up [2I, H] and down [H, I], H 4608, I 2304.
-SHAPES = ((4608, 4608), (4608, 2304))
+# Inkling-2-Small's [4608, 4608]/[4608, 2304] and Inkling-2-Mini's down_proj [2304, 1152] (K % 256 == 128).
+SHAPES = ((4608, 4608), (4608, 2304), (2304, 1152))
 # An odd row count at one block of columns: a one-expert slice's MXFP8 scales start off 16-byte alignment.
 ODD_ROWS_SHAPE = (3, 256)
 # Muse Spark's: gate/up [2M, H_moe] with one global scale per half, down [H_moe, M], at 4096 each; (N, K, groups).

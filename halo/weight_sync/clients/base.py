@@ -564,6 +564,11 @@ class WeightSyncClientBase(UpdateStream, ABC):
         return next((cls.FAMILY_IMAGES[each] for each in model_types if each in cls.FAMILY_IMAGES), cls.IMAGE)
 
     @classmethod
+    def serves_expert_adapters(cls, model_types: Iterable[str]) -> bool:
+        """Whether this engine serves native 3-D routed-expert LoRA adapters for any of ``model_types``."""
+        return bool(cls.ADAPTER_EXPERT_MODEL_TYPES.intersection(model_types))
+
+    @classmethod
     def image_remedy(cls, model_types: Iterable[str]) -> str:
         """The launch a refusal names for a model of these types."""
         return cls.IMAGE_REMEDY

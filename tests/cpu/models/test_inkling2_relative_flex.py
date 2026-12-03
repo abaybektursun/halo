@@ -23,7 +23,7 @@ from halo.models.attention.inkling2_relative_flex import (
     warm_inkling2_relative_flex_kernels,
 )
 from halo.models.attention.selection import _TOOLKIT_ATTENTION_REGISTRARS, resolve_attn_implementation
-from halo.models.families.inkling2 import UPSTREAM_GET_RELATIVE_DISTANCE, apply_inkling2_patches
+from halo.models.families.inkling2 import UPSTREAM_GET_RELATIVE_DISTANCE, _document_seq_idx, apply_inkling2_patches
 from halo.models.introspection.loops import layer_passes
 from halo.models.moe.family_specs import MOE_FAMILY_SPECS, find_moe_family_spec
 from tests.common.composite_rows import composite_model_and_rows
@@ -430,6 +430,15 @@ def test_a_pin_the_kernel_replaces_is_named_in_a_warning(monkeypatch, caplog):
         _resolve(monkeypatch, None, cuda=True)
         _resolve(monkeypatch, "eager", cuda=True)
         assert "ignoring attn_implementation" not in caplog.text
+
+
+def test_document_seq_idx_derivation_is_cached_and_matches_restarts():
+    positions = _packed_positions((5, 3, 4))
+    seq_a = _document_seq_idx(positions)
+    seq_b = _document_seq_idx(positions)
+    assert seq_a is seq_b
+    assert seq_a.dtype == torch.int32
+    assert seq_a.tolist() == [[0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2]]
 
 
 if __name__ == "__main__":
