@@ -65,11 +65,24 @@ def parse_inkling_raw_completion(raw_text: str) -> tuple[str, str]:
     return reasoning, content
 
 
+def maybe_merge_peft_adapter(model: Any, *, merge_adapter: bool = True) -> Any:
+    """Fold PEFT LoRA adapters into base weights via ``merge_and_unload()`` for read-only inference."""
+    if not merge_adapter:
+        return model
+    merge_fn = getattr(model, "merge_and_unload", None)
+    if callable(merge_fn):
+        merged = merge_fn()
+        logger.info("Merged PEFT adapter into base weights via merge_and_unload() for read-only inference.")
+        return merged
+    return model
+
+
 def load_local_hf_model_and_tokenizer(
     model_id: str,
     *,
     revision: str | None = None,
     adapter_path: str | None = None,
+    merge_adapter: bool = False,
     dtype_name: str = "bfloat16",
     device: str = "cuda",
     fast_decode: str = "triton_gather_mm",
@@ -120,6 +133,8 @@ def load_local_hf_model_and_tokenizer(
             device_map=device,
             **load_extra,
         )
+        if merge_adapter:
+            model = maybe_merge_peft_adapter(model, merge_adapter=True)
         tok_source = cfg_source or adapter_path
     else:
         model = load_model(
@@ -344,6 +359,20 @@ def select_compile_bucket(
     return candidates[0] if candidates else real_bs
 
 
+def select_compile_prompt_bucket(
+    prompt_len: int,
+    *,
+    buckets: Sequence[int],
+    max_prompt_len: int | None = None,
+) -> int:
+    """Pick the smallest fixed prompt-width bucket ``>= prompt_len`` (bounded by ``max_prompt_len`` if set)."""
+    if prompt_len <= 0 or not buckets:
+        return prompt_len
+    cap = int(max_prompt_len) if max_prompt_len is not None else None
+    candidates = sorted({int(b) for b in buckets if int(b) >= prompt_len and (cap is None or int(b) <= cap)})
+    return candidates[0] if candidates else prompt_len
+
+
 def _model_supports_prefill_chunk_size(model: Any) -> bool:
     if hasattr(model, "_prefill"):
         return True
@@ -531,6 +560,7 @@ class LocalInklingGenerator:
         tail_absorb_ratio: float = 1.25,
         balance_chunks: bool = True,
         compile_bucket_sizes: Sequence[int] | None = None,
+        compile_prompt_bucket_sizes: Sequence[int] | None = None,
         prefill_chunk_size: int | None = None,
         prefill_token_budget: int = 16384,
         prefill_batch_size: int | None = None,
@@ -559,6 +589,9 @@ class LocalInklingGenerator:
         self.balance_chunks = bool(balance_chunks)
         self.compile_bucket_sizes: tuple[int, ...] | None = (
             tuple(int(b) for b in compile_bucket_sizes) if compile_bucket_sizes is not None else None
+        )
+        self.compile_prompt_bucket_sizes: tuple[int, ...] | None = (
+            tuple(int(b) for b in compile_prompt_bucket_sizes) if compile_prompt_bucket_sizes is not None else None
         )
         self.prefill_chunk_size = int(prefill_chunk_size) if prefill_chunk_size is not None else None
         self.prefill_token_budget = max(0, int(prefill_token_budget))
@@ -608,6 +641,11 @@ class LocalInklingGenerator:
         if self.compile_bucket_sizes is not None:
             return self.compile_bucket_sizes
         return tuple(sorted({*_DEFAULT_COMPILE_BUCKETS, self.batch_size, max_bs}))
+
+    def _build_compile_config(self) -> CompileConfig | None:
+        if not self.compile_decode_mode:
+            return None
+        return CompileConfig(mode=self.compile_decode_mode, fullgraph=False)
 
     def _resolve_prefill_chunk_size(self, eff_bs: int, prompt_len: int) -> int | None:
         if prompt_len <= 1 or not _model_supports_prefill_chunk_size(self.model):
@@ -1018,11 +1056,7 @@ class LocalInklingGenerator:
         gen_step = 0
         eos_id = self.tokenizer.eos_token_id
         pad_id = self.tokenizer.pad_token_id
-        compile_cfg = (
-            CompileConfig(mode=self.compile_decode_mode, fullgraph=False)
-            if self.compile_decode_mode
-            else None
-        )
+        compile_cfg = self._build_compile_config()
         max_bs = max(self.batch_size, int(self.batch_size * self.tail_absorb_ratio))
         compile_buckets = self._resolve_compile_buckets(max_bs) if compile_cfg is not None else ()
         transition_ids = self._build_transition_ids() if self.training_think_cap else []
@@ -1079,7 +1113,48 @@ class LocalInklingGenerator:
                         )
                         input_ids = enc["input_ids"].to(device)
                         attention_mask = enc["attention_mask"].to(device)
-                        prompt_w = input_ids.size(1)
+                        raw_prompt_w = input_ids.size(1)
+                        prompt_w = raw_prompt_w
+
+                        use_single_pass_think_cap = bool(
+                            self.training_think_cap and self._ct_id is not None and transition_ids
+                        )
+                        t_cap = self.prescriber_think_cap if role == "prescriber" else self.coder_think_cap
+                        c_cap = self.prescriber_code_cap if role == "prescriber" else self.coder_code_cap
+                        eff_max_new = (
+                            min(max_tok, t_cap + len(transition_ids) + c_cap)
+                            if use_single_pass_think_cap
+                            else max_tok
+                        )
+
+                        # When torch.compile is enabled with fixed prompt-width buckets, left-pad prompts up to the
+                        # smallest bucket >= prompt_w (within max_cache_len - eff_max_new) so every chunk compiles ONCE.
+                        if (
+                            compile_cfg is not None
+                            and self.compile_prompt_bucket_sizes
+                            and raw_prompt_w + eff_max_new <= self.max_cache_len
+                        ):
+                            padded_prompt_w = select_compile_prompt_bucket(
+                                raw_prompt_w,
+                                buckets=self.compile_prompt_bucket_sizes,
+                                max_prompt_len=self.max_cache_len - eff_max_new,
+                            )
+                            if padded_prompt_w > raw_prompt_w:
+                                pad_cols = padded_prompt_w - raw_prompt_w
+                                eff_pad = (
+                                    int(pad_id)
+                                    if pad_id is not None
+                                    else (int(eos_id) if isinstance(eos_id, int) else 0)
+                                )
+                                pad_ids = torch.full(
+                                    (input_ids.size(0), pad_cols), eff_pad, dtype=input_ids.dtype, device=device
+                                )
+                                pad_mask = torch.zeros(
+                                    (attention_mask.size(0), pad_cols), dtype=attention_mask.dtype, device=device
+                                )
+                                input_ids = torch.cat([pad_ids, input_ids], dim=1)
+                                attention_mask = torch.cat([pad_mask, attention_mask], dim=1)
+                                prompt_w = padded_prompt_w
 
                         # When torch.compile is enabled, pad batch rows up to a fixed compile bucket to avoid recompile storms.
                         padded_bs = real_bs
@@ -1096,17 +1171,6 @@ class LocalInklingGenerator:
                         if torch.cuda.is_available():
                             torch.cuda.manual_seed_all(self.seed + gen_step)
                         gen_step += 1
-
-                        use_single_pass_think_cap = bool(
-                            self.training_think_cap and self._ct_id is not None and transition_ids
-                        )
-                        t_cap = self.prescriber_think_cap if role == "prescriber" else self.coder_think_cap
-                        c_cap = self.prescriber_code_cap if role == "prescriber" else self.coder_code_cap
-                        eff_max_new = (
-                            min(max_tok, t_cap + len(transition_ids) + c_cap)
-                            if use_single_pass_think_cap
-                            else max_tok
-                        )
 
                         gen_kwargs: dict[str, Any] = {
                             "input_ids": input_ids,
@@ -1268,13 +1332,15 @@ class LocalInklingGenerator:
                         decode_s = max(1e-9, dt_gen - dt_prefill)
                         chunk_tok_s = chunk_toks / decode_s
                         logger.info(
-                            "LocalInklingGenerator [%s chunk %d/%d bs=%d(pad=%d) max=%d pchunk=%s pbs=%d compact=%d forced=%d] "
+                            "LocalInklingGenerator [%s chunk %d/%d bs=%d(pad=%d) pw=%d(pad=%d) max=%d pchunk=%s pbs=%d compact=%d forced=%d] "
                             "wall=%.2fs prefill=%.2fs tok/s=%.1f mean_tok=%.1f ct=%.0f%% eos=%.0f%% vram=%.2fGB",
                             role,
                             c_i,
                             n_chunks,
                             real_bs,
                             padded_bs,
+                            raw_prompt_w,
+                            prompt_w,
                             eff_max_new,
                             eff_prefill_chunk,
                             eff_prefill_bs,

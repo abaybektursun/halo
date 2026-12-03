@@ -609,6 +609,13 @@ def _openai_batch_generator(
     return lambda prompts: asyncio.run(_run_all(prompts))
 
 
+def _parse_int_csv(raw: str | None) -> tuple[int, ...] | None:
+    if not raw:
+        return None
+    vals = tuple(int(x.strip()) for x in str(raw).split(",") if x.strip())
+    return vals or None
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Evaluate KernelForge-SDPG policies on PyTorch Op-DAG tasks.")
     p.add_argument("--dataset", required=True, help="JSONL eval split produced by generate_kernelforge_dataset.py.")
@@ -617,6 +624,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--local_hf_model", default=None, help="Run inference directly on a local/HF model in-process.")
     p.add_argument("--model_revision", default=None, help="Optional Hub revision commit when using --local_hf_model.")
     p.add_argument("--adapter_path", default=None, help="Optional PEFT LoRA adapter directory on top of --local_hf_model.")
+    p.add_argument(
+        "--no_merge_adapter",
+        action="store_true",
+        help="Keep PEFT LoRA adapter wrappers unmerged instead of calling merge_and_unload() for read-only eval.",
+    )
     p.add_argument("--batch_size", type=int, default=8, help="Prompt batch size for --local_hf_model or batched mode.")
     p.add_argument(
         "--fast_decode",
@@ -629,6 +641,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--prescriber_max_tokens", type=int, default=None, help="Max new tokens for [ROLE: PRESCRIBER].")
     p.add_argument("--coder_max_tokens", type=int, default=None, help="Max new tokens for [ROLE: CODER].")
     p.add_argument("--compile_decode", default=None, help="Optional transformers CompileConfig mode for StaticCache decode (e.g. default, reduce-overhead).")
+    p.add_argument(
+        "--compile_buckets",
+        default=None,
+        help="Optional comma-separated fixed batch-size buckets for --compile_decode (e.g. '32' or '16,32').",
+    )
+    p.add_argument(
+        "--compile_prompt_buckets",
+        default=None,
+        help="Optional comma-separated fixed prompt-width buckets for --compile_decode (e.g. '2560' or '2048,3072').",
+    )
+    p.add_argument(
+        "--max_cache_len",
+        type=int,
+        default=5120,
+        help="StaticCache max_cache_len when --compile_decode is active (default: 5120).",
+    )
     p.add_argument("--general_check_jsonl", default=None, help="Optional Gate #4 general check JSONL to score alongside.")
     p.add_argument("--training_config", default=None, help="Optional YAML contract for rollout sampling defaults.")
     p.add_argument(
@@ -745,10 +773,13 @@ def main() -> None:
                     args.local_hf_model,
                     revision=args.model_revision,
                     adapter_path=args.adapter_path,
+                    merge_adapter=not args.no_merge_adapter,
                     fast_decode=args.fast_decode,
                 )
                 model_load_s = time.perf_counter() - t_ml
                 logger.info("Loaded local HF model %s in %.2fs", args.local_hf_model, model_load_s)
+                compile_bucket_sizes = _parse_int_csv(args.compile_buckets)
+                compile_prompt_bucket_sizes = _parse_int_csv(args.compile_prompt_buckets)
                 local_gen = LocalInklingGenerator(
                     hf_model_obj,
                     hf_tokenizer,
@@ -762,6 +793,10 @@ def main() -> None:
                     prescriber_effort=args.prescriber_effort,
                     coder_effort=args.coder_effort,
                     compile_decode_mode=args.compile_decode,
+                    max_cache_len=args.max_cache_len,
+                    compile_bucket_sizes=compile_bucket_sizes,
+                    compile_prompt_bucket_sizes=compile_prompt_bucket_sizes,
+                    tail_absorb_ratio=1.0 if compile_bucket_sizes else 1.25,
                 )
                 gen_fn = local_gen
             else:
