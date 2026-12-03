@@ -1395,6 +1395,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--coder_think_cap", type=int, default=320)
     p.add_argument("--coder_code_cap", type=int, default=1536)
     p.add_argument("--compile_decode", default=None, help="Optional transformers CompileConfig mode for StaticCache decode.")
+    p.add_argument(
+        "--compile_buckets",
+        default=None,
+        help="Optional comma-separated fixed batch-size buckets for --compile_decode (e.g. '32' for 1 compile graph total).",
+    )
+    p.add_argument("--max_cache_len", type=int, default=5120, help="StaticCache max_cache_len when --compile_decode is active.")
     p.add_argument("--sst_general_jsonl", default=None, help="Optional general_check_eval.jsonl for THM-B3 SST protection.")
     p.add_argument("--sst_protect_rank", type=int, default=0, help="Rank k for THM-B3 SST null-subspace guard (0 = off).")
     p.add_argument("--sst_num_prompts", type=int, default=512, help="Maximum calibration prompts from sst_general_jsonl for THM-B3 SST.")
@@ -1478,6 +1484,11 @@ def main() -> None:
     collector = PrescriberCoderCollector(env, **collector_kwargs)
 
     eff_prescriber_max_tokens, eff_coder_max_tokens = _resolve_effective_role_max_tokens(args)
+    compile_bucket_sizes = (
+        tuple(int(x.strip()) for x in str(args.compile_buckets).split(",") if x.strip())
+        if args.compile_buckets
+        else None
+    )
     gen = LocalInklingGenerator(
         model,
         tokenizer,
@@ -1491,6 +1502,9 @@ def main() -> None:
         prescriber_effort=args.prescriber_effort,
         coder_effort=args.coder_effort,
         compile_decode_mode=args.compile_decode,
+        max_cache_len=args.max_cache_len,
+        compile_bucket_sizes=compile_bucket_sizes,
+        tail_absorb_ratio=1.0 if compile_bucket_sizes else 1.25,
         training_think_cap=args.training_think_cap,
         prescriber_think_cap=args.prescriber_think_cap,
         prescriber_code_cap=args.prescriber_code_cap,

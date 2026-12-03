@@ -466,10 +466,14 @@ def _concat_dynamic_caches(caches: Sequence[Any]) -> Any:
                 tensor = getattr(layer, attr, None)
                 if torch.is_tensor(tensor) and tensor.numel() > 0:
                     setattr(layer, attr, torch.cat([getattr(pl, attr) for pl in peer_layers], dim=0))
+                    for pl in peer_layers[1:]:
+                        setattr(pl, attr, None)
             for state_attr in ("conv_states", "recurrent_states"):
                 state = getattr(layer, state_attr, None)
                 if state is not None:
                     setattr(layer, state_attr, _concat_state_containers([getattr(pl, state_attr) for pl in peer_layers]))
+                    for pl in peer_layers[1:]:
+                        setattr(pl, state_attr, None)
         return first
     if isinstance(first, tuple):
         return tuple(
@@ -518,7 +522,7 @@ class LocalInklingGenerator:
         prescriber_effort: str | None = None,
         coder_effort: str | None = None,
         compile_decode_mode: str | None = None,
-        max_cache_len: int = 4096,
+        max_cache_len: int = 5120,
         training_think_cap: bool = False,
         prescriber_think_cap: int = 320,
         prescriber_code_cap: int = 512,
@@ -674,8 +678,10 @@ class LocalInklingGenerator:
                 pf_out = self.model(**pf_kw)
                 sub_logits.append(pf_out.logits[:, -1, :].to(dtype=torch.float32, device=device))
                 sub_caches.append(_extract_cache_from_outputs(pf_out))
+                del pf_out
             next_logits = torch.cat(sub_logits, dim=0)
             cache = _concat_dynamic_caches(sub_caches)
+            del sub_caches, sub_logits
         else:
             pf_kw = {
                 "input_ids": input_ids,
@@ -688,6 +694,7 @@ class LocalInklingGenerator:
             pf_out = self.model(**pf_kw)
             next_logits = pf_out.logits[:, -1, :].to(dtype=torch.float32, device=device)
             cache = _extract_cache_from_outputs(pf_out)
+            del pf_out
 
         warpers_list: list[LogitsProcessor] = []
         if do_sample:
