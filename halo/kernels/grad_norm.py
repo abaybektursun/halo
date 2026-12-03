@@ -216,17 +216,17 @@ def _multitensor_clip_kernel(
     p1 = _pow2_fp32(s1)
     p2 = _pow2_fp32(s2)
     if dtype_code == 1:
-        p = ptr_i64.to(tl.pointer_type(tl.bfloat16)) + offs
-        g = tl.load(p, mask=mask, other=0.0).to(tl.float32)
-        tl.store(p, (((g * p1) * p2) * mant).to(tl.bfloat16), mask=mask)
+        p_bf16 = ptr_i64.to(tl.pointer_type(tl.bfloat16)) + offs
+        g_bf16 = tl.load(p_bf16, mask=mask, other=0.0).to(tl.float32)
+        tl.store(p_bf16, (((g_bf16 * p1) * p2) * mant).to(tl.bfloat16), mask=mask)
     elif dtype_code == 2:
-        p = ptr_i64.to(tl.pointer_type(tl.float16)) + offs
-        g = tl.load(p, mask=mask, other=0.0).to(tl.float32)
-        tl.store(p, (((g * p1) * p2) * mant).to(tl.float16), mask=mask)
+        p_fp16 = ptr_i64.to(tl.pointer_type(tl.float16)) + offs
+        g_fp16 = tl.load(p_fp16, mask=mask, other=0.0).to(tl.float32)
+        tl.store(p_fp16, (((g_fp16 * p1) * p2) * mant).to(tl.float16), mask=mask)
     else:
-        p = ptr_i64.to(tl.pointer_type(tl.float32)) + offs
-        g = tl.load(p, mask=mask, other=0.0)
-        tl.store(p, ((g * p1) * p2) * mant, mask=mask)
+        p_fp32 = ptr_i64.to(tl.pointer_type(tl.float32)) + offs
+        g_fp32 = tl.load(p_fp32, mask=mask, other=0.0)
+        tl.store(p_fp32, ((g_fp32 * p1) * p2) * mant, mask=mask)
 
 
 def supports_fused_grad_norm(shards: list[torch.Tensor]) -> bool:

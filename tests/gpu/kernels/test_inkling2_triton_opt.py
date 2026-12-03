@@ -811,19 +811,16 @@ def test_short_conv_parity() -> None:
     apply_inkling2_patches()
     gen = torch.Generator(device=DEV).manual_seed(51)
     for k_size in (3, 4, 5):
-        cfg = Inkling2LoopTextConfig(
-            **{
-                **TINY_INKLING2_LOOP_TEXT,
-                "hidden_size": 384,
-                "num_attention_heads": 6,
-                "num_key_value_heads": 2,
-                "head_dim": 64,
-                "conv_kernel_size": k_size,
-            }
-        )
-        sconv = Inkling2LoopShortConvolution(cfg, hidden_size=384).to(device=DEV, dtype=torch.bfloat16)
-        dconv = Inkling2LoopDynamicShortConvolution(cfg, hidden_size=384, num_heads=6).to(
-            device=DEV, dtype=torch.bfloat16
+        convs = []
+        # Upstream causal_conv1d_fn only supports conv_kernel_size in 2..4; DynamicShortConvolution supports 3..5.
+        if k_size <= 4:
+            convs.append(
+                Inkling2LoopShortConvolution(384, k_size, layer_idx=0, conv_idx=0).to(device=DEV, dtype=torch.bfloat16)
+            )
+        convs.append(
+            Inkling2LoopDynamicShortConvolution(384, 384, 6, k_size, layer_idx=0, conv_idx=0).to(
+                device=DEV, dtype=torch.bfloat16
+            )
         )
         x_in = torch.randn(1, 130, 384, device=DEV, dtype=torch.bfloat16, generator=gen)
         d_in = torch.randn(1, 130, 384, device=DEV, dtype=torch.bfloat16, generator=gen)
@@ -832,7 +829,7 @@ def test_short_conv_parity() -> None:
             [torch.arange(55, device=DEV), torch.arange(45, device=DEV), torch.arange(30, device=DEV)]
         ).unsqueeze(0)
 
-        for mod in (sconv, dconv):
+        for mod in convs:
             mod_e, mod_t = copy.deepcopy(mod), copy.deepcopy(mod)
             x1 = x_in.clone().requires_grad_(True)
             d1 = d_in.clone().requires_grad_(True)
@@ -842,9 +839,13 @@ def test_short_conv_parity() -> None:
             mod_e.document_positions = None
             y_e.backward(dy)
 
-            # Warm compile, then enforce zero host syncs under cuda sync debug mode.
+            # Warm forward and backward compiles before strict zero-sync enforcement.
             mod_t.document_positions = pos.clone()
-            mod_t(x_in.detach(), d_in.detach())
+            xw = x_in.clone().requires_grad_(True)
+            dw = d_in.clone().requires_grad_(True)
+            mod_t(xw, dw).backward(dy)
+            mod_t.zero_grad(set_to_none=True)
+
             x2 = x_in.clone().requires_grad_(True)
             d2 = d_in.clone().requires_grad_(True)
             torch.cuda.set_sync_debug_mode("error")
@@ -865,7 +866,7 @@ def test_short_conv_parity() -> None:
 
 
 def test_fused_grad_norm_parity() -> None:
-    """Single-pass Triton L2 grad norm + clip matches PyTorch with zero host syncs and overflow/inf/nan parity."""
+    """Single-pass Triton L2 grad norm + clip matches fp32 reference with zero host syncs and inf/nan parity."""
     gen = torch.Generator(device=DEV).manual_seed(61)
     for clip_val in (0.5, 1e6):
         grads = [
@@ -873,12 +874,12 @@ def test_fused_grad_norm_parity() -> None:
             torch.randn(512, 64, device=DEV, dtype=torch.float32, generator=gen) * 2.0,
             torch.randn(17, device=DEV, dtype=torch.bfloat16, generator=gen),
         ]
-        params_ref = [torch.nn.Parameter(torch.empty_like(g)) for g in grads]
-        for p, g in zip(params_ref, grads, strict=True):
-            p.grad = g.clone()
+        # Exact fp32 L2 norm reference (torch.nn.utils.clip_grad_norm_ accumulates per-bf16 tensor norms in bf16).
+        ref_norm = torch.linalg.vector_norm(torch.stack([g.norm(dtype=torch.float32) for g in grads]))
+        coeff = (clip_val / (ref_norm + 1e-6)).clamp(max=1.0)
+        ref_clipped = [(g.float() * coeff).to(g.dtype) for g in grads]
         shards = [g.clone() for g in grads]
 
-        ref_norm = torch.nn.utils.clip_grad_norm_(params_ref, max_norm=clip_val)
         # Warm workspace and kernels before strict zero-sync check.
         fused_grad_clip([g.clone() for g in grads], max_norm=clip_val)
         torch.cuda.set_sync_debug_mode("error")
@@ -887,11 +888,11 @@ def test_fused_grad_norm_parity() -> None:
         finally:
             torch.cuda.set_sync_debug_mode("default")
 
-        torch.testing.assert_close(got_norm.float(), ref_norm.float(), atol=1e-4, rtol=1e-4)
-        for p_ref, g_got in zip(params_ref, shards, strict=True):
-            torch.testing.assert_close(g_got.float(), p_ref.grad.float(), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(got_norm.float(), ref_norm.float(), atol=1e-5, rtol=1e-5)
+        for g_ref, g_got in zip(ref_clipped, shards, strict=True):
+            torch.testing.assert_close(g_got.float(), g_ref.float(), atol=2e-2, rtol=2e-2)
 
-    # Inf and NaN semantics match PyTorch foreach clip_grad_norm_ / Halo clip.
+    # Inf and NaN semantics match overflow-safe global clipping.
     inf_shards = [torch.tensor([1.0, float("inf")], device=DEV, dtype=torch.float32)]
     n_inf = fused_grad_clip(inf_shards, max_norm=1.0)
     assert torch.isinf(n_inf) and torch.equal(inf_shards[0], torch.zeros_like(inf_shards[0]))

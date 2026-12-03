@@ -1,0 +1,1017 @@
+{
+  "h100": {
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "cc": "9.0",
+    "total_vram_gib": 79.19,
+    "gpu_tests": {
+      "tests/gpu/kernels/test_inkling2_triton_opt.py": {
+        "script": "tests/gpu/kernels/test_inkling2_triton_opt.py",
+        "returncode": 0,
+        "stdout": "ed.expert_parallel.config -   - Global rank 0, EP rank 0: 8 experts (indices 0-7)\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config - Expert and Data Parallelism work orthogonally:\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config -   - 1 ranks total, 1 EP groups\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config -   - Each EP group has 1 ranks, 1-way expert distribution\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config -   - All 1 ranks participate in gradient sync (DP)\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patching model for EP with DeepEP (ep_size=1)\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.0.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.expert_lora - EPInkling2LoopMoELayer: native grouped-LoRA on experts (r=8, alpha=16, dropout=0.0, rslora=False, scaling=2, projections=['down_proj', 'gate_up_proj'])\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.1.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.expert_lora - EPInkling2LoopMoELayer: native grouped-LoRA on experts (r=8, alpha=16, dropout=0.0, rslora=False, scaling=2, projections=['down_proj', 'gate_up_proj'])\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.2.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.expert_lora - EPInkling2LoopMoELayer: native grouped-LoRA on experts (r=8, alpha=16, dropout=0.0, rslora=False, scaling=2, projections=['down_proj', 'gate_up_proj'])\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.3.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.expert_lora - EPInkling2LoopMoELayer: native grouped-LoRA on experts (r=8, alpha=16, dropout=0.0, rslora=False, scaling=2, projections=['down_proj', 'gate_up_proj'])\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.4.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.expert_lora - EPInkling2LoopMoELayer: native grouped-LoRA on experts (r=8, alpha=16, dropout=0.0, rslora=False, scaling=2, projections=['down_proj', 'gate_up_proj'])\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.5.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.expert_lora - EPInkling2LoopMoELayer: native grouped-LoRA on experts (r=8, alpha=16, dropout=0.0, rslora=False, scaling=2, projections=['down_proj', 'gate_up_proj'])\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.6.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.expert_lora - EPInkling2LoopMoELayer: native grouped-LoRA on experts (r=8, alpha=16, dropout=0.0, rslora=False, scaling=2, projections=['down_proj', 'gate_up_proj'])\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.7.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.expert_lora - EPInkling2LoopMoELayer: native grouped-LoRA on experts (r=8, alpha=16, dropout=0.0, rslora=False, scaling=2, projections=['down_proj', 'gate_up_proj'])\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched 8 MoE layers for EP with DeepEP\n[Rank 0]   PASS: adapter_pack_gpu_parity\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config - EP Process Groups created (node-local):\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config -   - Number of EP groups: 1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config -   - EP group ranks (rank 0): [0]\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config -   - Expert replica ranks (rank 0): [0]\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config -   - Needs expert grad sync: False\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config - EP Config (node-local): ep_size=1, ep_group_size=1, world_size=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config -   NVLink domains=1, GPUs/domain=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config -   Gradient sync: 1 ranks\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config - EP and DP work orthogonally - experts can receive tokens from any batch\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config - EP Config finalized: ep_size=1 distribution, ep_group_size=1, 8 experts\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config -   - Global rank 0, EP rank 0: 8 experts (indices 0-7)\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config - Expert and Data Parallelism work orthogonally:\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config -   - 1 ranks total, 1 EP groups\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config -   - Each EP group has 1 ranks, 1-way expert distribution\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.config -   - All 1 ranks participate in gradient sync (DP)\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patching model for EP with DeepEP (ep_size=1)\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.0.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.1.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.2.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.3.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.4.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.5.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.6.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.7.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:07 - INFO - halo.distributed.expert_parallel.parallelize - Patched 8 MoE layers for EP with DeepEP\n[Rank 0]   Step-0 isolated loss diffs vs eager (ref=6.250720): swiglu=0.00e+00, block_res=4.51e-04, msg_gate=7.68e-05, softcap_lce=0.00e+00\n[Rank 0]   10-step Inkling-2-Loop SFT LoRA parity passed: max_loss_diff=3.46e-03, max_rel_diff=5.53e-04\n[Rank 0]   PASS: inkling2_loop_10step_sft_lora_parity\n[Rank 0]   PASS: inkling2_loop_vlm_lce_parity\n[Rank 0] \n--- checks ---\n[Rank 0]   softcapped_swiglu_parity: PASS\n[Rank 0]   block_attn_residual_parity: PASS\n[Rank 0]   zero_sync_softcap_linear_ce_parity: PASS\n[Rank 0]   fused_message_gate_parity: PASS\n[Rank 0]   batched_inkling2_relative_flex_parity: PASS\n[Rank 0]   short_conv_parity: PASS\n[Rank 0]   fused_grad_norm_parity: PASS\n[Rank 0]   adapter_pack_gpu_parity: PASS\n[Rank 0]   inkling2_loop_10step_sft_lora_parity: PASS\n[Rank 0]   inkling2_loop_vlm_lce_parity: PASS\n[Rank 0] \nRESULT: PASS\n__HALO_TEST_RESULT__ {\"status\": \"pass\", \"checks\": {\"softcapped_swiglu_parity\": true, \"block_attn_residual_parity\": true, \"zero_sync_softcap_linear_ce_parity\": true, \"fused_message_gate_parity\": true, \"batched_inkling2_relative_flex_parity\": true, \"short_conv_parity\": true, \"fused_grad_norm_parity\": true, \"adapter_pack_gpu_parity\": true, \"inkling2_loop_10step_sft_lora_parity\": true, \"inkling2_loop_vlm_lce_parity\": true}, \"metrics\": {}}\n",
+        "stderr": "/usr/local/lib/python3.12/dist-packages/torch/cuda/__init__.py:1270: UserWarning: Synchronization debug mode is a prototype feature and does not yet detect all synchronizing operations (Triggered internally at /pytorch/torch/csrc/cuda/Module.cpp:1003.)\n  torch._C._cuda_set_sync_debug_mode(debug_mode)\n[INFO|configuration_utils.py:1154] 2026-12-03 11:14:07,433 >> Generate config GenerationConfig {\n  \"eos_token_id\": 2,\n  \"output_attentions\": false,\n  \"output_hidden_states\": false,\n  \"use_cache\": true\n}\n\n[INFO|configuration_utils.py:1154] 2026-12-03 11:14:07,800 >> Generate config GenerationConfig {\n  \"eos_token_id\": 2,\n  \"output_attentions\": false,\n  \"output_hidden_states\": false,\n  \"use_cache\": true\n}\n\n[INFO|configuration_utils.py:1154] 2026-12-03 11:14:24,564 >> Generate config GenerationConfig {\n  \"output_attentions\": false,\n  \"output_hidden_states\": false\n}\n\n[WARNING|logging.py:340] 2026-12-03 11:14:28,605 >> `image_hidden_states` is deprecated and will return a list of all hidden states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features.\n"
+      },
+      "tests/gpu/kernels/test_frozen_bank_fused_dequant.py": {
+        "script": "tests/gpu/kernels/test_frozen_bank_fused_dequant.py",
+        "returncode": 0,
+        "stdout": "NCCL version 2.31.2+cuda13.3\n\n[2026-12-03 11:14:55] modal:622:622 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.\n\n[2026-12-03 11:14:55] modal:622:622 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.\n\n[2026-12-03 11:14:55] modal:622:622 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.\n12/03/2026 11:14:55 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.\n12/03/2026 11:14:55 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).\n12/03/2026 11:14:55 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1\n[Rank 0]   nvfp4 [4608, 4608]: bit-identical to eager\n[Rank 0]   nvfp4 [4608, 2304]: bit-identical to eager\n[Rank 0]   nvfp4 [2304, 1152]: bit-identical to eager\n[Rank 0]   mxfp8 [4608, 4608]: bit-identical to eager\n[Rank 0]   mxfp8 [4608, 2304]: bit-identical to eager\n[Rank 0]   mxfp8 [2304, 1152]: bit-identical to eager\n[Rank 0]   PASS: bitwise\n[Rank 0]   nvfp4 [4608, 4608]: every expert range is bit-identical to eager\n[Rank 0]   nvfp4 [4608, 2304]: every expert range is bit-identical to eager\n[Rank 0]   nvfp4 [2304, 1152]: every expert range is bit-identical to eager\n[Rank 0]   mxfp8 [4608, 4608]: every expert range is bit-identical to eager\n[Rank 0]   mxfp8 [4608, 2304]: every expert range is bit-identical to eager\n[Rank 0]   mxfp8 [2304, 1152]: every expert range is bit-identical to eager\n[Rank 0]   PASS: bank_slices\n[Rank 0]   nvfp4 [8192, 4096] x 2 global groups: bit-identical to eager\n[Rank 0]   nvfp4 [4096, 4096] x 1 global groups: bit-identical to eager\n[Rank 0]   PASS: per_half_global_bitwise\n[Rank 0]   [warm-up] 9 binaries, 9 after every bank and one-expert slice\n[Rank 0]   PASS: warm_up_leaves_no_compile\n[Rank 0]   16-expert [4608, 4608] NVFP4 bank: eager 24.4 ms, fused 0.38 ms (2213 GB/s), 64x\n[Rank 0]   PASS: speed\n[Rank 0]   Spark 32 experts [8192, 4096] x 2 groups: 1.18 ms (2271 GB/s)\n[Rank 0]   Spark 32 experts [4096, 4096] x 1 groups: 0.61 ms (2197 GB/s)\n[Rank 0]   Spark layer at 32 local experts: 1.79 ms per dequant of both banks\n[Rank 0]   Spark 64 experts [8192, 4096] x 2 groups: 2.36 ms (2279 GB/s)\n[Rank 0]   Spark 64 experts [4096, 4096] x 1 groups: 1.19 ms (2250 GB/s)\n[Rank 0]   Spark layer at 64 local experts: 3.55 ms per dequant of both banks\n[Rank 0]   PASS: spark_speed\n[Rank 0] \n--- metrics ---\n  tokens/s/GPU      : None\n  cluster tokens/s  : None\n  peak mem (GiB)    : None\n  avg step time (s) : None\n[Rank 0] \n--- checks ---\n[Rank 0]   bitwise: PASS\n[Rank 0]   bank_slices: PASS\n[Rank 0]   per_half_global_bitwise: PASS\n[Rank 0]   warm_up_leaves_no_compile: PASS\n[Rank 0]   speed: PASS\n[Rank 0]   spark_speed: PASS\n[Rank 0] \nRESULT: PASS\n__HALO_TEST_RESULT__ {\"status\": \"pass\", \"checks\": {\"bitwise\": true, \"bank_slices\": true, \"per_half_global_bitwise\": true, \"warm_up_leaves_no_compile\": true, \"speed\": true, \"spark_speed\": true}, \"metrics\": {\"spark_32x8192x4096_ms\": 1.1820672035217286, \"spark_32x4096x4096_ms\": 0.6108287811279297, \"spark_32_experts_layer_ms\": 1.7928959846496584, \"spark_64x8192x4096_ms\": 2.3556928634643555, \"spark_64x4096x4096_ms\": 1.193017578125, \"spark_64_experts_layer_ms\": 3.5487104415893556}}\n",
+        "stderr": ""
+      },
+      "tests/gpu/models/test_inkling2_relative_flex.py": {
+        "script": "tests/gpu/models/test_inkling2_relative_flex.py",
+        "returncode": 0,
+        "stdout": "NCCL version 2.31.2+cuda13.3\n\n[2026-12-03 11:15:19] modal:665:665 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.\n\n[2026-12-03 11:15:19] modal:665:665 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.\n\n[2026-12-03 11:15:19] modal:665:665 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.\n12/03/2026 11:15:19 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.\n12/03/2026 11:15:19 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).\n12/03/2026 11:15:19 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1\n12/03/2026 11:15:19 - INFO - halo.models.attention.inkling2_relative_flex - Registered attention 'inkling2_relative_flex': Inkling 2's relative logits and sinks on compiled block-sparse FlexAttention.\n[Rank 0]   logits gap 4.33e-07, worst gradient gap 1.16e-06 (model.layers.3.self_attn.relative_position_bias.norm.scale)\n[Rank 0]   PASS: matches_eager\n[Rank 0]   logits gap 5.25e-07, worst gradient gap 2.01e-06 (model.layers.2.self_attn.relative_position_bias.proj)\n[Rank 0]   PASS: matches_eager_over_several_tiles\n[Rank 0]   packed vs alone: logits gap 4.18e-07, worst gradient gap 1.55e-06 (model.layers.5.self_attn.relative_position_bias.norm.scale)\n[Rank 0]   PASS: packed_documents_stay_apart\n[Rank 0]   logits gap 4.51e-07, worst gradient gap 1.87e-06 (model.layers.5.self_attn.relative_position_bias.proj)\n[Rank 0]   PASS: mini_matches_eager\n[Rank 0]   packed vs alone: logits gap 4.36e-07, worst gradient gap 1.90e-06 (model.layers.4.self_attn.relative_position_bias.norm.scale)\n[Rank 0]   PASS: mini_packed_documents_stay_apart\n[Rank 0]   8,192 tokens fwd+bwd: eager 246.8 ms / 61.3 GiB peak, flex 58.6 ms / 2.6 GiB peak\n[Rank 0]   PASS: speed_and_memory\n[Rank 0]   bf16 vs fp64, output: eager 8.32e-03, flex 4.51e-03\n[Rank 0]   bf16 vs fp64, query: eager 1.32e-02, flex 6.26e-03\n[Rank 0]   bf16 vs fp64, key: eager 1.22e-02, flex 5.87e-03\n[Rank 0]   bf16 vs fp64, value: eager 3.04e-03, flex 2.64e-03\n[Rank 0]   bf16 vs fp64, relative: eager 1.29e-02, flex 5.81e-03\n[Rank 0]   bf16 vs fp64, sinks: eager 3.69e-03, flex 2.47e-03\n[Rank 0]   PASS: bf16_against_fp64\n[Rank 0] \n--- checks ---\n[Rank 0]   matches_eager: PASS\n[Rank 0]   matches_eager_over_several_tiles: PASS\n[Rank 0]   packed_documents_stay_apart: PASS\n[Rank 0]   mini_matches_eager: PASS\n[Rank 0]   mini_packed_documents_stay_apart: PASS\n[Rank 0]   speed_and_memory: PASS\n[Rank 0]   bf16_against_fp64: PASS\n[Rank 0] \nRESULT: PASS\n__HALO_TEST_RESULT__ {\"status\": \"pass\", \"checks\": {\"matches_eager\": true, \"matches_eager_over_several_tiles\": true, \"packed_documents_stay_apart\": true, \"mini_matches_eager\": true, \"mini_packed_documents_stay_apart\": true, \"speed_and_memory\": true, \"bf16_against_fp64\": true}, \"metrics\": {}}\n",
+        "stderr": "[INFO|configuration_utils.py:1154] 2026-12-03 11:15:19,719 >> Generate config GenerationConfig {\n  \"eos_token_id\": 2,\n  \"output_attentions\": false,\n  \"output_hidden_states\": false,\n  \"use_cache\": true\n}\n\n[INFO|configuration_utils.py:1154] 2026-12-03 11:15:36,924 >> Generate config GenerationConfig {\n  \"eos_token_id\": 2,\n  \"output_attentions\": false,\n  \"output_hidden_states\": false,\n  \"use_cache\": true\n}\n\n[INFO|configuration_utils.py:1154] 2026-12-03 11:15:37,091 >> Generate config GenerationConfig {\n  \"eos_token_id\": 2,\n  \"output_attentions\": false,\n  \"output_hidden_states\": false,\n  \"use_cache\": true\n}\n\n[INFO|configuration_utils.py:1154] 2026-12-03 11:15:44,980 >> Generate config GenerationConfig {\n  \"eos_token_id\": 2,\n  \"output_attentions\": false,\n  \"output_hidden_states\": false,\n  \"use_cache\": true\n}\n\n[INFO|configuration_utils.py:1154] 2026-12-03 11:15:46,889 >> Generate config GenerationConfig {\n  \"eos_token_id\": 2,\n  \"output_attentions\": false,\n  \"output_hidden_states\": false,\n  \"use_cache\": true\n}\n\n"
+      },
+      "tests/gpu/models/test_inkling2_block_residual.py": {
+        "script": "tests/gpu/models/test_inkling2_block_residual.py",
+        "returncode": 0,
+        "stdout": "NCCL version 2.31.2+cuda13.3\n\n[2026-12-03 11:16:14] modal:1032:1032 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.\n\n[2026-12-03 11:16:14] modal:1032:1032 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.\n\n[2026-12-03 11:16:14] modal:1032:1032 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.\n12/03/2026 11:16:15 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.\n12/03/2026 11:16:15 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).\n12/03/2026 11:16:15 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1\n[Rank 0]   1 queries, 8,192 tokens fwd+bwd: upstream 20.8 ms / 7.73 GiB peak, toolkit 3.6 ms / 0.98 GiB peak\n[Rank 0]   PASS: one_query\n[Rank 0]   3 queries, 8,192 tokens fwd+bwd: upstream 25.1 ms / 8.02 GiB peak, toolkit 5.8 ms / 1.55 GiB peak\n[Rank 0]   PASS: three_queries\n[Rank 0] \n--- checks ---\n[Rank 0]   one_query: PASS\n[Rank 0]   three_queries: PASS\n[Rank 0] \nRESULT: PASS\n__HALO_TEST_RESULT__ {\"status\": \"pass\", \"checks\": {\"one_query\": true, \"three_queries\": true}, \"metrics\": {}}\n",
+        "stderr": ""
+      },
+      "tests/gpu/kernels/test_grouped_mm_empty_groups.py": {
+        "script": "tests/gpu/kernels/test_grouped_mm_empty_groups.py",
+        "returncode": 0,
+        "stdout": "NCCL version 2.31.2+cuda13.3\n\n[2026-12-03 11:16:32] modal:1067:1067 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.\n\n[2026-12-03 11:16:32] modal:1067:1067 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.\n\n[2026-12-03 11:16:32] modal:1067:1067 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.\n12/03/2026 11:16:32 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.\n12/03/2026 11:16:32 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).\n12/03/2026 11:16:32 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1\n[Rank 0] Grouped-GEMM empty-group tests on NVIDIA H100 80GB HBM3\n  forward counts=(7, 33, 0, 1, 64, 0) offs=[7, 40, 40, 41, 105, 105] maxdiff 0.0e+00 PASS\n[Rank 0]   PASS: forward_matches_the_per_expert_loop\n  backward: empty experts zero-grad, live experts nonzero PASS\n[Rank 0]   PASS: empty_expert_gets_an_allocated_all_zero_weight_gradient\n  backward vs loop: dx 0.0e+00 dw 0.0e+00 PASS\n[Rank 0]   PASS: gradients_match_the_per_expert_loop\n  single live expert PASS\n[Rank 0]   PASS: single_expert_holding_every_token\n  int64 offsets normalized (raw kernel refuses them) PASS\n[Rank 0]   PASS: int64_offsets_normalized_by_the_wrapper\n  bf16 with empty groups: rel 0.000 PASS\n  fp8 with empty groups: rel 0.038 PASS\n  fp4 with empty groups: rel 0.137 PASS\n[Rank 0]   PASS: precision_dispatch_survives_empty_groups\n  zero-total-token broadcast-grad backward PASS\n[Rank 0]   PASS: zero_total_tokens_with_a_broadcast_grad\n[Rank 0] \n--- checks ---\n[Rank 0]   forward_matches_the_per_expert_loop: PASS\n[Rank 0]   empty_expert_gets_an_allocated_all_zero_weight_gradient: PASS\n[Rank 0]   gradients_match_the_per_expert_loop: PASS\n[Rank 0]   single_expert_holding_every_token: PASS\n[Rank 0]   int64_offsets_normalized_by_the_wrapper: PASS\n[Rank 0]   precision_dispatch_survives_empty_groups: PASS\n[Rank 0]   zero_total_tokens_with_a_broadcast_grad: PASS\n[Rank 0] \nRESULT: PASS\n__HALO_TEST_RESULT__ {\"status\": \"pass\", \"checks\": {\"forward_matches_the_per_expert_loop\": true, \"empty_expert_gets_an_allocated_all_zero_weight_gradient\": true, \"gradients_match_the_per_expert_loop\": true, \"single_expert_holding_every_token\": true, \"int64_offsets_normalized_by_the_wrapper\": true, \"precision_dispatch_survives_empty_groups\": true, \"zero_total_tokens_with_a_broadcast_grad\": true}, \"metrics\": {}}\n",
+        "stderr": ""
+      }
+    },
+    "parity": {
+      "device": "NVIDIA H100 80GB HBM3",
+      "cc": "9.0",
+      "supports_grouped_mm": true,
+      "grouped_mm_conditional_save": true,
+      "triton_grouped_mm_parity": true,
+      "ep_layer_zero_sync": true,
+      "frozen_nvfp4_expert_lora_packed_zero_sync": true,
+      "inkling2_loop_adapter_sync_e2e_parity": true
+    },
+    "component_bench": {
+      "base": {
+        "side": "base",
+        "gpu": "NVIDIA H100 80GB HBM3",
+        "nvfp4_dequant": {
+          "mini_down_k1152": {
+            "ms": 25.988,
+            "peak_mib": 954.32
+          },
+          "mini_gateup_k2304": {
+            "ms": 1.658,
+            "peak_mib": 1296.0
+          }
+        },
+        "softcap_ce": {
+          "T1024_mask0": {
+            "ms": 14.075,
+            "peak_mib": 3902.88,
+            "fused": false
+          },
+          "T1024_mask50": {
+            "ms": 13.996,
+            "peak_mib": 3902.88,
+            "fused": false
+          },
+          "T4096_mask0": {
+            "ms": 55.852,
+            "peak_mib": 15611.53,
+            "fused": false
+          },
+          "T4096_mask50": {
+            "ms": 55.864,
+            "peak_mib": 15611.53,
+            "fused": false
+          },
+          "T8192_mask50": {
+            "ms": 111.748,
+            "peak_mib": 31223.06,
+            "fused": false
+          },
+          "T16384_mask50": {
+            "ms": 221.225,
+            "peak_mib": 62446.13,
+            "fused": false
+          }
+        },
+        "short_conv": {
+          "S1024": {
+            "ms": 2.154,
+            "peak_mib": 65.95
+          },
+          "S4096": {
+            "ms": 2.541,
+            "peak_mib": 263.96
+          },
+          "S8192": {
+            "ms": 4.487,
+            "peak_mib": 527.97
+          },
+          "S16384": {
+            "ms": 8.34,
+            "peak_mib": 1056.0
+          }
+        },
+        "ep_moe_layer": {
+          "T1024": {
+            "ms": 2.31,
+            "peak_mib": 411.5
+          },
+          "T4096": {
+            "ms": 5.956,
+            "peak_mib": 1642.64
+          },
+          "T8192": {
+            "ms": 11.234,
+            "peak_mib": 3284.16
+          }
+        },
+        "grad_clip_240tensors": {
+          "ms": 1.52,
+          "fused": false
+        },
+        "expert_lora_pack_24L_128E_r16": {
+          "ms": 1147.965,
+          "gpu_coalesced": false
+        }
+      },
+      "opt": {
+        "side": "opt",
+        "gpu": "NVIDIA H100 80GB HBM3",
+        "nvfp4_dequant": {
+          "mini_down_k1152": {
+            "ms": 0.604,
+            "peak_mib": 648.0
+          },
+          "mini_gateup_k2304": {
+            "ms": 0.803,
+            "peak_mib": 1296.0
+          }
+        },
+        "softcap_ce": {
+          "T1024_mask0": {
+            "ms": 13.352,
+            "peak_mib": 404.27,
+            "fused": true
+          },
+          "T1024_mask50": {
+            "ms": 7.389,
+            "peak_mib": 404.27,
+            "fused": true
+          },
+          "T4096_mask0": {
+            "ms": 45.749,
+            "peak_mib": 835.58,
+            "fused": true
+          },
+          "T4096_mask50": {
+            "ms": 23.062,
+            "peak_mib": 835.58,
+            "fused": true
+          },
+          "T8192_mask50": {
+            "ms": 45.709,
+            "peak_mib": 889.68,
+            "fused": true
+          },
+          "T16384_mask50": {
+            "ms": 91.014,
+            "peak_mib": 997.87,
+            "fused": true
+          }
+        },
+        "short_conv": {
+          "S1024": {
+            "ms": 1.198,
+            "peak_mib": 14.12
+          },
+          "S4096": {
+            "ms": 1.175,
+            "peak_mib": 56.3
+          },
+          "S8192": {
+            "ms": 1.622,
+            "peak_mib": 112.55
+          },
+          "S16384": {
+            "ms": 2.629,
+            "peak_mib": 225.05
+          }
+        },
+        "ep_moe_layer": {
+          "T1024": {
+            "ms": 2.027,
+            "peak_mib": 123.58
+          },
+          "T4096": {
+            "ms": 2.899,
+            "peak_mib": 490.71
+          },
+          "T8192": {
+            "ms": 5.142,
+            "peak_mib": 980.23
+          }
+        },
+        "grad_clip_240tensors": {
+          "ms": 0.168,
+          "fused": true
+        },
+        "expert_lora_pack_24L_128E_r16": {
+          "ms": 29.518,
+          "gpu_coalesced": true
+        }
+      }
+    },
+    "e2e_nvfp4_bench": {
+      "base": {
+        "side": "base",
+        "frozen_nvfp4": true,
+        "attn_impl": "inkling2_relative_flex",
+        "gpu": "NVIDIA H100 80GB HBM3",
+        "points": {
+          "1024x1_active100": {
+            "batch": 1,
+            "seq": 1024,
+            "mask_frac": 0.0,
+            "step_ms": 1528.29,
+            "tok_per_s": 670.0,
+            "peak_allocated_gib": 10.37,
+            "step0_loss": 12.690966
+          },
+          "1024x1_mask50": {
+            "batch": 1,
+            "seq": 1024,
+            "mask_frac": 0.5,
+            "step_ms": 1529.15,
+            "tok_per_s": 669.7,
+            "peak_allocated_gib": 10.37,
+            "step0_loss": 12.701023
+          },
+          "1024x4_mask50": {
+            "batch": 4,
+            "seq": 1024,
+            "mask_frac": 0.5,
+            "step_ms": 1953.38,
+            "tok_per_s": 2096.9,
+            "peak_allocated_gib": 21.95,
+            "step0_loss": 12.679655
+          },
+          "2048x1_mask50": {
+            "batch": 1,
+            "seq": 2048,
+            "mask_frac": 0.5,
+            "step_ms": 1673.85,
+            "tok_per_s": 1223.5,
+            "peak_allocated_gib": 14.23,
+            "step0_loss": 12.624569
+          },
+          "4096x1_mask50": {
+            "batch": 1,
+            "seq": 4096,
+            "mask_frac": 0.5,
+            "step_ms": 1954.87,
+            "tok_per_s": 2095.3,
+            "peak_allocated_gib": 21.95,
+            "step0_loss": 12.674795
+          },
+          "8192x1_mask50": {
+            "batch": 1,
+            "seq": 8192,
+            "mask_frac": 0.5,
+            "step_ms": 2575.63,
+            "tok_per_s": 3180.6,
+            "peak_allocated_gib": 37.4,
+            "step0_loss": 12.647005
+          },
+          "16384x1_mask50": {
+            "batch": 1,
+            "seq": 16384,
+            "mask_frac": 0.5,
+            "step_ms": 3967.68,
+            "tok_per_s": 4129.4,
+            "peak_allocated_gib": 68.29,
+            "step0_loss": 12.687652
+          },
+          "32768x1_mask50": {
+            "oom": true,
+            "batch": 1,
+            "seq": 32768
+          }
+        }
+      },
+      "opt": {
+        "side": "opt",
+        "frozen_nvfp4": true,
+        "attn_impl": "inkling2_relative_flex",
+        "gpu": "NVIDIA H100 80GB HBM3",
+        "points": {
+          "1024x1_active100": {
+            "batch": 1,
+            "seq": 1024,
+            "mask_frac": 0.0,
+            "step_ms": 255.92,
+            "tok_per_s": 4001.3,
+            "peak_allocated_gib": 8.59,
+            "step0_loss": 12.690763
+          },
+          "1024x1_mask50": {
+            "batch": 1,
+            "seq": 1024,
+            "mask_frac": 0.5,
+            "step_ms": 259.36,
+            "tok_per_s": 3948.1,
+            "peak_allocated_gib": 8.59,
+            "step0_loss": 12.700491
+          },
+          "1024x4_mask50": {
+            "batch": 4,
+            "seq": 1024,
+            "mask_frac": 0.5,
+            "step_ms": 406.99,
+            "tok_per_s": 10064.2,
+            "peak_allocated_gib": 11.0,
+            "step0_loss": 12.679663
+          },
+          "2048x1_mask50": {
+            "batch": 1,
+            "seq": 2048,
+            "mask_frac": 0.5,
+            "step_ms": 291.46,
+            "tok_per_s": 7026.6,
+            "peak_allocated_gib": 9.39,
+            "step0_loss": 12.624717
+          },
+          "4096x1_mask50": {
+            "batch": 1,
+            "seq": 4096,
+            "mask_frac": 0.5,
+            "step_ms": 451.73,
+            "tok_per_s": 9067.3,
+            "peak_allocated_gib": 11.0,
+            "step0_loss": 12.67474
+          },
+          "8192x1_mask50": {
+            "batch": 1,
+            "seq": 8192,
+            "mask_frac": 0.5,
+            "step_ms": 835.48,
+            "tok_per_s": 9805.2,
+            "peak_allocated_gib": 14.21,
+            "step0_loss": 12.647111
+          },
+          "16384x1_mask50": {
+            "batch": 1,
+            "seq": 16384,
+            "mask_frac": 0.5,
+            "step_ms": 1754.53,
+            "tok_per_s": 9338.1,
+            "peak_allocated_gib": 20.71,
+            "step0_loss": 12.687691
+          },
+          "32768x1_mask50": {
+            "batch": 1,
+            "seq": 32768,
+            "mask_frac": 0.5,
+            "step_ms": 4181.73,
+            "tok_per_s": 7836.0,
+            "peak_allocated_gib": 34.26,
+            "step0_loss": 12.673454
+          }
+        }
+      }
+    },
+    "e2e_bf16_bench": {
+      "base": {
+        "side": "base",
+        "frozen_nvfp4": false,
+        "attn_impl": "inkling2_relative_flex",
+        "gpu": "NVIDIA H100 80GB HBM3",
+        "points": {
+          "1024x1_active100": {
+            "batch": 1,
+            "seq": 1024,
+            "mask_frac": 0.0,
+            "step_ms": 281.4,
+            "tok_per_s": 3639.0,
+            "peak_allocated_gib": 21.29,
+            "step0_loss": 12.669178
+          },
+          "1024x1_mask50": {
+            "batch": 1,
+            "seq": 1024,
+            "mask_frac": 0.5,
+            "step_ms": 282.23,
+            "tok_per_s": 3628.3,
+            "peak_allocated_gib": 21.29,
+            "step0_loss": 12.610031
+          },
+          "1024x4_mask50": {
+            "batch": 4,
+            "seq": 1024,
+            "mask_frac": 0.5,
+            "step_ms": 641.44,
+            "tok_per_s": 6385.6,
+            "peak_allocated_gib": 32.87,
+            "step0_loss": 12.644804
+          },
+          "2048x1_mask50": {
+            "batch": 1,
+            "seq": 2048,
+            "mask_frac": 0.5,
+            "step_ms": 357.32,
+            "tok_per_s": 5731.5,
+            "peak_allocated_gib": 25.15,
+            "step0_loss": 12.621649
+          },
+          "4096x1_mask50": {
+            "batch": 1,
+            "seq": 4096,
+            "mask_frac": 0.5,
+            "step_ms": 641.9,
+            "tok_per_s": 6381.1,
+            "peak_allocated_gib": 32.87,
+            "step0_loss": 12.670797
+          },
+          "8192x1_mask50": {
+            "batch": 1,
+            "seq": 8192,
+            "mask_frac": 0.5,
+            "step_ms": 1266.64,
+            "tok_per_s": 6467.5,
+            "peak_allocated_gib": 48.32,
+            "step0_loss": 12.652109
+          }
+        }
+      },
+      "opt": {
+        "side": "opt",
+        "frozen_nvfp4": false,
+        "attn_impl": "inkling2_relative_flex",
+        "gpu": "NVIDIA H100 80GB HBM3",
+        "points": {
+          "1024x1_active100": {
+            "batch": 1,
+            "seq": 1024,
+            "mask_frac": 0.0,
+            "step_ms": 286.07,
+            "tok_per_s": 3579.6,
+            "peak_allocated_gib": 18.29,
+            "step0_loss": 12.70529
+          },
+          "1024x1_mask50": {
+            "batch": 1,
+            "seq": 1024,
+            "mask_frac": 0.5,
+            "step_ms": 285.19,
+            "tok_per_s": 3590.5,
+            "peak_allocated_gib": 18.29,
+            "step0_loss": 12.706488
+          },
+          "1024x4_mask50": {
+            "batch": 4,
+            "seq": 1024,
+            "mask_frac": 0.5,
+            "step_ms": 348.8,
+            "tok_per_s": 11743.0,
+            "peak_allocated_gib": 20.82,
+            "step0_loss": 12.661165
+          },
+          "2048x1_mask50": {
+            "batch": 1,
+            "seq": 2048,
+            "mask_frac": 0.5,
+            "step_ms": 285.77,
+            "tok_per_s": 7166.5,
+            "peak_allocated_gib": 19.15,
+            "step0_loss": 12.605494
+          },
+          "4096x1_mask50": {
+            "batch": 1,
+            "seq": 4096,
+            "mask_frac": 0.5,
+            "step_ms": 390.27,
+            "tok_per_s": 10495.3,
+            "peak_allocated_gib": 20.82,
+            "step0_loss": 12.656343
+          },
+          "8192x1_mask50": {
+            "batch": 1,
+            "seq": 8192,
+            "mask_frac": 0.5,
+            "step_ms": 776.83,
+            "tok_per_s": 10545.4,
+            "peak_allocated_gib": 24.21,
+            "step0_loss": 12.657888
+          }
+        }
+      }
+    }
+  },
+  "l40s": {
+    "gpu": "NVIDIA L40S",
+    "cc": "8.9",
+    "total_vram_gib": 44.44,
+    "gpu_tests": {
+      "tests/gpu/kernels/test_inkling2_triton_opt.py": {
+        "script": "tests/gpu/kernels/test_inkling2_triton_opt.py",
+        "returncode": 0,
+        "stdout": "ed.expert_parallel.config -   - Global rank 0, EP rank 0: 8 experts (indices 0-7)\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.config - Expert and Data Parallelism work orthogonally:\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.config -   - 1 ranks total, 1 EP groups\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.config -   - Each EP group has 1 ranks, 1-way expert distribution\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.config -   - All 1 ranks participate in gradient sync (DP)\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.parallelize - Patching model for EP with DeepEP (ep_size=1)\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.0.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.moe_layer.expert_lora - EPInkling2LoopMoELayer: native grouped-LoRA on experts (r=8, alpha=16, dropout=0.0, rslora=False, scaling=2, projections=['down_proj', 'gate_up_proj'])\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.1.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.moe_layer.expert_lora - EPInkling2LoopMoELayer: native grouped-LoRA on experts (r=8, alpha=16, dropout=0.0, rslora=False, scaling=2, projections=['down_proj', 'gate_up_proj'])\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.2.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.moe_layer.expert_lora - EPInkling2LoopMoELayer: native grouped-LoRA on experts (r=8, alpha=16, dropout=0.0, rslora=False, scaling=2, projections=['down_proj', 'gate_up_proj'])\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.3.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.moe_layer.expert_lora - EPInkling2LoopMoELayer: native grouped-LoRA on experts (r=8, alpha=16, dropout=0.0, rslora=False, scaling=2, projections=['down_proj', 'gate_up_proj'])\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.4.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.moe_layer.expert_lora - EPInkling2LoopMoELayer: native grouped-LoRA on experts (r=8, alpha=16, dropout=0.0, rslora=False, scaling=2, projections=['down_proj', 'gate_up_proj'])\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.5.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.moe_layer.expert_lora - EPInkling2LoopMoELayer: native grouped-LoRA on experts (r=8, alpha=16, dropout=0.0, rslora=False, scaling=2, projections=['down_proj', 'gate_up_proj'])\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.6.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.moe_layer.expert_lora - EPInkling2LoopMoELayer: native grouped-LoRA on experts (r=8, alpha=16, dropout=0.0, rslora=False, scaling=2, projections=['down_proj', 'gate_up_proj'])\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.7.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.moe_layer.expert_lora - EPInkling2LoopMoELayer: native grouped-LoRA on experts (r=8, alpha=16, dropout=0.0, rslora=False, scaling=2, projections=['down_proj', 'gate_up_proj'])\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:22 - INFO - halo.distributed.expert_parallel.parallelize - Patched 8 MoE layers for EP with DeepEP\n[Rank 0]   PASS: adapter_pack_gpu_parity\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.config - EP Process Groups created (node-local):\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.config -   - Number of EP groups: 1\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.config -   - EP group ranks (rank 0): [0]\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.config -   - Expert replica ranks (rank 0): [0]\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.config -   - Needs expert grad sync: False\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.config - EP Config (node-local): ep_size=1, ep_group_size=1, world_size=1\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.config -   NVLink domains=1, GPUs/domain=1\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.config -   Gradient sync: 1 ranks\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.config - EP and DP work orthogonally - experts can receive tokens from any batch\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.config - EP Config finalized: ep_size=1 distribution, ep_group_size=1, 8 experts\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.config -   - Global rank 0, EP rank 0: 8 experts (indices 0-7)\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.config - Expert and Data Parallelism work orthogonally:\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.config -   - 1 ranks total, 1 EP groups\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.config -   - Each EP group has 1 ranks, 1-way expert distribution\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.config -   - All 1 ranks participate in gradient sync (DP)\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.parallelize - Patching model for EP with DeepEP (ep_size=1)\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.0.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.1.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.2.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.3.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.4.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.5.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.6.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.7.mlp (Inkling2LoopSparseMoeBlock) -> EPInkling2LoopMoELayer\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPInkling2LoopMoELayer: 8/8 experts per EP rank, wire_width=128, top_k=2, shared_experts=no, n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=8.0, grouped_mm=False, glu_combine=softcapped_silu, fp32_router=False, fp32_experts=False\n12/03/2026 11:14:23 - INFO - halo.distributed.expert_parallel.parallelize - Patched 8 MoE layers for EP with DeepEP\n[Rank 0]   Step-0 isolated loss diffs vs eager (ref=6.251032): swiglu=0.00e+00, block_res=4.01e-05, msg_gate=3.53e-05, softcap_lce=0.00e+00\n[Rank 0]   10-step Inkling-2-Loop SFT LoRA parity passed: max_loss_diff=4.03e-03, max_rel_diff=6.46e-04\n[Rank 0]   PASS: inkling2_loop_10step_sft_lora_parity\n[Rank 0]   PASS: inkling2_loop_vlm_lce_parity\n[Rank 0] \n--- checks ---\n[Rank 0]   softcapped_swiglu_parity: PASS\n[Rank 0]   block_attn_residual_parity: PASS\n[Rank 0]   zero_sync_softcap_linear_ce_parity: PASS\n[Rank 0]   fused_message_gate_parity: PASS\n[Rank 0]   batched_inkling2_relative_flex_parity: PASS\n[Rank 0]   short_conv_parity: PASS\n[Rank 0]   fused_grad_norm_parity: PASS\n[Rank 0]   adapter_pack_gpu_parity: PASS\n[Rank 0]   inkling2_loop_10step_sft_lora_parity: PASS\n[Rank 0]   inkling2_loop_vlm_lce_parity: PASS\n[Rank 0] \nRESULT: PASS\n__HALO_TEST_RESULT__ {\"status\": \"pass\", \"checks\": {\"softcapped_swiglu_parity\": true, \"block_attn_residual_parity\": true, \"zero_sync_softcap_linear_ce_parity\": true, \"fused_message_gate_parity\": true, \"batched_inkling2_relative_flex_parity\": true, \"short_conv_parity\": true, \"fused_grad_norm_parity\": true, \"adapter_pack_gpu_parity\": true, \"inkling2_loop_10step_sft_lora_parity\": true, \"inkling2_loop_vlm_lce_parity\": true}, \"metrics\": {}}\n",
+        "stderr": "/usr/local/lib/python3.12/dist-packages/torch/cuda/__init__.py:1270: UserWarning: Synchronization debug mode is a prototype feature and does not yet detect all synchronizing operations (Triggered internally at /pytorch/torch/csrc/cuda/Module.cpp:1003.)\n  torch._C._cuda_set_sync_debug_mode(debug_mode)\n[INFO|configuration_utils.py:1154] 2026-12-03 11:14:22,682 >> Generate config GenerationConfig {\n  \"eos_token_id\": 2,\n  \"output_attentions\": false,\n  \"output_hidden_states\": false,\n  \"use_cache\": true\n}\n\n[INFO|configuration_utils.py:1154] 2026-12-03 11:14:23,083 >> Generate config GenerationConfig {\n  \"eos_token_id\": 2,\n  \"output_attentions\": false,\n  \"output_hidden_states\": false,\n  \"use_cache\": true\n}\n\n[INFO|configuration_utils.py:1154] 2026-12-03 11:14:42,730 >> Generate config GenerationConfig {\n  \"output_attentions\": false,\n  \"output_hidden_states\": false\n}\n\n[WARNING|logging.py:340] 2026-12-03 11:14:46,103 >> `image_hidden_states` is deprecated and will return a list of all hidden states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features.\n"
+      },
+      "tests/gpu/kernels/test_frozen_bank_fused_dequant.py": {
+        "script": "tests/gpu/kernels/test_frozen_bank_fused_dequant.py",
+        "returncode": 0,
+        "stdout": "NCCL version 2.31.2+cuda13.3\n\n[2026-12-03 11:15:11] modal:668:668 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.\n\n[2026-12-03 11:15:11] modal:668:668 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.\n\n[2026-12-03 11:15:11] modal:668:668 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.\n12/03/2026 11:15:11 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.\n12/03/2026 11:15:11 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).\n12/03/2026 11:15:11 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1\n[Rank 0]   nvfp4 [4608, 4608]: bit-identical to eager\n[Rank 0]   nvfp4 [4608, 2304]: bit-identical to eager\n[Rank 0]   nvfp4 [2304, 1152]: bit-identical to eager\n[Rank 0]   mxfp8 [4608, 4608]: bit-identical to eager\n[Rank 0]   mxfp8 [4608, 2304]: bit-identical to eager\n[Rank 0]   mxfp8 [2304, 1152]: bit-identical to eager\n[Rank 0]   PASS: bitwise\n[Rank 0]   nvfp4 [4608, 4608]: every expert range is bit-identical to eager\n[Rank 0]   nvfp4 [4608, 2304]: every expert range is bit-identical to eager\n[Rank 0]   nvfp4 [2304, 1152]: every expert range is bit-identical to eager\n[Rank 0]   mxfp8 [4608, 4608]: every expert range is bit-identical to eager\n[Rank 0]   mxfp8 [4608, 2304]: every expert range is bit-identical to eager\n[Rank 0]   mxfp8 [2304, 1152]: every expert range is bit-identical to eager\n[Rank 0]   PASS: bank_slices\n[Rank 0]   nvfp4 [8192, 4096] x 2 global groups: bit-identical to eager\n[Rank 0]   nvfp4 [4096, 4096] x 1 global groups: bit-identical to eager\n[Rank 0]   PASS: per_half_global_bitwise\n[Rank 0]   [warm-up] 9 binaries, 9 after every bank and one-expert slice\n[Rank 0]   PASS: warm_up_leaves_no_compile\n[Rank 0]   16-expert [4608, 4608] NVFP4 bank: eager 90.5 ms, fused 2.09 ms (406 GB/s), 43x\n[Rank 0]   PASS: speed\n[Rank 0]   Spark 32 experts [8192, 4096] x 2 groups: 6.54 ms (410 GB/s)\n[Rank 0]   Spark 32 experts [4096, 4096] x 1 groups: 3.25 ms (414 GB/s)\n[Rank 0]   Spark layer at 32 local experts: 9.79 ms per dequant of both banks\n[Rank 0]   Spark 64 experts [8192, 4096] x 2 groups: 13.10 ms (410 GB/s)\n[Rank 0]   Spark 64 experts [4096, 4096] x 1 groups: 6.55 ms (410 GB/s)\n[Rank 0]   Spark layer at 64 local experts: 19.66 ms per dequant of both banks\n[Rank 0]   PASS: spark_speed\n[Rank 0] \n--- metrics ---\n  tokens/s/GPU      : None\n  cluster tokens/s  : None\n  peak mem (GiB)    : None\n  avg step time (s) : None\n[Rank 0] \n--- checks ---\n[Rank 0]   bitwise: PASS\n[Rank 0]   bank_slices: PASS\n[Rank 0]   per_half_global_bitwise: PASS\n[Rank 0]   warm_up_leaves_no_compile: PASS\n[Rank 0]   speed: PASS\n[Rank 0]   spark_speed: PASS\n[Rank 0] \nRESULT: PASS\n__HALO_TEST_RESULT__ {\"status\": \"pass\", \"checks\": {\"bitwise\": true, \"bank_slices\": true, \"per_half_global_bitwise\": true, \"warm_up_leaves_no_compile\": true, \"speed\": true, \"spark_speed\": true}, \"metrics\": {\"spark_32x8192x4096_ms\": 6.544588470458985, \"spark_32x4096x4096_ms\": 3.24505615234375, \"spark_32_experts_layer_ms\": 9.789644622802735, \"spark_64x8192x4096_ms\": 13.104754638671874, \"spark_64x4096x4096_ms\": 6.550355529785156, \"spark_64_experts_layer_ms\": 19.65511016845703}}\n",
+        "stderr": ""
+      },
+      "tests/gpu/models/test_inkling2_relative_flex.py": {
+        "script": "tests/gpu/models/test_inkling2_relative_flex.py",
+        "returncode": 1,
+        "stdout": "NCCL version 2.31.2+cuda13.3\n\n[2026-12-03 11:15:38] modal:711:711 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.\n\n[2026-12-03 11:15:38] modal:711:711 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.\n\n[2026-12-03 11:15:38] modal:711:711 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.\n12/03/2026 11:15:38 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.\n12/03/2026 11:15:38 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).\n12/03/2026 11:15:38 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1\n12/03/2026 11:15:38 - INFO - halo.models.attention.inkling2_relative_flex - Registered attention 'inkling2_relative_flex': Inkling 2's relative logits and sinks on compiled block-sparse FlexAttention.\n[Rank 0]   logits gap 3.17e-07, worst gradient gap 1.16e-06 (model.layers.3.self_attn.relative_position_bias.norm.scale)\n[Rank 0]   PASS: matches_eager\n[Rank 0]   logits gap 3.50e-07, worst gradient gap 1.62e-06 (model.layers.1.mlp_input.query)\n[Rank 0]   PASS: matches_eager_over_several_tiles\n[Rank 0]   packed vs alone: logits gap 3.58e-07, worst gradient gap 1.42e-06 (model.layers.1.self_attn.q_proj.linear.weight)\n[Rank 0]   PASS: packed_documents_stay_apart\n[Rank 0]   logits gap 2.86e-07, worst gradient gap 1.34e-06 (model.layers.3.self_attn.relative_position_bias.proj)\n[Rank 0]   PASS: mini_matches_eager\n[Rank 0]   packed vs alone: logits gap 3.90e-07, worst gradient gap 2.61e-06 (model.layers.7.self_attn.relative_position_bias.norm.scale)\n[Rank 0]   PASS: mini_packed_documents_stay_apart\n[Rank 0]   FAIL: speed_and_memory: CUDA out of memory. Tried to allocate 6.00 GiB. GPU 0 has a total capacity of 44.44 GiB of which 5.09 GiB is free. Process 1 has 39.35 GiB memory in use. Of the allocated memory 38.27 GiB is allocated by PyTorch, and 113.94 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)\n[Rank 0]   bf16 vs fp64, output: eager 8.28e-03, flex 4.51e-03\n[Rank 0]   bf16 vs fp64, query: eager 1.32e-02, flex 6.37e-03\n[Rank 0]   bf16 vs fp64, key: eager 1.24e-02, flex 5.96e-03\n[Rank 0]   bf16 vs fp64, value: eager 3.04e-03, flex 2.64e-03\n[Rank 0]   bf16 vs fp64, relative: eager 1.28e-02, flex 5.91e-03\n[Rank 0]   bf16 vs fp64, sinks: eager 3.65e-03, flex 2.37e-03\n[Rank 0]   PASS: bf16_against_fp64\n[Rank 0] \n--- checks ---\n[Rank 0]   matches_eager: PASS\n[Rank 0]   matches_eager_over_several_tiles: PASS\n[Rank 0]   packed_documents_stay_apart: PASS\n[Rank 0]   mini_matches_eager: PASS\n[Rank 0]   mini_packed_documents_stay_apart: PASS\n[Rank 0]   speed_and_memory: FAIL\n[Rank 0]   bf16_against_fp64: PASS\n[Rank 0] \nRESULT: FAIL (failed: ['speed_and_memory'])\n__HALO_TEST_RESULT__ {\"status\": \"fail\", \"checks\": {\"matches_eager\": true, \"matches_eager_over_several_tiles\": true, \"packed_documents_stay_apart\": true, \"mini_matches_eager\": true, \"mini_packed_documents_stay_apart\": true, \"speed_and_memory\": false, \"bf16_against_fp64\": true}, \"metrics\": {}}\n",
+        "stderr": "[INFO|configuration_utils.py:1154] 2026-12-03 11:15:38,628 >> Generate config GenerationConfig {\n  \"eos_token_id\": 2,\n  \"output_attentions\": false,\n  \"output_hidden_states\": false,\n  \"use_cache\": true\n}\n\n[INFO|configuration_utils.py:1154] 2026-12-03 11:15:58,898 >> Generate config GenerationConfig {\n  \"eos_token_id\": 2,\n  \"output_attentions\": false,\n  \"output_hidden_states\": false,\n  \"use_cache\": true\n}\n\n[INFO|configuration_utils.py:1154] 2026-12-03 11:15:59,105 >> Generate config GenerationConfig {\n  \"eos_token_id\": 2,\n  \"output_attentions\": false,\n  \"output_hidden_states\": false,\n  \"use_cache\": true\n}\n\n[INFO|configuration_utils.py:1154] 2026-12-03 11:16:07,804 >> Generate config GenerationConfig {\n  \"eos_token_id\": 2,\n  \"output_attentions\": false,\n  \"output_hidden_states\": false,\n  \"use_cache\": true\n}\n\n[INFO|configuration_utils.py:1154] 2026-12-03 11:16:09,735 >> Generate config GenerationConfig {\n  \"eos_token_id\": 2,\n  \"output_attentions\": false,\n  \"output_hidden_states\": false,\n  \"use_cache\": true\n}\n\nTraceback (most recent call last):\n  File \"/opt/halo_opt/tests/common/harness.py\", line 110, in record_check\n    fn()\n  File \"/opt/halo_opt/tests/gpu/models/test_inkling2_relative_flex.py\", line 180, in check_speed_and_memory\n    times[name] = _time_and_peak(fn)\n                  ^^^^^^^^^^^^^^^^^^\n  File \"/opt/halo_opt/tests/gpu/models/test_inkling2_relative_flex.py\", line 132, in _time_and_peak\n    fn()\n  File \"/opt/halo_opt/tests/gpu/models/test_inkling2_relative_flex.py\", line 167, in eager\n    out, _ = inkling2_modeling.eager_attention_forward(\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/dist-packages/transformers/models/inkling2/modeling_inkling2.py\", line 539, in eager_attention_forward\n    attn_weights = F.softmax(combined_logits, dim=-1)[..., :-1].to(query.dtype)\n                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\ntorch.OutOfMemoryError: CUDA out of memory. Tried to allocate 6.00 GiB. GPU 0 has a total capacity of 44.44 GiB of which 5.09 GiB is free. Process 1 has 39.35 GiB memory in use. Of the allocated memory 38.27 GiB is allocated by PyTorch, and 113.94 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)\nE1203 11:16:25.385000 706 torch/distributed/elastic/multiprocessing/api.py:986] failed (exitcode: 1) local_rank: 0 (pid: 711) of binary: /usr/bin/python3\nTraceback (most recent call last):\n  File \"/usr/local/bin/torchrun\", line 6, in <module>\n    sys.exit(main())\n             ^^^^^^\n  File \"/usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/errors/__init__.py\", line 362, in wrapper\n    return f(*args, **kwargs)\n           ^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/dist-packages/torch/distributed/run.py\", line 990, in main\n    run(args)\n  File \"/usr/local/lib/python3.12/dist-packages/torch/distributed/run.py\", line 981, in run\n    elastic_launch(\n  File \"/usr/local/lib/python3.12/dist-packages/torch/distributed/launcher/api.py\", line 170, in __call__\n    return launch_agent(self._config, self._entrypoint, list(args))\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/dist-packages/torch/distributed/launcher/api.py\", line 317, in launch_agent\n    raise ChildFailedError(\ntorch.distributed.elastic.multiprocessing.errors.ChildFailedError: \n============================================================\ntests/gpu/models/test_inkling2_relative_flex.py FAILED\n------------------------------------------------------------\nFailures:\n  <NO_OTHER_FAILURES>\n------------------------------------------------------------\nRoot Cause (first observed failure):\n[0]:\n  time      : 2026-12-03_11:16:25\n  host      : localhost\n  rank      : 0 (local_rank: 0)\n  exitcode  : 1 (pid: 711)\n  error_file: <N/A>\n  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html\n============================================================\n"
+      },
+      "tests/gpu/models/test_inkling2_block_residual.py": {
+        "script": "tests/gpu/models/test_inkling2_block_residual.py",
+        "returncode": 0,
+        "stdout": "NCCL version 2.31.2+cuda13.3\n\n[2026-12-03 11:16:43] modal:1115:1115 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.\n\n[2026-12-03 11:16:43] modal:1115:1115 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.\n\n[2026-12-03 11:16:43] modal:1115:1115 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.\n12/03/2026 11:16:43 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.\n12/03/2026 11:16:43 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).\n12/03/2026 11:16:43 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1\n[Rank 0]   1 queries, 8,192 tokens fwd+bwd: upstream 72.7 ms / 7.73 GiB peak, toolkit 8.4 ms / 0.98 GiB peak\n[Rank 0]   PASS: one_query\n[Rank 0]   3 queries, 8,192 tokens fwd+bwd: upstream 85.7 ms / 8.02 GiB peak, toolkit 14.6 ms / 1.55 GiB peak\n[Rank 0]   PASS: three_queries\n[Rank 0] \n--- checks ---\n[Rank 0]   one_query: PASS\n[Rank 0]   three_queries: PASS\n[Rank 0] \nRESULT: PASS\n__HALO_TEST_RESULT__ {\"status\": \"pass\", \"checks\": {\"one_query\": true, \"three_queries\": true}, \"metrics\": {}}\n",
+        "stderr": ""
+      }
+    },
+    "parity": {
+      "device": "NVIDIA L40S",
+      "cc": "8.9",
+      "supports_grouped_mm": false,
+      "grouped_mm_conditional_save": true,
+      "triton_grouped_mm_parity": true,
+      "ep_layer_zero_sync": true,
+      "frozen_nvfp4_expert_lora_packed_zero_sync": true,
+      "inkling2_loop_adapter_sync_e2e_parity": true
+    },
+    "component_bench": {
+      "base": {
+        "side": "base",
+        "gpu": "NVIDIA L40S",
+        "nvfp4_dequant": {
+          "mini_down_k1152": {
+            "ms": 57.603,
+            "peak_mib": 954.32
+          },
+          "mini_gateup_k2304": {
+            "ms": 3.671,
+            "peak_mib": 1296.0
+          }
+        },
+        "softcap_ce": {
+          "T1024_mask0": {
+            "ms": 40.488,
+            "peak_mib": 3902.88,
+            "fused": false
+          },
+          "T1024_mask50": {
+            "ms": 40.106,
+            "peak_mib": 3902.88,
+            "fused": false
+          },
+          "T4096_mask0": {
+            "ms": 162.125,
+            "peak_mib": 15611.53,
+            "fused": false
+          },
+          "T4096_mask50": {
+            "ms": 158.814,
+            "peak_mib": 15611.53,
+            "fused": false
+          },
+          "T8192_mask50": {
+            "ms": 322.559,
+            "peak_mib": 31223.06,
+            "fused": false
+          },
+          "T16384_mask50": {
+            "oom": true,
+            "fused": false
+          }
+        },
+        "short_conv": {
+          "S1024": {
+            "ms": 2.767,
+            "peak_mib": 65.95
+          },
+          "S4096": {
+            "ms": 4.316,
+            "peak_mib": 263.96
+          },
+          "S8192": {
+            "ms": 12.179,
+            "peak_mib": 527.97
+          },
+          "S16384": {
+            "ms": 26.736,
+            "peak_mib": 1056.0
+          }
+        },
+        "ep_moe_layer": {
+          "T1024": {
+            "ms": 16.787,
+            "peak_mib": 305.65
+          },
+          "T4096": {
+            "ms": 24.739,
+            "peak_mib": 1219.24
+          },
+          "T8192": {
+            "ms": 47.302,
+            "peak_mib": 2437.36
+          }
+        },
+        "grad_clip_240tensors": {
+          "ms": 1.469,
+          "fused": false
+        },
+        "expert_lora_pack_24L_128E_r16": {
+          "ms": 933.121,
+          "gpu_coalesced": false
+        }
+      },
+      "opt": {
+        "side": "opt",
+        "gpu": "NVIDIA L40S",
+        "nvfp4_dequant": {
+          "mini_down_k1152": {
+            "ms": 2.228,
+            "peak_mib": 648.0
+          },
+          "mini_gateup_k2304": {
+            "ms": 4.251,
+            "peak_mib": 1296.0
+          }
+        },
+        "softcap_ce": {
+          "T1024_mask0": {
+            "ms": 16.782,
+            "peak_mib": 404.27,
+            "fused": true
+          },
+          "T1024_mask50": {
+            "ms": 9.422,
+            "peak_mib": 404.27,
+            "fused": true
+          },
+          "T4096_mask0": {
+            "ms": 67.177,
+            "peak_mib": 835.58,
+            "fused": true
+          },
+          "T4096_mask50": {
+            "ms": 33.604,
+            "peak_mib": 835.58,
+            "fused": true
+          },
+          "T8192_mask50": {
+            "ms": 68.074,
+            "peak_mib": 889.68,
+            "fused": true
+          },
+          "T16384_mask50": {
+            "ms": 136.457,
+            "peak_mib": 997.87,
+            "fused": true
+          }
+        },
+        "short_conv": {
+          "S1024": {
+            "ms": 1.253,
+            "peak_mib": 14.12
+          },
+          "S4096": {
+            "ms": 1.267,
+            "peak_mib": 56.3
+          },
+          "S8192": {
+            "ms": 1.614,
+            "peak_mib": 112.55
+          },
+          "S16384": {
+            "ms": 3.404,
+            "peak_mib": 225.05
+          }
+        },
+        "ep_moe_layer": {
+          "T1024": {
+            "ms": 2.479,
+            "peak_mib": 123.5
+          },
+          "T4096": {
+            "ms": 19.394,
+            "peak_mib": 490.64
+          },
+          "T8192": {
+            "ms": 43.304,
+            "peak_mib": 980.16
+          }
+        },
+        "grad_clip_240tensors": {
+          "ms": 0.231,
+          "fused": true
+        },
+        "expert_lora_pack_24L_128E_r16": {
+          "ms": 63.562,
+          "gpu_coalesced": true
+        }
+      }
+    },
+    "e2e_nvfp4_bench": {
+      "base": {
+        "side": "base",
+        "frozen_nvfp4": true,
+        "attn_impl": "eager",
+        "gpu": "NVIDIA L40S",
+        "points": {
+          "1024x1_active100": {
+            "batch": 1,
+            "seq": 1024,
+            "mask_frac": 0.0,
+            "step_ms": 4990.49,
+            "tok_per_s": 205.2,
+            "peak_allocated_gib": 10.74,
+            "step0_loss": 12.691044
+          },
+          "1024x1_mask50": {
+            "batch": 1,
+            "seq": 1024,
+            "mask_frac": 0.5,
+            "step_ms": 5057.03,
+            "tok_per_s": 202.5,
+            "peak_allocated_gib": 10.71,
+            "step0_loss": 12.700278
+          },
+          "1024x4_mask50": {
+            "batch": 4,
+            "seq": 1024,
+            "mask_frac": 0.5,
+            "step_ms": 6763.43,
+            "tok_per_s": 605.6,
+            "peak_allocated_gib": 21.92,
+            "step0_loss": 12.679539
+          },
+          "2048x1_mask50": {
+            "batch": 1,
+            "seq": 2048,
+            "mask_frac": 0.5,
+            "step_ms": 5944.07,
+            "tok_per_s": 344.5,
+            "peak_allocated_gib": 14.2,
+            "step0_loss": 12.624814
+          },
+          "4096x1_mask50": {
+            "batch": 1,
+            "seq": 4096,
+            "mask_frac": 0.5,
+            "step_ms": 8314.47,
+            "tok_per_s": 492.6,
+            "peak_allocated_gib": 21.97,
+            "step0_loss": 12.674913
+          }
+        }
+      },
+      "opt": {
+        "side": "opt",
+        "frozen_nvfp4": true,
+        "attn_impl": "eager",
+        "gpu": "NVIDIA L40S",
+        "points": {
+          "1024x1_active100": {
+            "batch": 1,
+            "seq": 1024,
+            "mask_frac": 0.0,
+            "step_ms": 725.42,
+            "tok_per_s": 1411.6,
+            "peak_allocated_gib": 8.69,
+            "step0_loss": 12.690452
+          },
+          "1024x1_mask50": {
+            "batch": 1,
+            "seq": 1024,
+            "mask_frac": 0.5,
+            "step_ms": 720.4,
+            "tok_per_s": 1421.4,
+            "peak_allocated_gib": 8.69,
+            "step0_loss": 12.700816
+          },
+          "1024x4_mask50": {
+            "batch": 4,
+            "seq": 1024,
+            "mask_frac": 0.5,
+            "step_ms": 1848.72,
+            "tok_per_s": 2215.6,
+            "peak_allocated_gib": 11.5,
+            "step0_loss": 12.679605
+          },
+          "2048x1_mask50": {
+            "batch": 1,
+            "seq": 2048,
+            "mask_frac": 0.5,
+            "step_ms": 1297.02,
+            "tok_per_s": 1579.0,
+            "peak_allocated_gib": 9.94,
+            "step0_loss": 12.624391
+          },
+          "4096x1_mask50": {
+            "batch": 1,
+            "seq": 4096,
+            "mask_frac": 0.5,
+            "step_ms": 3442.88,
+            "tok_per_s": 1189.7,
+            "peak_allocated_gib": 15.35,
+            "step0_loss": 12.674921
+          }
+        }
+      }
+    },
+    "e2e_nvfp4_opt_flex_l40s": {
+      "side": "opt",
+      "frozen_nvfp4": true,
+      "attn_impl": "inkling2_relative_flex",
+      "gpu": "NVIDIA L40S",
+      "points": {
+        "1024x1_active100": {
+          "batch": 1,
+          "seq": 1024,
+          "mask_frac": 0.0,
+          "step_ms": 651.48,
+          "tok_per_s": 1571.8,
+          "peak_allocated_gib": 8.54,
+          "step0_loss": 12.690692
+        },
+        "1024x1_mask50": {
+          "batch": 1,
+          "seq": 1024,
+          "mask_frac": 0.5,
+          "step_ms": 645.63,
+          "tok_per_s": 1586.1,
+          "peak_allocated_gib": 8.54,
+          "step0_loss": 12.700857
+        },
+        "1024x4_mask50": {
+          "batch": 4,
+          "seq": 1024,
+          "mask_frac": 0.5,
+          "step_ms": 1448.26,
+          "tok_per_s": 2828.2,
+          "peak_allocated_gib": 10.95,
+          "step0_loss": 12.679667
+        },
+        "2048x1_mask50": {
+          "batch": 1,
+          "seq": 2048,
+          "mask_frac": 0.5,
+          "step_ms": 898.13,
+          "tok_per_s": 2280.3,
+          "peak_allocated_gib": 9.35,
+          "step0_loss": 12.6243
+        },
+        "4096x1_mask50": {
+          "batch": 1,
+          "seq": 4096,
+          "mask_frac": 0.5,
+          "step_ms": 1500.24,
+          "tok_per_s": 2730.2,
+          "peak_allocated_gib": 10.95,
+          "step0_loss": 12.67488
+        },
+        "8192x1_mask50": {
+          "batch": 1,
+          "seq": 8192,
+          "mask_frac": 0.5,
+          "step_ms": 2798.54,
+          "tok_per_s": 2927.2,
+          "peak_allocated_gib": 14.16,
+          "step0_loss": 12.64707
+        },
+        "16384x1_mask50": {
+          "batch": 1,
+          "seq": 16384,
+          "mask_frac": 0.5,
+          "step_ms": 5523.03,
+          "tok_per_s": 2966.5,
+          "peak_allocated_gib": 20.66,
+          "step0_loss": 12.687604
+        },
+        "32768x1_mask50": {
+          "batch": 1,
+          "seq": 32768,
+          "mask_frac": 0.5,
+          "step_ms": 11562.68,
+          "tok_per_s": 2833.9,
+          "peak_allocated_gib": 34.22,
+          "step0_loss": 12.673314
+        }
+      }
+    },
+    "e2e_bf16_bench": {
+      "base": {
+        "side": "base",
+        "frozen_nvfp4": false,
+        "attn_impl": "eager",
+        "gpu": "NVIDIA L40S",
+        "points": {
+          "1024x1_active100": {
+            "batch": 1,
+            "seq": 1024,
+            "mask_frac": 0.0,
+            "step_ms": 3051.98,
+            "tok_per_s": 335.5,
+            "peak_allocated_gib": 21.24,
+            "step0_loss": 12.666838
+          },
+          "1024x1_mask50": {
+            "batch": 1,
+            "seq": 1024,
+            "mask_frac": 0.5,
+            "step_ms": 3060.78,
+            "tok_per_s": 334.6,
+            "peak_allocated_gib": 21.24,
+            "step0_loss": 12.666183
+          },
+          "1024x4_mask50": {
+            "batch": 4,
+            "seq": 1024,
+            "mask_frac": 0.5,
+            "step_ms": 4137.68,
+            "tok_per_s": 989.9,
+            "peak_allocated_gib": 32.84,
+            "step0_loss": 12.657518
+          },
+          "2048x1_mask50": {
+            "batch": 1,
+            "seq": 2048,
+            "mask_frac": 0.5,
+            "step_ms": 3649.6,
+            "tok_per_s": 561.2,
+            "peak_allocated_gib": 25.12,
+            "step0_loss": 12.64572
+          },
+          "4096x1_mask50": {
+            "batch": 1,
+            "seq": 4096,
+            "mask_frac": 0.5,
+            "step_ms": 5752.13,
+            "tok_per_s": 712.1,
+            "peak_allocated_gib": 32.89,
+            "step0_loss": 12.679231
+          }
+        }
+      },
+      "opt": {
+        "side": "opt",
+        "frozen_nvfp4": false,
+        "attn_impl": "eager",
+        "gpu": "NVIDIA L40S",
+        "points": {
+          "1024x1_active100": {
+            "batch": 1,
+            "seq": 1024,
+            "mask_frac": 0.0,
+            "step_ms": 418.03,
+            "tok_per_s": 2449.6,
+            "peak_allocated_gib": 18.45,
+            "step0_loss": 12.69049
+          },
+          "1024x1_mask50": {
+            "batch": 1,
+            "seq": 1024,
+            "mask_frac": 0.5,
+            "step_ms": 410.53,
+            "tok_per_s": 2494.3,
+            "peak_allocated_gib": 18.45,
+            "step0_loss": 12.677032
+          },
+          "1024x4_mask50": {
+            "batch": 4,
+            "seq": 1024,
+            "mask_frac": 0.5,
+            "step_ms": 1485.63,
+            "tok_per_s": 2757.1,
+            "peak_allocated_gib": 21.59,
+            "step0_loss": 12.644045
+          },
+          "2048x1_mask50": {
+            "batch": 1,
+            "seq": 2048,
+            "mask_frac": 0.5,
+            "step_ms": 969.79,
+            "tok_per_s": 2111.8,
+            "peak_allocated_gib": 20.28,
+            "step0_loss": 12.626802
+          },
+          "4096x1_mask50": {
+            "batch": 1,
+            "seq": 4096,
+            "mask_frac": 0.5,
+            "step_ms": 3081.98,
+            "tok_per_s": 1329.0,
+            "peak_allocated_gib": 26.27,
+            "step0_loss": 12.655942
+          }
+        }
+      }
+    }
+  }
+}

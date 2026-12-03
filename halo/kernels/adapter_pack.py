@@ -104,11 +104,11 @@ def _batched_expert_lora_b_scale_interleave_transpose_kernel(
             tl.join((g * scaling).to(tl.bfloat16), (u * scaling).to(tl.bfloat16)), [BLOCK_R, 2 * BLOCK_N]
         )
         out_rows = (2 * m0) + tl.arange(0, 2 * BLOCK_N)
-        out_mask = (out_rows[:, None] < N) & (r_offs[None, :] < r)
+        inter_out_mask = (out_rows[:, None] < N) & (r_offs[None, :] < r)
         tl.store(
             base_dst + (pid_e.to(tl.int64) * N + out_rows[:, None].to(tl.int64)) * r + r_offs[None, :],
             tl.trans(joined),
-            mask=out_mask,
+            mask=inter_out_mask,
         )
     else:
         n0 = pid_n * BLOCK_N
@@ -122,11 +122,11 @@ def _batched_expert_lora_b_scale_interleave_transpose_kernel(
             other=0.0,
         ).to(tl.float32)
         out_t = tl.trans((val * scaling).to(tl.bfloat16))
-        out_mask = (n_offs[:, None] < N) & (r_offs[None, :] < r)
+        plain_out_mask = (n_offs[:, None] < N) & (r_offs[None, :] < r)
         tl.store(
             base_dst + (pid_e.to(tl.int64) * N + n_offs[:, None].to(tl.int64)) * r + r_offs[None, :],
             out_t,
-            mask=out_mask,
+            mask=plain_out_mask,
         )
 
 
