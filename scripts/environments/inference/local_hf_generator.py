@@ -24,6 +24,7 @@ from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.model_preparation import apply_family_patches, ensure_cudnn_sdpa_off_on_affected_hopper
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.introspection.config_access import model_type_matches
+from scripts.environments.inference.fast_inkling2_decode import FAST_DECODE_MODES, enable_fast_inkling2_decode
 
 logger = logging.getLogger(__name__)
 
@@ -63,8 +64,11 @@ def load_local_hf_model_and_tokenizer(
     adapter_path: str | None = None,
     dtype_name: str = "bfloat16",
     device: str = "cuda",
+    fast_decode: str = "triton_gather_mm",
 ) -> tuple[Any, Any]:
     """Load base or PEFT-adapted HF CausalLM via Halo's verified loader with Inkling-2-Mini patches."""
+    if fast_decode not in FAST_DECODE_MODES:
+        raise ValueError(f"Unsupported fast_decode={fast_decode!r}; expected one of {FAST_DECODE_MODES}")
     torch_dtype = DTYPE_BY_NAME[dtype_name]
     ensure_cudnn_sdpa_off_on_affected_hopper()
     if adapter_path:
@@ -94,6 +98,7 @@ def load_local_hf_model_and_tokenizer(
         apply_family_patches(base_cfg, getattr(base_cfg, "_attn_implementation", None))
         if model_type_matches(base_cfg, "inkling2", "inkling2_loop"):
             apply_inkling2_patches()
+            enable_fast_inkling2_decode(model, mode=fast_decode)
     finalize_loaded_model(model)
     model.eval()
 
@@ -182,8 +187,10 @@ class LocalInklingGenerator:
         try:
             with torch.inference_mode():
                 for (_effort, max_tok), items in buckets.items():
-                    for start in range(0, len(items), self.batch_size):
-                        chunk = items[start : start + self.batch_size]
+                    # Length-sort chunks to avoid unnecessary left-padding waste across heterogeneous prompts.
+                    sorted_items = sorted(items, key=lambda x: len(x[2]))
+                    for start in range(0, len(sorted_items), self.batch_size):
+                        chunk = sorted_items[start : start + self.batch_size]
                         rendered_list = [c[2] for c in chunk]
                         enc = self.tokenizer(
                             rendered_list,
@@ -259,7 +266,8 @@ def evaluate_general_check(
     *,
     batch_size: int = 8,
     eval_gsm8k_gen: bool = True,
-    gsm8k_max_new_tokens: int = 384,
+    gsm8k_effort: str = "minimal",
+    gsm8k_max_new_tokens: int = 768,
 ) -> dict[str, Any]:
     """Measure Gate #4 held-out ARC-Challenge, HellaSwag (acc_norm), and GSM8K (held-out NLL + greedy EM)."""
     device = next(model.parameters()).device
@@ -376,7 +384,11 @@ def evaluate_general_check(
                 for it in chunk:
                     msgs_p = [{"role": "user", "content": f"Solve step by step and end with '#### <number>'.\n\n{it['question']}"}]
                     if getattr(tokenizer, "chat_template", None):
-                        prompts_g.append(tokenizer.apply_chat_template(msgs_p, tokenize=False, reasoning_effort="low"))
+                        prompts_g.append(
+                            tokenizer.apply_chat_template(
+                                msgs_p, tokenize=False, add_generation_prompt=True, reasoning_effort=gsm8k_effort
+                            )
+                        )
                     else:
                         prompts_g.append(f"Question: {it['question']}\nAnswer:")
                 enc = tokenizer(prompts_g, return_tensors="pt", padding=True, truncation=True, max_length=2048)

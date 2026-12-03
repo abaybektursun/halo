@@ -784,6 +784,32 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
         assert sd_stats["problems"] == 1 and len(offline_t) == len(batch.coders)
         assert any(r["role"] == "prescriber" and r["reasoning_effort"] == "high" for r in sd_rows)
         assert any(r["role"] == "coder" and r["reasoning_effort"] == "medium" for r in sd_rows)
+
+        # Verify live White Circle reward shaping + gate vetoing filters flagged trajectories cleanly.
+        win_coder = next(c for c in batch.coders if c.sdpg_gate == 1)
+        win_tid = f"{batch.problem_id}_{win_coder.coder_id}"
+        wc_map = {
+            win_tid: {
+                "score": 0.6,
+                "flagged": True,
+                "detail": "flagged: eager-pytorch-fallback",
+                "error": None,
+                "metrics": {"whitecircle/anti_reward_hacking/flagged": 1.0, "whitecircle/anti_reward_hacking/p1": 1.0},
+            }
+        }
+        wc_rows, wc_trajs, wc_stats = batches_to_self_distill_rows(
+            [batch],
+            {},
+            num_plans=3,
+            whitecircle_scores=wc_map,
+            whitecircle_penalty_weight=0.5,
+            whitecircle_filter=True,
+        )
+        flagged_traj = next(t for t in wc_trajs if t["id"] == win_tid)
+        assert flagged_traj["sdpg_gate"] == 0
+        assert flagged_traj["reward_wc_adjusted"] < flagged_traj["reward"]
+        assert not any(r["id"] == win_tid for r in wc_rows)
+        assert wc_stats["whitecircle"]["flagged"] == 1 and wc_stats["whitecircle"]["per_policy_flags"]["p1"] == 1
     finally:
         env.close()
 

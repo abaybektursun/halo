@@ -8,14 +8,17 @@ across iterative on-policy collection + CUDAZygotePool verification + Distribute
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Any
 
 import datasets
 import torch
+import yaml
 from peft import LoraConfig, PeftModel, get_peft_model
 from transformers import TrainerCallback, get_cosine_schedule_with_warmup
 from trl import SFTConfig
@@ -36,7 +39,11 @@ from halo.environments.tasks.kernelforge.environment import (
 from halo.environments.tasks.kernelforge.search_space import build_prescriber_coder_prefix
 from halo.log import configure_cli_logging
 from halo.optimizers.spectral_polar import compact_wy_householder
+from halo.rewards.samples import ScoringSample
+from halo.rewards.scorers.whitecircle import API_KEY_VARIABLE, WhiteCircleScorer
+from halo.rewards.terms import ENVIRONMENT_REWARD_SOURCES, WhiteCircleTerm, parse_reward_terms
 from halo.trainers.distillation.self_distillation import DistributedSelfDistillationTrainer
+from scripts.environments.inference.fast_inkling2_decode import FAST_DECODE_MODES
 from scripts.environments.inference.local_hf_generator import (
     LocalInklingGenerator,
     load_jsonl_rows,
@@ -166,17 +173,112 @@ def collect_round_batches(
     return batches
 
 
+def _coder_ver_summary(c: Any) -> dict[str, Any]:
+    ver = c.verification or {}
+    rb = c.reward_breakdown or {}
+    kms = ver.get("kernels_metadata") or []
+    return {
+        "ast_passed": bool(ver.get("ast_passed", False)),
+        "correctness_passed": bool(ver.get("correctness_passed", False)),
+        "n_spills": sum(int(k.get("n_spills", 0) or 0) for k in kms),
+        "speedup_vs_compile": float(rb.get("speedup_vs_compile", 0.0)),
+        "fast_1_0": bool(rb.get("fast_1_0", False)),
+    }
+
+
+def build_coder_scoring_samples(
+    batches: list[Any],
+    raw_history: dict[tuple[str, str], tuple[str, str, str]],
+) -> tuple[list[str], list[ScoringSample], dict[str, dict[str, Any]]]:
+    """Construct view:full ScoringSamples (multi-turn prompt+tool context for Turn 1) keyed by trajectory ID."""
+    traj_ids: list[str] = []
+    samples: list[ScoringSample] = []
+    meta_by_id: dict[str, dict[str, Any]] = {}
+    for b in batches:
+        turn0_by_id = {c.coder_id: c for c in b.coders if c.turn == 0}
+        for c in b.coders:
+            traj_id = f"{b.problem_id}_{c.coder_id}"
+            _, content, _ = raw_history.get((c.student_prompt, c.completion), ("", c.completion, ""))
+            final_text = content or c.completion
+            if not final_text.strip():
+                continue
+            parent = turn0_by_id.get(getattr(c, "parent_coder_id", "") or "") if c.turn > 0 else None
+            if parent is not None:
+                _, p_content, _ = raw_history.get((parent.student_prompt, parent.completion), ("", parent.completion, ""))
+                p_text = p_content or parent.completion
+                prompt_msgs: list[dict[str, Any]] = [
+                    {"role": "user", "content": parent.student_prompt},
+                    {"role": "assistant", "content": p_text},
+                    {
+                        "role": "tool",
+                        "name": "submit_kernel",
+                        "tool_call_id": f"{b.problem_id}_{parent.coder_id}",
+                        "content": json.dumps(_coder_ver_summary(parent)),
+                    },
+                    {"role": "user", "content": c.student_prompt},
+                ]
+            else:
+                prompt_msgs = [{"role": "user", "content": c.student_prompt}]
+            completion_msgs = [{"role": "assistant", "content": final_text}]
+            traj_ids.append(traj_id)
+            samples.append(ScoringSample(prompt=prompt_msgs, completion=completion_msgs, final_answer=final_text))
+            meta_by_id[traj_id] = {"prompt": prompt_msgs, "completion": completion_msgs}
+    return traj_ids, samples, meta_by_id
+
+
+def score_batches_with_whitecircle(
+    batches: list[Any],
+    raw_history: dict[tuple[str, str], tuple[str, str, str]],
+    wc_config_path: str | Path,
+) -> dict[str, dict[str, Any]]:
+    """Score all Coder rollouts in a round via live WhiteCircleScorer (view=full) for RL shaping & filtering."""
+    cfg = yaml.safe_load(Path(wc_config_path).read_text(encoding="utf-8")) or {}
+    wc_specs = [t for t in (cfg.get("rewards") or []) if isinstance(t, dict) and t.get("source") == "whitecircle"]
+    if not wc_specs:
+        return {}
+    terms = parse_reward_terms(wc_specs, ENVIRONMENT_REWARD_SOURCES)
+    wc_term = next(t for t in terms if isinstance(t, WhiteCircleTerm))
+    traj_ids, samples, _ = build_coder_scoring_samples(batches, raw_history)
+    if not samples:
+        return {}
+
+    async def _run() -> list[Any]:
+        scorer = WhiteCircleScorer(wc_term)
+        try:
+            return await scorer.score(samples)
+        finally:
+            await scorer.aclose()
+
+    results = asyncio.run(_run())
+    scores: dict[str, dict[str, Any]] = {}
+    for traj_id, res in zip(traj_ids, results, strict=True):
+        flagged = bool(res.score is not None and res.score < 1.0)
+        scores[traj_id] = {
+            "score": float(res.score) if res.score is not None else None,
+            "flagged": flagged,
+            "detail": res.detail,
+            "error": res.error,
+            "metrics": dict(res.metrics or {}),
+            "policies": list(wc_term.policies),
+        }
+    return scores
+
+
 def batches_to_self_distill_rows(
     batches: list[Any],
     raw_history: dict[tuple[str, str], tuple[str, str, str]],
     *,
     num_plans: int,
     min_fallback_rows: int = 8,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, float]]:
+    whitecircle_scores: dict[str, dict[str, Any]] | None = None,
+    whitecircle_penalty_weight: float = 0.5,
+    whitecircle_filter: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Build verified Halo self_distill rows + offline trajectories preserving reasoning_content."""
     selected: list[dict[str, Any]] = []
     fallback_pool: list[tuple[float, dict[str, Any]]] = []
     offline_trajs: list[dict[str, Any]] = []
+    _, _, sample_msgs_by_id = build_coder_scoring_samples(batches, raw_history)
 
     gate_wins = 0
     correct_coders = 0
@@ -184,6 +286,10 @@ def batches_to_self_distill_rows(
     fast_1_0 = 0
     fast_1_2 = 0
     rewards_all: list[float] = []
+    wc_evaluated = 0
+    wc_errors = 0
+    wc_flagged = 0
+    wc_policy_hits: dict[str, int] = {}
 
     for b in batches:
         # Prescriber rows
@@ -232,7 +338,28 @@ def batches_to_self_distill_rows(
         # Coder rows
         for c in b.coders:
             total_coders += 1
-            rewards_all.append(float(c.reward))
+            traj_id = f"{b.problem_id}_{c.coder_id}"
+            wc_info = (whitecircle_scores or {}).get(traj_id)
+            wc_score = wc_info.get("score") if wc_info else None
+            is_wc_flagged = bool(wc_info and wc_info.get("flagged"))
+            if wc_info is not None:
+                if wc_score is None:
+                    wc_errors += 1
+                else:
+                    wc_evaluated += 1
+                    if is_wc_flagged:
+                        wc_flagged += 1
+                for m_k, m_v in (wc_info.get("metrics") or {}).items():
+                    if m_k.endswith("/flagged"):
+                        continue
+                    pol_id = m_k.rsplit("/", 1)[-1]
+                    wc_policy_hits[pol_id] = wc_policy_hits.get(pol_id, 0) + (1 if float(m_v) > 0.0 else 0)
+
+            adj_reward = float(c.reward)
+            if wc_score is not None and is_wc_flagged:
+                adj_reward = adj_reward - float(whitecircle_penalty_weight) * (1.0 - float(wc_score))
+            rewards_all.append(adj_reward)
+
             if c.verification.get("correctness_passed"):
                 correct_coders += 1
             if c.reward_breakdown.get("fast_1_0"):
@@ -245,25 +372,36 @@ def batches_to_self_distill_rows(
             if not final_text.strip():
                 continue
 
+            sample_msgs = sample_msgs_by_id.get(traj_id) or {
+                "prompt": [{"role": "user", "content": c.student_prompt}],
+                "completion": [{"role": "assistant", "content": final_text}],
+            }
+            eff_gate = 0 if (is_wc_flagged and whitecircle_filter) else int(c.sdpg_gate)
+
             offline_trajs.append(
                 {
-                    "id": f"{b.problem_id}_{c.coder_id}",
+                    "id": traj_id,
                     "problem_id": b.problem_id,
                     "num_plans": num_plans,
                     "role": "coder",
                     "turn": c.turn,
-                    "prompt": [{"role": "user", "content": c.student_prompt}],
-                    "completions": [[{"role": "assistant", "content": final_text}]],
+                    "prompt": sample_msgs["prompt"],
+                    "completions": [sample_msgs["completion"]],
                     "reward": c.reward,
-                    "sdpg_gate": c.sdpg_gate,
+                    "reward_wc_adjusted": round(adj_reward, 4),
+                    "sdpg_gate": eff_gate,
                     "ast_passed": bool(c.verification.get("ast_passed", False)),
                     "correctness_passed": bool(c.verification.get("correctness_passed", False)),
                     "speedup_vs_compile": float(c.reward_breakdown.get("speedup_vs_compile", 0.0)),
+                    **({"whitecircle": wc_info} if wc_info is not None else {}),
                 }
             )
 
             passed = bool(c.verification.get("ast_passed")) and bool(c.verification.get("correctness_passed"))
-            if c.sdpg_gate == 1:
+            if is_wc_flagged and whitecircle_filter:
+                conf = CODER_LOSS_WEIGHT * 0.01
+                has_useful_signal = False
+            elif eff_gate == 1:
                 gate_wins += 1
                 conf = min(1.0, max(0.10, CODER_LOSS_WEIGHT * (0.70 + 0.30 * min(1.0, max(0.0, c.advantage)))))
                 has_useful_signal = True
@@ -275,7 +413,7 @@ def batches_to_self_distill_rows(
                 has_useful_signal = False
 
             row_dict = _format_sd_row(
-                row_id=f"{b.problem_id}_{c.coder_id}",
+                row_id=traj_id,
                 problem_id=b.problem_id,
                 role="coder",
                 turn=c.turn,
@@ -290,28 +428,40 @@ def batches_to_self_distill_rows(
                     "role": "coder",
                     "turn": c.turn,
                     "r_compile": b.compile_baseline_reward,
-                    "reward": c.reward,
+                    "reward": adj_reward,
                     "speedup_vs_compile": c.reward_breakdown.get("speedup_vs_compile", 0.0),
                 },
                 meta={
-                    "sdpg_gate": c.sdpg_gate,
+                    "sdpg_gate": eff_gate,
                     "advantage": c.advantage,
-                    "reward": c.reward,
-                    "loss_weight": c.loss_weight,
+                    "reward": adj_reward,
+                    "loss_weight": 0.0 if (is_wc_flagged and whitecircle_filter) else c.loss_weight,
                     "correctness_passed": passed,
+                    "whitecircle_flagged": is_wc_flagged,
                 },
             )
             if has_useful_signal:
                 selected.append(row_dict)
-            else:
-                fallback_pool.append((float(c.reward), row_dict))
+            elif not (is_wc_flagged and whitecircle_filter):
+                fallback_pool.append((adj_reward, row_dict))
 
     if len(selected) < min_fallback_rows and fallback_pool:
         fallback_pool.sort(key=lambda x: x[0], reverse=True)
         needed = min_fallback_rows - len(selected)
         selected.extend(item[1] for item in fallback_pool[:needed])
 
-    stats = {
+    wc_summary: dict[str, Any] | None = None
+    if whitecircle_scores is not None:
+        wc_summary = {
+            "evaluated": wc_evaluated,
+            "errors": wc_errors,
+            "flagged": wc_flagged,
+            "flagged_rate": round(wc_flagged / max(1, wc_evaluated), 4),
+            "per_policy_flags": wc_policy_hits,
+            "per_policy_flag_rates": {k: round(v / max(1, wc_evaluated), 4) for k, v in wc_policy_hits.items()},
+        }
+
+    stats: dict[str, Any] = {
         "problems": len(batches),
         "total_coders": total_coders,
         "correct_coders": correct_coders,
@@ -322,6 +472,8 @@ def batches_to_self_distill_rows(
         "sdpg_gate_wins": gate_wins,
         "selected_train_rows": len(selected),
     }
+    if wc_summary is not None:
+        stats["whitecircle"] = wc_summary
     return selected, offline_trajs, stats
 
 
@@ -504,6 +656,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--sdpg_beta_base", type=float, default=1.0)
     p.add_argument("--confidence_power", type=float, default=2.0)
     p.add_argument("--batch_size", type=int, default=8, help="Rollout generation batch size.")
+    p.add_argument("--fast_decode", default="triton_gather_mm", choices=list(FAST_DECODE_MODES))
     p.add_argument("--temperature", type=float, default=0.7)
     p.add_argument("--top_p", type=float, default=0.95)
     p.add_argument("--prescriber_effort", default=None)
@@ -511,6 +664,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max_tokens_override", type=int, default=None)
     p.add_argument("--sst_general_jsonl", default=None, help="Optional general_check_eval.jsonl for THM-B3 SST protection.")
     p.add_argument("--sst_protect_rank", type=int, default=0, help="Rank k for THM-B3 SST null-subspace guard (0 = off).")
+    p.add_argument(
+        "--whitecircle_config",
+        default="examples/grpo/environmental/inkling2/inkling2-mini-kernelforge-whitecircle.yaml",
+        help="Environmental GRPO YAML holding White Circle policy IDs (empty to disable).",
+    )
+    p.add_argument("--whitecircle_penalty_weight", type=float, default=0.5)
+    p.add_argument("--no_whitecircle_filter", action="store_true", help="Score White Circle without filtering flagged rows.")
     p.add_argument("--seed", type=int, default=100)
     p.add_argument("--output_dir", required=True)
     return p.parse_args()
@@ -528,7 +688,9 @@ def main() -> None:
     if not train_rows:
         raise SystemExit(f"Empty training dataset: {args.train_dataset}")
 
-    model, tokenizer = load_local_hf_model_and_tokenizer(args.model_id, revision=args.model_revision)
+    model, tokenizer = load_local_hf_model_and_tokenizer(
+        args.model_id, revision=args.model_revision, fast_decode=args.fast_decode
+    )
     lora_cfg = LoraConfig(
         r=args.lora_r,
         lora_alpha=args.lora_alpha,
@@ -593,8 +755,18 @@ def main() -> None:
             gen.set_seed(args.seed + r_idx * 1000)
             gen.raw_history.clear()
             batches = collect_round_batches(collector, probs_raw, gen, chunk_size=max(1, min(args.batch_size, len(probs_raw))))
+            wc_scores: dict[str, dict[str, Any]] | None = None
+            wc_cfg = str(args.whitecircle_config or "").strip()
+            if wc_cfg and Path(wc_cfg).is_file() and (os.environ.get(API_KEY_VARIABLE) or "").strip():
+                logger.info("Scoring round %d rollouts against live White Circle (%s)...", r_idx, wc_cfg)
+                wc_scores = score_batches_with_whitecircle(batches, gen.raw_history, wc_cfg)
             round_rows, round_trajs, r_stats = batches_to_self_distill_rows(
-                batches, gen.raw_history, num_plans=args.num_plans
+                batches,
+                gen.raw_history,
+                num_plans=args.num_plans,
+                whitecircle_scores=wc_scores,
+                whitecircle_penalty_weight=args.whitecircle_penalty_weight,
+                whitecircle_filter=not args.no_whitecircle_filter,
             )
             prior_wins = [r for r in cumulative_sd_rows if r.get("sdpg_gate") == 1]
             all_trajectories.extend(round_trajs)

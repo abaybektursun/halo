@@ -41,6 +41,7 @@ from halo.environments.tasks.kernelforge.search_space import (
 from halo.inference.openai_client import build_openai_client, chat_completion
 from halo.log import configure_cli_logging
 from scripts.cli_arguments import add_openai_endpoint_args
+from scripts.environments.inference.fast_inkling2_decode import FAST_DECODE_MODES
 from scripts.environments.inference.local_hf_generator import (
     LocalInklingGenerator,
     evaluate_general_check,
@@ -427,6 +428,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--model_revision", default=None, help="Optional Hub revision commit when using --local_hf_model.")
     p.add_argument("--adapter_path", default=None, help="Optional PEFT LoRA adapter directory on top of --local_hf_model.")
     p.add_argument("--batch_size", type=int, default=8, help="Prompt batch size for --local_hf_model or batched mode.")
+    p.add_argument(
+        "--fast_decode",
+        default="triton_gather_mm",
+        choices=list(FAST_DECODE_MODES),
+        help="Inkling-2-Mini decode kernel mode for --local_hf_model.",
+    )
     p.add_argument("--prescriber_effort", default=None, help="Override reasoning_effort for [ROLE: PRESCRIBER].")
     p.add_argument("--coder_effort", default=None, help="Override reasoning_effort for [ROLE: CODER].")
     p.add_argument("--general_check_jsonl", default=None, help="Optional Gate #4 general check JSONL to score alongside.")
@@ -527,6 +534,7 @@ def main() -> None:
                     args.local_hf_model,
                     revision=args.model_revision,
                     adapter_path=args.adapter_path,
+                    fast_decode=args.fast_decode,
                 )
                 local_gen = LocalInklingGenerator(
                     hf_model_obj,
@@ -598,7 +606,7 @@ def main() -> None:
                     hf_model_obj,
                     hf_tokenizer,
                     gc_rows,
-                    batch_size=max(1, min(args.batch_size, 8)),
+                    batch_size=max(1, args.batch_size),
                 )
         else:
             examples = [
