@@ -35,15 +35,25 @@ _ENV_KWARGS = {
     "react_math": {},
     "react_search": {},
     "qa_search": {},
+    "kernelforge": {},
     "mcp": {},
 }
 
 # The turn budget each env class declares; absent means the base 10. Written out, since deriving it from the classes
 # the overview must describe would make the check agree with itself.
-_CLASS_DEFAULT_MAX_TURNS = {"code_contests": 15, "codeforces": 15, "swe": 20, "exam_qa": 8}
+_CLASS_DEFAULT_MAX_TURNS = {"code_contests": 15, "codeforces": 15, "swe": 20, "exam_qa": 8, "kernelforge": 6}
 
 # The environments whose reward grades only against ``context["answer"]``. Written out for the same reason.
-_REQUIRES_ANSWER = {"code_contests", "codeforces", "exam_qa", "qa_search", "react_math", "react_search", "swe"}
+_REQUIRES_ANSWER = {
+    "code_contests",
+    "codeforces",
+    "exam_qa",
+    "kernelforge",
+    "qa_search",
+    "react_math",
+    "react_search",
+    "swe",
+}
 
 # The environments that register ``web_search``, with the options that make them register it.
 _SEARCH_ENV_KWARGS = {"exam_qa": {"open_book": True}, "native_combined": {}, "qa_search": {}, "react_search": {}}

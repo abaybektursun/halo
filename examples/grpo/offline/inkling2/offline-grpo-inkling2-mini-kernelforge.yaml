@@ -1,0 +1,42 @@
+# KernelForge Offline GRPO (DAPO) over CUDAZygotePool-verified trajectories — Inkling-2-Mini (EP1, 1x96 GB).
+# Dataset rows hold prompt / completions / roofline rewards written by
+# scripts/environments/preparation/generate_kernelforge_dataset.py --format offline_grpo.
+# Launch: CUDA_VISIBLE_DEVICES=0 python scripts/training/grpo/offline.py examples/grpo/offline/inkling2/offline-grpo-inkling2-mini-kernelforge.yaml
+
+# --- Model ---
+model_name_or_path: thinkingmachines/Inkling-2-Mini
+pad_token: "<|endoftext|>"
+moe_balancing: none
+
+# --- LoRA (text tower attention, keeping looped experts frozen) ---
+use_peft: true
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+
+# --- Dataset ---
+dataset:
+- path/to/kernelforge_offline_grpo_train.jsonl
+test_size: 0.05
+
+# --- Offline GRPO Hyperparameters ---
+loss_type: dapo
+initial_min_log_prob: -0.5
+
+# --- Sequence & Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+learning_rate: 5.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 10
+num_train_epochs: 1.0
+max_prompt_length: 2048
+max_completion_length: 6144
+
+# --- Checkpointing & Logging ---
+output_dir: checkpoints/offline-grpo-inkling2-mini-kernelforge
+save_total_limit: 2
+logging_steps: 1

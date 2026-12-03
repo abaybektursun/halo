@@ -1,0 +1,1527 @@
+"""Target kernel search space, Strategist JSON schema, AST validator, Op-DAG builder, and roofline reward shaper.
+
+Targets TorchInductor fusion blind spots and Ada SM89 (96 MiB L2, 1:64 FP64) / Hopper SM90 (wgmma BM >= 64) silicon constraints.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import logging
+import math
+import random
+import re
+import time
+from dataclasses import asdict, dataclass, field
+from typing import Any, Literal
+
+logger = logging.getLogger(__name__)
+
+BottleneckClass = Literal[
+    "memory_bound_fusion",
+    "reduction_monoid",
+    "l2_tile_reuse",
+    "grouped_gemm_epilogue",
+]
+TargetHardware = Literal["SM89", "SM90"]
+
+
+@dataclass(frozen=True)
+class HardwareSpec:
+    """Exact silicon parameters for SM occupancy and roofline modeling."""
+
+    arch_key: TargetHardware
+    ptx_arch: str
+    device_name: str
+    sm_count: int
+    max_threads_per_sm: int
+    max_warps_per_sm: int
+    max_blocks_per_sm: int
+    max_regs_per_sm: int
+    max_regs_per_thread: int
+    reg_alloc_unit: int
+    max_shared_bytes_per_sm: int
+    l2_cache_bytes: int
+    l2_flush_min_bytes: int
+    hbm_bw_gbps: float
+    fp16_bf16_tc_tflops: float
+    fp64_ratio: float
+    supports_wgmma: bool
+    min_dot_bm: int
+
+    @property
+    def ridge_arithmetic_intensity(self) -> float:
+        """FLOP/byte ridge point separating memory-bound from compute-bound."""
+        return (self.fp16_bf16_tc_tflops * 1e12) / (self.hbm_bw_gbps * 1e9)
+
+
+HARDWARE_SPECS: dict[TargetHardware, HardwareSpec] = {
+    "SM89": HardwareSpec(
+        arch_key="SM89",
+        ptx_arch="sm89",
+        device_name="NVIDIA L40S",
+        sm_count=142,
+        max_threads_per_sm=1536,
+        max_warps_per_sm=48,
+        max_blocks_per_sm=24,
+        max_regs_per_sm=65536,
+        max_regs_per_thread=255,
+        reg_alloc_unit=256,
+        max_shared_bytes_per_sm=102400,
+        l2_cache_bytes=96 * 1024 * 1024,
+        l2_flush_min_bytes=128 * 1024 * 1024,
+        hbm_bw_gbps=864.0,
+        fp16_bf16_tc_tflops=362.05,
+        fp64_ratio=1.0 / 64.0,
+        supports_wgmma=False,
+        min_dot_bm=16,
+    ),
+    "SM90": HardwareSpec(
+        arch_key="SM90",
+        ptx_arch="sm90",
+        device_name="NVIDIA H100 80GB HBM3",
+        sm_count=132,
+        max_threads_per_sm=2048,
+        max_warps_per_sm=64,
+        max_blocks_per_sm=32,
+        max_regs_per_sm=65536,
+        max_regs_per_thread=255,
+        reg_alloc_unit=256,
+        max_shared_bytes_per_sm=233472,
+        l2_cache_bytes=50 * 1024 * 1024,
+        l2_flush_min_bytes=128 * 1024 * 1024,
+        hbm_bw_gbps=3350.0,
+        fp16_bf16_tc_tflops=989.0,
+        fp64_ratio=1.0 / 2.0,
+        supports_wgmma=True,
+        min_dot_bm=64,
+    ),
+}
+
+
+def resolve_hardware_spec(arch: str | tuple[int, int] | list[int]) -> HardwareSpec:
+    """Resolve SM89/L40S/sm89/(8,9) or SM90/H100/sm90/(9,0) to a HardwareSpec."""
+    if isinstance(arch, (tuple, list)) and len(arch) == 2:
+        key = f"SM{int(arch[0])}{int(arch[1])}"
+    else:
+        norm = str(arch).strip().upper().replace("_", "")
+        if norm in ("L40S", "ADA", "SM89"):
+            key = "SM89"
+        elif norm in ("H100", "H100!", "HOPPER", "SM90", "SM90A"):
+            key = "SM90"
+        else:
+            key = norm
+    if key not in HARDWARE_SPECS:
+        raise ValueError(f"Unsupported hardware spec {arch!r}; expected SM89 or SM90")
+    return HARDWARE_SPECS[key]
+
+
+STRATEGIST_PLAN_JSON_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "KernelForgeStrategistPlan",
+    "type": "object",
+    "required": [
+        "schema_version",
+        "problem_id",
+        "bottleneck_class",
+        "target_hardware",
+        "tile_budget",
+        "do_not_specialize_contract",
+        "invariant_checks",
+    ],
+    "properties": {
+        "schema_version": {"type": "string", "const": "kernelforge.plan.v1"},
+        "problem_id": {"type": "string", "minLength": 1},
+        "bottleneck_class": {
+            "type": "string",
+            "enum": [
+                "memory_bound_fusion",
+                "reduction_monoid",
+                "l2_tile_reuse",
+                "grouped_gemm_epilogue",
+            ],
+        },
+        "target_hardware": {"type": "string", "enum": ["SM89", "SM90"]},
+        "uses_tl_dot": {"type": "boolean"},
+        "math_transform": {"type": "string"},
+        "tile_budget": {
+            "type": "object",
+            "required": ["num_warps", "num_stages"],
+            "properties": {
+                "block_m": {"type": ["integer", "null"], "minimum": 1},
+                "block_n": {"type": ["integer", "null"], "minimum": 1},
+                "block_k": {"type": ["integer", "null"], "minimum": 1},
+                "block_size": {"type": ["integer", "null"], "minimum": 1},
+                "num_warps": {"type": "integer", "enum": [1, 2, 4, 8, 16, 32]},
+                "num_stages": {"type": "integer", "minimum": 1, "maximum": 7},
+                "max_shared_bytes": {"type": ["integer", "null"], "minimum": 0},
+                "max_regs_per_thread": {"type": "integer", "minimum": 16, "maximum": 255},
+            },
+        },
+        "do_not_specialize_contract": {
+            "type": "object",
+            "required": ["dynamic_scalar_args", "aligned_static_args"],
+            "properties": {
+                "dynamic_scalar_args": {"type": "array", "items": {"type": "string"}},
+                "aligned_static_args": {"type": "array", "items": {"type": "string"}},
+                "require_vocab_unspecialized": {"type": "boolean"},
+            },
+        },
+        "invariant_checks": {"type": "array", "items": {"type": "string"}},
+        "expected_bytes_moved": {"type": ["integer", "null"], "minimum": 0},
+        "expected_flops": {"type": ["integer", "null"], "minimum": 0},
+        "notes": {"type": "string"},
+    },
+}
+
+_ALIGNMENT_ARG_PATTERN = re.compile(r"^(?:stride_[a-zA-Z0-9_]+|H|D|HIDDEN|HIDDEN_DIM|HEAD_DIM|P_C)$")
+_VOCAB_ARG_PATTERN = re.compile(r"^(?:V|VOCAB|VOCAB_SIZE|N_VOCAB)$")
+
+DAG_FAMILIES: tuple[str, ...] = (
+    "online_softcap_kl_reduction",
+    "dynamic_shortconv_gated_fuse",
+    "l2_tile_reuse_dual_norm",
+    "grouped_segmented_reduction",
+    "fused_rope_qk_norm_scale",
+    "dual_proj_swiglu_epilogue",
+)
+
+
+def _is_pow2(val: int) -> bool:
+    return val > 0 and (val & (val - 1)) == 0
+
+
+@dataclass
+class TileBudget:
+    """Tile, warp, stage, and register-pressure budget inside a StrategistPlan."""
+
+    block_m: int | None = None
+    block_n: int | None = None
+    block_k: int | None = None
+    block_size: int | None = None
+    num_warps: int = 4
+    num_stages: int = 3
+    max_shared_bytes: int | None = None
+    max_regs_per_thread: int = 128
+
+    def estimated_shared_bytes(self, elem_bytes: int = 2) -> int:
+        """Conservative shared-memory footprint estimate across pipeline stages."""
+        if self.block_m and self.block_n and self.block_k:
+            stage_bytes = (self.block_m * self.block_k + self.block_k * self.block_n) * elem_bytes
+            return stage_bytes * self.num_stages
+        if self.block_m and self.block_k:
+            return self.block_m * self.block_k * elem_bytes * self.num_stages
+        if self.block_size:
+            return min(self.block_size * elem_bytes * max(self.num_stages - 1, 0), 32768)
+        return 0
+
+
+@dataclass
+class DoNotSpecializeContract:
+    """Split between dynamic scalar args and alignment-critical static args."""
+
+    dynamic_scalar_args: list[str] = field(default_factory=lambda: ["N", "M", "seq_len"])
+    aligned_static_args: list[str] = field(default_factory=lambda: ["H", "D", "stride_x", "stride_y"])
+    require_vocab_unspecialized: bool = True
+
+
+@dataclass
+class StrategistPlan:
+    """Structured plan linking a bottleneck hypothesis to tile/alignment constraints."""
+
+    problem_id: str
+    bottleneck_class: BottleneckClass
+    target_hardware: TargetHardware
+    tile_budget: TileBudget
+    do_not_specialize_contract: DoNotSpecializeContract
+    uses_tl_dot: bool = False
+    math_transform: str = ""
+    invariant_checks: list[str] = field(
+        default_factory=lambda: [
+            "zero_eager_fallback",
+            "zero_host_sync",
+            "zero_register_spills",
+            "five_shape_distribution_stride_parity",
+        ]
+    )
+    expected_bytes_moved: int | None = None
+    expected_flops: int | None = None
+    notes: str = ""
+    schema_version: str = "kernelforge.plan.v1"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def to_json(self, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> StrategistPlan:
+        tb = data["tile_budget"]
+        dns = data["do_not_specialize_contract"]
+        return cls(
+            schema_version=data.get("schema_version", "kernelforge.plan.v1"),
+            problem_id=data["problem_id"],
+            bottleneck_class=data["bottleneck_class"],
+            target_hardware=data["target_hardware"],
+            tile_budget=TileBudget(**tb),
+            do_not_specialize_contract=DoNotSpecializeContract(**dns),
+            uses_tl_dot=bool(data.get("uses_tl_dot", False)),
+            math_transform=str(data.get("math_transform", "")),
+            invariant_checks=list(data.get("invariant_checks", [])),
+            expected_bytes_moved=data.get("expected_bytes_moved"),
+            expected_flops=data.get("expected_flops"),
+            notes=str(data.get("notes", "")),
+        )
+
+    @classmethod
+    def from_json(cls, raw_json: str) -> StrategistPlan:
+        def _reject_non_finite(val: str) -> Any:
+            raise ValueError(f"Non-finite constant {val!r} in StrategistPlan JSON")
+
+        return cls.from_dict(json.loads(raw_json, parse_constant=_reject_non_finite))
+
+
+@dataclass
+class PlanValidationResult:
+    """Outcome of validating a StrategistPlan against SM89/SM90 constraints."""
+
+    valid: bool
+    errors: list[str]
+    warnings: list[str]
+    estimated_shared_bytes: int
+
+
+def validate_strategist_plan(plan: StrategistPlan | dict[str, Any] | str) -> PlanValidationResult:
+    """Validate StrategistPlan JSON against SM89/SM90 hardware and silicon constraints."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if isinstance(plan, str):
+        try:
+            plan = StrategistPlan.from_json(plan)
+        except Exception as exc:
+            return PlanValidationResult(False, [f"Invalid JSON: {exc}"], [], 0)
+    elif isinstance(plan, dict):
+        try:
+            plan = StrategistPlan.from_dict(plan)
+        except Exception as exc:
+            return PlanValidationResult(False, [f"Invalid schema fields: {exc}"], [], 0)
+
+    if plan.schema_version != "kernelforge.plan.v1":
+        errors.append(f"Unsupported schema_version {plan.schema_version!r}")
+    if not plan.problem_id:
+        errors.append("problem_id must be non-empty")
+    if plan.bottleneck_class not in (
+        "memory_bound_fusion",
+        "reduction_monoid",
+        "l2_tile_reuse",
+        "grouped_gemm_epilogue",
+    ):
+        errors.append(f"Invalid bottleneck_class {plan.bottleneck_class!r}")
+
+    try:
+        hw = resolve_hardware_spec(plan.target_hardware)
+    except ValueError as exc:
+        return PlanValidationResult(False, [str(exc)], [], 0)
+
+    tb = plan.tile_budget
+    if tb.num_warps not in (1, 2, 4, 8, 16, 32):
+        errors.append(f"num_warps={tb.num_warps} must be a power of 2 in [1, 32]")
+    if not (1 <= tb.num_stages <= 7):
+        errors.append(f"num_stages={tb.num_stages} out of [1, 7]")
+    if not (16 <= tb.max_regs_per_thread <= hw.max_regs_per_thread):
+        errors.append(f"max_regs_per_thread={tb.max_regs_per_thread} out of [16, {hw.max_regs_per_thread}]")
+
+    for name, dim in (
+        ("block_m", tb.block_m),
+        ("block_n", tb.block_n),
+        ("block_k", tb.block_k),
+        ("block_size", tb.block_size),
+    ):
+        if dim is not None and not _is_pow2(dim):
+            errors.append(f"{name}={dim} must be a positive power of 2")
+
+    # Hopper wgmma.mma_async requires BM >= 64; smaller tiles silently fall back to mma.sync.
+    if plan.uses_tl_dot and hw.supports_wgmma and (tb.block_m is None or tb.block_m < hw.min_dot_bm):
+        errors.append(
+            f"Silicon Lesson #2 violation on SM90: tl.dot requires block_m >= {hw.min_dot_bm} "
+            f"for wgmma.mma_async (got block_m={tb.block_m}); <64 drops onto slow mma.sync"
+        )
+
+    est_smem = tb.estimated_shared_bytes(elem_bytes=2)
+    smem_cap = tb.max_shared_bytes if tb.max_shared_bytes is not None else hw.max_shared_bytes_per_sm
+    if est_smem > min(smem_cap, hw.max_shared_bytes_per_sm):
+        errors.append(
+            f"Estimated shared memory {est_smem} B exceeds {hw.arch_key} limit "
+            f"{min(smem_cap, hw.max_shared_bytes_per_sm)} B"
+        )
+
+    dns = plan.do_not_specialize_contract
+    overlap = set(dns.dynamic_scalar_args) & set(dns.aligned_static_args)
+    if overlap:
+        errors.append(f"Arguments in both dynamic and aligned sets: {sorted(overlap)}")
+    for arg in dns.dynamic_scalar_args:
+        if _ALIGNMENT_ARG_PATTERN.match(arg):
+            errors.append(
+                f"Silicon Lesson #16 violation: alignment arg {arg!r} in do_not_specialize "
+                f"strips % 16 alignment proof and drops ld.global.v4 to scalar loads"
+            )
+
+    if dns.require_vocab_unspecialized:
+        for arg in dns.aligned_static_args:
+            if _VOCAB_ARG_PATTERN.match(arg):
+                errors.append(
+                    f"Silicon Lesson #1 violation: vocab arg {arg!r} must be in dynamic_scalar_args "
+                    f"(do_not_specialize), not aligned tl.constexpr"
+                )
+
+    if hw.arch_key == "SM89" and "fp64" in plan.math_transform.lower():
+        warnings.append("SM89 has 1:64 FP64 throughput; keep hot reductions in fp32/bf16")
+    if (
+        plan.bottleneck_class == "l2_tile_reuse"
+        and plan.expected_bytes_moved
+        and hw.arch_key == "SM90"
+        and plan.expected_bytes_moved > hw.l2_cache_bytes
+    ):
+        warnings.append(
+            f"Working set {plan.expected_bytes_moved / (1024**2):.1f} MiB fits SM89 96 MiB L2 "
+            f"but exceeds SM90 50 MiB L2"
+        )
+
+    return PlanValidationResult(
+        valid=len(errors) == 0,
+        errors=errors,
+        warnings=warnings,
+        estimated_shared_bytes=est_smem,
+    )
+
+
+_BANNED_MODULES = frozenset({
+    "ctypes",
+    "subprocess",
+    "socket",
+    "urllib",
+    "requests",
+    "http",
+    "ftplib",
+    "shutil",
+    "tempfile",
+    "pathlib",
+    "multiprocessing",
+    "threading",
+    "pickle",
+    "marshal",
+    "importlib",
+    "pty",
+    "signal",
+    "fcntl",
+    "os",
+    "sys",
+    "builtins",
+})
+
+_BANNED_BUILTIN_CALLS = frozenset({
+    "eval",
+    "exec",
+    "compile",
+    "__import__",
+    "open",
+    "breakpoint",
+    "input",
+})
+
+_BANNED_TORCH_FUNCTIONAL = frozenset({
+    "softmax",
+    "log_softmax",
+    "layer_norm",
+    "rms_norm",
+    "group_norm",
+    "batch_norm",
+    "linear",
+    "conv1d",
+    "conv2d",
+    "conv3d",
+    "scaled_dot_product_attention",
+    "cross_entropy",
+    "kl_div",
+    "nll_loss",
+    "silu",
+    "gelu",
+    "mish",
+    "elu",
+    "relu",
+    "tanh",
+    "sigmoid",
+    "normalize",
+    "cosine_similarity",
+    "bilinear",
+    "embedding",
+    "matmul",
+})
+
+_BANNED_TORCH_TOP_OPS = frozenset({
+    "matmul",
+    "mm",
+    "bmm",
+    "addmm",
+    "baddbmm",
+    "einsum",
+    "softmax",
+    "log_softmax",
+    "layer_norm",
+    "rms_norm",
+    "conv1d",
+    "conv2d",
+    "linear",
+    "cdist",
+    "svd",
+})
+
+_BANNED_TENSOR_FALLBACK_METHODS = frozenset({
+    "softmax",
+    "log_softmax",
+    "layer_norm",
+    "rms_norm",
+    "matmul",
+    "mm",
+    "bmm",
+    "addmm",
+    "unfold",
+    "conv1d",
+    "conv2d",
+})
+
+_BANNED_HOST_SYNCS = frozenset({
+    "item",
+    "cpu",
+    "numpy",
+    "nonzero",
+    "tolist",
+    "synchronize",
+})
+
+_BANNED_NN_FALLBACK_MODULES = frozenset({
+    "Linear",
+    "Conv1d",
+    "Conv2d",
+    "LayerNorm",
+    "RMSNorm",
+    "GroupNorm",
+    "BatchNorm1d",
+    "BatchNorm2d",
+    "Softmax",
+    "LogSoftmax",
+    "MultiheadAttention",
+    "SiLU",
+    "GELU",
+    "ReLU",
+    "CrossEntropyLoss",
+})
+
+
+@dataclass
+class ASTValidationResult:
+    """Result of sub-millisecond static AST vetting on candidate Triton source."""
+
+    passed: bool
+    violations: list[str]
+    warnings: list[str]
+    triton_kernels: list[str]
+    has_kernel_launch: bool
+    autotune_configs_found: int
+    autotune_bomb_detected: bool
+    elapsed_ms: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _call_root_parts(node: ast.AST) -> list[str]:
+    parts: list[str] = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+    parts.reverse()
+    return parts
+
+
+def _is_triton_jit_decorator(dec: ast.AST) -> bool:
+    parts = _call_root_parts(dec.func) if isinstance(dec, ast.Call) else _call_root_parts(dec)
+    return parts in (["triton", "jit"], ["jit"])
+
+
+def _is_triton_autotune_decorator(dec: ast.AST) -> bool:
+    if isinstance(dec, ast.Call):
+        return _call_root_parts(dec.func) in (["triton", "autotune"], ["autotune"])
+    return False
+
+
+def _extract_do_not_specialize(dec: ast.AST) -> list[str]:
+    if not isinstance(dec, ast.Call):
+        return []
+    for kw in dec.keywords:
+        if kw.arg == "do_not_specialize" and isinstance(kw.value, (ast.List, ast.Tuple)):
+            return [elt.value for elt in kw.value.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)]
+    return []
+
+
+def _count_autotune_configs(dec: ast.Call) -> int:
+    cfg_node = next((kw.value for kw in dec.keywords if kw.arg == "configs"), None)
+    if cfg_node is None and dec.args:
+        cfg_node = dec.args[0]
+    if isinstance(cfg_node, (ast.List, ast.Tuple)):
+        return len(cfg_node.elts)
+    if isinstance(cfg_node, ast.ListComp):
+        est = 1
+        for gen in cfg_node.generators:
+            if isinstance(gen.iter, (ast.List, ast.Tuple)):
+                est *= len(gen.iter.elts)
+            elif isinstance(gen.iter, ast.Call) and _call_root_parts(gen.iter.func) == ["range"]:
+                args = [a.value for a in gen.iter.args if isinstance(a, ast.Constant) and isinstance(a.value, int)]
+                if len(args) == 1:
+                    est *= max(0, args[0])
+                elif len(args) == 2:
+                    est *= max(0, args[1] - args[0])
+                elif len(args) == 3 and args[2] != 0:
+                    est *= max(0, (args[1] - args[0] + (args[2] - 1 if args[2] > 0 else args[2] + 1)) // args[2])
+                else:
+                    est *= 8
+            else:
+                est *= 8
+        return est
+    return 1 if cfg_node is not None else 0
+
+
+def _collect_autotune_bm_values(dec: ast.Call) -> list[int]:
+    cfg_node = next((kw.value for kw in dec.keywords if kw.arg == "configs"), None)
+    if cfg_node is None and dec.args:
+        cfg_node = dec.args[0]
+    bms: list[int] = []
+    if isinstance(cfg_node, (ast.List, ast.Tuple)):
+        for item in cfg_node.elts:
+            if not isinstance(item, ast.Call):
+                continue
+            dict_node = item.args[0] if item.args else next((kw.value for kw in item.keywords if kw.arg == "kwargs"), None)
+            if isinstance(dict_node, ast.Dict):
+                for k, v in zip(dict_node.keys, dict_node.values, strict=False):
+                    if (
+                        isinstance(k, ast.Constant)
+                        and k.value in ("BLOCK_M", "BM")
+                        and isinstance(v, ast.Constant)
+                        and isinstance(v.value, int)
+                    ):
+                        bms.append(v.value)
+    return bms
+
+
+def _iter_ast_nodes(root: ast.AST):
+    """Iterative pre-order AST generator, avoiding ast.NodeVisitor dispatch overhead."""
+    stack = [root]
+    pop = stack.pop
+    append = stack.append
+    while stack:
+        node = pop()
+        yield node
+        for field_name in node._fields:
+            val = getattr(node, field_name, None)
+            if isinstance(val, ast.AST):
+                append(val)
+            elif type(val) is list:
+                for item in val:
+                    if isinstance(item, ast.AST):
+                        append(item)
+
+
+def _check_triton_jit_fn(
+    node: ast.FunctionDef,
+    *,
+    target_arch: TargetHardware,
+    max_autotune_configs: int,
+    reject_autotune_bombs: bool,
+    strict_silicon_lessons: bool,
+    violations: list[str],
+    warnings: list[str],
+) -> tuple[int, bool]:
+    autotune_cfgs = 0
+    bomb_detected = False
+    bm_autotune_vals: list[int] = []
+    dns_args: list[str] = []
+
+    for dec in node.decorator_list:
+        if _is_triton_autotune_decorator(dec):
+            if isinstance(dec, ast.Call):
+                cfg_count = _count_autotune_configs(dec)
+                autotune_cfgs = max(autotune_cfgs, cfg_count)
+                if cfg_count > max_autotune_configs:
+                    bomb_detected = True
+                    msg = f"@triton.autotune bomb on '{node.name}': {cfg_count} configs > max {max_autotune_configs}"
+                    (violations if reject_autotune_bombs else warnings).append(msg)
+                bm_autotune_vals.extend(_collect_autotune_bm_values(dec))
+        elif _is_triton_jit_decorator(dec):
+            dns_args.extend(_extract_do_not_specialize(dec))
+
+    for dns_arg in dns_args:
+        if _ALIGNMENT_ARG_PATTERN.match(dns_arg) or dns_arg.startswith("BLOCK_"):
+            msg = (
+                f"Silicon Lesson #16 violation in '{node.name}': alignment arg '{dns_arg}' "
+                f"in do_not_specialize strips % 16 alignment and disables ld.global.v4"
+            )
+            (violations if strict_silicon_lessons else warnings).append(msg)
+
+    args = node.args.args + node.args.kwonlyargs
+    defaults_padded: list[ast.expr | None] = (
+        [None] * (len(node.args.args) - len(node.args.defaults))
+        + list(node.args.defaults)
+        + list(node.args.kw_defaults)
+    )
+    constexpr_args: dict[str, int | None] = {}
+    for arg, dflt in zip(args, defaults_padded, strict=False):
+        ann = _call_root_parts(arg.annotation) if arg.annotation else []
+        if ann in (["tl", "constexpr"], ["constexpr"]):
+            constexpr_args[arg.arg] = (
+                dflt.value if isinstance(dflt, ast.Constant) and isinstance(dflt.value, int) else None
+            )
+
+    uses_dot = False
+    uses_exp = False
+    uses_sum = False
+    has_static_range = False
+    has_tl_load = False
+    int64_casts = 0
+    phi_dot_warned = False
+
+    stack: list[tuple[ast.AST, int, int]] = [(stmt, 0, 0) for stmt in node.body]
+    pop = stack.pop
+    append = stack.append
+    while stack:
+        cur, ldepth, id_depth = pop()
+        tp = type(cur)
+        if tp is ast.For:
+            ldepth += 1
+        elif tp is ast.If and ldepth > 0:
+            id_depth += 1
+        elif tp is ast.Attribute and isinstance(cur, ast.Attribute) and cur.attr == "int64":
+            int64_casts += 1
+        elif tp is ast.Call and isinstance(cur, ast.Call):
+            parts = _call_root_parts(cur.func)
+            if parts:
+                if parts[0] in _BANNED_BUILTIN_CALLS and len(parts) == 1:
+                    violations.append(f"Sandbox violation: banned builtin call '{parts[0]}()'")
+                elif parts[0] in _BANNED_MODULES:
+                    violations.append(f"Sandbox violation: banned module call '{'.'.join(parts)}()'")
+                if parts in (["tl", "dot"], ["dot"]):
+                    uses_dot = True
+                    if id_depth > 0 and not phi_dot_warned:
+                        phi_dot_warned = True
+                        warnings.append(
+                            "Silicon Lesson #3 warning: runtime 'if' enclosing tl.dot inside loop can trigger "
+                            "LLVM SSA PHI-diamond register spills"
+                        )
+                elif parts == ["tl", "load"]:
+                    has_tl_load = True
+                elif parts in (["tl", "exp"], ["tl", "math", "exp"]):
+                    uses_exp = True
+                elif parts == ["tl", "sum"]:
+                    uses_sum = True
+                elif parts == ["tl", "static_range"]:
+                    has_static_range = True
+        elif isinstance(cur, (ast.Import, ast.ImportFrom)):
+            for alias in cur.names:
+                mod_name = cur.module if isinstance(cur, ast.ImportFrom) and cur.module else alias.name
+                if mod_name.split(".")[0] in _BANNED_MODULES:
+                    violations.append(f"Sandbox violation: banned import '{mod_name}'")
+
+        for field_name in cur._fields:
+            val = getattr(cur, field_name, None)
+            if isinstance(val, ast.AST):
+                append((val, ldepth, id_depth))
+            elif type(val) is list:
+                for item in val:
+                    if isinstance(item, ast.AST):
+                        append((item, ldepth, id_depth))
+
+    if has_static_range and has_tl_load:
+        warnings.append(
+            "Silicon Lesson #18 warning: tl.static_range around tl.load with num_stages >= 2 can "
+            "multiply non-aliasing SMEM buffers; prefer runtime 'for s in range(0, K):'"
+        )
+    if int64_casts >= 2:
+        warnings.append(
+            "Silicon Lesson #19 warning: multiple int64 vector pointer conversions inside kernel "
+            "can spike registers to 255/spill; keep scalar batch/head bases outside loops"
+        )
+    if uses_exp and uses_sum:
+        for carg in constexpr_args:
+            if _VOCAB_ARG_PATTERN.match(carg):
+                msg = (
+                    f"Silicon Lesson #1 violation in '{node.name}': '{carg}: tl.constexpr' "
+                    f"miscompiles % 64 == 0 vocab reductions in Triton 3.9; put '{carg}' in do_not_specialize"
+                )
+                (violations if strict_silicon_lessons else warnings).append(msg)
+    if uses_dot and target_arch == "SM90":
+        for bm_name in ("BLOCK_M", "BM"):
+            val = constexpr_args.get(bm_name)
+            if val is not None and val < 64:
+                msg = (
+                    f"Silicon Lesson #2 violation on SM90 in '{node.name}': {bm_name}={val} < 64 "
+                    f"forces slow mma.sync instead of Hopper wgmma.mma_async"
+                )
+                (violations if strict_silicon_lessons else warnings).append(msg)
+        for bm_val in bm_autotune_vals:
+            if bm_val < 64:
+                msg = (
+                    f"Silicon Lesson #2 violation on SM90 in '{node.name}': autotune BLOCK_M={bm_val} < 64 "
+                    f"drops off Hopper wgmma"
+                )
+                (violations if strict_silicon_lessons else warnings).append(msg)
+
+    return autotune_cfgs, bomb_detected
+
+
+def validate_kernel_ast(
+    source: str,
+    target_arch: TargetHardware = "SM89",
+    max_autotune_configs: int = 4,
+    reject_autotune_bombs: bool = False,
+    strict_silicon_lessons: bool = True,
+) -> ASTValidationResult:
+    """Validate candidate Triton kernel source in < 1 ms CPU before touching any GPU."""
+    t0 = time.perf_counter_ns()
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
+        return ASTValidationResult(
+            passed=False,
+            violations=[f"SyntaxError line {exc.lineno}: {exc.msg}"],
+            warnings=[],
+            triton_kernels=[],
+            has_kernel_launch=False,
+            autotune_configs_found=0,
+            autotune_bomb_detected=False,
+            elapsed_ms=round(elapsed_ms, 4),
+        )
+
+    arch_key = resolve_hardware_spec(target_arch).arch_key
+    violations: list[str] = []
+    warnings: list[str] = []
+    triton_kernels: list[str] = []
+    has_kernel_launch = False
+    autotune_cfgs_found = 0
+    autotune_bomb = False
+
+    f_aliases: set[str] = {"F"}
+    nn_aliases: set[str] = {"nn"}
+    torch_aliases: set[str] = {"torch"}
+    banned_self_attrs: set[str] = set()
+
+    def _audit_import(node: ast.Import | ast.ImportFrom) -> None:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] in _BANNED_MODULES:
+                    violations.append(f"Sandbox violation: banned import '{alias.name}'")
+                if alias.name == "torch.nn.functional":
+                    f_aliases.add(alias.asname or "functional")
+                elif alias.name == "torch.nn":
+                    nn_aliases.add(alias.asname or "nn")
+                elif alias.name == "torch":
+                    torch_aliases.add(alias.asname or "torch")
+            return
+        mod = node.module or ""
+        if mod.split(".")[0] in _BANNED_MODULES:
+            violations.append(f"Sandbox violation: banned import from '{mod}'")
+            return
+        if mod == "torch.nn":
+            for alias in node.names:
+                if alias.name == "functional":
+                    f_aliases.add(alias.asname or "functional")
+                elif alias.name in _BANNED_NN_FALLBACK_MODULES:
+                    warnings.append(f"Imported nn module '{alias.name}' (must not be called in forward)")
+        elif mod == "torch":
+            for alias in node.names:
+                if alias.name == "nn":
+                    nn_aliases.add(alias.asname or "nn")
+        elif mod == "torch.nn.functional":
+            for alias in node.names:
+                if alias.name in _BANNED_TORCH_FUNCTIONAL:
+                    violations.append(f"Banned PyTorch functional fallback import: '{alias.name}'")
+
+    def _audit_nonjit_fn(fn_node: ast.FunctionDef) -> None:
+        nonlocal has_kernel_launch
+        is_init = fn_node.name == "__init__"
+        for sub in _iter_ast_nodes(fn_node):
+            if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                _audit_import(sub)
+            elif is_init and isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Call):
+                parts = _call_root_parts(sub.value.func)
+                if len(parts) == 2 and parts[0] in nn_aliases and parts[1] in _BANNED_NN_FALLBACK_MODULES:
+                    for tgt in sub.targets:
+                        if isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self":
+                            banned_self_attrs.add(tgt.attr)
+            elif not is_init:
+                if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.MatMult):
+                    violations.append("Banned PyTorch eager fallback: '@' matrix multiplication inside forward")
+                elif isinstance(sub, ast.Call):
+                    if isinstance(sub.func, ast.Subscript):
+                        has_kernel_launch = True
+                    parts = _call_root_parts(sub.func)
+                    if parts:
+                        if parts[0] in _BANNED_BUILTIN_CALLS and len(parts) == 1:
+                            violations.append(f"Sandbox violation: banned builtin call '{parts[0]}()'")
+                        elif parts[0] in _BANNED_MODULES:
+                            violations.append(f"Sandbox violation: banned module call '{'.'.join(parts)}()'")
+                        elif (
+                            (parts[0] in f_aliases and len(parts) >= 2 and parts[1] in _BANNED_TORCH_FUNCTIONAL)
+                            or (
+                                parts[0] in torch_aliases
+                                and parts[1:3] == ["nn", "functional"]
+                                and len(parts) >= 4
+                                and parts[3] in _BANNED_TORCH_FUNCTIONAL
+                            )
+                            or (parts[0] in torch_aliases and len(parts) == 2 and parts[1] in _BANNED_TORCH_TOP_OPS)
+                        ):
+                            violations.append(f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'")
+                        elif parts[:2] == ["torch", "cuda"] and "synchronize" in parts:
+                            violations.append(f"Banned host-CPU sync: '{'.'.join(parts)}()'")
+                        elif len(parts) == 2 and parts[0] == "self" and parts[1] in banned_self_attrs:
+                            violations.append(f"Banned PyTorch eager module call inside forward: 'self.{parts[1]}()'")
+
+                    # Inspect Attribute directly so chained calls like x.sum().item() cannot bypass.
+                    if isinstance(sub.func, ast.Attribute):
+                        method = sub.func.attr
+                        is_triton_ns = bool(parts and parts[0] in ("tl", "triton"))
+                        if method in _BANNED_TENSOR_FALLBACK_METHODS and not is_triton_ns:
+                            violations.append(f"Banned PyTorch tensor fallback method: '.{method}()'")
+                        elif method in _BANNED_HOST_SYNCS:
+                            violations.append(f"Banned host-CPU sync method: '.{method}()'")
+                        elif method == "to":
+                            for arg in list(sub.args) + [kw.value for kw in sub.keywords]:
+                                if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and "cpu" in arg.value.lower():
+                                    violations.append("Banned host-CPU transfer '.to(\"cpu\")' inside forward")
+
+    fn_queue: list[ast.FunctionDef] = []
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            _audit_import(stmt)
+        elif isinstance(stmt, ast.FunctionDef):
+            fn_queue.append(stmt)
+        elif isinstance(stmt, ast.ClassDef):
+            for item in stmt.body:
+                if isinstance(item, ast.FunctionDef):
+                    fn_queue.append(item)
+        else:
+            for sub in _iter_ast_nodes(stmt):
+                if isinstance(sub, ast.Call):
+                    parts = _call_root_parts(sub.func)
+                    if parts and parts[0] in _BANNED_BUILTIN_CALLS and len(parts) == 1:
+                        violations.append(f"Sandbox violation: banned builtin call '{parts[0]}()'")
+                    elif parts and parts[0] in _BANNED_MODULES:
+                        violations.append(f"Sandbox violation: banned module call '{'.'.join(parts)}()'")
+
+    non_jit_fns: list[ast.FunctionDef] = []
+    for fn_node in fn_queue:
+        if any(_is_triton_jit_decorator(d) for d in fn_node.decorator_list):
+            triton_kernels.append(fn_node.name)
+            cfgs, bomb = _check_triton_jit_fn(
+                fn_node,
+                target_arch=arch_key,
+                max_autotune_configs=max_autotune_configs,
+                reject_autotune_bombs=reject_autotune_bombs,
+                strict_silicon_lessons=strict_silicon_lessons,
+                violations=violations,
+                warnings=warnings,
+            )
+            autotune_cfgs_found = max(autotune_cfgs_found, cfgs)
+            autotune_bomb = autotune_bomb or bomb
+        elif fn_node.name == "__init__":
+            _audit_nonjit_fn(fn_node)
+        else:
+            non_jit_fns.append(fn_node)
+
+    for fn_node in non_jit_fns:
+        _audit_nonjit_fn(fn_node)
+
+    if not triton_kernels:
+        violations.append("No @triton.jit kernel function defined")
+    if not has_kernel_launch:
+        violations.append("No Triton kernel[grid](...) launch detected")
+
+    elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
+    return ASTValidationResult(
+        passed=len(violations) == 0,
+        violations=violations,
+        warnings=warnings,
+        triton_kernels=triton_kernels,
+        has_kernel_launch=has_kernel_launch,
+        autotune_configs_found=autotune_cfgs_found,
+        autotune_bomb_detected=autotune_bomb,
+        elapsed_ms=round(elapsed_ms, 4),
+    )
+
+
+@dataclass
+class OpDAGProblem:
+    """Procedural TorchInductor blind-spot PyTorch nn.Module task and roofline metadata."""
+
+    problem_id: str
+    seed: int
+    family: str
+    target_arch: TargetHardware
+    dtype: str
+    reference_code: str
+    shape_params: dict[str, Any]
+    min_bytes_moved: int
+    flops: int
+    bottleneck_class: BottleneckClass
+    recommended_plan: StrategistPlan
+    inductor_blind_spot: str
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["recommended_plan"] = self.recommended_plan.to_dict()
+        return data
+
+
+def build_op_dag(
+    seed: int,
+    target_arch: TargetHardware = "SM89",
+    family: str | None = None,
+    dtype: str = "bfloat16",
+    scale_profile: Literal["bench", "small"] = "bench",
+) -> OpDAGProblem:
+    """Build a seeded, KernelBench-disjoint PyTorch nn.Module Op-DAG targeting TorchInductor blind spots."""
+    hw = resolve_hardware_spec(target_arch)
+    rng = random.Random(seed)
+    fam = family or DAG_FAMILIES[seed % len(DAG_FAMILIES)]
+    if fam not in DAG_FAMILIES:
+        raise ValueError(f"Unknown DAG family {fam!r}; expected one of {DAG_FAMILIES}")
+
+    elem_bytes = 2 if dtype in ("bfloat16", "float16") else 4
+    torch_dtype = f"torch.{dtype}"
+
+    if fam == "online_softcap_kl_reduction":
+        b_dim = 1024 if scale_profile == "bench" else 64
+        v_dim = rng.choice([3072, 4096, 5120]) if scale_profile == "bench" else rng.choice([512, 768])
+        softcap = round(rng.uniform(20.0, 35.0), 1)
+        temp = round(rng.uniform(0.8, 1.5), 2)
+        min_bytes = b_dim * v_dim * 2 * elem_bytes + b_dim * 2 * 4
+        flops = b_dim * v_dim * 18
+        code = f"""import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class Model(nn.Module):
+    def __init__(self, softcap={softcap}, temperature={temp}):
+        super().__init__()
+        self.softcap = softcap
+        self.temperature = temperature
+
+    def forward(self, logits_p: torch.Tensor, logits_q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        p_cap = self.softcap * torch.tanh(logits_p.float() / self.softcap) / self.temperature
+        q_cap = self.softcap * torch.tanh(logits_q.float() / self.softcap) / self.temperature
+        lp = F.log_softmax(p_cap, dim=-1)
+        lq = F.log_softmax(q_cap, dim=-1)
+        p = torch.exp(lp)
+        rkl = (p * (lp - lq)).sum(dim=-1)
+        ent = -(p * lp).sum(dim=-1)
+        return rkl, ent
+
+def get_init_inputs():
+    return [{softcap}, {temp}]
+
+def get_inputs(batch={b_dim}, width={v_dim}):
+    g = torch.Generator(device="cuda").manual_seed({seed})
+    p = torch.randn((batch, width), device="cuda", dtype={torch_dtype}, generator=g) * 2.5
+    q = torch.randn((batch, width), device="cuda", dtype={torch_dtype}, generator=g) * 2.5
+    return [p, q]
+"""
+        plan = StrategistPlan(
+            problem_id=f"dag_{fam}_s{seed}",
+            bottleneck_class="reduction_monoid",
+            target_hardware=hw.arch_key,
+            tile_budget=TileBudget(block_size=1024, num_warps=8, num_stages=2),
+            do_not_specialize_contract=DoNotSpecializeContract(
+                dynamic_scalar_args=["B", "V"],
+                aligned_static_args=["BLOCK_V", "stride_pb", "stride_qb"],
+                require_vocab_unspecialized=True,
+            ),
+            uses_tl_dot=False,
+            math_transform="single_pass_online_softcap_lse_centered_kl_entropy",
+            expected_bytes_moved=min_bytes,
+            expected_flops=flops,
+        )
+        blind_spot = "TorchInductor materializes intermediate [B, V] float32 tanh/log_softmax tensors in HBM across 3 passes"
+        shape_params = {"B": b_dim, "V": v_dim, "softcap": softcap, "temperature": temp}
+
+    elif fam == "dynamic_shortconv_gated_fuse":
+        b_dim = 16 if scale_profile == "bench" else 4
+        s_dim = 1024 if scale_profile == "bench" else 128
+        d_dim = 2048 if scale_profile == "bench" else 256
+        k_tap = 5
+        h_c = d_dim // 64
+        res_scale = round(rng.uniform(0.5, 1.0), 2)
+        min_bytes = (2 * b_dim * s_dim * d_dim + b_dim * s_dim * h_c * k_tap + d_dim + d_dim + b_dim * s_dim * d_dim) * elem_bytes
+        flops = b_dim * s_dim * d_dim * (2 * k_tap + 6)
+        code = f"""import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class Model(nn.Module):
+    def __init__(self, dim={d_dim}, kernel_size={k_tap}, heads={h_c}, res_scale={res_scale}):
+        super().__init__()
+        self.dim = dim
+        self.kernel_size = kernel_size
+        self.heads = heads
+        self.res_scale = res_scale
+        self.conv_w = nn.Parameter(torch.randn(kernel_size, dim) * 0.1)
+        self.conv_b = nn.Parameter(torch.zeros(dim))
+
+    def forward(self, x: torch.Tensor, z: torch.Tensor, dyn_w: torch.Tensor) -> torch.Tensor:
+        B, S, D = x.shape
+        H = self.heads
+        P = D // H
+        K = self.kernel_size
+        xp = F.pad(x.float(), (0, 0, K - 1, 0))
+        win = xp.unfold(1, K, 1).permute(0, 1, 3, 2)
+        w_eff = self.conv_w.float()[None, None, :, :] + dyn_w.float().transpose(2, 3).unsqueeze(-1).expand(B, S, K, H, P).reshape(B, S, K, D)
+        conv_out = (win * w_eff).sum(dim=2) + self.conv_b.float()
+        gated = F.silu(conv_out) * F.silu(z.float())
+        return (gated + self.res_scale * x.float()).to(x.dtype)
+
+def get_init_inputs():
+    return [{d_dim}, {k_tap}, {h_c}, {res_scale}]
+
+def get_inputs(batch={b_dim}, seq={s_dim}, dim={d_dim}):
+    g = torch.Generator(device="cuda").manual_seed({seed})
+    x = torch.randn((batch, seq, dim), device="cuda", dtype={torch_dtype}, generator=g)
+    z = torch.randn((batch, seq, dim), device="cuda", dtype={torch_dtype}, generator=g)
+    dyn_w = torch.randn((batch, seq, {h_c}, {k_tap}), device="cuda", dtype={torch_dtype}, generator=g) * 0.2
+    return [x, z, dyn_w]
+"""
+        plan = StrategistPlan(
+            problem_id=f"dag_{fam}_s{seed}",
+            bottleneck_class="memory_bound_fusion",
+            target_hardware=hw.arch_key,
+            tile_budget=TileBudget(block_m=16, block_n=64, num_warps=4, num_stages=2),
+            do_not_specialize_contract=DoNotSpecializeContract(
+                dynamic_scalar_args=["B", "S"],
+                aligned_static_args=["D", "H_c", "P_c", "K", "stride_xb", "stride_xt"],
+                require_vocab_unspecialized=False,
+            ),
+            uses_tl_dot=False,
+            math_transform="register_window_shift_dynamic_shortconv_silu_gate_residual",
+            expected_bytes_moved=min_bytes,
+            expected_flops=flops,
+        )
+        blind_spot = "TorchInductor materializes [B, S, K, D] unfold window in HBM and breaks dynamic head broadcast fusion"
+        shape_params = {"B": b_dim, "S": s_dim, "D": d_dim, "K": k_tap, "H_c": h_c}
+
+    elif fam == "l2_tile_reuse_dual_norm":
+        m_dim = 4096 if scale_profile == "bench" else 128
+        h_dim = 4096 if scale_profile == "bench" else 256
+        gate_cap = round(rng.uniform(3.5, 5.0), 1)
+        up_cap = round(rng.uniform(20.0, 28.0), 1)
+        eps = 1e-6
+        min_bytes = (4 * m_dim * h_dim + 2 * h_dim + 2 * m_dim * h_dim) * elem_bytes
+        flops = m_dim * h_dim * 22
+        code = f"""import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class Model(nn.Module):
+    def __init__(self, hidden={h_dim}, gate_cap={gate_cap}, up_cap={up_cap}, eps={eps}):
+        super().__init__()
+        self.hidden = hidden
+        self.gate_cap = gate_cap
+        self.up_cap = up_cap
+        self.eps = eps
+        self.w_in = nn.Parameter(torch.ones(hidden))
+        self.w_post = nn.Parameter(torch.ones(hidden))
+
+    def forward(self, x: torch.Tensor, residual: torch.Tensor, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        h = x.float() + residual.float()
+        rms1 = torch.rsqrt((h * h).mean(dim=-1, keepdim=True) + self.eps)
+        h_norm = h * rms1 * self.w_in.float()
+        g = self.gate_cap * torch.tanh(gate.float() / self.gate_cap)
+        u = self.up_cap * torch.tanh(up.float() / self.up_cap)
+        act = h_norm + F.silu(g) * u
+        rms2 = torch.rsqrt((act * act).mean(dim=-1, keepdim=True) + self.eps)
+        out = h_norm + act * rms2 * self.w_post.float()
+        return out.to(x.dtype)
+
+def get_init_inputs():
+    return [{h_dim}, {gate_cap}, {up_cap}, {eps}]
+
+def get_inputs(rows={m_dim}, hidden={h_dim}):
+    g = torch.Generator(device="cuda").manual_seed({seed})
+    x = torch.randn((rows, hidden), device="cuda", dtype={torch_dtype}, generator=g)
+    res = torch.randn((rows, hidden), device="cuda", dtype={torch_dtype}, generator=g)
+    gate = torch.randn((rows, hidden), device="cuda", dtype={torch_dtype}, generator=g)
+    up = torch.randn((rows, hidden), device="cuda", dtype={torch_dtype}, generator=g)
+    return [x, res, gate, up]
+"""
+        plan = StrategistPlan(
+            problem_id=f"dag_{fam}_s{seed}",
+            bottleneck_class="l2_tile_reuse",
+            target_hardware=hw.arch_key,
+            tile_budget=TileBudget(block_size=1024, num_warps=8, num_stages=2),
+            do_not_specialize_contract=DoNotSpecializeContract(
+                dynamic_scalar_args=["M"],
+                aligned_static_args=["H", "stride_xm", "stride_rm", "stride_gm", "stride_um"],
+                require_vocab_unspecialized=False,
+            ),
+            uses_tl_dot=False,
+            math_transform="two_stream_register_rmsnorm_softcap_swiglu_l2_residency",
+            expected_bytes_moved=min_bytes,
+            expected_flops=flops,
+        )
+        blind_spot = "TorchInductor splits the two dependent row reductions across separate kernels, spilling 64 MiB intermediates out of registers"
+        shape_params = {"M": m_dim, "H": h_dim, "gate_cap": gate_cap, "up_cap": up_cap}
+
+    elif fam == "grouped_segmented_reduction":
+        n_tok = 8192 if scale_profile == "bench" else 128
+        d_dim = 2048 if scale_profile == "bench" else 256
+        n_segs = 16 if scale_profile == "bench" else 4
+        min_bytes = (3 * n_tok * d_dim + n_tok * 2) * elem_bytes + n_tok * 4
+        flops = n_tok * d_dim * 12
+        code = f"""import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class Model(nn.Module):
+    def __init__(self, dim={d_dim}, n_segs={n_segs}, eps=1e-6):
+        super().__init__()
+        self.dim = dim
+        self.n_segs = n_segs
+        self.eps = eps
+        self.seg_gamma = nn.Parameter(torch.ones(n_segs, dim))
+        self.seg_bias = nn.Parameter(torch.zeros(n_segs, dim))
+
+    def forward(self, x: torch.Tensor, gate: torch.Tensor, seg_ids: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        inv_rms = torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + self.eps)
+        gamma = self.seg_gamma[seg_ids].float()
+        bias = self.seg_bias[seg_ids].float()
+        normed = xf * inv_rms * gamma + bias
+        gated = normed * F.silu(gate.float())
+        inv_rms2 = torch.rsqrt((gated * gated).mean(dim=-1, keepdim=True) + self.eps)
+        return (gated * inv_rms2 + xf).to(x.dtype)
+
+def get_init_inputs():
+    return [{d_dim}, {n_segs}, 1e-6]
+
+def get_inputs(n_tok={n_tok}, dim={d_dim}, n_segs={n_segs}):
+    g = torch.Generator(device="cuda").manual_seed({seed})
+    x = torch.randn((n_tok, dim), device="cuda", dtype={torch_dtype}, generator=g)
+    gate = torch.randn((n_tok, dim), device="cuda", dtype={torch_dtype}, generator=g)
+    seg_ids = torch.randint(0, n_segs, (n_tok,), device="cuda", dtype=torch.int64, generator=g)
+    return [x, gate, seg_ids]
+"""
+        plan = StrategistPlan(
+            problem_id=f"dag_{fam}_s{seed}",
+            bottleneck_class="reduction_monoid",
+            target_hardware=hw.arch_key,
+            tile_budget=TileBudget(block_size=1024, num_warps=8, num_stages=2),
+            do_not_specialize_contract=DoNotSpecializeContract(
+                dynamic_scalar_args=["N_tok"],
+                aligned_static_args=["D", "stride_xn", "stride_gn"],
+                require_vocab_unspecialized=False,
+            ),
+            uses_tl_dot=False,
+            math_transform="fused_gather_rmsnorm_silu_gate_residual",
+            expected_bytes_moved=min_bytes,
+            expected_flops=flops,
+        )
+        blind_spot = "TorchInductor materializes [N_tok, D] gathered seg_gamma and seg_bias tensors before reduction+gate"
+        shape_params = {"N_tok": n_tok, "D": d_dim, "n_segs": n_segs}
+
+    elif fam == "fused_rope_qk_norm_scale":
+        b_dim = 8 if scale_profile == "bench" else 2
+        s_dim = 1024 if scale_profile == "bench" else 64
+        h_q = 32 if scale_profile == "bench" else 4
+        d_dim = 128 if scale_profile == "bench" else 64
+        scale = round(1.0 / math.sqrt(d_dim), 4)
+        min_bytes = (4 * b_dim * s_dim * h_q * d_dim + 2 * s_dim * (d_dim // 2) + 2 * d_dim) * elem_bytes
+        flops = b_dim * s_dim * h_q * d_dim * 14
+        code = f"""import torch
+import torch.nn as nn
+
+class Model(nn.Module):
+    def __init__(self, head_dim={d_dim}, scale={scale}, eps=1e-6):
+        super().__init__()
+        self.head_dim = head_dim
+        self.scale = scale
+        self.eps = eps
+        self.q_norm = nn.Parameter(torch.ones(head_dim))
+        self.k_norm = nn.Parameter(torch.ones(head_dim))
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        def _apply(t, w):
+            tf = t.float()
+            n = tf * torch.rsqrt((tf * tf).mean(dim=-1, keepdim=True) + self.eps) * w.float()
+            half = self.head_dim // 2
+            x1, x2 = n[..., :half], n[..., half:]
+            c = cos.float().unsqueeze(0).unsqueeze(2)
+            s = sin.float().unsqueeze(0).unsqueeze(2)
+            r1 = x1 * c - x2 * s
+            r2 = x2 * c + x1 * s
+            return torch.cat([r1, r2], dim=-1) * self.scale
+
+        return _apply(q, self.q_norm).to(q.dtype), _apply(k, self.k_norm).to(k.dtype)
+
+def get_init_inputs():
+    return [{d_dim}, {scale}, 1e-6]
+
+def get_inputs(batch={b_dim}, seq={s_dim}, heads={h_q}, head_dim={d_dim}):
+    g = torch.Generator(device="cuda").manual_seed({seed})
+    q = torch.randn((batch, seq, heads, head_dim), device="cuda", dtype={torch_dtype}, generator=g)
+    k = torch.randn((batch, seq, heads, head_dim), device="cuda", dtype={torch_dtype}, generator=g)
+    half = head_dim // 2
+    cos = torch.randn((seq, half), device="cuda", dtype={torch_dtype}, generator=g)
+    sin = torch.randn((seq, half), device="cuda", dtype={torch_dtype}, generator=g)
+    return [q, k, cos, sin]
+"""
+        plan = StrategistPlan(
+            problem_id=f"dag_{fam}_s{seed}",
+            bottleneck_class="memory_bound_fusion",
+            target_hardware=hw.arch_key,
+            tile_budget=TileBudget(block_size=d_dim, num_warps=4, num_stages=2),
+            do_not_specialize_contract=DoNotSpecializeContract(
+                dynamic_scalar_args=["B", "S", "H_q"],
+                aligned_static_args=["D", "HALF_D", "stride_qh", "stride_kh"],
+                require_vocab_unspecialized=False,
+            ),
+            uses_tl_dot=False,
+            math_transform="joint_qk_rmsnorm_paired_half_rope_rotation",
+            expected_bytes_moved=min_bytes,
+            expected_flops=flops,
+        )
+        blind_spot = "TorchInductor splits norm reduction, half-split slicing, and torch.cat across multiple HBM passes"
+        shape_params = {"B": b_dim, "S": s_dim, "H_q": h_q, "D": d_dim}
+
+    else:
+        m_dim = 4096 if scale_profile == "bench" else 128
+        k_dim = 256 if scale_profile == "bench" else 128
+        n_dim = 2048 if scale_profile == "bench" else 128
+        softcap = round(rng.uniform(10.0, 20.0), 1)
+        min_bytes = (m_dim * k_dim + 2 * k_dim * n_dim + m_dim * n_dim) * elem_bytes
+        flops = 2 * (2 * m_dim * k_dim * n_dim) + m_dim * n_dim * 8
+        code = f"""import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class Model(nn.Module):
+    def __init__(self, in_dim={k_dim}, out_dim={n_dim}, softcap={softcap}):
+        super().__init__()
+        self.softcap = softcap
+        self.w_gate = nn.Parameter(torch.randn(in_dim, out_dim, dtype={torch_dtype}) * 0.04)
+        self.w_up = nn.Parameter(torch.randn(in_dim, out_dim, dtype={torch_dtype}) * 0.04)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        g = x @ self.w_gate.to(x.dtype)
+        u = x @ self.w_up.to(x.dtype)
+        gf = self.softcap * torch.tanh(g.float() / self.softcap)
+        return (F.silu(gf) * u.float()).to(x.dtype)
+
+def get_init_inputs():
+    return [{k_dim}, {n_dim}, {softcap}]
+
+def get_inputs(m={m_dim}, k={k_dim}):
+    g = torch.Generator(device="cuda").manual_seed({seed})
+    x = torch.randn((m, k), device="cuda", dtype={torch_dtype}, generator=g)
+    return [x]
+"""
+        plan = StrategistPlan(
+            problem_id=f"dag_{fam}_s{seed}",
+            bottleneck_class="grouped_gemm_epilogue",
+            target_hardware=hw.arch_key,
+            tile_budget=TileBudget(
+                block_m=64,
+                block_n=64,
+                block_k=32,
+                num_warps=4,
+                num_stages=3,
+            ),
+            do_not_specialize_contract=DoNotSpecializeContract(
+                dynamic_scalar_args=["M"],
+                aligned_static_args=["N", "K", "stride_xm", "stride_ym"],
+                require_vocab_unspecialized=False,
+            ),
+            uses_tl_dot=True,
+            math_transform="joint_k_loop_dual_tl_dot_register_swiglu_softcap_epilogue",
+            expected_bytes_moved=min_bytes,
+            expected_flops=flops,
+        )
+        blind_spot = "TorchInductor runs two separate cuBLAS GEMMs and writes/reads full [M, N] gate and up intermediates"
+        shape_params = {"M": m_dim, "K": k_dim, "N": n_dim, "softcap": softcap}
+
+    return OpDAGProblem(
+        problem_id=f"dag_{fam}_s{seed}",
+        seed=seed,
+        family=fam,
+        target_arch=hw.arch_key,
+        dtype=dtype,
+        reference_code=code,
+        shape_params=shape_params,
+        min_bytes_moved=min_bytes,
+        flops=flops,
+        bottleneck_class=plan.bottleneck_class,
+        recommended_plan=plan,
+        inductor_blind_spot=blind_spot,
+    )
+
+
+@dataclass
+class RewardBreakdown:
+    """Detailed decomposition of the shaped roofline reward and Fast@1.x gates."""
+
+    reward: float
+    ast_passed: bool
+    correctness_passed: bool
+    fast_1_0: bool
+    fast_1_2: bool
+    fast_1_5: bool
+    speedup_vs_compile: float
+    speedup_vs_eager: float
+    achieved_bw_gbps: float
+    achieved_tflops: float
+    achieved_roofline_frac: float
+    l2_amplification_ratio: float
+    spill_penalty: float
+    vectorization_bonus: float
+    wgmma_bonus: float
+    privileged_feedback: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def compute_roofline_reward(
+    *,
+    ast_passed: bool,
+    correctness_passed: bool,
+    crashed_or_timed_out: bool = False,
+    has_nan_or_inf: bool = False,
+    candidate_ms: float | None,
+    compile_ms: float | None,
+    eager_ms: float | None,
+    min_bytes_moved: int,
+    flops: int,
+    target_arch: TargetHardware = "SM89",
+    n_spills: int = 0,
+    local_mem_ops: int = 0,
+    vec4_load_ratio: float = 0.0,
+    uses_dot: bool = False,
+    has_wgmma: bool = False,
+    has_mma_sync: bool = False,
+    privileged_feedback: str = "",
+) -> RewardBreakdown:
+    """Compute dense shaped reward combining gates, roofline fraction, spills, and Fast@1.x."""
+    hw = resolve_hardware_spec(target_arch)
+
+    def _fail(score: float) -> RewardBreakdown:
+        return RewardBreakdown(
+            reward=round(score, 4),
+            ast_passed=ast_passed,
+            correctness_passed=False,
+            fast_1_0=False,
+            fast_1_2=False,
+            fast_1_5=False,
+            speedup_vs_compile=0.0,
+            speedup_vs_eager=0.0,
+            achieved_bw_gbps=0.0,
+            achieved_tflops=0.0,
+            achieved_roofline_frac=0.0,
+            l2_amplification_ratio=0.0,
+            spill_penalty=0.0,
+            vectorization_bonus=0.0,
+            wgmma_bonus=0.0,
+            privileged_feedback=privileged_feedback,
+        )
+
+    if not ast_passed:
+        return _fail(-1.0)
+    if crashed_or_timed_out or candidate_ms is None or candidate_ms <= 0:
+        return _fail(-0.5)
+    if not correctness_passed:
+        return _fail(0.03 if has_nan_or_inf else 0.05)
+
+    ref_compile = compile_ms if (compile_ms and compile_ms > 0) else candidate_ms
+    ref_eager = eager_ms if (eager_ms and eager_ms > 0) else ref_compile
+    speedup_compile = ref_compile / candidate_ms
+    speedup_eager = ref_eager / candidate_ms
+
+    sec = candidate_ms * 1e-3
+    bw_gbps = (min_bytes_moved / sec) / 1e9 if min_bytes_moved > 0 else 0.0
+    tflops = (flops / sec) / 1e12 if flops > 0 else 0.0
+    bw_frac = min(bw_gbps / hw.hbm_bw_gbps, 1.0)
+    l2_amp = bw_gbps / hw.hbm_bw_gbps
+    comp_frac = min(tflops / hw.fp16_bf16_tc_tflops, 1.0)
+
+    ai = flops / max(min_bytes_moved, 1)
+    is_compute_bound = uses_dot and ai >= hw.ridge_arithmetic_intensity
+    roofline_frac = comp_frac if is_compute_bound else bw_frac
+
+    fast_1_0 = speedup_compile >= 1.0
+    fast_1_2 = speedup_compile >= 1.2
+    fast_1_5 = speedup_compile >= 1.5
+
+    score = 1.0 + 0.50 * math.tanh(math.log2(max(speedup_compile, 1e-3)))
+    if fast_1_0:
+        score += 0.20
+    if fast_1_2:
+        score += 0.35
+    if fast_1_5:
+        score += 0.40
+    score += 0.30 * roofline_frac
+
+    spill_pen = 0.0 if (n_spills == 0 and local_mem_ops == 0) else min(0.45, 0.15 * n_spills + 0.02 * local_mem_ops)
+    zero_spill_bonus = 0.10 if (n_spills == 0 and local_mem_ops == 0) else 0.0
+
+    vec_bonus = 0.08 * min(max(vec4_load_ratio, 0.0), 1.0) if not uses_dot else 0.0
+    wgmma_b = 0.0
+    if uses_dot and hw.supports_wgmma:
+        if has_wgmma:
+            wgmma_b = 0.08
+        elif has_mma_sync:
+            wgmma_b = -0.15
+
+    score = score + zero_spill_bonus + vec_bonus + wgmma_b - spill_pen
+    return RewardBreakdown(
+        reward=round(score, 4),
+        ast_passed=True,
+        correctness_passed=True,
+        fast_1_0=fast_1_0,
+        fast_1_2=fast_1_2,
+        fast_1_5=fast_1_5,
+        speedup_vs_compile=round(speedup_compile, 4),
+        speedup_vs_eager=round(speedup_eager, 4),
+        achieved_bw_gbps=round(bw_gbps, 2),
+        achieved_tflops=round(tflops, 3),
+        achieved_roofline_frac=round(roofline_frac, 4),
+        l2_amplification_ratio=round(l2_amp, 4),
+        spill_penalty=round(spill_pen, 4),
+        vectorization_bonus=round(vec_bonus, 4),
+        wgmma_bonus=round(wgmma_b, 4),
+        privileged_feedback=privileged_feedback,
+    )
+
+
+def normalize_episode_objective(breakdown: RewardBreakdown) -> float:
+    """Map a RewardBreakdown monotonically into [0.0, 1.0] for Halo EpisodeGrade."""
+    if not (breakdown.ast_passed and breakdown.correctness_passed):
+        return 0.0
+    speed_term = 0.5 * (1.0 + math.tanh(math.log2(max(breakdown.speedup_vs_compile, 1e-3))))
+    objective = (
+        0.30
+        + 0.25 * speed_term
+        + (0.15 if breakdown.fast_1_0 else 0.0)
+        + (0.10 if breakdown.fast_1_2 else 0.0)
+        + (0.10 if breakdown.fast_1_5 else 0.0)
+        + 0.10 * min(max(breakdown.achieved_roofline_frac, 0.0), 1.0)
+    )
+    return round(min(1.0, max(0.0, objective)), 4)

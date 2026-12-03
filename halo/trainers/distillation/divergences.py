@@ -103,6 +103,60 @@ def unnormalized_kl_loss(
     return temperature_rescaled(student_probs * log_ratio + (teacher_logprobs.exp() - student_probs), temperature)
 
 
+def compensated_forward_kl_loss(
+    student_logits: torch.Tensor, teacher_logits: torch.Tensor, temperature: float
+) -> torch.Tensor:
+    """Bregman-compensated forward KL ``Q log(Q/P) + (P - Q)``, ``P`` the student and ``Q`` the detached
+    teacher, per (token, vocab): strictly non-negative element-wise with identical vocab sum and student gradient."""
+    student_logprobs = softened_log_probs(student_logits, temperature)
+    teacher_logprobs = softened_log_probs(teacher_logits.detach(), temperature)
+    teacher_probs = teacher_logprobs.exp()
+    return temperature_rescaled(
+        teacher_probs * (teacher_logprobs - student_logprobs) + (student_logprobs.exp() - teacher_probs),
+        temperature,
+    )
+
+
+def mask_excluded_token_logits(logits: torch.Tensor, exclude_token_ids: Sequence[int]) -> torch.Tensor:
+    """Set excluded token ids (such as stop/EOS tokens under ``opd_exclude_eos``) to ``-inf`` so probability mass
+    renormalizes over non-excluded tokens without diluting EOS confidence."""
+    if not exclude_token_ids:
+        return logits
+    masked = logits.clone()
+    vocab = masked.shape[-1]
+    valid_ids = [int(tok_id) for tok_id in exclude_token_ids if 0 <= int(tok_id) < vocab]
+    if valid_ids:
+        masked[..., valid_ids] = float("-inf")
+    return masked
+
+
+def compensated_opd_divergence(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    temperature: float,
+    *,
+    mode: str = "reverse_kl",
+    exclude_token_ids: Sequence[int] = (),
+) -> torch.Tensor:
+    """Token-level ``[...]`` compensated non-negative OPD divergence in fp32 with optional stop-token masking."""
+    masked_student = mask_excluded_token_logits(student_logits, exclude_token_ids)
+    masked_teacher = mask_excluded_token_logits(teacher_logits.detach(), exclude_token_ids)
+    if mode == "reverse_kl":
+        elementwise = unnormalized_kl_loss(masked_student, masked_teacher, temperature)
+    elif mode == "forward_kl":
+        elementwise = compensated_forward_kl_loss(masked_student, masked_teacher, temperature)
+    else:
+        raise ValueError(f"Unsupported compensated_opd_divergence mode={mode!r}; expected 'reverse_kl' or 'forward_kl'.")
+    if exclude_token_ids:
+        # Excluded tokens have -inf logits so both exp(logprob) and logprob*exp(logprob) are 0, never 0 * -inf.
+        keep = torch.ones(elementwise.shape[-1], dtype=torch.bool, device=elementwise.device)
+        valid_ids = [int(tok_id) for tok_id in exclude_token_ids if 0 <= int(tok_id) < elementwise.shape[-1]]
+        if valid_ids:
+            keep[valid_ids] = False
+        elementwise = torch.where(keep, elementwise, torch.zeros_like(elementwise))
+    return elementwise.clamp_min(0.0).sum(dim=-1)
+
+
 def mse_loss_fn(student_logits: torch.Tensor, teacher_logits: torch.Tensor) -> torch.Tensor:
     return mse_loss(student_logits.float(), teacher_logits.float(), reduction="none")
 
