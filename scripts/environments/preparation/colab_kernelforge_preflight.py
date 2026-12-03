@@ -23,6 +23,7 @@ import os
 import shutil
 import sys
 import time
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -363,14 +364,20 @@ def run_decode_microbenchmark(
             gen_kwargs["max_cache_len"] = eff_cache_len
             gen_kwargs["compile_config"] = CompileConfig(mode=compile_mode, fullgraph=False)
 
+        compile_warmup_s = 0.0
         if warmup:
             warm_kw = dict(gen_kwargs)
-            warm_kw["max_new_tokens"] = 8
+            # Prefill (token 1) + 2 compiled decode steps trigger both initial compile and dynamic cache-len guard.
+            warm_kw["max_new_tokens"] = 3
             warm_kw["logits_processor"] = LogitsProcessorList([])
+            if use_cuda:
+                torch.cuda.synchronize()
+            t_warm0 = time.perf_counter()
             with torch.inference_mode():
                 model.generate(**warm_kw)
             if use_cuda:
                 torch.cuda.synchronize()
+            compile_warmup_s = time.perf_counter() - t_warm0
 
         if use_cuda:
             torch.cuda.reset_peak_memory_stats()
@@ -405,6 +412,8 @@ def run_decode_microbenchmark(
 
         return {
             "label": label,
+            "ok": bool(transition_ok and proc.steps_called > 0),
+            "compile_warmup_s": round(compile_warmup_s, 4),
             "wall_s": round(wall_s, 4),
             "prefill_s": round(prefill_s, 4),
             "decode_s": round(decode_s, 4),
@@ -418,10 +427,28 @@ def run_decode_microbenchmark(
         }
 
     eager_res = _run_variant("eager_dynamic_cache", use_compile=False, warmup=False)
-    compiled_res = _run_variant(f"static_cache_compile_{compile_mode}", use_compile=True, warmup=True)
-    speedup = round(eager_res["ms_per_step"] / max(1e-6, compiled_res["ms_per_step"]), 2)
+    compiled_label = f"static_cache_compile_{compile_mode}"
+    compiled_error: str | None = None
+    try:
+        compiled_res = _run_variant(compiled_label, use_compile=True, warmup=True)
+    except Exception as exc:
+        compiled_error = f"{type(exc).__name__}: {exc}"
+        compiled_res = {
+            "label": compiled_label,
+            "ok": False,
+            "error": compiled_error,
+            "traceback": traceback.format_exc(),
+            "compile_warmup_s": None,
+            "think_cap_pass": False,
+        }
+
+    speedup: float | None = (
+        round(eager_res["ms_per_step"] / max(1e-6, compiled_res["ms_per_step"]), 2)
+        if compiled_error is None
+        else None
+    )
     return {
-        "ok": bool(eager_res["think_cap_pass"] and compiled_res["think_cap_pass"]),
+        "ok": bool(eager_res["think_cap_pass"] and compiled_error is None and compiled_res["think_cap_pass"]),
         "device": eff_device,
         "synthetic_model": synthetic_model,
         "num_prompts": num_prompts,
@@ -430,6 +457,8 @@ def run_decode_microbenchmark(
         "think_cap": eff_think_cap,
         "eager": eager_res,
         "compiled": compiled_res,
+        "compiled_error": compiled_error,
+        "compile_warmup_s": compiled_res.get("compile_warmup_s"),
         "decode_speedup_x": speedup,
     }
 
@@ -471,13 +500,22 @@ def _print_human_report(env_rep: dict[str, Any], bench_rep: dict[str, Any] | Non
         )
         for key in ("eager", "compiled"):
             r = bench_rep[key]
+            if r.get("error"):
+                print(f"  {r['label']:28s} | FAILED: {r['error']}")
+                continue
             t_tag = "PASS" if r["think_cap_pass"] else "FAIL"
+            warm_str = f" | warmup={r['compile_warmup_s']:.2f}s" if r.get("compile_warmup_s") else ""
             print(
                 f"  {r['label']:28s} | {r['ms_per_step']:7.2f} ms/step | {r['tok_s']:7.1f} tok/s | "
-                f"prefill={r['prefill_s']:.2f}s | vram={r['peak_vram_gb']:.2f} GB | "
+                f"prefill={r['prefill_s']:.2f}s{warm_str} | vram={r['peak_vram_gb']:.2f} GB | "
                 f"forced={r['forced_rows']}/{bench_rep['num_prompts']} | think_cap={t_tag}"
             )
-        print(f"  StaticCache+compile speedup: {bench_rep['decode_speedup_x']:.2f}x")
+        if bench_rep.get("decode_speedup_x") is not None:
+            warm_s = bench_rep.get("compile_warmup_s")
+            warm_note = f" (compile warmup={warm_s:.2f}s)" if warm_s is not None else ""
+            print(f"  StaticCache+compile speedup: {bench_rep['decode_speedup_x']:.2f}x{warm_note}")
+        else:
+            print(f"  StaticCache+compile speedup: N/A ({bench_rep.get('compiled_error') or 'compiled variant failed'})")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

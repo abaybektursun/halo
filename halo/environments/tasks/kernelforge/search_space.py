@@ -167,6 +167,8 @@ STRATEGIST_PLAN_JSON_SCHEMA: dict[str, Any] = {
         "target_hardware": {"type": "string", "enum": ["SM89", "SM90"]},
         "layout_family": {"type": "string", "enum": list(LAYOUT_FAMILIES)},
         "uses_tl_dot": {"type": "boolean"},
+        "fusion_boundary": {"type": "string"},
+        "epilogue_strategy": {"type": "string"},
         "math_transform": {"type": "string"},
         "tile_budget": {
             "type": "object",
@@ -260,6 +262,8 @@ class StrategistPlan:
     do_not_specialize_contract: DoNotSpecializeContract
     layout_family: str = LayoutFamily.PERSISTENT_ROWSWEEP.value
     uses_tl_dot: bool = False
+    fusion_boundary: str = ""
+    epilogue_strategy: str = ""
     math_transform: str = ""
     invariant_checks: list[str] = field(
         default_factory=lambda: [
@@ -276,6 +280,37 @@ class StrategistPlan:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    def to_compact_dict(self) -> dict[str, Any]:
+        """Ultra-lean dict omitting null/empty boilerplate keys for Turn-0/Turn-1 Prescriber & Coder prompts."""
+        tb: dict[str, Any] = {}
+        if self.tile_budget.block_m is not None:
+            tb["BLOCK_M"] = int(self.tile_budget.block_m)
+        if self.tile_budget.block_n is not None:
+            tb["BLOCK_N"] = int(self.tile_budget.block_n)
+        if self.tile_budget.block_k is not None:
+            tb["BLOCK_K"] = int(self.tile_budget.block_k)
+        if self.tile_budget.block_size is not None and not tb:
+            tb["BLOCK_SIZE"] = int(self.tile_budget.block_size)
+        tb["num_warps"] = int(self.tile_budget.num_warps)
+        tb["num_stages"] = int(self.tile_budget.num_stages)
+        out: dict[str, Any] = {
+            "layout_family": self.layout_family,
+            "tile_budget": tb,
+        }
+        if self.uses_tl_dot:
+            out["uses_tl_dot"] = True
+        if self.fusion_boundary:
+            out["fusion_boundary"] = self.fusion_boundary
+        if self.epilogue_strategy:
+            out["epilogue_strategy"] = self.epilogue_strategy
+        if self.math_transform:
+            out["math_transform"] = self.math_transform
+        return out
+
+    def to_compact_json(self) -> str:
+        """Strictly minified JSON of essential fields only (~70-110 tokens/plan)."""
+        return json.dumps(self.to_compact_dict(), separators=(",", ":"))
 
     def to_json(self, indent: int | None = 2) -> str:
         if indent is None:
@@ -295,6 +330,8 @@ class StrategistPlan:
             do_not_specialize_contract=DoNotSpecializeContract(**dns),
             layout_family=str(data.get("layout_family", LayoutFamily.PERSISTENT_ROWSWEEP.value)),
             uses_tl_dot=bool(data.get("uses_tl_dot", False)),
+            fusion_boundary=str(data.get("fusion_boundary", "")),
+            epilogue_strategy=str(data.get("epilogue_strategy", "")),
             math_transform=str(data.get("math_transform", "")),
             invariant_checks=list(data.get("invariant_checks", [])),
             expected_bytes_moved=data.get("expected_bytes_moved"),
@@ -1743,8 +1780,17 @@ def _is_generic_plan_fallback(raw: dict[str, Any]) -> bool:
     """Return True if a raw plan dict lacks core structural fields and requires generic template repair."""
     has_tile_budget = isinstance(raw.get("tile_budget"), dict) and len(raw.get("tile_budget") or {}) > 0
     has_layout = isinstance(raw.get("layout_family"), str) and bool(raw["layout_family"].strip())
-    has_bottleneck = isinstance(raw.get("bottleneck_class"), str) and bool(raw["bottleneck_class"].strip())
-    return not (has_tile_budget and has_layout and has_bottleneck)
+    has_semantic = any(
+        isinstance(raw.get(k), str) and bool(raw[k].strip())
+        for k in ("bottleneck_class", "fusion_boundary", "epilogue_strategy", "math_transform")
+    )
+    return not (has_tile_budget and has_layout and has_semantic)
+
+
+def _coerce_tile_dim_opt(val: Any) -> int | None:
+    parsed = _coerce_int_opt(val)
+    # Models occasionally emit 0 for an unused tile axis (e.g., block_k=0 on 1D row sweeps); treat 0 as omitted.
+    return None if parsed == 0 else parsed
 
 
 def parse_strategist_plan_detailed(
@@ -1752,6 +1798,7 @@ def parse_strategist_plan_detailed(
     *,
     default_problem_id: str = "task",
     default_target_hardware: str = "SM90",
+    default_bottleneck_class: str = "memory_bound_fusion",
     raw_json_valid_hint: bool = True,
 ) -> tuple[StrategistPlan | None, bool, list[str], bool, bool]:
     """Parse a StrategistPlan resiliently and return ``(plan, valid, errors, raw_json_valid, was_repaired_fallback)``."""
@@ -1784,10 +1831,10 @@ def parse_strategist_plan_detailed(
     tb_raw = raw.get("tile_budget")
     if not isinstance(tb_raw, dict):
         tb_raw = raw
-    bm = _coerce_int_opt(tb_raw.get("block_m", tb_raw.get("BLOCK_M", tb_raw.get("BM"))))
-    bn = _coerce_int_opt(tb_raw.get("block_n", tb_raw.get("BLOCK_N", tb_raw.get("BN"))))
-    bk = _coerce_int_opt(tb_raw.get("block_k", tb_raw.get("BLOCK_K", tb_raw.get("BK"))))
-    bs = _coerce_int_opt(tb_raw.get("block_size", tb_raw.get("BLOCK_SIZE")))
+    bm = _coerce_tile_dim_opt(tb_raw.get("block_m", tb_raw.get("BLOCK_M", tb_raw.get("BM"))))
+    bn = _coerce_tile_dim_opt(tb_raw.get("block_n", tb_raw.get("BLOCK_N", tb_raw.get("BN"))))
+    bk = _coerce_tile_dim_opt(tb_raw.get("block_k", tb_raw.get("BLOCK_K", tb_raw.get("BK"))))
+    bs = _coerce_tile_dim_opt(tb_raw.get("block_size", tb_raw.get("BLOCK_SIZE")))
     nw = _coerce_int_opt(tb_raw.get("num_warps")) or 4
     ns = _coerce_int_opt(tb_raw.get("num_stages")) or 3
     mregs = _coerce_int_opt(tb_raw.get("max_regs_per_thread")) or 128
@@ -1828,12 +1875,14 @@ def parse_strategist_plan_detailed(
     plan = StrategistPlan(
         schema_version=str(raw.get("schema_version") or "kernelforge.plan.v1"),
         problem_id=pid,
-        bottleneck_class=_coerce_bottleneck_token(raw.get("bottleneck_class")),  # type: ignore[arg-type]
+        bottleneck_class=_coerce_bottleneck_token(raw.get("bottleneck_class") or default_bottleneck_class),  # type: ignore[arg-type]
         target_hardware=hw_key,
         tile_budget=tb,
         do_not_specialize_contract=dns,
         layout_family=_coerce_layout_family_token(raw.get("layout_family")),
         uses_tl_dot=bool(raw.get("uses_tl_dot", False)),
+        fusion_boundary=str(raw.get("fusion_boundary") or ""),
+        epilogue_strategy=str(raw.get("epilogue_strategy") or ""),
         math_transform=str(raw.get("math_transform") or ""),
         invariant_checks=[str(x) for x in (raw.get("invariant_checks") or [])]
         or ["zero_eager_fallback", "zero_host_sync", "five_shape_distribution_stride_parity"],
@@ -1850,12 +1899,14 @@ def parse_strategist_plan_lenient(
     *,
     default_problem_id: str = "task",
     default_target_hardware: str = "SM90",
+    default_bottleneck_class: str = "memory_bound_fusion",
 ) -> tuple[StrategistPlan | None, bool, list[str]]:
     """Parse a model-emitted StrategistPlan JSON/dict resiliently, then validate strictly."""
     plan, valid, errors, _, _ = parse_strategist_plan_detailed(
         raw,
         default_problem_id=default_problem_id,
         default_target_hardware=default_target_hardware,
+        default_bottleneck_class=default_bottleneck_class,
     )
     return plan, valid, errors
 
@@ -1866,6 +1917,7 @@ def parse_strategist_portfolio_detailed(
     expected_k: int = 3,
     default_problem_id: str = "task",
     default_target_hardware: str = "SM90",
+    default_bottleneck_class: str = "memory_bound_fusion",
     raw_json_valid_hint: bool = True,
 ) -> tuple[list[StrategistPlan], bool, list[str], bool, list[bool]]:
     """Parse a K-plan StrategistPortfolio or compact JSON array and return provenance flags.
@@ -1920,6 +1972,7 @@ def parse_strategist_portfolio_detailed(
                 item,
                 default_problem_id=parent_pid,
                 default_target_hardware=parent_hw,
+                default_bottleneck_class=default_bottleneck_class,
                 raw_json_valid_hint=raw_ok_hint,
             )
             if pl is not None:

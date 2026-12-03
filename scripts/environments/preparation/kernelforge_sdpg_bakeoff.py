@@ -17,6 +17,7 @@ import math
 import os
 import random
 import re
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -33,8 +34,10 @@ from halo.data.collators.self_distill import SelfDistillTextCollator, confidence
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.environments.episodes.episode_keys import ANSWER_KEY
 from halo.environments.tasks.kernelforge.environment import (
+    CODER_GENERATION_PARAMS,
     CODER_LOSS_WEIGHT,
     KERNELFORGE_SYSTEM_PROMPT,
+    PRESCRIBER_GENERATION_PARAMS,
     PRESCRIBER_LOSS_WEIGHT,
     KernelForgeEnvironment,
     PrescriberCoderCollector,
@@ -663,6 +666,8 @@ def batches_to_self_distill_rows(
     prescriber_fallback = 0
     prescriber_selected = 0
     rejected_invalid_prescribers = 0
+    prescriber_gen_records: list[tuple[int, int, bool, bool]] = []
+    seen_prescriber_gens: set[tuple[str, int, str]] = set()
 
     correct_coders = 0
     total_coders = 0
@@ -705,6 +710,11 @@ def batches_to_self_distill_rows(
                 prescriber_strict_valid += 1
             if was_repaired_fallback:
                 prescriber_fallback += 1
+
+            gen_key = (b.problem_id, int(p.turn), p.student_prompt)
+            if gen_key not in seen_prescriber_gens:
+                seen_prescriber_gens.add(gen_key)
+                prescriber_gen_records.append((int(p.turn), len(final_text), is_parsed, is_strict_valid))
 
             if not final_text.strip():
                 rejected_invalid_prescribers += 1
@@ -909,6 +919,7 @@ def batches_to_self_distill_rows(
         ),
         "prescriber_selected_rows": prescriber_selected,
         "rejected_invalid_prescribers": rejected_invalid_prescribers,
+        "prescriber_output_length_stats": _summarize_prescriber_lengths(prescriber_gen_records),
         "total_coders": total_coders,
         "correct_coders": correct_coders,
         "coder_pass_rate": round(correct_coders / max(1, total_coders), 4),
@@ -933,6 +944,94 @@ def batches_to_self_distill_rows(
     if wc_summary is not None:
         stats["whitecircle"] = wc_summary
     return selected, offline_trajs, stats
+
+
+def _summarize_prescriber_lengths(records: list[tuple[int, int, bool, bool]]) -> dict[str, Any]:
+    """Summarize unique Prescriber generation char lengths and parse/valid rates overall and by turn."""
+
+    def _agg(sub: list[tuple[int, int, bool, bool]]) -> dict[str, Any]:
+        n = len(sub)
+        if n == 0:
+            return {
+                "count": 0,
+                "mean_chars": 0.0,
+                "min_chars": 0,
+                "max_chars": 0,
+                "est_mean_tokens": 0.0,
+                "est_max_tokens": 0.0,
+                "parse_rate": 0.0,
+                "strict_valid_rate": 0.0,
+            }
+        lens = [item[1] for item in sub]
+        mean_c = sum(lens) / n
+        max_c = max(lens)
+        return {
+            "count": n,
+            "mean_chars": round(mean_c, 1),
+            "min_chars": min(lens),
+            "max_chars": max_c,
+            "est_mean_tokens": round(mean_c / 3.5, 1),
+            "est_max_tokens": round(max_c / 3.5, 1),
+            "parse_rate": round(sum(1 for item in sub if item[2]) / n, 4),
+            "strict_valid_rate": round(sum(1 for item in sub if item[3]) / n, 4),
+        }
+
+    return {
+        "overall": _agg(records),
+        "turn0": _agg([r for r in records if r[0] == 0]),
+        "turn1": _agg([r for r in records if r[0] == 1]),
+    }
+
+
+def flush_pretrain_rollout_telemetry(
+    out_dir: Path,
+    round_idx: int,
+    *,
+    round_rows: list[dict[str, Any]],
+    all_trajectories: list[dict[str, Any]],
+    r_stats: dict[str, Any],
+    round_tok_eff: dict[str, Any],
+    encoded_rows: int | None = None,
+) -> Path:
+    """Flush round rows, cumulative trajectories, and pre-train rollout summary BEFORE ``trainer.train()``."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"round_{round_idx}_train.jsonl").write_text(
+        "\n".join(json.dumps(x, ensure_ascii=False) for x in round_rows) + ("\n" if round_rows else ""),
+        encoding="utf-8",
+    )
+    (out_dir / "all_train_trajectories.jsonl").write_text(
+        "\n".join(json.dumps(x, ensure_ascii=False) for x in all_trajectories) + ("\n" if all_trajectories else ""),
+        encoding="utf-8",
+    )
+    payload: dict[str, Any] = {
+        **r_stats,
+        "round": int(round_idx),
+        "stage": "pre_train",
+        "token_efficiency": round_tok_eff,
+        "prescriber_parse_rate": r_stats.get("prescriber_parse_rate", 0.0),
+        "per_slot_coder_pass_rates": r_stats.get("per_slot_coder_pass_rates", {}),
+        "prescriber_output_length_stats": r_stats.get("prescriber_output_length_stats", {}),
+    }
+    if encoded_rows is not None:
+        payload["encoded_rows"] = int(encoded_rows)
+    summary_path = out_dir / f"round_{round_idx}_rollout_summary.json"
+    summary_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return summary_path
+
+
+def _resolve_effective_role_max_tokens(args: argparse.Namespace) -> tuple[int | None, int | None]:
+    """Ensure ``prescriber_max_tokens`` / ``coder_max_tokens`` never silently clamp ``think_cap + code_cap``."""
+    p_max = args.prescriber_max_tokens
+    c_max = args.coder_max_tokens
+    if args.training_think_cap and args.max_tokens_override is None:
+        # Reserve +8 tokens for the forced transition sequence (<|end_message|><|message_model|><|content_text|>).
+        needed_p = int(args.prescriber_think_cap) + int(args.prescriber_code_cap) + 8
+        if p_max is None and needed_p > int(PRESCRIBER_GENERATION_PARAMS["max_new_tokens"]):
+            p_max = needed_p
+        needed_c = int(args.coder_think_cap) + int(args.coder_code_cap) + 8
+        if c_max is None and needed_c > int(CODER_GENERATION_PARAMS["max_new_tokens"]):
+            c_max = needed_c
+    return p_max, c_max
 
 
 def _format_sd_row(
@@ -1205,9 +1304,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Enable 2-phase training-only <|content_thinking|> budget cap followed by forced transition to <|content_text|>.",
     )
     p.add_argument("--prescriber_think_cap", type=int, default=256)
-    p.add_argument("--prescriber_code_cap", type=int, default=768)
-    p.add_argument("--coder_think_cap", type=int, default=448)
-    p.add_argument("--coder_code_cap", type=int, default=1024)
+    p.add_argument("--prescriber_code_cap", type=int, default=896)
+    p.add_argument("--coder_think_cap", type=int, default=320)
+    p.add_argument("--coder_code_cap", type=int, default=1536)
     p.add_argument("--compile_decode", default=None, help="Optional transformers CompileConfig mode for StaticCache decode.")
     p.add_argument("--sst_general_jsonl", default=None, help="Optional general_check_eval.jsonl for THM-B3 SST protection.")
     p.add_argument("--sst_protect_rank", type=int, default=0, help="Rank k for THM-B3 SST null-subspace guard (0 = off).")
@@ -1288,6 +1387,7 @@ def main() -> None:
         collector_kwargs["turn1_coders_per_parent"] = max(1, int(args.turn1_coders_per_parent))
     collector = PrescriberCoderCollector(env, **collector_kwargs)
 
+    eff_prescriber_max_tokens, eff_coder_max_tokens = _resolve_effective_role_max_tokens(args)
     gen = LocalInklingGenerator(
         model,
         tokenizer,
@@ -1296,8 +1396,8 @@ def main() -> None:
         top_p=args.top_p,
         seed=args.seed,
         max_tokens_override=args.max_tokens_override,
-        prescriber_max_tokens=args.prescriber_max_tokens,
-        coder_max_tokens=args.coder_max_tokens,
+        prescriber_max_tokens=eff_prescriber_max_tokens,
+        coder_max_tokens=eff_coder_max_tokens,
         prescriber_effort=args.prescriber_effort,
         coder_effort=args.coder_effort,
         compile_decode_mode=args.compile_decode,
@@ -1346,10 +1446,6 @@ def main() -> None:
             prior_wins = [r for r in cumulative_sd_rows if int(r.get("sdpg_gate", 0)) == 1]
             all_trajectories.extend(round_trajs)
             cumulative_sd_rows.extend(round_rows)
-            (out_dir / f"round_{r_idx}_train.jsonl").write_text(
-                "\n".join(json.dumps(x, ensure_ascii=False) for x in round_rows) + ("\n" if round_rows else ""),
-                encoding="utf-8",
-            )
 
             candidate_rows, energy_is_stats = role_stratified_energy_is_subsample(
                 round_rows + prior_wins,
@@ -1357,6 +1453,16 @@ def main() -> None:
                 seed=args.seed + r_idx,
             )
             r_stats["energy_is"] = energy_is_stats
+
+            # Flush rollout telemetry & trajectories immediately BEFORE dataset encoding / trainer.train().
+            rollout_summary_path = flush_pretrain_rollout_telemetry(
+                out_dir,
+                r_idx,
+                round_rows=round_rows,
+                all_trajectories=all_trajectories,
+                r_stats=r_stats,
+                round_tok_eff=round_tok_eff,
+            )
 
             skipped_update = False
             train_ds, collator = _prepare_tokenized_train_dataset(
@@ -1369,6 +1475,27 @@ def main() -> None:
                 micro_batch_size=max(1, int(args.train_micro_batch_size)),
                 seed=args.seed + r_idx,
             )
+            encoded_rows_cnt = len(train_ds) if train_ds is not None else 0
+            flush_pretrain_rollout_telemetry(
+                out_dir,
+                r_idx,
+                round_rows=round_rows,
+                all_trajectories=all_trajectories,
+                r_stats=r_stats,
+                round_tok_eff=round_tok_eff,
+                encoded_rows=encoded_rows_cnt,
+            )
+            logger.info(
+                "Round %d pre-train rollout telemetry flushed to %s (encoded_rows=%d): %s",
+                r_idx,
+                rollout_summary_path,
+                encoded_rows_cnt,
+                json.dumps(r_stats),
+            )
+
+            train_runtime_s = 0.0
+            train_s_per_step = 0.0
+            peak_train_vram_gb = 0.0
 
             if train_ds is None or len(train_ds) == 0:
                 skipped_update = True
@@ -1447,15 +1574,30 @@ def main() -> None:
                         logger.info("Applied gradient checkpointing every %d layers (%d layers checkpointed).", gc_every_n, n_ckpt)
                     except RuntimeError as exc:
                         logger.warning("Could not apply gc_every_n_layers=%d (%s); keeping default GC.", gc_every_n, exc)
-                trainer.train()
+                if torch.cuda.is_available():
+                    torch.cuda.reset_peak_memory_stats()
+                    torch.cuda.synchronize()
+                t_train_start = time.perf_counter()
+                train_out = trainer.train()
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                    peak_train_vram_gb = round(torch.cuda.max_memory_allocated() / (1024**3), 3)
+                train_runtime_s = round(time.perf_counter() - t_train_start, 3)
+                steps_done = int(getattr(train_out, "global_step", 0) or 0)
+                if steps_done <= 0:
+                    steps_done = max(1, int(getattr(getattr(trainer, "state", None), "global_step", 0) or args.steps_per_round))
+                train_s_per_step = round(train_runtime_s / max(1, steps_done), 3)
                 trainer.cleanup_ep()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
             r_stats["round"] = r_idx
-            r_stats["encoded_rows"] = len(train_ds) if train_ds is not None else 0
+            r_stats["encoded_rows"] = encoded_rows_cnt
             r_stats["skipped_optimizer_update"] = skipped_update
             r_stats["token_efficiency"] = round_tok_eff
+            r_stats["train_runtime_s"] = train_runtime_s
+            r_stats["train_s_per_step"] = train_s_per_step
+            r_stats["peak_train_vram_gb"] = peak_train_vram_gb
             round_summaries.append(r_stats)
             logger.info("Bakeoff round %d complete: %s", r_idx, json.dumps(r_stats))
 
@@ -1464,7 +1606,8 @@ def main() -> None:
             model.save_pretrained(str(ckpt_dir))
             tokenizer.save_pretrained(str(ckpt_dir))
             (out_dir / "all_train_trajectories.jsonl").write_text(
-                "\n".join(json.dumps(x, ensure_ascii=False) for x in all_trajectories) + "\n", encoding="utf-8"
+                "\n".join(json.dumps(x, ensure_ascii=False) for x in all_trajectories) + ("\n" if all_trajectories else ""),
+                encoding="utf-8",
             )
             summary_payload = {
                 "model_id": args.model_id,
@@ -1488,6 +1631,8 @@ def main() -> None:
                 "gc_every_n_layers": args.gc_every_n_layers,
                 "prescriber_think_cap": args.prescriber_think_cap,
                 "prescriber_code_cap": args.prescriber_code_cap,
+                "coder_think_cap": args.coder_think_cap,
+                "coder_code_cap": args.coder_code_cap,
                 "sst_protect_rank": args.sst_protect_rank,
                 "sst_num_prompts": args.sst_num_prompts,
                 "round_summaries": round_summaries,

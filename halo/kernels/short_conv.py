@@ -265,7 +265,7 @@ def _short_conv_bwd_dv_kernel(
             other=0.0,
         ).to(tl.float32)
         if HAS_OUT_SCALE:
-            dv = dv * out_scale
+            dv = (dv * tl.cast(out_scale, tl.float32)).to(tl.float32)
         dv = tl.where(valid_t[:, None] & valid_d[None, :], dv, 0.0)
         tl.store(
             dv_ptr

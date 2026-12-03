@@ -82,7 +82,7 @@ PRESCRIBER_LOSS_WEIGHT = 0.25
 CODER_LOSS_WEIGHT = 1.0
 PRESCRIBER_GENERATION_PARAMS: dict[str, Any] = {
     "reasoning_effort": "high",
-    "max_new_tokens": 1024,
+    "max_new_tokens": 1280,
 }
 CODER_GENERATION_PARAMS: dict[str, Any] = {
     "reasoning_effort": "medium",
@@ -98,7 +98,10 @@ def extract_python_source(text: str) -> str | None:
     if matches:
         return matches[-1].strip()
     if "class ModelNew" in text and "@triton.jit" in text:
-        return text.strip()
+        # Handle an unclosed ```python fence cleanly so Turn-1 Code_0 never has double fences.
+        cleaned = re.sub(r"^\s*```(?:python|py)?\s*\n", "", text.strip(), count=1, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\n?```\s*$", "", cleaned)
+        return cleaned.strip()
     return None
 
 
@@ -186,17 +189,17 @@ def extract_json_payload(text: str) -> str:
 
 
 _PRESCRIBER_SCHEMA_GUIDE = (
-    "Compact JSON keys per plan (`schema_version`: `kernelforge.plan.v1`): `problem_id`, `target_hardware` "
-    "(`SM89`|`SM90`), `bottleneck_class` (`memory_bound_fusion`|`reduction_monoid`|`l2_tile_reuse`|`grouped_gemm_epilogue`), "
+    "Ultra-lean minified JSON keys ONLY (omit null/empty keys, `notes`, `invariant_checks`, `do_not_specialize_contract`, and boilerplate): "
     "`layout_family` (`persistent_rowsweep`|`block_2d_tiled`|`split_k_reduction`|`l2_swizzle_grouped`|`predicated_gemm_epilogue`|`scan_segmented`), "
-    "`uses_tl_dot`, `math_transform`, `tile_budget` (`block_m`, `block_n`, `block_k`, `block_size`, `num_warps`, `num_stages`, `max_regs_per_thread`), "
-    "`do_not_specialize_contract` (`dynamic_scalar_args`, `aligned_static_args`, `require_vocab_unspecialized`), and `invariant_checks`. "
-    "Omit `notes` and unused null fields."
+    "`tile_budget` (`BLOCK_M`, `BLOCK_N`, `BLOCK_K`, `num_warps`, `num_stages`; only positive pow2 dims used, `BLOCK_M>=64` if `tl.dot` on SM90), "
+    "`fusion_boundary` (<=6 words), `epilogue_strategy` (<=6 words), `math_transform` (<=8 words), and optional `uses_tl_dot` (only if `true`). "
+    "Keep each plan <=110 tokens (~250-350 tokens total for 3 plans)."
 )
 
 _CONCISE_CODER_DIRECTIVE = (
-    "Output ONLY clean, concise `@triton.jit` + `ModelNew` Python code inside a single ```python block; "
-    "omit verbose docstrings, comments, or redundant helper functions so your code never truncates."
+    "Output ONLY clean, concise Python inside a single ```python block: write ONE concise `@triton.jit` kernel "
+    "immediately followed by `class ModelNew(nn.Module)` (no verbose docstrings, comments, debug prints, "
+    "self-tests, or redundant helpers) so your code never truncates."
 )
 
 
@@ -206,9 +209,9 @@ def format_prescriber_turn0_prompt(prefix: str, *, num_plans: int = 3) -> str:
         f"{prefix}\n\n"
         f"[ROLE: PRESCRIBER]\n"
         f"[TURN: 0]\n"
-        f"Emit ONLY one compact minified fenced ```json``` array `[plan_0, ..., plan_{max(0, num_plans - 1)}]` "
-        f"containing `{num_plans}` structurally distinct orthogonal `layout_family` plans (~120-160 tokens/plan, "
-        f"strict minified compact JSON with no indentation and zero prose outside the ```json``` block) optimizing the target bottleneck.\n"
+        f"Emit ONLY one strictly minified fenced ```json``` array `[plan_0, ..., plan_{max(0, num_plans - 1)}]` "
+        f"containing `{num_plans}` structurally distinct orthogonal `layout_family` plans "
+        f"(no indentation, zero filler/null keys, zero prose outside the ```json``` block) optimizing the target bottleneck.\n"
         f"{_PRESCRIBER_SCHEMA_GUIDE}\n"
     )
 
@@ -221,8 +224,8 @@ def format_prescriber_turn1_prompt(prefix: str, code_0: str, diag_0: str) -> str
         f"[TURN: 1]\n"
         f"Turn-0 Best Kernel (`Code_0`):\n```python\n{code_0.strip()}\n```\n"
         f"Turn-0 Zygote Struct (`Diag_0`):\n{diag_0}\n"
-        "Emit ONLY one targeted strict minified fenced ```json``` `StrategistPlan` (`kernelforge.plan.v1`) "
-        "resolving remaining bottlenecks or spills, with zero prose outside the ```json``` block.\n"
+        "Emit ONLY one targeted strictly minified fenced ```json``` plan object resolving remaining bottlenecks or spills "
+        "(no indentation, zero filler/null keys, zero prose outside the ```json``` block).\n"
         f"{_PRESCRIBER_SCHEMA_GUIDE}\n"
     )
 
@@ -243,9 +246,9 @@ def format_prescriber_teacher_prompt(
             f"{swarm_table_xml}\n\n"
             f"[ROLE: PRESCRIBER]\n"
             f"[TURN: 0]\n"
-            f"Emit ONLY one compact minified fenced ```json``` array `[plan_0, ..., plan_{max(0, num_plans - 1)}]` "
-            f"containing `{num_plans}` structurally distinct orthogonal `layout_family` plans (~120-160 tokens/plan, "
-            f"strict minified compact JSON with no indentation and zero prose outside the ```json``` block) optimizing the target bottleneck.\n"
+            f"Emit ONLY one strictly minified fenced ```json``` array `[plan_0, ..., plan_{max(0, num_plans - 1)}]` "
+            f"containing `{num_plans}` structurally distinct orthogonal `layout_family` plans "
+            f"(no indentation, zero filler/null keys, zero prose outside the ```json``` block) optimizing the target bottleneck.\n"
             f"{_PRESCRIBER_SCHEMA_GUIDE}\n"
         )
     return (
@@ -255,8 +258,8 @@ def format_prescriber_teacher_prompt(
         f"[TURN: 1]\n"
         f"Turn-0 Best Kernel (`Code_0`):\n```python\n{(code_0 or '').strip()}\n```\n"
         f"Turn-0 Zygote Struct (`Diag_0`):\n{diag_0 or ''}\n"
-        "Emit ONLY one targeted strict minified fenced ```json``` `StrategistPlan` (`kernelforge.plan.v1`) "
-        "resolving remaining bottlenecks or spills, with zero prose outside the ```json``` block.\n"
+        "Emit ONLY one targeted strictly minified fenced ```json``` plan object resolving remaining bottlenecks or spills "
+        "(no indentation, zero filler/null keys, zero prose outside the ```json``` block).\n"
         f"{_PRESCRIBER_SCHEMA_GUIDE}\n"
     )
 
@@ -273,7 +276,7 @@ def format_coder_turn0_prompt(prefix: str, plan: StrategistPlan | dict[str, Any]
             f"{_CONCISE_CODER_DIRECTIVE}\n"
         )
     plan_json = (
-        plan.to_json(indent=None)
+        plan.to_compact_json()
         if isinstance(plan, StrategistPlan)
         else (plan if isinstance(plan, str) else json.dumps(plan, separators=(",", ":")))
     )
@@ -298,7 +301,7 @@ def format_coder_turn1_prompt(
     diag_section = f"Turn-0 Zygote Struct (`Diag_0`):\n{diag_0}\n" if diag_0 else ""
     if plan_1 is not None:
         plan_json = (
-            plan_1.to_json(indent=None)
+            plan_1.to_compact_json()
             if isinstance(plan_1, StrategistPlan)
             else (plan_1 if isinstance(plan_1, str) else json.dumps(plan_1, separators=(",", ":")))
         )
@@ -1147,6 +1150,7 @@ class PrescriberCoderCollector:
         expected_k: int,
         default_problem_id: str = "task",
         default_target_hardware: str = "SM90",
+        default_bottleneck_class: str = "memory_bound_fusion",
     ) -> tuple[list[PrescriberPlan], bool, list[str], bool, list[bool]]:
         raw_json, extracted_ok = extract_json_payload_with_status(raw_text)
         return parse_strategist_portfolio_detailed(
@@ -1154,6 +1158,7 @@ class PrescriberCoderCollector:
             expected_k=expected_k,
             default_problem_id=default_problem_id,
             default_target_hardware=default_target_hardware,
+            default_bottleneck_class=default_bottleneck_class,
             raw_json_valid_hint=extracted_ok,
         )
 
@@ -1179,12 +1184,14 @@ class PrescriberCoderCollector:
         *,
         default_problem_id: str = "task",
         default_target_hardware: str = "SM90",
+        default_bottleneck_class: str = "memory_bound_fusion",
     ) -> tuple[PrescriberPlan | None, bool, list[str], bool, bool]:
         raw_json, extracted_ok = extract_json_payload_with_status(raw_text)
         return parse_strategist_plan_detailed(
             raw_json,
             default_problem_id=default_problem_id,
             default_target_hardware=default_target_hardware,
+            default_bottleneck_class=default_bottleneck_class,
             raw_json_valid_hint=extracted_ok,
         )
 
@@ -1331,6 +1338,7 @@ class PrescriberCoderCollector:
                     expected_k=self.num_plans,
                     default_problem_id=st["pid"],
                     default_target_hardware=arch,
+                    default_bottleneck_class=str(st["spec"].get("bottleneck_class", "memory_bound_fusion")),
                 )
                 st["t0_pr_prompt"] = pr_p
                 st["t0_pr_raw"] = pr_raw
@@ -1608,6 +1616,7 @@ class PrescriberCoderCollector:
                             p_comp,
                             default_problem_id=st["pid"],
                             default_target_hardware=arch,
+                            default_bottleneck_class=str(st["spec"].get("bottleneck_class", "memory_bound_fusion")),
                         )
                         sid_b = f"turn1_plan_{b_idx}"
                         fam_b = str(plan_1.layout_family) if plan_1 is not None else "unparsed"

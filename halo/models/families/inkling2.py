@@ -54,7 +54,7 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     """Each position's queries attend over its block states: zero-stack Triton on CUDA, plain matmuls on CPU."""
     hidden_size = partial_block_states.shape[-1]
     queries = self.query.view(-1, hidden_size)
-    if partial_block_states.is_cuda:
+    if partial_block_states.is_cuda and not torch.compiler.is_compiling():
         eps = getattr(self.norm, "eps", getattr(self.norm, "variance_epsilon", 1e-6))
         norm_weight = getattr(self.norm, "weight", None)
         return fused_block_attention_residual(
@@ -75,7 +75,13 @@ def _softcapped_swiglu_forward(self, gate: torch.Tensor, up: torch.Tensor) -> to
     """Fused Triton softcapped SwiGLU on CUDA for non-EP expert paths; exact eager fp32 on CPU."""
     gate_cap = getattr(self.gate_softcap, "softcap", self.gate_softcap)
     up_cap = getattr(self.up_softcap, "softcap", self.up_softcap)
-    if gate.is_cuda and fused_glu_enabled() and _is_positive_number(gate_cap) and _is_positive_number(up_cap):
+    if (
+        gate.is_cuda
+        and not torch.compiler.is_compiling()
+        and fused_glu_enabled()
+        and _is_positive_number(gate_cap)
+        and _is_positive_number(up_cap)
+    ):
         return SoftcappedSwiGLUCombine(gate_cap, up_cap)(gate, up)
     input_dtype = gate.dtype
     g, u = gate.float(), up.float()
@@ -116,18 +122,38 @@ def _can_concat_gate_linears(fg: nn.Module, mg: nn.Module) -> bool:
     )
 
 
+def _linear_weight_dtype(linear: nn.Module, fallback: torch.dtype) -> torch.dtype:
+    """Resolve a linear layer's weight dtype, supporting PEFT LoRA wrappers exposing ``base_layer``."""
+    weight = getattr(linear, "weight", None)
+    if weight is None and hasattr(linear, "base_layer"):
+        weight = getattr(linear.base_layer, "weight", None)
+    return weight.dtype if weight is not None else fallback
+
+
 def _concat_gate_weights(module: nn.Module, fg: nn.Linear, mg: nn.Linear) -> torch.Tensor:
-    """Concatenate ``[W_fg; W_mg]``, caching the packed tensor on ``module`` while both gate weights stay frozen."""
+    """Concatenate ``[W_fg; W_mg]``, caching a non-inference packed tensor on ``module`` while both stay frozen."""
     fw, mw = fg.weight, mg.weight
+    if torch.compiler.is_compiling():
+        return torch.cat([fw, mw], dim=0)
     if fw.requires_grad or mw.requires_grad:
         if hasattr(module, _CONCAT_GATE_CACHE_ATTR):
             delattr(module, _CONCAT_GATE_CACHE_ATTR)
         return torch.cat([fw, mw], dim=0)
+    if fw.is_inference() or mw.is_inference():
+        if not torch.is_inference_mode_enabled():
+            with torch.inference_mode(False), torch.no_grad():
+                fw_norm = fw.clone() if fw.is_inference() else fw.detach()
+                mw_norm = mw.clone() if mw.is_inference() else mw.detach()
+                return torch.cat([fw_norm, mw_norm], dim=0)
+        return torch.cat([fw, mw], dim=0)
     key = (fw._version, mw._version, fw.data_ptr(), mw.data_ptr(), fw.dtype, fw.device)
     cached = getattr(module, _CONCAT_GATE_CACHE_ATTR, None)
-    if cached is not None and cached[0] == key:
+    if cached is not None and cached[0] == key and (torch.is_inference_mode_enabled() or not cached[1].is_inference()):
         return cached[1]
-    packed = torch.cat([fw, mw], dim=0).detach()
+    # Build outside inference_mode so a cache entry populated during rollout generation is never an inference tensor
+    # when reused later by autograd backward in training.
+    with torch.inference_mode(False), torch.no_grad():
+        packed = torch.cat([fw.detach(), mw.detach()], dim=0)
     setattr(module, _CONCAT_GATE_CACHE_ATTR, (key, packed))
     return packed
 
@@ -136,7 +162,7 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
     """``linear`` through its own call, which FSDP2's unshard hooks and a PEFT adapter wrap, on input at its weight's
     dtype: fp32 where the run keeps the pin (fp32 masters), the run dtype where it casts it, which upstream's fp32
     input would not meet."""
-    target_dtype = linear.weight.dtype
+    target_dtype = _linear_weight_dtype(linear, inputs.dtype)
     return linear(inputs if inputs.dtype == target_dtype else inputs.to(target_dtype)).float()
 
 
@@ -145,7 +171,8 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     RMSNorm + concat, runs one GEMM over concatenated ``[W_fg; W_mg]`` when plain ``nn.Linear``s, and computes the
     fp32 tanh gate mix in one Triton kernel."""
     if (
-        fused_message_gate_enabled()
+        not torch.compiler.is_compiling()
+        and fused_message_gate_enabled()
         and getattr(self.norm, "weight", None) is None
         and hidden_states.is_cuda
         and message.is_cuda
@@ -154,10 +181,7 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
         and message.dtype in _TRITON_DTYPES
     ):
         eps = getattr(self.norm, "eps", getattr(self.norm, "variance_epsilon", 1e-6))
-        down_w = getattr(self.down_proj, "weight", None)
-        if down_w is None and hasattr(self.down_proj, "base_layer"):
-            down_w = getattr(self.down_proj.base_layer, "weight", None)
-        down_dtype = down_w.dtype if down_w is not None else hidden_states.dtype
+        down_dtype = _linear_weight_dtype(self.down_proj, hidden_states.dtype)
         gate_hidden_states = fused_dual_rmsnorm_cat(hidden_states, message, eps=eps, out_dtype=down_dtype)
         down_out = self.down_proj(gate_hidden_states)
         fg, mg = self.forget_gate_proj, self.message_gate_proj
@@ -171,7 +195,8 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
-    gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
+    down_dtype = _linear_weight_dtype(self.down_proj, gate_hidden_states.dtype)
+    gate_hidden_states = self.down_proj(gate_hidden_states.to(down_dtype)).float()
     forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
     message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
     return (1 - forget_gate) * hidden_states + message_gate * message
@@ -180,7 +205,7 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: zero-stack Triton on CUDA, plain matmuls on CPU."""
     queries = self.query[loop_layer_idx]
-    if partial_block_states.is_cuda:
+    if partial_block_states.is_cuda and not torch.compiler.is_compiling():
         eps = getattr(self.norm, "eps", getattr(self.norm, "variance_epsilon", 1e-6))
         norm_weight = getattr(self.norm, "weight", None)
         return fused_block_attention_residual(
@@ -267,15 +292,21 @@ def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[i
     if cache is None:
         cache = {}
         setattr(position_ids, _CROSSING_TAPS_ATTR, cache)
-    if kernel_size not in cache:
-        positions = position_ids[0]
-        index = torch.arange(positions.shape[0], device=positions.device)
-        taps = []
-        for lag in range(1, kernel_size):
-            tokens = torch.nonzero((positions < lag) & (index >= lag)).squeeze(-1)
-            if tokens.numel():
-                taps.append((lag, tokens))
-        cache[kernel_size] = tuple(taps)
+    cached_taps = cache.get(kernel_size)
+    if cached_taps is None or (
+        not torch.is_inference_mode_enabled() and any(tokens.is_inference() for _, tokens in cached_taps)
+    ):
+        with torch.inference_mode(False), torch.no_grad():
+            positions = position_ids[0]
+            if positions.is_inference():
+                positions = positions.clone()
+            index = torch.arange(positions.shape[0], device=positions.device)
+            taps = []
+            for lag in range(1, kernel_size):
+                tokens = torch.nonzero((positions < lag) & (index >= lag)).squeeze(-1)
+                if tokens.numel():
+                    taps.append((lag, tokens))
+            cache[kernel_size] = tuple(taps)
     return cache[kernel_size]
 
 
@@ -310,13 +341,15 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
 def _document_seq_idx(position_ids: torch.Tensor) -> torch.Tensor:
     """Zero-sync non-decreasing GPU document IDs ``[1, S]`` derived from restarting ``position_ids``."""
     seq_idx = getattr(position_ids, _SEQ_IDX_ATTR, None)
-    if seq_idx is None:
-        seq_len = position_ids.shape[1]
-        restarts = torch.zeros(1, seq_len, dtype=torch.int32, device=position_ids.device)
-        if seq_len > 1:
-            restarts[:, 1:] = (position_ids[:, 1:] == 0).to(torch.int32)
-        seq_idx = torch.cumsum(restarts, dim=-1, dtype=torch.int32)
-        setattr(position_ids, _SEQ_IDX_ATTR, seq_idx)
+    if seq_idx is None or (not torch.is_inference_mode_enabled() and seq_idx.is_inference()):
+        with torch.inference_mode(False), torch.no_grad():
+            pos = position_ids.clone() if position_ids.is_inference() else position_ids
+            seq_len = pos.shape[1]
+            restarts = torch.zeros(1, seq_len, dtype=torch.int32, device=pos.device)
+            if seq_len > 1:
+                restarts[:, 1:] = (pos[:, 1:] == 0).to(torch.int32)
+            seq_idx = torch.cumsum(restarts, dim=-1, dtype=torch.int32)
+            setattr(position_ids, _SEQ_IDX_ATTR, seq_idx)
     return seq_idx
 
 
@@ -344,7 +377,8 @@ def _resolve_triton_conv_seq_idx(convolution, hidden_states: torch.Tensor, kwarg
 
 def _can_use_triton_short_conv(convolution, hidden_states: torch.Tensor, cache) -> bool:
     return (
-        fused_short_conv_enabled()
+        not torch.compiler.is_compiling()
+        and fused_short_conv_enabled()
         and cache is None
         and hidden_states.is_cuda
         and hidden_states.dtype in _TRITON_DTYPES

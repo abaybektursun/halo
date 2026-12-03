@@ -26,6 +26,7 @@ from halo.environments.tasks.kernelforge.environment import (
     _select_top_distinct_parents,
     compile_baseline_reward,
     extract_json_payload_with_status,
+    extract_python_source,
     format_coder_turn0_prompt,
     format_coder_turn1_prompt,
     format_prescriber_teacher_prompt,
@@ -49,6 +50,7 @@ from halo.environments.tasks.kernelforge.search_space import (
     build_prescriber_coder_prefix,
     compute_roofline_reward,
     normalize_episode_objective,
+    parse_strategist_portfolio_detailed,
     parse_strategist_portfolio_lenient,
     resolve_hardware_spec,
     validate_kernel_ast,
@@ -530,9 +532,9 @@ def test_prescriber_portfolio_orthogonality_shared_prefix_and_group_normalizatio
     assert all(p.startswith(prefix) for p in prompts)
     assert "[ROLE: PRESCRIBER]" in prompts[0] and "[ROLE: CODER]" in prompts[3] and NULL_PLAN_ID in prompts[4]
 
-    assert PRESCRIBER_GENERATION_PARAMS == {"reasoning_effort": "high", "max_new_tokens": 1024}
+    assert PRESCRIBER_GENERATION_PARAMS == {"reasoning_effort": "high", "max_new_tokens": 1280}
     assert CODER_GENERATION_PARAMS == {"reasoning_effort": "medium", "max_new_tokens": 2048}
-    assert role_generation_params(prompts[0]) == {"reasoning_effort": "high", "max_tokens": 1024}
+    assert role_generation_params(prompts[0]) == {"reasoning_effort": "high", "max_tokens": 1280}
     assert role_generation_params(prompts[3]) == {"reasoning_effort": "medium", "max_tokens": 2048}
 
     advs, gates = loo_group_advantages([1.9, -1.0, 0.2])
@@ -1226,6 +1228,92 @@ def test_piecewise_roofline_reward_monotonicity_speedups_and_exact_bhw():
     assert r_nospill_v4.reward - r_nospill_nov4.reward == pytest.approx(0.05, abs=1e-4)
     assert r_nospill_v4.reward - r_spill_nov4.reward == pytest.approx(0.15, abs=1e-4)
     assert r_nospill_v4.hw_tiebreaker_bonus == pytest.approx(0.15, abs=1e-4)
+
+
+def test_ultra_lean_turn0_prescriber_schema_token_budget_and_non_clamping():
+    """Ultra-lean 3-plan Turn-0 JSON fits well under 380 tokens, validates strictly without fallback, and never clamps."""
+    prob = build_op_dag(seed=777, target_arch="SM90", family="dual_proj_swiglu_epilogue", scale_profile="small")
+    prefix = build_prescriber_coder_prefix(prob)
+    t0_prompt = format_prescriber_turn0_prompt(prefix, num_plans=3)
+    for key in ("layout_family", "tile_budget", "fusion_boundary", "epilogue_strategy", "math_transform"):
+        assert key in t0_prompt
+    assert "omit null/empty keys" in t0_prompt
+
+    c0_prompt = format_coder_turn0_prompt(prefix, prob.recommended_plan)
+    c1_prompt = format_coder_turn1_prompt(prefix, CLEAN_TRITON_KERNEL, plan_1=prob.recommended_plan)
+    for cp in (c0_prompt, c1_prompt):
+        assert "class ModelNew(nn.Module)" in cp
+        assert "debug prints" in cp and "self-tests" in cp and "never truncates" in cp
+
+    # Three full orthogonal ultra-lean plans must serialize cleanly in <= 380 tokens (well under prescriber_code_cap=896).
+    lean_plans = [
+        {
+            "layout_family": "persistent_rowsweep",
+            "tile_budget": {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 32, "num_warps": 4, "num_stages": 3},
+            "uses_tl_dot": True,
+            "fusion_boundary": "single_pass_dual_proj_swiglu",
+            "epilogue_strategy": "in_reg_silu_mul_bf16_store",
+            "math_transform": "fused_wgmma_fp32_acc_swiglu",
+        },
+        {
+            "layout_family": "l2_swizzle_grouped",
+            "tile_budget": {"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 32, "num_warps": 8, "num_stages": 3},
+            "uses_tl_dot": True,
+            "fusion_boundary": "l2_grouped_tile_dual_proj",
+            "epilogue_strategy": "vectorized_v4_swiglu_write",
+            "math_transform": "swizzled_l2_wgmma_dual_accum",
+        },
+        {
+            "layout_family": "predicated_gemm_epilogue",
+            "tile_budget": {"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 64, "num_warps": 8, "num_stages": 2},
+            "uses_tl_dot": True,
+            "fusion_boundary": "predicated_dual_gemm_epilogue",
+            "epilogue_strategy": "predicated_masked_bf16_store",
+            "math_transform": "two_accum_registers_fused_gate",
+        },
+    ]
+    raw_compact = json.dumps(lean_plans, separators=(",", ":"))
+    # Conservative 2.5 chars/token upper bound for JSON punctuation -> still strictly <= 380 tokens!
+    est_tokens_upper = len(raw_compact) / 2.5
+    assert est_tokens_upper <= 380, f"Compact 3-plan JSON too long: {len(raw_compact)} chars (~{est_tokens_upper:.1f} tok)"
+
+    raw_fenced = f"```json\n{raw_compact}\n```"
+    payload, raw_ok = extract_json_payload_with_status(raw_fenced)
+    assert raw_ok is True
+    plans, port_valid, errs, port_raw_ok, repaired_flags = parse_strategist_portfolio_detailed(
+        payload,
+        expected_k=3,
+        default_problem_id=prob.problem_id,
+        default_target_hardware="SM90",
+        default_bottleneck_class=prob.bottleneck_class,
+        raw_json_valid_hint=raw_ok,
+    )
+    assert port_valid is True and not errs
+    assert port_raw_ok is True
+    assert repaired_flags == [False, False, False]
+    assert len(plans) == 3
+    assert [p.layout_family for p in plans] == [
+        "persistent_rowsweep",
+        "l2_swizzle_grouped",
+        "predicated_gemm_epilogue",
+    ]
+    assert plans[0].fusion_boundary == "single_pass_dual_proj_swiglu"
+    assert plans[0].epilogue_strategy == "in_reg_silu_mul_bf16_store"
+    assert plans[0].bottleneck_class == prob.bottleneck_class
+    # Compact round-trip for Coder prompt stays tiny and omits null/empty boilerplate.
+    compact_out = json.loads(plans[0].to_compact_json())
+    assert "notes" not in compact_out and "expected_bytes_moved" not in compact_out
+    assert compact_out["tile_budget"]["BLOCK_M"] == 64
+
+    # PRESCRIBER_GENERATION_PARAMS["max_new_tokens"] must NOT silently clamp 256 + 3 + 896 = 1155.
+    assert PRESCRIBER_GENERATION_PARAMS["max_new_tokens"] >= 1280
+    assert min(PRESCRIBER_GENERATION_PARAMS["max_new_tokens"], 256 + 3 + 896) == 1155
+    assert min(CODER_GENERATION_PARAMS["max_new_tokens"], 320 + 3 + 1536) == 1859
+
+    # Unclosed fenced Python block strips leading ```python cleanly (no double fences in Turn-1 Code_0).
+    unclosed_py = "```python\n" + CLEAN_TRITON_KERNEL[:-10]
+    extracted_unclosed = extract_python_source(unclosed_py)
+    assert extracted_unclosed is not None and not extracted_unclosed.startswith("```")
 
 
 if __name__ == "__main__":

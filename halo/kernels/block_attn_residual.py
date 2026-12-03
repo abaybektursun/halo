@@ -71,29 +71,31 @@ def _block_attn_res_fwd_reg_kernel(
             sum_sq += tl.where(k_is, ss_k, 0.0)
             dots += tl.where(k_is[:, None], dot_k[None, :], 0.0)
 
-    rstd = tl.where(k_mask, tl.rsqrt(sum_sq / H + eps), 0.0)
-    scores = dots * (rstd[:, None] * inv_sqrt_h)
+    eps_f32 = tl.cast(eps, tl.float32)
+    inv_sqrt_h_f32 = tl.cast(inv_sqrt_h, tl.float32)
+    rstd = tl.where(k_mask, tl.rsqrt((sum_sq / H + eps_f32).to(tl.float32)), 0.0).to(tl.float32)
+    scores = (dots * (rstd[:, None] * inv_sqrt_h_f32)).to(tl.float32)
     valid_2d = k_mask[:, None] & q_mask[None, :]
     scores_masked = tl.where(valid_2d, scores, -float("inf"))
     mx = tl.where(q_mask, tl.max(scores_masked, axis=0), 0.0)
     exp_s = tl.where(valid_2d, tl.exp(scores_masked - mx[None, :]), 0.0)
     se = tl.sum(exp_s, axis=0)
     inv_se = tl.where(q_mask, 1.0 / tl.where(q_mask, se, 1.0), 0.0)
-    w = exp_s * inv_se[None, :]
+    w = (exp_s * inv_se[None, :]).to(tl.float32)
 
     if SAVE_FOR_BWD:
         tl.store(rstd_ptr + n * kp1 + k_offs, rstd, mask=k_mask)
         tl.store(w_ptr + (n * kp1 + k_offs[:, None]) * Q_NUM + q_offs[None, :], w, mask=valid_2d)
 
-    w_rstd = w * rstd[:, None]
+    w_rstd = (w * rstd[:, None]).to(tl.float32)
     for h0 in range(0, H, BLOCK_H):
         offs = h0 + tl.arange(0, BLOCK_H)
         h_mask = offs < H
         acc = tl.zeros([Q_PAD, BLOCK_H], dtype=tl.float32)
         for k in range(kp1):
             x = _load_block_x(b_ptr, p_ptr, n, k, K_blocks, stride_bn, stride_bk, stride_pn, offs, h_mask)
-            wr_k = tl.sum(tl.where((k_offs == k)[:, None], w_rstd, 0.0), axis=0)
-            acc += wr_k[:, None] * x[None, :]
+            wr_k = tl.sum(tl.where((k_offs == k)[:, None], w_rstd, 0.0), axis=0).to(tl.float32)
+            acc += (wr_k[:, None] * x[None, :]).to(tl.float32)
         if HAS_WEIGHT:
             acc = acc * tl.load(nw_ptr + offs, mask=h_mask, other=0.0).to(tl.float32)[None, :]
         tl.store(
@@ -116,7 +118,9 @@ def _block_attn_res_bwd_fused_kernel(
     n = tl.program_id(0).to(tl.int64)
     if n >= n_tokens:
         return
-    kp1, inv_h = K_blocks + 1, 1.0 / H
+    kp1 = K_blocks + 1
+    inv_h = tl.cast(1.0 / H, tl.float32)
+    inv_sqrt_h_f32 = tl.cast(inv_sqrt_h, tl.float32)
     k_offs = tl.arange(0, K_PAD)
     q_offs = tl.arange(0, Q_PAD)
     k_mask = k_offs < kp1
@@ -147,10 +151,10 @@ def _block_attn_res_bwd_fused_kernel(
 
     rstd = tl.load(rstd_ptr + n * kp1 + k_offs, mask=k_mask, other=0.0)
     w = tl.load(w_ptr + (n * kp1 + k_offs[:, None]) * Q_NUM + q_offs[None, :], mask=valid_2d, other=0.0)
-    dw = rstd[:, None] * s_dout
-    dot_wdw = tl.sum(w * dw, axis=0)
-    dscore = w * (dw - dot_wdw[None, :]) * inv_sqrt_h
-    c = rstd * rstd * inv_h * tl.sum(w * s_dout + dscore * s_q, axis=1)
+    dw = (rstd[:, None] * s_dout).to(tl.float32)
+    dot_wdw = tl.sum(w * dw, axis=0).to(tl.float32)
+    dscore = (w * (dw - dot_wdw[None, :]) * inv_sqrt_h_f32).to(tl.float32)
+    c = (rstd * rstd * inv_h * tl.sum(w * s_dout + dscore * s_q, axis=1)).to(tl.float32)
 
     # Pass 2: h0 outer, k inner -> hoisted dout_t/q_tile/nw, single atomic per (n, h0), store db/dp.
     for h0 in range(0, H, BLOCK_H):
@@ -180,12 +184,12 @@ def _block_attn_res_bwd_fused_kernel(
                 y_k = x_hat * nw
                 dx_k = rstd_k * (dy_k * nw - x * c_k)
                 if NEEDS_DNW:
-                    dnw_acc += dy_k * x_hat
+                    dnw_acc += (dy_k * x_hat).to(tl.float32)
             else:
                 y_k = x_hat
                 dx_k = rstd_k * (dy_k - x * c_k)
             if NEEDS_DQ:
-                dq_acc += ds[:, None] * y_k[None, :]
+                dq_acc += (ds[:, None] * y_k[None, :]).to(tl.float32)
             if k < K_blocks:
                 if NEEDS_DB:
                     tl.store(
@@ -328,7 +332,8 @@ def fused_block_attention_residual(
     q_pad = max(4, triton.next_power_of_2(queries.shape[0]))
     dev = partial_block_states.device
     can_fuse = (
-        fused_block_attn_residual_enabled()
+        not torch.compiler.is_compiling()
+        and fused_block_attn_residual_enabled()
         and kp1 <= 16
         and q_pad <= 16
         and partial_block_states.is_cuda

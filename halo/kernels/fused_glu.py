@@ -368,12 +368,12 @@ class GluCombine:
         return "silu_then_clamp" if self.clamp_activated else "clamped_silu"
 
     def __call__(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        if gate.is_cuda and fused_glu_enabled():
+        if gate.is_cuda and not torch.compiler.is_compiling() and fused_glu_enabled():
             return _FusedGLU.apply(gate, up, self)
         return self._eager(gate, up)
 
     def packed(self, gate_up: torch.Tensor) -> torch.Tensor:
-        if gate_up.is_cuda and fused_glu_enabled():
+        if gate_up.is_cuda and not torch.compiler.is_compiling() and fused_glu_enabled():
             return _FusedPackedGLU.apply(gate_up, self)
         return self._eager(*gate_up.chunk(2, dim=-1))
 

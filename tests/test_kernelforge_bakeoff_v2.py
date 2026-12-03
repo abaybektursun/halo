@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -48,9 +49,11 @@ from scripts.environments.preparation.kernelforge_sdpg_bakeoff import (
     _KernelForgeSelfDistillTrainer,
     _prepare_tokenized_train_dataset,
     _ProblemGroupedBlockSampler,
+    _resolve_effective_role_max_tokens,
     batches_to_self_distill_rows,
     build_bakeoff_optimizer,
     build_coder_scoring_samples,
+    flush_pretrain_rollout_telemetry,
     order_rows_problem_grouped,
     role_stratified_energy_is_subsample,
 )
@@ -405,6 +408,7 @@ def test_muon_optimizer_construction_and_one_step_on_dummy_lora():
 
     # 2. Subprocess 1-step Muon update with TRITON_INTERPRET=1 (exact CPU kernel execution)
     probe = """
+import json
 import os
 os.environ["TRITON_INTERPRET"] = "1"
 import torch, torch.nn as nn
@@ -728,10 +732,83 @@ def test_build_coder_scoring_samples_uses_parent_coder_id_and_cli_defaults():
     assert b_args.gc_every_n_layers == 1
     assert b_args.turn1_coders_per_parent == 2
     assert b_args.prescriber_think_cap == 256
-    assert b_args.prescriber_code_cap == 768
+    assert b_args.prescriber_code_cap == 896
+    assert b_args.coder_think_cap == 320
+    assert b_args.coder_code_cap == 1536
+
+    # Default caps fit cleanly under PRESCRIBER_GENERATION_PARAMS (1280) and CODER_GENERATION_PARAMS (2048);
+    # custom oversized caps auto-lift role max_tokens so think_cap + code_cap is never silently clamped.
+    b_cap_default = bakeoff_parse_args(
+        ["--train_dataset", "train.jsonl", "--num_plans", "3", "--training_think_cap", "--output_dir", "/tmp/out"]
+    )
+    assert _resolve_effective_role_max_tokens(b_cap_default) == (None, None)
+    b_cap_custom = bakeoff_parse_args(
+        [
+            "--train_dataset", "train.jsonl",
+            "--num_plans", "3",
+            "--training_think_cap",
+            "--prescriber_think_cap", "384",
+            "--prescriber_code_cap", "1024",
+            "--coder_think_cap", "512",
+            "--coder_code_cap", "1792",
+            "--output_dir", "/tmp/out",
+        ]
+    )
+    eff_p, eff_c = _resolve_effective_role_max_tokens(b_cap_custom)
+    assert eff_p is not None and eff_p >= 384 + 1024 + 3
+    assert eff_c is not None and eff_c >= 512 + 1792 + 3
 
     e_args = eval_parse_args(["--dataset", "eval.jsonl", "--mode", "swarm"])
     assert e_args.swarm_refine_turn1 is True
+
+
+def test_pretrain_rollout_telemetry_flushes_before_training(tmp_path: Path):
+    """round_{r}_rollout_summary.json, round_{r}_train.jsonl, and all_train_trajectories.jsonl flush before trainer.train()."""
+    prescribers = [
+        _make_prescriber(prescriber_id="t0_p0", slot_id="plan_0", turn=0, sdpg_gate=1, advantage=0.9),
+        _make_prescriber(prescriber_id="t1_p0", slot_id="turn1_plan_0", turn=1, sdpg_gate=0, advantage=-0.3, raw_json_valid=False),
+    ]
+    coders = [
+        _make_coder(coder_id="t0_c0", slot_id="plan_0", turn=0, sdpg_gate=1, advantage=0.9, correctness_passed=True),
+        _make_coder(coder_id="t0_c1", slot_id="NULL_PLAN", turn=0, sdpg_gate=0, advantage=-0.5, correctness_passed=False, reward=-0.5),
+    ]
+    batch = _make_batch("prob_flush", prescribers, coders)
+    round_rows, round_trajs, r_stats = batches_to_self_distill_rows([batch], {}, num_plans=3)
+
+    assert "prescriber_output_length_stats" in r_stats
+    p_len = r_stats["prescriber_output_length_stats"]
+    assert p_len["overall"]["count"] == 2
+    assert p_len["turn0"]["count"] == 1 and p_len["turn1"]["count"] == 1
+    assert p_len["turn0"]["parse_rate"] == pytest.approx(1.0)
+    assert p_len["turn1"]["parse_rate"] == pytest.approx(0.0)
+
+    tok_eff = {"prescriber": {"mean_gen_tokens": 512.0, "eos_stop_rate": 1.0}, "coder": {"mean_gen_tokens": 1200.0, "eos_stop_rate": 0.9}}
+    summary_path = flush_pretrain_rollout_telemetry(
+        tmp_path,
+        0,
+        round_rows=round_rows,
+        all_trajectories=round_trajs,
+        r_stats=r_stats,
+        round_tok_eff=tok_eff,
+        encoded_rows=len(round_rows),
+    )
+
+    assert summary_path == tmp_path / "round_0_rollout_summary.json"
+    assert summary_path.is_file()
+    assert (tmp_path / "round_0_train.jsonl").is_file()
+    assert (tmp_path / "all_train_trajectories.jsonl").is_file()
+
+    saved = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert saved["stage"] == "pre_train"
+    assert saved["round"] == 0
+    assert saved["encoded_rows"] == len(round_rows)
+    assert saved["token_efficiency"] == tok_eff
+    assert saved["prescriber_parse_rate"] == pytest.approx(0.5)
+    assert saved["per_slot_coder_pass_rates"] == {"NULL_PLAN": 0.0, "plan_0": 1.0}
+    assert saved["prescriber_output_length_stats"]["turn0"]["mean_chars"] > 0
+
+    traj_lines = [line for line in (tmp_path / "all_train_trajectories.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(traj_lines) == len(round_trajs) == 2
 
 
 if __name__ == "__main__":

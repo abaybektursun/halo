@@ -366,7 +366,8 @@ def fused_dual_rmsnorm_cat(
             (*hidden.shape[:-1], 2 * hidden.shape[-1]), hidden.device, target_dtype, (hidden, message)
         )
     can_fuse = (
-        fused_message_gate_enabled()
+        not torch.compiler.is_compiling()
+        and fused_message_gate_enabled()
         and hidden.is_cuda
         and message.is_cuda
         and hidden.device == message.device
@@ -412,7 +413,8 @@ def fused_tanh_gate_mix(
     if hidden.numel() == 0:
         return _empty_connected_zeros(hidden.shape, hidden.device, torch.float32, (hidden, message, *gate_tensors))
     can_fuse = (
-        fused_message_gate_enabled()
+        not torch.compiler.is_compiling()
+        and fused_message_gate_enabled()
         and hidden.is_cuda
         and message.is_cuda
         and hidden.device == message.device
