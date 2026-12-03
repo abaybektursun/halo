@@ -198,6 +198,79 @@ def _map_with_columns_by_split(
     )
 
 
+def _is_int_list_type(arrow_type: pa.DataType) -> bool:
+    return (pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type)) and pa.types.is_integer(
+        arrow_type.value_type
+    )
+
+
+def _resolve_valid_example_field(fn: Callable) -> str | None:
+    """Field name when ``fn`` is :func:`is_valid_example` or partial-bound solely with ``filter_field``."""
+    if fn is is_valid_example:
+        return "input_ids"
+    if isinstance(fn, functools.partial) and fn.func is is_valid_example and not fn.args:
+        keywords = fn.keywords or {}
+        if set(keywords) <= {"filter_field"}:
+            return keywords.get("filter_field", "input_ids")
+    return None
+
+
+def _can_filter_valid_arrow(dataset: Dataset | DatasetDict, filter_field: str) -> bool:
+    splits = dataset.values() if isinstance(dataset, DatasetDict) else (dataset,)
+    for split in splits:
+        fmt_cols = split.format["columns"]
+        if fmt_cols is not None and set(fmt_cols) != set(split.column_names):
+            return False
+        schema = split.data.schema
+        idx = schema.get_field_index(filter_field)
+        if idx < 0 or not _is_int_list_type(schema.field(idx).type):
+            return False
+        mask_idx = schema.get_field_index("attention_mask")
+        if mask_idx >= 0 and not _is_int_list_type(schema.field(mask_idx).type):
+            return False
+    return True
+
+
+def _filter_valid_arrow_batch(batch: pa.Table, filter_field: str) -> list[bool]:
+    """Zero-boxing vectorized Arrow equivalent of :func:`is_valid_example` on integer-list columns."""
+    col = batch.column(filter_field).combine_chunks()
+    valid = pc.greater(pc.list_value_length(col), 0).fill_null(False).to_numpy(zero_copy_only=False)
+    if "attention_mask" not in batch.column_names or not np.any(valid):
+        return valid.tolist()
+    mcol = batch.column("attention_mask").combine_chunks()
+    moff = mcol.offsets.to_numpy(zero_copy_only=False)
+    base = int(moff[0])
+    mvals_arr = mcol.values.slice(base, int(moff[-1]) - base)
+    if mvals_arr.null_count > 0:
+        return [bool(v) and (mask is None or any(mask)) for v, mask in zip(valid, mcol.to_pylist(), strict=True)]
+    mvals = mvals_arr.to_numpy(zero_copy_only=False)
+    if base != 0:
+        moff = moff - moff[0]
+    if len(mvals) > 0 and not np.any(mvals == 0):
+        m_any = (moff[1:] - moff[:-1]) > 0
+    else:
+        nz = np.empty(len(mvals) + 1, dtype=np.int64)
+        nz[0] = 0
+        np.cumsum(mvals != 0, out=nz[1:])
+        m_any = (nz[moff[1:]] - nz[moff[:-1]]) > 0
+    if mcol.null_count > 0:
+        m_any = m_any | mcol.is_null().to_numpy(zero_copy_only=False)
+    return (valid & m_any).tolist()
+
+
+def _restore_dataset_format(target: Dataset | DatasetDict, source: Dataset | DatasetDict) -> Dataset | DatasetDict:
+    if isinstance(target, DatasetDict) and isinstance(source, DatasetDict):
+        return DatasetDict({name: _restore_dataset_format(split, source[name]) for name, split in target.items()})
+    assert isinstance(target, Dataset) and isinstance(source, Dataset)
+    fmt = source.format
+    return target.with_format(
+        fmt["type"],
+        columns=fmt["columns"] if fmt["columns"] is not None else None,
+        output_all_columns=fmt["output_all_columns"],
+        **fmt["format_kwargs"],
+    )
+
+
 def _cached_map_or_filter(
     operation: str,
     dataset: Dataset | DatasetDict,
@@ -220,6 +293,20 @@ def _cached_map_or_filter(
         )
     reject_self_capturing_fn(fn, num_proc, operation_name)
     cache_file_name = map_cache_file_name(operation, fn, dataset, desc, op_kwargs, cache_key_extras=cache_key_extras)
+
+    valid_field = _resolve_valid_example_field(fn) if operation == "filter" and not op_kwargs else None
+    if valid_field is not None and _can_filter_valid_arrow(dataset, valid_field):
+        arrow_dataset = dataset.with_format("arrow")
+        arrow_filter = functools.partial(_filter_valid_arrow_batch, filter_field=valid_field)
+        filtered = coordinated_dataset_operation(
+            lambda **kwargs: arrow_dataset.filter(arrow_filter, batched=True, batch_size=10_000, desc=desc, **kwargs),
+            dataset=arrow_dataset,
+            operation_name=operation_name,
+            num_proc=1,
+            cache_file_name=cache_file_name,
+        )
+        return _restore_dataset_format(filtered, dataset)
+
     # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
     # datasets' map and filter pick their async path off the callable they are handed.
     if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
