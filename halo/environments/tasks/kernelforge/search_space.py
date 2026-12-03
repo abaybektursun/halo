@@ -357,6 +357,13 @@ class PlanValidationResult:
     estimated_shared_bytes: int
 
 
+def _normalize_non_dot_block_k(plan: StrategistPlan) -> None:
+    """Omit non-pow2 positive block_k (e.g., conv-tap kernel_size=5) when uses_tl_dot is False."""
+    tb = plan.tile_budget
+    if not plan.uses_tl_dot and tb.block_k is not None and tb.block_k > 0 and not _is_pow2(tb.block_k):
+        tb.block_k = None
+
+
 def validate_strategist_plan(plan: StrategistPlan | dict[str, Any] | str) -> PlanValidationResult:
     """Validate StrategistPlan JSON against SM89/SM90 hardware and silicon constraints."""
     errors: list[str] = []
@@ -402,6 +409,7 @@ def validate_strategist_plan(plan: StrategistPlan | dict[str, Any] | str) -> Pla
     if not (16 <= tb.max_regs_per_thread <= hw.max_regs_per_thread):
         errors.append(f"max_regs_per_thread={tb.max_regs_per_thread} out of [16, {hw.max_regs_per_thread}]")
 
+    _normalize_non_dot_block_k(plan)
     for name, dim in (
         ("block_m", tb.block_m),
         ("block_n", tb.block_n),
@@ -1809,6 +1817,7 @@ def parse_strategist_plan_detailed(
         val = validate_strategist_plan(raw)
         try:
             plan = StrategistPlan.from_json(raw)
+            _normalize_non_dot_block_k(plan)
             return plan, val.valid, val.errors, raw_json_ok, (not raw_json_ok)
         except Exception:
             try:
@@ -1890,6 +1899,7 @@ def parse_strategist_plan_detailed(
         expected_flops=_coerce_int_opt(raw.get("expected_flops")),
         notes=str(raw.get("notes") or ""),
     )
+    _normalize_non_dot_block_k(plan)
     val = validate_strategist_plan(plan)
     return plan, val.valid, val.errors, raw_json_ok, repaired_fallback
 
@@ -1932,6 +1942,8 @@ def parse_strategist_portfolio_detailed(
     try:
         parsed = StrategistPortfolio.from_json(raw_json)
         plans_strict = parsed.plans[:expected_k]
+        for pl in plans_strict:
+            _normalize_non_dot_block_k(pl)
         repaired_flags = [not raw_ok_hint] * len(plans_strict)
         port_raw_ok = raw_ok_hint and (len(plans_strict) == expected_k)
         return plans_strict, val.valid, val.errors, port_raw_ok, repaired_flags

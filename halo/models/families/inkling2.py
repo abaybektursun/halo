@@ -10,6 +10,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import transformers.masking_utils as masking_utils
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
@@ -236,21 +237,27 @@ def _relative_distance_forward(upstream):
 
 
 def _relative_position_bias_forward(upstream):
-    """Under ``inkling2_relative_flex``, the ``[batch, heads, q_len, rel_extent]`` logits in place of the dense
-    ``[batch, heads, q_len, kv_len]`` bias the eager path adds."""
+    """Under ``inkling2_relative_flex``, emit compact ``[batch, heads, q_len, rel_extent]`` logits; on eager and
+    KV-cache decode paths, gather with ``torch.where`` rather than ``.clamp()`` to avoid PyTorch 2.11 Inductor's
+    SymPy ``Max(0, q_off - Identity(0))`` non-comparable crash when ``pointwise_cat`` fuses ``torch.cat([attn, sinks])``."""
+    del upstream  # replaced identically using torch.where so Inductor never forms sympy.Max(..., c - Identity(i0))
 
     def forward(self, hidden_states, relative_distance, position_ids):
         # A KV-cache decode step has fewer queries than keys and runs the eager attention.
         q_len, kv_len = relative_distance.shape[-2:]
-        if not getattr(self, "emits_compact_logits", False) or q_len != kv_len:
-            if relative_distance.stride() == (0, 0):  # get_relative_distance's stand-in for an uncached forward
-                positions = torch.arange(q_len, device=relative_distance.device)
-                relative_distance = positions[:, None] - positions[None, :]
-            return upstream(self, hidden_states, relative_distance, position_ids)
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
         # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
-        return (relative_states @ self.proj).transpose(1, 2)
+        rel_logits = (relative_states @ self.proj).transpose(1, 2)
+        if getattr(self, "emits_compact_logits", False) and q_len == kv_len:
+            return rel_logits
+        if relative_distance.stride() == (0, 0):  # get_relative_distance's stand-in for an uncached forward
+            positions = torch.arange(q_len, device=relative_distance.device)
+            relative_distance = positions[:, None] - positions[None, :]
+        in_range = (relative_distance >= 0) & (relative_distance < self.rel_extent)
+        gather_index = torch.where(in_range, relative_distance, 0).expand(*rel_logits.shape[:2], -1, -1)
+        position_bias = rel_logits.gather(-1, gather_index)
+        return position_bias.masked_fill(~in_range, 0.0)
 
     return forward
 
@@ -608,3 +615,13 @@ def apply_inkling2_patches() -> None:
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
+    # Transformers 5.24.1 maps `hybrid_sliding -> sliding_attention` to `create_causal_mask` instead of
+    # `create_sliding_window_causal_mask`, which causes StaticCache shape mismatches whenever `max_cache_len > sliding_window`.
+    mask_map = getattr(masking_utils, "LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING", None)
+    if isinstance(mask_map, dict):
+        hybrid_sliding = mask_map.get("hybrid_sliding")
+        if (
+            isinstance(hybrid_sliding, dict)
+            and hybrid_sliding.get("sliding_attention") is masking_utils.create_causal_mask
+        ):
+            hybrid_sliding["sliding_attention"] = masking_utils.create_sliding_window_causal_mask

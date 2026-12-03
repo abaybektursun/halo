@@ -45,6 +45,7 @@ from scripts.environments.inference.eval_kernelforge import (
 )
 from scripts.environments.inference.eval_kernelforge import parse_args as eval_parse_args
 from scripts.environments.preparation.kernelforge_sdpg_bakeoff import (
+    _coder_speed_tier_multiplier,
     _install_thm_b3_sst_lora_guard,
     _KernelForgeSelfDistillTrainer,
     _prepare_tokenized_train_dataset,
@@ -53,8 +54,10 @@ from scripts.environments.preparation.kernelforge_sdpg_bakeoff import (
     batches_to_self_distill_rows,
     build_bakeoff_optimizer,
     build_coder_scoring_samples,
+    build_cosine_schedule_with_nonzero_warmup,
     flush_pretrain_rollout_telemetry,
     order_rows_problem_grouped,
+    resolve_learning_rate,
     role_stratified_energy_is_subsample,
 )
 from scripts.environments.preparation.kernelforge_sdpg_bakeoff import parse_args as bakeoff_parse_args
@@ -94,9 +97,13 @@ def _make_coder(
     sdpg_gate: int = 1,
     ast_passed: bool = True,
     correctness_passed: bool = True,
+    speedup_vs_compile: float | None = None,
+    n_spills: int = 0,
     parent_coder_id: str | None = None,
     code: str = CLEAN_TRITON_KERNEL,
 ) -> CoderOutcome:
+    eff_speedup = (1.3 if correctness_passed else 0.0) if speedup_vs_compile is None else float(speedup_vs_compile)
+    kms = [{"kernel_name": "_k", "n_spills": int(n_spills)}] if correctness_passed else []
     return CoderOutcome(
         coder_id=coder_id,
         slot_id=slot_id,
@@ -112,9 +119,13 @@ def _make_coder(
         advantage=advantage,
         sdpg_gate=sdpg_gate,
         is_null_plan=(slot_id == "NULL_PLAN"),
-        verification={"ast_passed": ast_passed, "correctness_passed": correctness_passed, "kernels_metadata": []},
-        reward_breakdown={"speedup_vs_compile": 1.3 if correctness_passed else 0.0, "fast_1_0": correctness_passed, "fast_1_2": correctness_passed},
-        summary_flags={"n_spills": 0},
+        verification={"ast_passed": ast_passed, "correctness_passed": correctness_passed, "kernels_metadata": kms},
+        reward_breakdown={
+            "speedup_vs_compile": eff_speedup,
+            "fast_1_0": correctness_passed and eff_speedup >= 1.0,
+            "fast_1_2": correctness_passed and eff_speedup >= 1.2,
+        },
+        summary_flags={"n_spills": int(n_spills)},
         parent_coder_id=parent_coder_id,
     )
 
@@ -272,11 +283,23 @@ def test_zero_fallback_leakage_and_strict_prescriber_coder_gating():
 
 @pytest.mark.parametrize("confidence_power", [1.0, 2.0])
 def test_exact_4_to_1_coder_to_prescriber_weighting(confidence_power: float):
-    """Effective Coder:Prescriber loss weight ratio must be linear 4:1 (never 16:1!)."""
+    """Effective Coder:Prescriber base weight ratio is linear 4:1 (1.0x tier), with speed-tier & spill scaling."""
+    assert _coder_speed_tier_multiplier(1.25, n_spills=0) == pytest.approx(1.25)
+    assert _coder_speed_tier_multiplier(1.05, n_spills=0) == pytest.approx(1.00)
+    assert _coder_speed_tier_multiplier(0.90, n_spills=0) == pytest.approx(0.65)
+    assert _coder_speed_tier_multiplier(0.72, n_spills=0) == pytest.approx(0.35)
+    assert _coder_speed_tier_multiplier(1.25, n_spills=2) == pytest.approx(0.625)
+
     batch = _make_batch(
         "prob_w",
         [_make_prescriber(prescriber_id="p0", slot_id="plan_0", sdpg_gate=1, advantage=0.5)],
-        [_make_coder(coder_id="c0", slot_id="plan_0", sdpg_gate=1, advantage=0.5)],
+        [
+            _make_coder(coder_id="c_fast12", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.30, n_spills=0),
+            _make_coder(coder_id="c_fast10", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.05, n_spills=0),
+            _make_coder(coder_id="c_sub10", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=0.90, n_spills=0),
+            _make_coder(coder_id="c_slow", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=0.72, n_spills=0),
+            _make_coder(coder_id="c_spill", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.30, n_spills=3),
+        ],
     )
     rows, _, _ = batches_to_self_distill_rows(
         [batch],
@@ -284,14 +307,29 @@ def test_exact_4_to_1_coder_to_prescriber_weighting(confidence_power: float):
         num_plans=3,
         confidence_power=confidence_power,
     )
-    assert len(rows) == 2
+    assert len(rows) == 6
+    assert all(0.0 < float(r["confidence"]) <= 1.0 for r in rows)
     ds = datasets.Dataset.from_list(rows)
     norm = confidence_normalizer(ds, None, "confidence", confidence_power)
     weights = confidence_weights(rows, "confidence", confidence_power, norm)
-    by_role = {r["role"]: float(w) for r, w in zip(rows, weights.tolist(), strict=True)}
-    ratio = by_role["coder"] / by_role["prescriber"]
-    assert ratio == pytest.approx(CODER_LOSS_WEIGHT / PRESCRIBER_LOSS_WEIGHT, rel=1e-4)
-    assert ratio == pytest.approx(4.0, rel=1e-4)
+    by_id = {r["id"]: float(w) for r, w in zip(rows, weights.tolist(), strict=True)}
+
+    w_p = by_id["prob_w_p0"]
+    w_12 = by_id["prob_w_c_fast12"]
+    w_10 = by_id["prob_w_c_fast10"]
+    w_09 = by_id["prob_w_c_sub10"]
+    w_07 = by_id["prob_w_c_slow"]
+    w_sp = by_id["prob_w_c_spill"]
+
+    # Exact linear 4:1 Coder:Prescriber base ratio at 1.0x speed tier
+    assert (w_10 / w_p) == pytest.approx(CODER_LOSS_WEIGHT / PRESCRIBER_LOSS_WEIGHT, rel=1e-4)
+    assert (w_10 / w_p) == pytest.approx(4.0, rel=1e-4)
+    # Exact speed-tier ordering: 1.25x > 1.00x > 0.65x > 0.35x, and 0.50x spill penalty
+    assert w_12 > w_10 > w_09 > w_07
+    assert (w_12 / w_10) == pytest.approx(1.25, rel=1e-4)
+    assert (w_09 / w_10) == pytest.approx(0.65, rel=1e-4)
+    assert (w_07 / w_10) == pytest.approx(0.35, rel=1e-4)
+    assert (w_sp / w_12) == pytest.approx(0.50, rel=1e-4)
 
 
 def test_role_stratified_energy_is_subsampling():
@@ -327,15 +365,20 @@ def test_role_stratified_energy_is_subsampling():
     assert p_hi_hits > 3 * p_lo_hits
     assert c_hi_hits > 3 * c_lo_hits
 
-    # Small-round floor: single-role 6 coders at keep_frac=0.5 must NOT collapse below 4 rows.
-    small_coders = [{"id": f"c_{i}", "role": "coder", "advantage": 0.5 + i * 0.1, "confidence": 1.0} for i in range(6)]
-    kept_small, _ = role_stratified_energy_is_subsample(small_coders, keep_frac=0.5, min_total_rows=4, seed=0)
-    assert len(kept_small) == 4
+    # Energy-IS guard: bypass completely whenever total rows < 16 (never shrink 7 -> 4 or 15 -> 8!).
+    small_7 = [{"id": f"c_{i}", "role": "coder", "advantage": 0.5 + i * 0.1, "confidence": 1.0} for i in range(7)]
+    kept_7, stats_7 = role_stratified_energy_is_subsample(small_7, keep_frac=0.5, seed=0)
+    assert len(kept_7) == 7 and stats_7["bypassed"] is True
 
-    # Tiny round <= 4 rows keeps all rows unchanged.
-    tiny = small_coders[:3]
-    kept_tiny, _ = role_stratified_energy_is_subsample(tiny, keep_frac=0.5, min_total_rows=4, seed=0)
-    assert len(kept_tiny) == 3
+    small_15 = [{"id": f"c_{i}", "role": "coder", "advantage": 0.5 + i * 0.1, "confidence": 1.0} for i in range(15)]
+    kept_15, stats_15 = role_stratified_energy_is_subsample(small_15, keep_frac=0.5, seed=0)
+    assert len(kept_15) == 15 and stats_15["bypassed"] is True
+
+    # Active when total rows >= 16: 16 rows at keep_frac=0.5 subsamples to 8 rows!
+    active_16 = [{"id": f"c_{i}", "role": "coder", "advantage": 0.5 + i * 0.1, "confidence": 1.0} for i in range(16)]
+    kept_16, stats_16 = role_stratified_energy_is_subsample(active_16, keep_frac=0.5, seed=0)
+    assert len(kept_16) == 8 and stats_16["bypassed"] is False
+    assert stats["bypassed"] is False
 
 
 def test_problem_grouped_ordering_activates_prefix_cache_for_bs_ge_2():
@@ -723,6 +766,31 @@ def test_build_coder_scoring_samples_uses_parent_coder_id_and_cli_defaults():
     # Verify CLI defaults for kernelforge_sdpg_bakeoff.py and eval_kernelforge.py
     b_args = bakeoff_parse_args(["--train_dataset", "train.jsonl", "--num_plans", "3", "--output_dir", "/tmp/out"])
     assert b_args.optimizer == "muon"
+    assert b_args.learning_rate is None
+    assert resolve_learning_rate(b_args.optimizer, b_args.learning_rate) == pytest.approx(4e-4)
+    assert resolve_learning_rate("adamw", None) == pytest.approx(8e-5)
+    assert resolve_learning_rate("muon", 1.5e-4) == pytest.approx(1.5e-4)
+    assert resolve_learning_rate("adamw", 3e-5) == pytest.approx(3e-5)
+
+    # Zero-waste cosine warmup schedule starts at 0.25 * lr on step 0 (NEVER 0.0!) and ramps to 1.0 * lr.
+    dummy_p = torch.nn.Parameter(torch.zeros(4))
+    dummy_opt = torch.optim.SGD([dummy_p], lr=4e-4)
+    sched = build_cosine_schedule_with_nonzero_warmup(dummy_opt, num_training_steps=40, warmup_init_factor=0.25)
+    step0_lr = sched.get_last_lr()[0]
+    assert step0_lr > 0.0 and step0_lr == pytest.approx(0.25 * 4e-4)
+    lrs = [step0_lr]
+    for _ in range(4):
+        dummy_opt.step()
+        sched.step()
+        lrs.append(sched.get_last_lr()[0])
+    # warmup_steps = max(1, 40 // 10) = 4 -> monotonic linear ramp reaching peak 4e-4 at step 4
+    assert lrs[0] < lrs[1] < lrs[2] < lrs[3] < lrs[4]
+    assert lrs[4] == pytest.approx(4e-4)
+    # Cosine decay decreases monotonically after peak
+    dummy_opt.step()
+    sched.step()
+    assert 0.0 < sched.get_last_lr()[0] < 4e-4
+
     assert b_args.reference_kl_coef == pytest.approx(0.02)
     assert b_args.confidence_power == pytest.approx(1.0)
     assert b_args.energy_is_keep_frac == pytest.approx(0.5)

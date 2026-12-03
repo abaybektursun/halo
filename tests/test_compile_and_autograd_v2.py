@@ -448,3 +448,76 @@ def test_colab_preflight_synthetic_decode_records_warmup_and_speedup(tmp_path: P
     assert bench["compiled"]["compile_warmup_s"] > 0.0
     assert bench["compile_warmup_s"] == bench["compiled"]["compile_warmup_s"]
     assert bench["decode_speedup_x"] is not None and bench["decode_speedup_x"] > 0
+
+
+def test_torch_compile_prompt_len_37_pointwise_cat_sympy_regression() -> None:
+    """Stage 2A regression: StaticCache + CompileConfig(mode='default') with prompt_len=37, hybrid_sliding+hybrid,
+    max_cache_len > sliding_window_size, and CUDA pointwise_cat lowering must never hit SymPy '37 - ((0))' crash."""
+    apply_inkling2_patches()
+    torch._dynamo.reset()
+
+    cfg = Inkling2LoopTextConfig(
+        vocab_size=256,
+        unpadded_vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        swa_num_attention_heads=4,
+        swa_num_key_value_heads=2,
+        swa_head_dim=16,
+        num_experts=4,
+        num_experts_per_tok=2,
+        n_layers_per_attn_res_block=1,
+        loop_layer_index_start=1,
+        loop_layer_index_end=2,
+        loop_num_passes=2,
+        loop_gate_rank=16,
+        sliding_window_size=40,
+        rel_extent=40,
+        eos_token_id=EOS_ID,
+        pad_token_id=PAD_ID,
+        bos_token_id=BOS_ID,
+        layer_types=["hybrid_sliding", "hybrid"],
+    )
+    torch.manual_seed(37)
+    model = Inkling2LoopForCausalLM(cfg).eval()
+    prompt_len = 37
+    max_new_tokens = 8  # crosses sliding_window_size=40 mid-decode (37 -> 45)
+    inp = torch.randint(10, 80, (2, prompt_len), dtype=torch.long)
+    mask = torch.ones_like(inp)
+    mask[0, :3] = 0
+
+    with torch.inference_mode():
+        out_eager = model.generate(
+            input_ids=inp,
+            attention_mask=mask,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            use_cache=True,
+            eos_token_id=EOS_ID,
+            pad_token_id=PAD_ID,
+        )
+
+    compile_cfg = CompileConfig(mode="default", fullgraph=False)
+    compile_cfg._compile_all_devices = True
+    # Force Inductor's pointwise_cat lowering on CPU to exercise the exact CUDA Identity() SymPy path.
+    with torch.inference_mode(), torch._inductor.config.patch(force_pointwise_cat=True):
+        out_compiled = model.generate(
+            input_ids=inp,
+            attention_mask=mask,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            use_cache=True,
+            cache_implementation="static",
+            max_cache_len=128,
+            compile_config=compile_cfg,
+            eos_token_id=EOS_ID,
+            pad_token_id=PAD_ID,
+        )
+
+    assert hasattr(model, "_compiled_call"), "Expected TorchInductor to compile the decode graph"
+    assert torch.equal(out_eager, out_compiled), "Compiled StaticCache output must match eager bit-for-bit"

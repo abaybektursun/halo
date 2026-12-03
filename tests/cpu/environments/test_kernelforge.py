@@ -50,6 +50,7 @@ from halo.environments.tasks.kernelforge.search_space import (
     build_prescriber_coder_prefix,
     compute_roofline_reward,
     normalize_episode_objective,
+    parse_strategist_plan_detailed,
     parse_strategist_portfolio_detailed,
     parse_strategist_portfolio_lenient,
     resolve_hardware_spec,
@@ -685,23 +686,30 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
         assert t0_presc_nw[0].raw_reward < batch_null_wins.null_plan_mean_reward  # yet trails NULL_PLAN!
         assert all(p.sdpg_gate == 0 for p in t0_presc_nw)  # non-canceling gate blocks bad-plan distillation!
 
-        # Exact R_compile gate on Turn-0 Coder & Delta R gate on Turn-1 Coder
+        # Turn-0 Coder gate (adv > 0 and correctness_passed) & Turn-1 Coder gate (delta_r > 0 or reward > r_compile)
         assert batch.compile_baseline_reward == pytest.approx(
             compile_baseline_reward(prob.to_dict(), {"compile_timing": {"median_ms": 0.15}, "eager_timing": {"median_ms": 1.0}}),
             abs=1e-5,
         )
         assert all(
-            c.sdpg_gate
-            == (1 if (c.advantage > 0.0 and c.reward > batch.compile_baseline_reward and c.verification.get("correctness_passed")) else 0)
+            c.sdpg_gate == (1 if (c.advantage > 0.0 and c.verification.get("correctness_passed")) else 0)
             for c in t0_coders
         )
         assert all(
             c.sdpg_gate
-            == (1 if (c.advantage > 0.0 and (c.delta_reward or 0.0) > 0.0 and c.verification.get("correctness_passed")) else 0)
+            == (
+                1
+                if (
+                    c.advantage > 0.0
+                    and c.verification.get("correctness_passed")
+                    and ((c.delta_reward or 0.0) > 0.0 or c.reward > batch.compile_baseline_reward)
+                )
+                else 0
+            )
             for c in t1_coders
         )
         assert all(c.parent_coder_id is not None for c in t1_coders)
-        assert all(c.sdpg_gate == 0 for c in t0_coders if c.slot_id == "plan_1")
+        assert all(c.sdpg_gate == 0 for c in t0_coders if c.slot_id == "plan_2")
 
         # Top-2 distinct Turn-0 parents (distinct slot + AST + reward) prevent Turn-1 Delta R cancellation!
         assert len(batch.turn1_parent_codes) == 2
@@ -1314,6 +1322,134 @@ def test_ultra_lean_turn0_prescriber_schema_token_budget_and_non_clamping():
     unclosed_py = "```python\n" + CLEAN_TRITON_KERNEL[:-10]
     extracted_unclosed = extract_python_source(unclosed_py)
     assert extracted_unclosed is not None and not extracted_unclosed.startswith("```")
+
+
+def test_iter3_non_dot_block_k_normalization_prompts_and_turn1_rescue_gate():
+    """Iter-3 fixes: non-dot block_k=5 normalizes to None (plan_valid=True), prompts enforce tile/stride physics,
+    Turn-0 passes positive-advantage sub-compile kernels, and Turn-1 rescues fast >r_compile kernels with delta_r < 0."""
+    prob = build_op_dag(seed=808, target_arch="SM90", family="dynamic_shortconv_gated_fuse", scale_profile="small")
+    prefix = build_prescriber_coder_prefix(prob)
+
+    # 1. Prescriber Turn-0/Turn-1 & Coder prompt physics directives
+    t0_prompt = format_prescriber_turn0_prompt(prefix, num_plans=3)
+    t1_prompt = format_prescriber_turn1_prompt(prefix, CLEAN_TRITON_KERNEL, "<zygote_diag_60tok>ok</zygote_diag_60tok>")
+    for pp in (t0_prompt, t1_prompt):
+        assert "BLOCK_M * BLOCK_N <= 4096" in pp
+        assert "Omit `BLOCK_K` for non-GEMM / conv-tap loops" in pp
+    c0_prompt = format_coder_turn0_prompt(prefix, prob.recommended_plan)
+    assert "Specialize unit inner stride" in c0_prompt and "ld.global.v4" in c0_prompt
+
+    # 2. Non-dot block_k=5 normalizes cleanly to block_k=None -> plan_valid=True (both dict/JSON & direct validation).
+    conv_plan_dict = {
+        "layout_family": "persistent_rowsweep",
+        "tile_budget": {"BLOCK_M": 4, "BLOCK_N": 256, "BLOCK_K": 5, "num_warps": 4, "num_stages": 2},
+        "fusion_boundary": "single_pass_shortconv_gate",
+        "epilogue_strategy": "in_reg_silu_residual",
+        "math_transform": "register_5tap_shift_window",
+    }
+    parsed_plan, plan_valid, errs, raw_ok, repaired = parse_strategist_plan_detailed(
+        json.dumps(conv_plan_dict),
+        default_problem_id=prob.problem_id,
+        default_target_hardware="SM90",
+        default_bottleneck_class=prob.bottleneck_class,
+    )
+    assert parsed_plan is not None
+    assert plan_valid is True and not errs and raw_ok is True and repaired is False
+    assert parsed_plan.tile_budget.block_k is None
+
+    # Direct validate_strategist_plan on a StrategistPlan with uses_tl_dot=False and block_k=5 also succeeds.
+    direct_nondot = StrategistPlan(
+        problem_id=prob.problem_id,
+        bottleneck_class="memory_bound_fusion",
+        target_hardware="SM90",
+        tile_budget=TileBudget(block_m=4, block_n=256, block_k=5, num_warps=4, num_stages=2),
+        do_not_specialize_contract=prob.recommended_plan.do_not_specialize_contract,
+        uses_tl_dot=False,
+    )
+    res_nondot = validate_strategist_plan(direct_nondot)
+    assert res_nondot.valid is True and not res_nondot.errors and direct_nondot.tile_budget.block_k is None
+
+    # Yet uses_tl_dot=True with block_k=5 MUST STILL be rejected!
+    direct_dot = StrategistPlan(
+        problem_id=prob.problem_id,
+        bottleneck_class="grouped_gemm_epilogue",
+        target_hardware="SM90",
+        tile_budget=TileBudget(block_m=64, block_n=64, block_k=5, num_warps=4, num_stages=2),
+        do_not_specialize_contract=prob.recommended_plan.do_not_specialize_contract,
+        uses_tl_dot=True,
+    )
+    res_dot = validate_strategist_plan(direct_dot)
+    assert res_dot.valid is False and any("block_k=5" in e for e in res_dot.errors)
+
+    # 3. Turn-0 sub-compile positive-advantage gate + Turn-1 >r_compile rescue gate (1.203x under 1.235x parent).
+    code_parent_fast = CLEAN_TRITON_KERNEL                                             # 1.235x (0.1215 ms vs 0.15 ms)
+    code_parent_sub = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=512")       # 0.85x  (0.1765 ms vs 0.15 ms)
+    code_t0_fail = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=256")          # parity fail
+    code_t1_rescue = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=2048")       # 1.203x (0.1247 ms vs 0.15 ms)
+    code_t1_crash = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=128")         # runtime crash
+
+    def _verifier(payload: dict) -> dict:
+        cand = payload["raw_candidate_code"]
+        if "BLOCK_V=1024" in cand:
+            cand_ms, corr, crashed = 0.15 / 1.235, True, False
+        elif "BLOCK_V=2048" in cand:
+            cand_ms, corr, crashed = 0.15 / 1.203, True, False
+        elif "BLOCK_V=512" in cand:
+            cand_ms, corr, crashed = 0.15 / 0.85, True, False
+        elif "BLOCK_V=256" in cand:
+            cand_ms, corr, crashed = 0.25, False, False
+        else:
+            cand_ms, corr, crashed = None, False, True
+        return {
+            "ast_passed": True,
+            "correctness_passed": corr,
+            "crashed": crashed,
+            "candidate_timing": {"median_ms": cand_ms} if cand_ms is not None else None,
+            "compile_timing": {"median_ms": 0.15},
+            "eager_timing": {"median_ms": 1.00},
+            "kernels_metadata": [{"kernel_name": "_k", "n_regs": 40, "n_spills": 0, "ptx": {"vec4_load_ratio": 1.0}}],
+            "privileged_feedback": "<privileged_compiler_feedback arch='SM90'>ok</privileged_compiler_feedback>",
+        }
+
+    env = KernelForgeEnvironment(target_arch="SM90", verifier_fn=_verifier)
+    try:
+        # Turn-0 sub-compile 0.85x beats failing siblings -> adv > 0 & correctness_passed -> sdpg_gate == 1!
+        col_sub = PrescriberCoderCollector(env, num_plans=0, coders_per_slot=3, enable_turn1=False)
+        b_sub = col_sub.collect(
+            prob,
+            prescriber_generate_fn=None,
+            coder_generate_fn=lambda prompts: [
+                f"```python\n{code_parent_sub if i == 0 else code_t0_fail}\n```" for i in range(len(prompts))
+            ],
+        )
+        t0_sub = [c for c in b_sub.coders if c.turn == 0]
+        assert t0_sub[0].reward < b_sub.compile_baseline_reward
+        assert t0_sub[0].advantage > 0.0 and t0_sub[0].sdpg_gate == 1
+        assert t0_sub[1].sdpg_gate == 0 and t0_sub[2].sdpg_gate == 0
+
+        # Turn-1 rescue: parent_0 is 1.235x, child emits 1.203x (delta_r < 0, yet reward > r_compile & adv > 0 -> gate=1!).
+        col_t1 = PrescriberCoderCollector(
+            env, num_plans=0, coders_per_slot=3, enable_turn1=True, turn1_branches=2, turn1_coders_per_parent=1
+        )
+        t0_seq = [code_parent_fast, code_parent_sub, code_t0_fail]
+        t1_seq = [code_t1_rescue, code_t1_crash]
+
+        def _gen_rescue(prompts: list[str]) -> list[str]:
+            if "[TURN: 0]" in prompts[0]:
+                return [f"```python\n{c}\n```" for c in t0_seq]
+            return [f"```python\n{c}\n```" for c in t1_seq]
+
+        b_res = col_t1.collect(prob, prescriber_generate_fn=None, coder_generate_fn=_gen_rescue)
+        t1_res = [c for c in b_res.coders if c.turn == 1]
+        assert len(t1_res) == 2
+        rescued = t1_res[0]
+        assert (rescued.delta_reward or 0.0) < 0.0
+        assert rescued.reward > b_res.compile_baseline_reward
+        assert rescued.advantage > 0.0
+        assert rescued.sdpg_gate == 1
+        assert t1_res[1].sdpg_gate == 0
+    finally:
+        env.close()
 
 
 if __name__ == "__main__":

@@ -17,6 +17,8 @@ from transformers import Inkling2LoopForCausalLM, Inkling2LoopTextConfig, Logits
 from scripts.environments.inference.local_hf_generator import (
     LocalInklingGenerator,
     ThinkCapTransitionProcessor,
+    _GenerationTimingProcessor,
+    _should_compact_rows,
     plan_generation_chunks,
     select_compile_bucket,
 )
@@ -522,3 +524,164 @@ def test_auto_prefill_chunk_size_and_multitoken_special_fallback() -> None:
     assert len(model2.calls) == 2
     assert outs == ["codecodecode"]
     assert gen_fb.get_generation_summary()["coder"]["forced_think_cap_rate"] == 1.0
+
+
+def test_bs64_prefill_budget_and_compaction_policy() -> None:
+    """Verify default 16384 prefill budget caps bs=64 prefill cleanly and compaction triggers on 25% drop / T<=8."""
+    model = _SinglePassSpyModel()
+    tok = _MockSinglePassTok()
+    gen = LocalInklingGenerator(model, tok, batch_size=64, temperature=0.0)
+    assert gen.prefill_token_budget == 16384
+    # bs=64 x prompt_len=900 -> seq-chunk 256 (16384 tokens) for model.generate, batch-chunk 16 (14400 tokens) for compaction!
+    assert gen._resolve_prefill_chunk_size(64, 900) == 256
+    assert gen._resolve_prefill_batch_size(64, 900) == 16
+    assert gen._resolve_prefill_batch_size(64, 1536) == 10
+    assert gen._resolve_prefill_batch_size(16, 900) == 16
+
+    # Compaction hysteresis policy: avoid thrashing on small drops, compact at >=25% or when entering T<=8 Triton fast path.
+    assert _should_compact_rows(64, 64) is False
+    assert _should_compact_rows(64, 60) is False
+    assert _should_compact_rows(64, 48) is True
+    assert _should_compact_rows(12, 10) is False
+    assert _should_compact_rows(10, 8) is True  # crosses T<=8 Triton gather_mm 4x fast path!
+    assert _should_compact_rows(4, 3) is True  # tiny tail sheds immediately
+    assert _should_compact_rows(4, 0) is False
+
+
+def test_compacting_decode_bit_for_bit_parity_on_real_tiny_inkling2_with_conv_states() -> None:
+    """Verify batch-chunked prefill + mid-decode finished-row compaction matches eager model.generate() bit-for-bit
+    on real tiny Inkling2LoopForCausalLM (with hybrid_sliding+hybrid conv_states, left padding, and ThinkCap)."""
+    from peft import LoraConfig, get_peft_model  # noqa: PLC0415
+
+    from halo.models.families.inkling2 import apply_inkling2_patches  # noqa: PLC0415
+
+    apply_inkling2_patches()
+    cfg = Inkling2LoopTextConfig(
+        vocab_size=128,
+        unpadded_vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        swa_num_attention_heads=4,
+        swa_num_key_value_heads=2,
+        swa_head_dim=16,
+        num_experts=4,
+        num_experts_per_tok=2,
+        n_layers_per_attn_res_block=1,
+        loop_layer_index_start=1,
+        loop_layer_index_end=2,
+        loop_num_passes=2,
+        loop_gate_rank=16,
+        sliding_window_size=32,
+        rel_extent=32,
+        eos_token_id=EOS_ID,
+        pad_token_id=PAD_ID,
+        bos_token_id=BOS_ID,
+        layer_types=["hybrid_sliding", "hybrid"],
+    )
+    torch.manual_seed(19)
+    base_model = Inkling2LoopForCausalLM(cfg).eval()
+
+    # Left-padded 6-row batch with varying prompt lengths (0..5 left-pad tokens).
+    prompt_w = 18
+    inp = torch.randint(10, 80, (6, prompt_w), dtype=torch.long)
+    mask = torch.ones_like(inp)
+    for r_i in range(6):
+        if r_i > 0:
+            inp[r_i, :r_i] = PAD_ID
+            mask[r_i, :r_i] = 0
+
+    # First run unconstrained greedy decode to pick a real token emitted early by a subset of rows so compaction fires
+    # naturally on unmodified model weights (some rows finish before think_cap, others continue past think_cap).
+    with torch.inference_mode():
+        probe = base_model.generate(
+            input_ids=inp,
+            attention_mask=mask,
+            max_new_tokens=12,
+            do_sample=False,
+            use_cache=True,
+            eos_token_id=None,
+            pad_token_id=PAD_ID,
+        )
+    # Pick two real early tokens (steps 1-2 on rows 0 & 2) plus a post-think-cap token (step 9 on row 4) so
+    # >=2 rows finish early (2/6 = 33% >= 25% threshold -> compaction before think_cap) and another finishes later
+    # (4 -> 3 tiny-tail compaction after think_cap), exercising conv_states + left-pad + ThinkCap compaction end-to-end!
+    probe_gen = probe[:, prompt_w:]
+    eos_set: list[int] = []
+    for r_i, step_i in ((0, 1), (2, 2), (4, 9)):
+        cand = int(probe_gen[r_i, step_i].item())
+        if cand not in (PAD_ID, CT_ID, END_MSG_ID, MSG_MODEL_ID) and cand not in eos_set:
+            eos_set.append(cand)
+    assert len(eos_set) >= 2
+
+    def _trim(toks: list[int]) -> tuple[list[int], bool]:
+        for idx_t, tok in enumerate(toks):
+            if tok in eos_set:
+                return toks[: idx_t + 1], True
+        return toks, False
+
+    peft_model = get_peft_model(
+        base_model, LoraConfig(r=4, lora_alpha=8, target_modules=["linear"], bias="none")
+    ).eval()
+
+    for model_obj in (base_model, peft_model):
+        gen = LocalInklingGenerator(
+            model_obj,
+            _MockSinglePassTok(),
+            batch_size=6,
+            temperature=0.0,
+            prefill_batch_size=2,  # forces 3x batch-chunked prefill + DynamicCache concatenation!
+            compact_finished=True,
+        )
+        think_cap = 4
+        max_new = 12
+        proc_ref = ThinkCapTransitionProcessor(
+            prompt_len=prompt_w,
+            think_cap=think_cap,
+            content_text_id=CT_ID,
+            transition_ids=TRANSITION_IDS,
+            end_msg_id=END_MSG_ID,
+            eos_token_id=eos_set,
+        )
+        proc_cmp = ThinkCapTransitionProcessor(
+            prompt_len=prompt_w,
+            think_cap=think_cap,
+            content_text_id=CT_ID,
+            transition_ids=TRANSITION_IDS,
+            end_msg_id=END_MSG_ID,
+            eos_token_id=eos_set,
+        )
+        timer_cmp = _GenerationTimingProcessor(sync_cuda=False)
+        with torch.inference_mode():
+            ref_seq = model_obj.generate(
+                input_ids=inp,
+                attention_mask=mask,
+                max_new_tokens=max_new,
+                do_sample=False,
+                use_cache=True,
+                eos_token_id=eos_set,
+                pad_token_id=PAD_ID,
+                logits_processor=LogitsProcessorList([proc_ref]),
+            )
+            cmp_rows, cmp_forced, n_compactions = gen._generate_with_row_compaction(
+                input_ids=inp,
+                attention_mask=mask,
+                max_new_tokens=max_new,
+                do_sample=False,
+                eos_id=eos_set,
+                pad_id=PAD_ID,
+                timer_proc=timer_cmp,
+                think_proc=proc_cmp,
+                eff_prefill_bs=2,
+                trim_fn=_trim,
+            )
+
+        ref_rows = [_trim(ref_seq[r_i, prompt_w:].tolist()) for r_i in range(6)]
+        assert cmp_rows == ref_rows, f"Compacted decode drifted from eager reference: {cmp_rows} != {ref_rows}"
+        assert cmp_forced == proc_ref.forced_count(valid_rows=6)
+        assert timer_cmp.t_first_token is not None
+        assert n_compactions >= 1, "Expected at least one finished-row compaction during decode"

@@ -237,7 +237,13 @@ def _build_synthetic_inkling_model(device: str) -> tuple[Any, dict[str, int]]:
     """Construct a tiny real Inkling2LoopForCausalLM for fast decode & ThinkCapTransitionProcessor verification."""
     from transformers import Inkling2LoopForCausalLM, Inkling2LoopTextConfig  # noqa: PLC0415
 
-    default_cfg = Inkling2LoopTextConfig()
+    try:
+        from halo.models.families.inkling2 import apply_inkling2_patches  # noqa: PLC0415
+
+        apply_inkling2_patches()
+    except Exception:  # pragma: no cover - standalone CPU venv fallback
+        pass
+
     cfg = Inkling2LoopTextConfig(
         vocab_size=256,
         unpadded_vocab_size=256,
@@ -248,15 +254,22 @@ def _build_synthetic_inkling_model(device: str) -> tuple[Any, dict[str, int]]:
         num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=16,
+        swa_num_attention_heads=4,
+        swa_num_key_value_heads=2,
+        swa_head_dim=16,
         num_experts=4,
         num_experts_per_tok=2,
-        loop_start_layer=1,
-        loop_end_layer=3,
+        n_layers_per_attn_res_block=1,
+        loop_layer_index_start=1,
+        loop_layer_index_end=3,
         loop_num_passes=2,
+        loop_gate_rank=16,
+        sliding_window_size=64,
+        rel_extent=64,
         eos_token_id=2,
         pad_token_id=0,
         bos_token_id=1,
-        layer_types=default_cfg.layer_types[:4],
+        layer_types=["hybrid_sliding", "hybrid", "hybrid_sliding", "hybrid"],
     )
     dtype = torch.bfloat16 if device.startswith("cuda") and torch.cuda.is_available() else torch.float32
     model = Inkling2LoopForCausalLM(cfg).to(device=device, dtype=dtype).eval()
@@ -294,7 +307,7 @@ def run_decode_microbenchmark(
         end_msg_id = sp["end_msg_id"]
         msg_model_id = sp["msg_model_id"]
         ct_id = sp["content_text_id"]
-        prompt_len = 32
+        prompt_len = 37
         torch.manual_seed(42)
         input_ids = torch.randint(10, 80, (num_prompts, prompt_len), dtype=torch.long, device=eff_device)
         attention_mask = torch.ones_like(input_ids)

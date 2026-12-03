@@ -27,7 +27,7 @@ import torch
 import yaml
 from peft import LoraConfig, PeftModel, get_peft_model
 from torch.utils.data import Sampler
-from transformers import TrainerCallback, get_cosine_schedule_with_warmup
+from transformers import TrainerCallback
 from trl import SFTConfig
 
 from halo.data.collators.self_distill import SelfDistillTextCollator, confidence_normalizer
@@ -285,21 +285,84 @@ def score_batches_with_whitecircle(
     return scores
 
 
+_MAX_CODER_SPEED_MULT = 1.25
+DEFAULT_LR_BY_OPTIMIZER: dict[str, float] = {
+    "muon": 4e-4,
+    "adamw": 8e-5,
+}
+
+
+def resolve_learning_rate(optimizer_name: str, learning_rate: float | None) -> float:
+    """Resolve effective peak learning rate from explicit CLI flag or calibrated optimizer default."""
+    if learning_rate is not None:
+        lr = float(learning_rate)
+        if not math.isfinite(lr) or lr <= 0.0:
+            raise ValueError(f"learning_rate must be finite and > 0, got {learning_rate}")
+        return lr
+    choice = str(optimizer_name).strip().lower()
+    if choice not in DEFAULT_LR_BY_OPTIMIZER:
+        raise ValueError(f"Unsupported optimizer={optimizer_name!r}; expected 'muon' or 'adamw'.")
+    return DEFAULT_LR_BY_OPTIMIZER[choice]
+
+
+def build_cosine_schedule_with_nonzero_warmup(
+    optimizer: torch.optim.Optimizer,
+    *,
+    num_training_steps: int,
+    num_warmup_steps: int | None = None,
+    warmup_init_factor: float = 0.25,
+    min_lr_ratio: float = 0.0,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    """Cosine decay schedule with linear warmup starting at ``warmup_init_factor * lr`` on step 0 (never 0.0)."""
+    total = max(1, int(num_training_steps))
+    warmup = max(1, total // 10) if num_warmup_steps is None else max(1, int(num_warmup_steps))
+    init_f = float(warmup_init_factor)
+    min_f = float(min_lr_ratio)
+
+    def lr_lambda(current_step: int) -> float:
+        if current_step < warmup:
+            return init_f + (1.0 - init_f) * (float(current_step) / float(warmup))
+        denom = max(1, total - warmup)
+        progress = min(1.0, max(0.0, float(current_step - warmup) / float(denom)))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_f + (1.0 - min_f) * cosine
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+def _coder_speed_tier_multiplier(speedup_vs_compile: float, *, n_spills: int = 0) -> float:
+    """Speed-tiered Coder confidence multiplier with register-spill penalty."""
+    s = float(speedup_vs_compile)
+    if s >= 1.2:
+        mult = 1.25
+    elif s >= 1.0:
+        mult = 1.00
+    elif s >= 0.8:
+        mult = 0.65
+    else:
+        mult = 0.35
+    if int(n_spills) > 0:
+        mult *= 0.50
+    return mult
+
+
 def _compute_role_confidence(
     role_weight: float,
     advantage: float,
     *,
     confidence_power: float = 1.0,
+    tier_multiplier: float = 1.0,
 ) -> float:
-    """Compute collator confidence so effective weight preserves linear ``role_weight`` (e.g. 0.25:1.0 = 1:4)
-    without squaring distortion even if ``confidence_power != 1.0``."""
+    """Compute collator confidence in ``(0, 1]`` preserving linear ``role_weight * tier_multiplier`` ratios
+    (exact 4:1 Coder:Prescriber at ``tier_multiplier=1.0``) without clamping or squaring distortion."""
     power = float(confidence_power)
     if power <= 0.0:
         raise ValueError(f"confidence_power must be > 0, got {confidence_power}")
-    rw = min(1.0, max(1e-4, float(role_weight)))
+    eff_weight = max(1e-4, float(role_weight) * max(1e-4, float(tier_multiplier)))
+    norm_weight = min(1.0, max(1e-4, eff_weight / _MAX_CODER_SPEED_MULT))
     adv_factor = 0.70 + 0.30 * min(1.0, max(0.0, float(advantage)))
-    # Pre-apply (1/power) root to role_weight so collator's (conf ** power) yields exact linear role_weight!
-    role_base = rw ** (1.0 / power)
+    # Pre-apply (1/power) root to norm_weight so collator's (conf ** power) yields exact linear ratios!
+    role_base = norm_weight ** (1.0 / power)
     return round(min(1.0, max(1e-4, role_base * adv_factor)), 6)
 
 
@@ -309,19 +372,26 @@ def role_stratified_energy_is_subsample(
     keep_frac: float = 0.5,
     min_rows_per_role: int = 2,
     min_total_rows: int = 4,
+    min_rows_to_subsample: int = 16,
     seed: int = 0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Role-stratified Energy-IS subsampling weighted by ``|advantage|`` independently across Prescriber and Coder."""
     n_in = len(rows)
     frac = float(keep_frac)
-    if n_in == 0 or frac >= 1.0 or n_in <= int(min_total_rows):
+    if n_in == 0 or frac >= 1.0 or n_in < int(min_rows_to_subsample) or n_in <= int(min_total_rows):
         by_role: dict[str, dict[str, int]] = {}
         for r in rows:
             role = str(r.get("role", "coder"))
             entry = by_role.setdefault(role, {"input": 0, "kept": 0})
             entry["input"] += 1
             entry["kept"] += 1
-        return list(rows), {"keep_frac": frac, "input_rows": n_in, "kept_rows": n_in, "by_role": by_role}
+        return list(rows), {
+            "keep_frac": frac,
+            "input_rows": n_in,
+            "kept_rows": n_in,
+            "bypassed": True,
+            "by_role": by_role,
+        }
     if frac <= 0.0:
         raise ValueError(f"energy_is_keep_frac must be in (0, 1], got {keep_frac}")
 
@@ -374,6 +444,7 @@ def role_stratified_energy_is_subsample(
         "keep_frac": frac,
         "input_rows": n_in,
         "kept_rows": len(kept_rows),
+        "bypassed": False,
         "by_role": by_role_stats,
     }
 
@@ -858,10 +929,19 @@ def batches_to_self_distill_rows(
             gate_wins += 1
             coder_gate_wins += 1
             coder_selected += 1
+            speedup_c = float(c.reward_breakdown.get("speedup_vs_compile", 0.0))
+            kms = (c.verification or {}).get("kernels_metadata") or []
+            n_spills = (
+                sum(int(k.get("n_spills", 0) or 0) for k in kms)
+                if kms
+                else int((getattr(c, "summary_flags", None) or {}).get("n_spills", 0) or 0)
+            )
+            speed_mult = _coder_speed_tier_multiplier(speedup_c, n_spills=n_spills)
             conf = _compute_role_confidence(
                 CODER_LOSS_WEIGHT,
                 float(c.advantage),
                 confidence_power=confidence_power,
+                tier_multiplier=speed_mult,
             )
             selected.append(
                 _format_sd_row(
@@ -881,13 +961,15 @@ def batches_to_self_distill_rows(
                         "turn": c.turn,
                         "r_compile": b.compile_baseline_reward,
                         "reward": adj_reward,
-                        "speedup_vs_compile": c.reward_breakdown.get("speedup_vs_compile", 0.0),
+                        "speedup_vs_compile": speedup_c,
                     },
                     meta={
                         "sdpg_gate": eff_gate,
                         "advantage": float(c.advantage),
                         "reward": adj_reward,
                         "loss_weight": float(CODER_LOSS_WEIGHT),
+                        "speed_tier_multiplier": float(speed_mult),
+                        "n_spills": int(n_spills),
                         "correctness_passed": True,
                         "ast_passed": True,
                         "slot_id": slot_key,
@@ -1269,7 +1351,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--train_micro_batch_size", type=int, default=2, help="Per-device micro-batch size (>=2 activates shared-prefix KV cache).")
     p.add_argument("--grad_accum_steps", type=int, default=8)
     p.add_argument("--optimizer", default="muon", choices=["muon", "adamw"], help="Optimizer for LoRA updates (default: Streaming Muon).")
-    p.add_argument("--learning_rate", type=float, default=5e-5)
+    p.add_argument(
+        "--learning_rate",
+        type=float,
+        default=None,
+        help="Peak learning rate (default: auto-resolved to 4e-4 for muon, 8e-5 for adamw).",
+    )
     p.add_argument("--lora_r", type=int, default=16)
     p.add_argument("--lora_alpha", type=int, default=32)
     p.add_argument("--max_length", type=int, default=8192)
@@ -1350,16 +1437,19 @@ def main() -> None:
     model.print_trainable_parameters()
 
     total_steps = args.num_rounds * args.steps_per_round
+    effective_lr = resolve_learning_rate(args.optimizer, args.learning_rate)
+    logger.info("Resolved optimizer=%s learning_rate=%.6g", args.optimizer, effective_lr)
     optimizer = build_bakeoff_optimizer(
         model,
         optimizer_name=args.optimizer,
-        lr=args.learning_rate,
+        lr=effective_lr,
         weight_decay=0.01,
     )
-    scheduler = get_cosine_schedule_with_warmup(
+    scheduler = build_cosine_schedule_with_nonzero_warmup(
         optimizer,
-        num_warmup_steps=max(2, total_steps // 10),
         num_training_steps=max(1, total_steps),
+        num_warmup_steps=max(1, total_steps // 10),
+        warmup_init_factor=0.25,
     )
 
     sst_hooks: list[Any] = []
@@ -1519,7 +1609,7 @@ def main() -> None:
                     max_steps=args.steps_per_round,
                     per_device_train_batch_size=max(1, int(args.train_micro_batch_size)),
                     gradient_accumulation_steps=args.grad_accum_steps,
-                    learning_rate=args.learning_rate,
+                    learning_rate=effective_lr,
                     bf16=True,
                     gradient_checkpointing=use_gc,
                     gradient_checkpointing_kwargs={"use_reentrant": True} if use_gc else None,
@@ -1623,7 +1713,7 @@ def main() -> None:
                 "train_micro_batch_size": args.train_micro_batch_size,
                 "grad_accum_steps": args.grad_accum_steps,
                 "optimizer": args.optimizer,
-                "learning_rate": args.learning_rate,
+                "learning_rate": effective_lr,
                 "reference_kl_coef": args.reference_kl_coef,
                 "confidence_power": args.confidence_power,
                 "energy_is_keep_frac": args.energy_is_keep_frac,

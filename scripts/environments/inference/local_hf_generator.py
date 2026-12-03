@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import inspect
 import json
 import logging
 import math
@@ -15,6 +17,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from transformers import AutoTokenizer, CompileConfig, LogitsProcessor, LogitsProcessorList
+from transformers.generation.logits_process import TemperatureLogitsWarper, TopPLogitsWarper
 
 from scripts.environments.inference.fast_inkling2_decode import FAST_DECODE_MODES, enable_fast_inkling2_decode
 
@@ -211,6 +214,13 @@ class ThinkCapTransitionProcessor(LogitsProcessor):
         mask = self._forced_mask if valid_rows is None else self._forced_mask[:valid_rows]
         return [bool(v) for v in mask.tolist()]
 
+    def select_rows(self, keep_indices: torch.Tensor) -> None:
+        """Compact internal per-row state after mid-decode finished-row pruning."""
+        if self._cursor is not None:
+            self._cursor = self._cursor.index_select(0, keep_indices.to(self._cursor.device))
+        if self._forced_mask is not None:
+            self._forced_mask = self._forced_mask.index_select(0, keep_indices.to(self._forced_mask.device))
+
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         self.steps_called += 1
         gen_len = int(input_ids.shape[1]) - self.prompt_len
@@ -341,6 +351,154 @@ def _model_supports_prefill_chunk_size(model: Any) -> bool:
     return base is not None and hasattr(base, "_prefill")
 
 
+def _unwrap_base_causal_lm(model: Any) -> Any:
+    target = model
+    if hasattr(target, "get_base_model") and callable(target.get_base_model):
+        with contextlib.suppress(Exception):
+            target = target.get_base_model()
+    elif hasattr(target, "base_model"):
+        base = target.base_model
+        target = getattr(base, "model", base)
+    return target
+
+
+def _cache_kwarg_name(model: Any) -> str | None:
+    target = _unwrap_base_causal_lm(model)
+    try:
+        params = inspect.signature(target.forward).parameters
+    except (TypeError, ValueError):
+        return None
+    if "cache" in params:
+        return "cache"
+    if "past_key_values" in params:
+        return "past_key_values"
+    return None
+
+
+def _model_supports_logits_to_keep(model: Any) -> bool:
+    target = _unwrap_base_causal_lm(model)
+    try:
+        return "logits_to_keep" in inspect.signature(target.forward).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _model_supports_compacting_decode(model: Any) -> bool:
+    return (
+        callable(getattr(model, "prepare_inputs_for_generation", None))
+        and _cache_kwarg_name(model) is not None
+        and type(model).forward is not torch.nn.Module.forward
+    )
+
+
+def _extract_cache_from_outputs(outputs: Any) -> Any | None:
+    cache = getattr(outputs, "cache", None)
+    if cache is not None:
+        return cache
+    return getattr(outputs, "past_key_values", None)
+
+
+def _select_state_container_rows(container: Any, idx: torch.Tensor) -> Any:
+    if isinstance(container, dict):
+        return {
+            key: (val.index_select(0, idx.to(val.device)) if torch.is_tensor(val) and val.numel() > 0 else val)
+            for key, val in container.items()
+        }
+    if torch.is_tensor(container) and container.numel() > 0:
+        return container.index_select(0, idx.to(container.device))
+    return container
+
+
+def _concat_state_containers(containers: Sequence[Any]) -> Any:
+    first = containers[0]
+    if isinstance(first, dict):
+        out: dict[Any, Any] = {}
+        for key, val in first.items():
+            if torch.is_tensor(val) and val.numel() > 0:
+                out[key] = torch.cat([c[key] for c in containers], dim=0)
+            else:
+                out[key] = val
+        return out
+    if torch.is_tensor(first) and first.numel() > 0:
+        return torch.cat(list(containers), dim=0)
+    return first
+
+
+def _compact_dynamic_cache(cache: Any, keep_indices: torch.Tensor) -> Any:
+    """In-place batch-row compaction across DynamicCache KV tensors and Inkling-2 conv/recurrent states."""
+    idx = keep_indices.to(dtype=torch.long)
+    layers = getattr(cache, "layers", None)
+    if layers is not None:
+        for layer in layers:
+            for attr in ("keys", "values"):
+                tensor = getattr(layer, attr, None)
+                if torch.is_tensor(tensor) and tensor.numel() > 0:
+                    setattr(layer, attr, tensor.index_select(0, idx.to(tensor.device)))
+            for state_attr in ("conv_states", "recurrent_states"):
+                state = getattr(layer, state_attr, None)
+                if state is not None:
+                    setattr(layer, state_attr, _select_state_container_rows(state, idx))
+        return cache
+    if isinstance(cache, tuple):
+        return tuple(
+            tuple(
+                tensor.index_select(0, idx.to(tensor.device)) if torch.is_tensor(tensor) else tensor
+                for tensor in entry
+            )
+            for entry in cache
+        )
+    if hasattr(cache, "batch_select_indices"):
+        cache.batch_select_indices(idx)
+        return cache
+    raise TypeError(f"Unsupported cache type {type(cache).__name__} for finished-row compaction.")
+
+
+def _concat_dynamic_caches(caches: Sequence[Any]) -> Any:
+    """Concatenate batch-chunked prefill DynamicCaches along batch dim 0 (preserving Inkling-2 conv states)."""
+    if len(caches) == 1:
+        return caches[0]
+    first = caches[0]
+    layers = getattr(first, "layers", None)
+    if layers is not None:
+        for l_idx, layer in enumerate(layers):
+            peer_layers = [c.layers[l_idx] for c in caches]
+            for attr in ("keys", "values"):
+                tensor = getattr(layer, attr, None)
+                if torch.is_tensor(tensor) and tensor.numel() > 0:
+                    setattr(layer, attr, torch.cat([getattr(pl, attr) for pl in peer_layers], dim=0))
+            for state_attr in ("conv_states", "recurrent_states"):
+                state = getattr(layer, state_attr, None)
+                if state is not None:
+                    setattr(layer, state_attr, _concat_state_containers([getattr(pl, state_attr) for pl in peer_layers]))
+        return first
+    if isinstance(first, tuple):
+        return tuple(
+            tuple(
+                torch.cat([c[l_idx][t_idx] for c in caches], dim=0) if torch.is_tensor(entry) else entry
+                for t_idx, entry in enumerate(layer_tuple)
+            )
+            for l_idx, layer_tuple in enumerate(first)
+        )
+    raise TypeError(f"Unsupported cache type {type(first).__name__} for batch-chunked prefill concatenation.")
+
+
+def _should_compact_rows(
+    cur_bs: int,
+    num_active: int,
+    *,
+    min_drop_fraction: float = 0.25,
+    fast_kernel_bs: int = 8,
+) -> bool:
+    """Compact when >=25% rows finished, when crossing into the T<=8 Triton fast path, or on tiny tails (<=4)."""
+    if num_active <= 0 or num_active >= cur_bs:
+        return False
+    if cur_bs > fast_kernel_bs >= num_active:
+        return True
+    if cur_bs <= 4:
+        return True
+    return (cur_bs - num_active) / cur_bs >= min_drop_fraction
+
+
 class LocalInklingGenerator:
     """Batched HF ``model.generate`` callable compatible with ``eval_kernelforge`` and ``PrescriberCoderCollector``."""
 
@@ -370,7 +528,9 @@ class LocalInklingGenerator:
         balance_chunks: bool = True,
         compile_bucket_sizes: Sequence[int] | None = None,
         prefill_chunk_size: int | None = None,
-        prefill_token_budget: int = 32768,
+        prefill_token_budget: int = 16384,
+        prefill_batch_size: int | None = None,
+        compact_finished: bool = True,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -398,6 +558,8 @@ class LocalInklingGenerator:
         )
         self.prefill_chunk_size = int(prefill_chunk_size) if prefill_chunk_size is not None else None
         self.prefill_token_budget = max(0, int(prefill_token_budget))
+        self.prefill_batch_size = max(1, int(prefill_batch_size)) if prefill_batch_size is not None else None
+        self.compact_finished = bool(compact_finished)
         self.raw_history: dict[tuple[str, str], tuple[str, str, str]] = {}
         self._role_stats: dict[str, dict[str, Any]] = {}
         self._ct_id, self._end_msg_id, self._msg_model_id = self._resolve_special_ids()
@@ -452,6 +614,168 @@ class LocalInklingGenerator:
             raw_c = max(128, (self.prefill_token_budget // max(1, eff_bs) // 64) * 64)
             return raw_c if raw_c < prompt_len else None
         return None
+
+    def _resolve_prefill_batch_size(self, real_bs: int, prompt_len: int) -> int:
+        """Choose prefill micro-batch size (<=16 prompts & <=prefill_token_budget tokens) for FlexAttention prefill."""
+        if real_bs <= 1:
+            return real_bs
+        if self.prefill_batch_size is not None:
+            return max(1, min(real_bs, self.prefill_batch_size))
+        if self.prefill_token_budget > 0 and real_bs * prompt_len > self.prefill_token_budget:
+            by_budget = max(1, self.prefill_token_budget // max(1, prompt_len))
+            return max(1, min(real_bs, 16, by_budget))
+        return real_bs
+
+    def _generate_with_row_compaction(
+        self,
+        *,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        max_new_tokens: int,
+        do_sample: bool,
+        eos_id: int | Sequence[int],
+        pad_id: int | None,
+        timer_proc: _GenerationTimingProcessor,
+        think_proc: ThinkCapTransitionProcessor | None,
+        eff_prefill_bs: int,
+        trim_fn: Any,
+    ) -> tuple[list[tuple[list[int], bool]], int, int]:
+        """Eager DynamicCache decode with batch-chunked prefill and mid-decode finished-row KV compaction."""
+        real_bs = int(input_ids.size(0))
+        if max_new_tokens <= 0:
+            return [([], False)] * real_bs, 0, 0
+
+        device = input_ids.device
+        eos_ids: tuple[int, ...] = (
+            (int(eos_id),) if isinstance(eos_id, int) else tuple(int(x) for x in eos_id if x is not None)
+        )
+        eff_pad = int(pad_id) if pad_id is not None else (eos_ids[0] if eos_ids else 0)
+        cache_kw = _cache_kwarg_name(self.model)
+        assert cache_kw is not None
+        use_ltk = _model_supports_logits_to_keep(self.model)
+
+        position_ids = attention_mask.long().cumsum(-1) - 1
+        position_ids = position_ids.masked_fill(attention_mask == 0, 0)
+
+        # Batch-chunked prefill keeps q_len == kv_len (100% FlexAttention on CUDA) while capping peak activation VRAM.
+        if eff_prefill_bs < real_bs:
+            sub_logits: list[torch.Tensor] = []
+            sub_caches: list[Any] = []
+            for s0 in range(0, real_bs, eff_prefill_bs):
+                s1 = min(real_bs, s0 + eff_prefill_bs)
+                pf_kw: dict[str, Any] = {
+                    "input_ids": input_ids[s0:s1],
+                    "attention_mask": attention_mask[s0:s1],
+                    "position_ids": position_ids[s0:s1],
+                    "use_cache": True,
+                }
+                if use_ltk:
+                    pf_kw["logits_to_keep"] = 1
+                pf_out = self.model(**pf_kw)
+                sub_logits.append(pf_out.logits[:, -1, :].to(dtype=torch.float32, device=device))
+                sub_caches.append(_extract_cache_from_outputs(pf_out))
+            next_logits = torch.cat(sub_logits, dim=0)
+            cache = _concat_dynamic_caches(sub_caches)
+        else:
+            pf_kw = {
+                "input_ids": input_ids,
+                "attention_mask": attention_mask,
+                "position_ids": position_ids,
+                "use_cache": True,
+            }
+            if use_ltk:
+                pf_kw["logits_to_keep"] = 1
+            pf_out = self.model(**pf_kw)
+            next_logits = pf_out.logits[:, -1, :].to(dtype=torch.float32, device=device)
+            cache = _extract_cache_from_outputs(pf_out)
+
+        warpers_list: list[LogitsProcessor] = []
+        if do_sample:
+            warpers_list.append(TemperatureLogitsWarper(self.temperature))
+            if self.top_p < 1.0:
+                warpers_list.append(TopPLogitsWarper(self.top_p))
+        warpers = LogitsProcessorList(warpers_list)
+
+        active_orig = list(range(real_bs))
+        active_ids = input_ids
+        active_mask = attention_mask
+        active_last_pos = position_ids[:, -1:]
+        active_finished = torch.zeros(real_bs, dtype=torch.bool, device=device)
+
+        generated_by_orig: list[list[int]] = [[] for _ in range(real_bs)]
+        forced_by_orig: list[bool] = [False] * real_bs
+        compactions = 0
+
+        for step in range(max_new_tokens):
+            scores = timer_proc(active_ids, next_logits)
+            if think_proc is not None:
+                scores = think_proc(active_ids, scores)
+                if step == think_proc.think_cap and think_proc.forced_mask is not None:
+                    f_list = think_proc.forced_mask.tolist()
+                    fin_list = active_finished.tolist()
+                    for local_i, orig_i in enumerate(active_orig):
+                        if not fin_list[local_i] and bool(f_list[local_i]):
+                            forced_by_orig[orig_i] = True
+
+            if do_sample:
+                warped = warpers(active_ids, scores)
+                probs = F.softmax(warped, dim=-1)
+                next_tok = torch.multinomial(probs, num_samples=1).squeeze(-1)
+            else:
+                next_tok = scores.argmax(dim=-1)
+
+            if active_finished.any():
+                next_tok = torch.where(active_finished, next_tok.new_full((), eff_pad), next_tok)
+
+            tok_list = next_tok.tolist()
+            prev_fin = active_finished.tolist()
+            for local_i, orig_i in enumerate(active_orig):
+                if not prev_fin[local_i]:
+                    generated_by_orig[orig_i].append(int(tok_list[local_i]))
+
+            if eos_ids:
+                hit_eos_now = torch.zeros_like(active_finished)
+                for eid in eos_ids:
+                    hit_eos_now = hit_eos_now | (next_tok == eid)
+                active_finished = active_finished | hit_eos_now
+
+            num_active = int((~active_finished).sum().item())
+            if num_active == 0 or step + 1 >= max_new_tokens:
+                break
+
+            active_ids = torch.cat([active_ids, next_tok.unsqueeze(1)], dim=1)
+            active_mask = torch.cat([active_mask, active_mask.new_ones((len(active_orig), 1))], dim=1)
+            active_last_pos = active_last_pos + 1
+
+            if _should_compact_rows(len(active_orig), num_active):
+                keep_local = torch.nonzero(~active_finished, as_tuple=False).squeeze(-1)
+                keep_list = keep_local.tolist()
+                active_orig = [active_orig[i] for i in keep_list]
+                active_ids = active_ids.index_select(0, keep_local)
+                active_mask = active_mask.index_select(0, keep_local)
+                active_last_pos = active_last_pos.index_select(0, keep_local)
+                next_tok = next_tok.index_select(0, keep_local)
+                active_finished = torch.zeros(len(active_orig), dtype=torch.bool, device=device)
+                cache = _compact_dynamic_cache(cache, keep_local)
+                if think_proc is not None:
+                    think_proc.select_rows(keep_local)
+                compactions += 1
+
+            step_kw: dict[str, Any] = {
+                "input_ids": next_tok.unsqueeze(1),
+                "attention_mask": active_mask,
+                "position_ids": active_last_pos,
+                cache_kw: cache,
+                "use_cache": True,
+            }
+            if use_ltk:
+                step_kw["logits_to_keep"] = 1
+            step_out = self.model(**step_kw)
+            next_logits = step_out.logits[:, -1, :].to(dtype=torch.float32, device=device)
+            cache = _extract_cache_from_outputs(step_out)
+
+        per_row = [trim_fn(generated_by_orig[i]) for i in range(real_bs)]
+        return per_row, sum(1 for v in forced_by_orig if v), compactions
 
     def set_seed(self, seed: int) -> None:
         self.seed = int(seed)
@@ -818,7 +1142,18 @@ class LocalInklingGenerator:
                             torch.cuda.synchronize()
                         t_gen = time.perf_counter()
                         chunk_forced = 0
+                        chunk_compactions = 0
+                        eff_prefill_bs = real_bs
                         per_row_gen_ids: list[tuple[list[int], bool]] = []
+
+                        use_compacting_decode = bool(
+                            self.compact_finished
+                            and compile_cfg is None
+                            and real_bs > 1
+                            and eos_id is not None
+                            and not (self.training_think_cap and not use_single_pass_think_cap)
+                            and _model_supports_compacting_decode(self.model)
+                        )
 
                         if self.training_think_cap and not use_single_pass_think_cap:
                             per_row_gen_ids, chunk_forced, gen_step = self._run_two_phase_fallback(
@@ -835,6 +1170,21 @@ class LocalInklingGenerator:
                                 do_sample=do_sample,
                                 device=device,
                                 gen_step=gen_step,
+                                trim_fn=_trim_gen,
+                            )
+                        elif use_compacting_decode:
+                            assert eos_id is not None
+                            eff_prefill_bs = self._resolve_prefill_batch_size(real_bs, prompt_w)
+                            per_row_gen_ids, chunk_forced, chunk_compactions = self._generate_with_row_compaction(
+                                input_ids=input_ids[:real_bs],
+                                attention_mask=attention_mask[:real_bs],
+                                max_new_tokens=eff_max_new,
+                                do_sample=do_sample,
+                                eos_id=eos_id,
+                                pad_id=pad_id,
+                                timer_proc=timer_proc,
+                                think_proc=think_proc,
+                                eff_prefill_bs=eff_prefill_bs,
                                 trim_fn=_trim_gen,
                             )
                         else:
@@ -911,7 +1261,7 @@ class LocalInklingGenerator:
                         decode_s = max(1e-9, dt_gen - dt_prefill)
                         chunk_tok_s = chunk_toks / decode_s
                         logger.info(
-                            "LocalInklingGenerator [%s chunk %d/%d bs=%d(pad=%d) max=%d pchunk=%s forced=%d] "
+                            "LocalInklingGenerator [%s chunk %d/%d bs=%d(pad=%d) max=%d pchunk=%s pbs=%d compact=%d forced=%d] "
                             "wall=%.2fs prefill=%.2fs tok/s=%.1f mean_tok=%.1f ct=%.0f%% eos=%.0f%% vram=%.2fGB",
                             role,
                             c_i,
@@ -920,6 +1270,8 @@ class LocalInklingGenerator:
                             padded_bs,
                             eff_max_new,
                             eff_prefill_chunk,
+                            eff_prefill_bs,
+                            chunk_compactions,
                             chunk_forced,
                             dt_gen,
                             dt_prefill,

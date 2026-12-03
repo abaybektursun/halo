@@ -193,13 +193,19 @@ _PRESCRIBER_SCHEMA_GUIDE = (
     "`layout_family` (`persistent_rowsweep`|`block_2d_tiled`|`split_k_reduction`|`l2_swizzle_grouped`|`predicated_gemm_epilogue`|`scan_segmented`), "
     "`tile_budget` (`BLOCK_M`, `BLOCK_N`, `BLOCK_K`, `num_warps`, `num_stages`; only positive pow2 dims used, `BLOCK_M>=64` if `tl.dot` on SM90), "
     "`fusion_boundary` (<=6 words), `epilogue_strategy` (<=6 words), `math_transform` (<=8 words), and optional `uses_tl_dot` (only if `true`). "
+    "For non-dot memory-bound ops (`uses_tl_dot` omitted), keep `BLOCK_M * BLOCK_N <= 4096` "
+    "(prefer `BLOCK_M=1..8, BLOCK_N=256..1024`, `num_warps=4..8` to stay `<64` regs/thread and `100%` occupancy; "
+    "reserve `64x128`/`128x128` strictly for `uses_tl_dot: true`). "
+    "Omit `BLOCK_K` for non-GEMM / conv-tap loops (never put non-pow2 `kernel_size` like `5` in `BLOCK_K`). "
     "Keep each plan <=110 tokens (~250-350 tokens total for 3 plans)."
 )
 
 _CONCISE_CODER_DIRECTIVE = (
     "Output ONLY clean, concise Python inside a single ```python block: write ONE concise `@triton.jit` kernel "
     "immediately followed by `class ModelNew(nn.Module)` (no verbose docstrings, comments, debug prints, "
-    "self-tests, or redundant helpers) so your code never truncates."
+    "self-tests, or redundant helpers) so your code never truncates. "
+    "Specialize unit inner stride (`1` instead of runtime `stride_d`) for contiguous tensors so Triton emits "
+    "vectorized `ld.global.v4`, and fuse all ops into ONE `@triton.jit` kernel launch."
 )
 
 
@@ -1424,7 +1430,6 @@ class PrescriberCoderCollector:
                 1
                 if (
                     adv > 0.0
-                    and float(e["reward"]) > r_compile
                     and bool(e["ver"].get("correctness_passed", False))
                 )
                 else 0
@@ -1728,8 +1733,8 @@ class PrescriberCoderCollector:
                     1
                     if (
                         adv > 0.0
-                        and delta_r > 0.0
                         and bool(e["ver"].get("correctness_passed", False))
+                        and (delta_r > 0.0 or float(e["reward"]) > r_compile)
                     )
                     else 0
                     for e, delta_r, adv in zip(t1_entries, t1_c_deltas, t1_c_advs, strict=True)
