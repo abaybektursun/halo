@@ -436,6 +436,9 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--prescriber_effort", default=None, help="Override reasoning_effort for [ROLE: PRESCRIBER].")
     p.add_argument("--coder_effort", default=None, help="Override reasoning_effort for [ROLE: CODER].")
+    p.add_argument("--prescriber_max_tokens", type=int, default=None, help="Max new tokens for [ROLE: PRESCRIBER].")
+    p.add_argument("--coder_max_tokens", type=int, default=None, help="Max new tokens for [ROLE: CODER].")
+    p.add_argument("--compile_decode", default=None, help="Optional transformers CompileConfig mode for StaticCache decode (e.g. default, reduce-overhead).")
     p.add_argument("--general_check_jsonl", default=None, help="Optional Gate #4 general check JSONL to score alongside.")
     p.add_argument("--training_config", default=None, help="Optional YAML contract for rollout sampling defaults.")
     p.add_argument(
@@ -544,8 +547,11 @@ def main() -> None:
                     top_p=rollout.top_p,
                     seed=int(args.seeds[0]),
                     max_tokens_override=args.max_tokens,
+                    prescriber_max_tokens=args.prescriber_max_tokens,
+                    coder_max_tokens=args.coder_max_tokens,
                     prescriber_effort=args.prescriber_effort,
                     coder_effort=args.coder_effort,
+                    compile_decode_mode=args.compile_decode,
                 )
                 gen_fn = local_gen
             else:
@@ -557,6 +563,25 @@ def main() -> None:
             modes = ["oneshot", "swarm"] if args.mode == "both" else [args.mode]
             results_by_mode: dict[str, Any] = {}
             all_trajectories: list[dict[str, Any]] = []
+            payload: dict[str, Any] = {
+                "target_arch": arch,
+                "mode": args.mode,
+                "num_plans": args.portfolio_size,
+                "seeds": [int(s) for s in args.seeds],
+                "generation_params": {
+                    "prescriber": {
+                        **PRESCRIBER_GENERATION_PARAMS,
+                        "effort_used": args.prescriber_effort or PRESCRIBER_GENERATION_PARAMS["reasoning_effort"],
+                        "max_tokens_used": args.prescriber_max_tokens or args.max_tokens or PRESCRIBER_GENERATION_PARAMS["max_new_tokens"],
+                    },
+                    "coder": {
+                        **CODER_GENERATION_PARAMS,
+                        "effort_used": args.coder_effort or CODER_GENERATION_PARAMS["reasoning_effort"],
+                        "max_tokens_used": args.coder_max_tokens or args.max_tokens or CODER_GENERATION_PARAMS["max_new_tokens"],
+                    },
+                },
+                "results": results_by_mode,
+            }
             for m in modes:
                 per_seed_m: dict[int, dict[str, Any]] = {}
                 records_by_seed: dict[int, list[dict[str, Any]]] = {}
@@ -569,37 +594,33 @@ def main() -> None:
                         mode=m,
                         generate_fn=gen_fn,
                         num_plans=args.portfolio_size,
-                        prompt_batch_size=args.batch_size if local_gen is not None else 16,
+                        prompt_batch_size=(len(dataset_rows) * 5) if local_gen is not None else 16,
                         seed=int(eval_seed),
                         trajectories_out=all_trajectories if args.save_trajectories else None,
                     )
                     per_seed_m[int(eval_seed)] = summary_s
                     records_by_seed[int(eval_seed)] = recs_s
-                results_by_mode[m] = {
-                    "aggregate": _aggregate_seed_summaries(per_seed_m),
-                    "per_seed": per_seed_m,
-                    "records_by_seed": records_by_seed,
-                    "summary": per_seed_m[int(args.seeds[0])],
-                    "records": records_by_seed[int(args.seeds[0])],
-                }
-            if args.save_trajectories and all_trajectories:
-                traj_out = Path(args.save_trajectories)
-                traj_out.parent.mkdir(parents=True, exist_ok=True)
-                traj_out.write_text(
-                    "\n".join(json.dumps(t, ensure_ascii=False) for t in all_trajectories) + "\n",
-                    encoding="utf-8",
-                )
-            payload = {
-                "target_arch": arch,
-                "mode": args.mode,
-                "num_plans": args.portfolio_size,
-                "seeds": [int(s) for s in args.seeds],
-                "generation_params": {
-                    "prescriber": {**PRESCRIBER_GENERATION_PARAMS, "effort_used": args.prescriber_effort or PRESCRIBER_GENERATION_PARAMS["reasoning_effort"]},
-                    "coder": {**CODER_GENERATION_PARAMS, "effort_used": args.coder_effort or CODER_GENERATION_PARAMS["reasoning_effort"]},
-                },
-                "results": results_by_mode,
-            }
+                    results_by_mode[m] = {
+                        "aggregate": _aggregate_seed_summaries(per_seed_m),
+                        "per_seed": per_seed_m,
+                        "records_by_seed": records_by_seed,
+                        "summary": per_seed_m[int(args.seeds[0])],
+                        "records": records_by_seed[int(args.seeds[0])],
+                    }
+                    if local_gen is not None:
+                        payload["token_efficiency"] = local_gen.get_generation_summary()
+                    if args.save_trajectories and all_trajectories:
+                        traj_out = Path(args.save_trajectories)
+                        traj_out.parent.mkdir(parents=True, exist_ok=True)
+                        traj_out.write_text(
+                            "\n".join(json.dumps(t, ensure_ascii=False) for t in all_trajectories) + "\n",
+                            encoding="utf-8",
+                        )
+                    if args.output_path:
+                        out_path = Path(args.output_path)
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+                    logger.info("Finished mode=%s seed=%d: %s", m, int(eval_seed), json.dumps(summary_s))
             if args.general_check_jsonl and hf_model_obj is not None and hf_tokenizer is not None:
                 gc_rows = _load_jsonl(Path(args.general_check_jsonl))
                 payload["general_check"] = evaluate_general_check(

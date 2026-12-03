@@ -6,13 +6,14 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 from peft import PeftConfig
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, CompileConfig
 
 from halo.checkpoint.tools.bf16_conversion import load_model
 from halo.environments.tasks.kernelforge.environment import (
@@ -148,8 +149,12 @@ class LocalInklingGenerator:
         top_p: float = 0.95,
         seed: int = 42,
         max_tokens_override: int | None = None,
+        prescriber_max_tokens: int | None = None,
+        coder_max_tokens: int | None = None,
         prescriber_effort: str | None = None,
         coder_effort: str | None = None,
+        compile_decode_mode: str | None = None,
+        max_cache_len: int = 4096,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -159,21 +164,65 @@ class LocalInklingGenerator:
         self.top_p = float(top_p)
         self.seed = int(seed)
         self.max_tokens_override = max_tokens_override
+        self.prescriber_max_tokens = prescriber_max_tokens
+        self.coder_max_tokens = coder_max_tokens
         self.prescriber_effort = prescriber_effort
         self.coder_effort = coder_effort
+        self.compile_decode_mode = compile_decode_mode
+        self.max_cache_len = int(max_cache_len)
         self.raw_history: dict[tuple[str, str], tuple[str, str, str]] = {}
+        self._role_stats: dict[str, dict[str, int]] = {}
+        self.reset_stats()
 
     def set_seed(self, seed: int) -> None:
         self.seed = int(seed)
 
-    def _role_params(self, prompt: str) -> tuple[str, int]:
+    def reset_stats(self) -> None:
+        self._role_stats = {
+            role: {"calls": 0, "content_text_hits": 0, "eos_stops": 0, "gen_tokens": 0}
+            for role in ("prescriber", "coder")
+        }
+
+    def get_generation_summary(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        tot_calls = 0
+        tot_toks = 0
+        tot_ct = 0
+        tot_eos = 0
+        for role, s in self._role_stats.items():
+            n = s["calls"]
+            tot_calls += n
+            tot_toks += s["gen_tokens"]
+            tot_ct += s["content_text_hits"]
+            tot_eos += s["eos_stops"]
+            out[role] = {
+                "calls": n,
+                "mean_gen_tokens": round(s["gen_tokens"] / max(1, n), 2),
+                "content_text_rate": round(s["content_text_hits"] / max(1, n), 4),
+                "eos_stop_rate": round(s["eos_stops"] / max(1, n), 4),
+            }
+        out["overall"] = {
+            "calls": tot_calls,
+            "mean_gen_tokens": round(tot_toks / max(1, tot_calls), 2),
+            "content_text_rate": round(tot_ct / max(1, tot_calls), 4),
+            "eos_stop_rate": round(tot_eos / max(1, tot_calls), 4),
+        }
+        return out
+
+    def _role_params(self, prompt: str) -> tuple[str, str, int]:
         if "[ROLE: PRESCRIBER]" in prompt:
             effort = self.prescriber_effort or str(PRESCRIBER_GENERATION_PARAMS["reasoning_effort"])
-            max_tok = int(self.max_tokens_override or PRESCRIBER_GENERATION_PARAMS["max_new_tokens"])
-            return effort, max_tok
+            max_tok = int(
+                self.prescriber_max_tokens
+                or self.max_tokens_override
+                or PRESCRIBER_GENERATION_PARAMS["max_new_tokens"]
+            )
+            return "prescriber", effort, max_tok
         effort = self.coder_effort or str(CODER_GENERATION_PARAMS["reasoning_effort"])
-        max_tok = int(self.max_tokens_override or CODER_GENERATION_PARAMS["max_new_tokens"])
-        return effort, max_tok
+        max_tok = int(
+            self.coder_max_tokens or self.max_tokens_override or CODER_GENERATION_PARAMS["max_new_tokens"]
+        )
+        return "coder", effort, max_tok
 
     def _render_prompt(self, user_prompt: str, effort: str) -> str:
         msgs = []
@@ -201,21 +250,29 @@ class LocalInklingGenerator:
         self.model.eval()
         device = next(self.model.parameters()).device
 
-        # Group by (effort, max_tokens) while preserving exact output index order.
-        buckets: dict[tuple[str, int], list[tuple[int, str, str]]] = {}
+        # Group by (role, effort, max_tokens) while preserving exact output index order.
+        buckets: dict[tuple[str, str, int], list[tuple[int, str, str]]] = {}
         for idx, p in enumerate(prompts):
-            effort, max_tok = self._role_params(p)
-            buckets.setdefault((effort, max_tok), []).append((idx, p, self._render_prompt(p, effort)))
+            role, effort, max_tok = self._role_params(p)
+            buckets.setdefault((role, effort, max_tok), []).append((idx, p, self._render_prompt(p, effort)))
 
         outputs_out = [""] * len(prompts)
         do_sample = self.temperature > 0.0
         gen_step = 0
+        eos_id = self.tokenizer.eos_token_id
+        pad_id = self.tokenizer.pad_token_id
+        compile_cfg = (
+            CompileConfig(mode=self.compile_decode_mode, fullgraph=False)
+            if self.compile_decode_mode
+            else None
+        )
         try:
             with torch.inference_mode():
-                for (_effort, max_tok), items in buckets.items():
+                for (role, _effort, max_tok), items in buckets.items():
                     # Length-sort chunks to avoid unnecessary left-padding waste across heterogeneous prompts.
                     sorted_items = sorted(items, key=lambda x: len(x[2]))
-                    for start in range(0, len(sorted_items), self.batch_size):
+                    n_chunks = max(1, (len(sorted_items) + self.batch_size - 1) // self.batch_size)
+                    for c_i, start in enumerate(range(0, len(sorted_items), self.batch_size), start=1):
                         chunk = sorted_items[start : start + self.batch_size]
                         rendered_list = [c[2] for c in chunk]
                         enc = self.tokenizer(
@@ -238,22 +295,59 @@ class LocalInklingGenerator:
                             "max_new_tokens": max_tok,
                             "do_sample": do_sample,
                             "use_cache": True,
-                            "eos_token_id": self.tokenizer.eos_token_id,
-                            "pad_token_id": self.tokenizer.pad_token_id,
+                            "eos_token_id": eos_id,
+                            "pad_token_id": pad_id,
                         }
+                        if compile_cfg is not None and input_ids.size(1) + max_tok <= self.max_cache_len:
+                            gen_kwargs["cache_implementation"] = "static"
+                            gen_kwargs["max_cache_len"] = self.max_cache_len
+                            gen_kwargs["compile_config"] = compile_cfg
                         if do_sample:
                             gen_kwargs["temperature"] = self.temperature
                             gen_kwargs["top_p"] = self.top_p
 
+                        t_gen = time.perf_counter()
                         seq_out = self.model.generate(**gen_kwargs)
+                        dt_gen = time.perf_counter() - t_gen
                         prompt_w = input_ids.size(1)
+                        chunk_toks = 0
+                        chunk_ct = 0
+                        chunk_eos = 0
+                        rs = self._role_stats[role]
                         for b_i, (orig_idx, orig_prompt, _) in enumerate(chunk):
                             new_ids = seq_out[b_i, prompt_w:]
-                            raw_txt = self.tokenizer.decode(new_ids, skip_special_tokens=False)
+                            if pad_id is not None and pad_id != eos_id:
+                                n_tok = int((new_ids != pad_id).sum().item())
+                            else:
+                                eos_pos = (new_ids == eos_id).nonzero(as_tuple=False) if eos_id is not None else torch.empty(0)
+                                n_tok = int(eos_pos[0].item()) + 1 if eos_pos.numel() > 0 else int(new_ids.numel())
+                            hit_eos = bool(eos_id is not None and (new_ids == eos_id).any().item())
+                            raw_txt = self.tokenizer.decode(new_ids[:n_tok], skip_special_tokens=False)
+                            has_ct = "<|content_text|>" in raw_txt
+                            chunk_toks += n_tok
+                            chunk_ct += int(has_ct)
+                            chunk_eos += int(hit_eos)
+                            rs["calls"] += 1
+                            rs["gen_tokens"] += n_tok
+                            rs["content_text_hits"] += int(has_ct)
+                            rs["eos_stops"] += int(hit_eos)
+
                             reasoning, content = parse_inkling_raw_completion(raw_txt)
                             out_text = content or _INKLING_SPECIAL_RE.sub("", raw_txt).strip()
                             self.raw_history[(orig_prompt, out_text)] = (reasoning, content, raw_txt)
                             outputs_out[orig_idx] = out_text
+                        logger.info(
+                            "LocalInklingGenerator [%s chunk %d/%d bs=%d max=%d] wall=%.1fs mean_tok=%.1f ct=%.0f%% eos=%.0f%%",
+                            role,
+                            c_i,
+                            n_chunks,
+                            len(chunk),
+                            max_tok,
+                            dt_gen,
+                            chunk_toks / max(1, len(chunk)),
+                            100.0 * chunk_ct / max(1, len(chunk)),
+                            100.0 * chunk_eos / max(1, len(chunk)),
+                        )
         finally:
             self.tokenizer.padding_side = orig_side
             if hasattr(self.model, "config"):

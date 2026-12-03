@@ -638,6 +638,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--prescriber_effort", default=None)
     p.add_argument("--coder_effort", default=None)
     p.add_argument("--max_tokens_override", type=int, default=None)
+    p.add_argument("--prescriber_max_tokens", type=int, default=None)
+    p.add_argument("--coder_max_tokens", type=int, default=None)
+    p.add_argument("--compile_decode", default=None, help="Optional transformers CompileConfig mode for StaticCache decode.")
     p.add_argument("--sst_general_jsonl", default=None, help="Optional general_check_eval.jsonl for THM-B3 SST protection.")
     p.add_argument("--sst_protect_rank", type=int, default=0, help="Rank k for THM-B3 SST null-subspace guard (0 = off).")
     p.add_argument(
@@ -712,14 +715,18 @@ def main() -> None:
         top_p=args.top_p,
         seed=args.seed,
         max_tokens_override=args.max_tokens_override,
+        prescriber_max_tokens=args.prescriber_max_tokens,
+        coder_max_tokens=args.coder_max_tokens,
         prescriber_effort=args.prescriber_effort,
         coder_effort=args.coder_effort,
+        compile_decode_mode=args.compile_decode,
     )
 
     round_summaries: list[dict[str, Any]] = []
     loss_history: list[dict[str, Any]] = []
     all_trajectories: list[dict[str, Any]] = []
     cumulative_sd_rows: list[dict[str, Any]] = []
+    ckpt_dir = out_dir / "checkpoint"
 
     try:
         for r_idx in range(args.num_rounds):
@@ -730,7 +737,9 @@ def main() -> None:
             ]
             gen.set_seed(args.seed + r_idx * 1000)
             gen.raw_history.clear()
+            gen.reset_stats()
             batches = collect_round_batches(collector, probs_raw, gen, chunk_size=len(probs_raw))
+            round_tok_eff = gen.get_generation_summary()
             wc_scores: dict[str, dict[str, Any]] | None = None
             wc_cfg = str(args.whitecircle_config or "").strip()
             if wc_cfg and Path(wc_cfg).is_file() and (os.environ.get(API_KEY_VARIABLE) or "").strip():
@@ -820,33 +829,34 @@ def main() -> None:
 
             r_stats["round"] = r_idx
             r_stats["encoded_rows"] = len(train_ds)
+            r_stats["token_efficiency"] = round_tok_eff
             round_summaries.append(r_stats)
             logger.info("Bakeoff round %d complete: %s", r_idx, json.dumps(r_stats))
 
-        ckpt_dir = out_dir / "checkpoint"
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
-        model.save_pretrained(str(ckpt_dir))
-        tokenizer.save_pretrained(str(ckpt_dir))
-        (out_dir / "all_train_trajectories.jsonl").write_text(
-            "\n".join(json.dumps(x, ensure_ascii=False) for x in all_trajectories) + "\n", encoding="utf-8"
-        )
-        summary_payload = {
-            "model_id": args.model_id,
-            "model_revision": args.model_revision,
-            "target_arch": args.target_arch,
-            "num_plans": args.num_plans,
-            "coders_per_slot": coders_per_slot,
-            "num_rounds": args.num_rounds,
-            "problems_per_round": args.problems_per_round,
-            "steps_per_round": args.steps_per_round,
-            "total_steps": total_steps,
-            "grad_accum_steps": args.grad_accum_steps,
-            "learning_rate": args.learning_rate,
-            "sst_protect_rank": args.sst_protect_rank,
-            "round_summaries": round_summaries,
-            "loss_history": loss_history,
-        }
-        (out_dir / "train_summary.json").write_text(json.dumps(summary_payload, indent=2) + "\n", encoding="utf-8")
+            ckpt_dir = out_dir / "checkpoint"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            model.save_pretrained(str(ckpt_dir))
+            tokenizer.save_pretrained(str(ckpt_dir))
+            (out_dir / "all_train_trajectories.jsonl").write_text(
+                "\n".join(json.dumps(x, ensure_ascii=False) for x in all_trajectories) + "\n", encoding="utf-8"
+            )
+            summary_payload = {
+                "model_id": args.model_id,
+                "model_revision": args.model_revision,
+                "target_arch": args.target_arch,
+                "num_plans": args.num_plans,
+                "coders_per_slot": coders_per_slot,
+                "num_rounds": args.num_rounds,
+                "problems_per_round": args.problems_per_round,
+                "steps_per_round": args.steps_per_round,
+                "total_steps": total_steps,
+                "grad_accum_steps": args.grad_accum_steps,
+                "learning_rate": args.learning_rate,
+                "sst_protect_rank": args.sst_protect_rank,
+                "round_summaries": round_summaries,
+                "loss_history": loss_history,
+            }
+            (out_dir / "train_summary.json").write_text(json.dumps(summary_payload, indent=2) + "\n", encoding="utf-8")
         logger.info("Saved checkpoint to %s and summary to %s", ckpt_dir, out_dir / "train_summary.json")
     finally:
         for h in sst_hooks:
