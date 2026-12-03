@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import gc
 import statistics
+import sys
 
 import torch
 import torch.nn.functional as F
@@ -21,6 +22,7 @@ from halo.model_loading.liger.fused_modules import (
     apply_fused_modules_to_model,
     hybrid_rms_norm_forward,
 )
+from tests.common.harness import gpu_test_main, record_check
 
 try:
     from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unpack_cross_entropy_result
@@ -483,7 +485,35 @@ def bench_muse_glimmer_softcap_ce(
         torch.cuda.empty_cache()
 
 
+@gpu_test_main(exact_world_size=1, prefix="muse_glimmer_opt", partial_state=False)
+def run(ctx) -> dict:
+    checks: dict[str, bool] = {}
+    record_check(
+        checks,
+        "softcap_linear_ce_parity_lora_and_full_sft",
+        test_softcap_linear_ce_parity_lora_and_full_sft,
+    )
+    record_check(
+        checks,
+        "softcap_linear_ce_all_ignored_and_zero_host_sync",
+        test_softcap_linear_ce_all_ignored_and_zero_host_sync,
+    )
+    record_check(
+        checks,
+        "softcap_linear_ce_under_bf16_autocast_and_edge_cases",
+        test_softcap_linear_ce_under_bf16_autocast_and_edge_cases,
+    )
+    record_check(
+        checks,
+        "muse_glimmer_hybrid_rms_norm_both_regimes",
+        test_muse_glimmer_hybrid_rms_norm_both_regimes,
+    )
+    return {"checks": checks}
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 1:
+        run()
     parser = argparse.ArgumentParser(description="Muse-Glimmer GPU kernel tests and benchmark.")
     parser.add_argument("--bench", action="store_true", help="Run Muse-Glimmer-30B SoftcapLinearCE speed & HBM bench.")
     parser.add_argument(
@@ -494,10 +524,12 @@ if __name__ == "__main__":
     parser.add_argument("--full-sft", action="store_true", help="Enable lm_head weight grad in --bench.")
     args = parser.parse_args()
 
-    test_softcap_linear_ce_parity_lora_and_full_sft()
-    test_softcap_linear_ce_all_ignored_and_zero_host_sync()
-    test_softcap_linear_ce_under_bf16_autocast_and_edge_cases()
-    test_muse_glimmer_hybrid_rms_norm_both_regimes()
-    print("ALL MUSE-GLIMMER GPU KERNEL TESTS PASSED")
     if args.bench:
+        test_softcap_linear_ce_parity_lora_and_full_sft()
+        test_softcap_linear_ce_all_ignored_and_zero_host_sync()
+        test_softcap_linear_ce_under_bf16_autocast_and_edge_cases()
+        test_muse_glimmer_hybrid_rms_norm_both_regimes()
+        print("ALL MUSE-GLIMMER GPU KERNEL TESTS PASSED")
         bench_muse_glimmer_softcap_ce(tuple(args.tokens), warmup=args.warmup, iters=args.iters, train_w=args.full_sft)
+    else:
+        run()

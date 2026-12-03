@@ -357,6 +357,17 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm_casting_mode="gemma",
         rms_norm_offset=1.0,
     ),
+    # Muse Spark. `MuseSparkRMSNorm` multiplies its weight in fp32, and runs weightless (`with_scale`) on the q/k,
+    # attention-output, embedding and post-attention norms, which torch's fused kernel serves. The centered norm adds its
+    # `1 + w` in the weight's dtype, the post-FFN and post-expert norms scale before they normalize, the dense
+    # `MuseSparkTextMLP` is built on no released layer, and the head scales its logits before the softcap.
+    LigerFamilySpec(
+        model_types=("muse_spark", "muse_spark_text"),
+        modeling_module="transformers.models.muse_spark.modeling_muse_spark",
+        rms_norm=("MuseSparkRMSNorm",),
+        rms_norm_casting_mode="gemma",
+        rms_norm_kernel="native",
+    ),
     # Ling / Ring 2.0 (remote code). One spec, as the linear-attention variant reuses the V2 class names. No
     # `BailingMoeV2GroupRMSNorm`: it normalizes over `hidden_size // group_norm_size`, so LigerRMSNorm would reduce the
     # wrong axis. No fused loss: the head adds an MTP term when `num_nextn_predict_layers > 0`, which a spec role

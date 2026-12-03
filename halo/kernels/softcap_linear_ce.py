@@ -1,10 +1,7 @@
-"""Zero-sync chunked Triton linear cross-entropy with fp32 logit softcapping and vocabulary truncation.
+"""Zero-sync chunked Triton linear cross-entropy with fp32 logit softcapping, scaling, and truncation.
 
-Computes ``CE(softcap * tanh((h @ W[:V].T) / softcap), targets)`` without materializing a full ``[N, V]`` logits
-tensor or issuing any host synchronization (no ``.item()`` calls). Backward gradients w.r.t. the chunk logits are
-computed in-place in the forward pass and scaled in backward by the GPU-resident inverse denominator, keeping chunk
-gradients O(1) for maximum bf16/fp16 precision at long context lengths.
-"""
+Computes ``CE(softcap * tanh((h @ W[:V].T * logit_scale) / softcap), targets)`` without materializing logits
+or host syncs; forward computes chunk gradients in-place scaled by the GPU inverse denominator in backward."""
 
 from __future__ import annotations
 

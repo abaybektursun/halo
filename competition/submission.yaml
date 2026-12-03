@@ -39,7 +39,7 @@ description: "Adds a zero-sync chunked Triton SoftcapLinearCE kernel (halo/kerne
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
 # and the submitted commit is your submission.
-base_commit: "e4048dd7cbbfbc71dacf58281fa0f9063675af9f"
+base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
@@ -145,8 +145,9 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
+agents:
+  - {name: "Antigravity", model: "gemini-3.1-pro"}
+notes: "Merged halo/competition (2e91de0e3aab1387d608845ecc3ec119c7924775) into opt-meta-glimmer. Verified on Modal H100 (transformers==5.24.1, torch==2.11.0+cu130): 1056 CPU tests passed (4391 subtests), torchrun tests/gpu/kernels/test_muse_glimmer_opt.py passed 4/4 checks, and H100 SoftcapLinearCE (V=202048, H=6656, LoRA-SFT) measured T=1024: 8.28 ms (1.72x vs Eager 14.22 ms, 3.76x vs Liger 31.13 ms, loss_diff=4.77e-6, dH_max=1.19e-7) and T=4096: 35.54 ms (1.61x vs Eager 57.26 ms, 1.09x vs Liger 38.58 ms, 5.02x less HBM 18463.2 -> 3679.3 MiB, loss_diff=1.05e-5, dH_max=2.98e-8). Host conventions passed 114 tests (1072 subtests)."
 limitations: ""     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

@@ -5,7 +5,6 @@ verification of MuseGlimmer's head transform, hybrid RMSNorm, and SoftcapLinearC
 from __future__ import annotations
 
 import os
-import tempfile
 import time
 
 import datasets
@@ -291,7 +290,7 @@ def test_fast_tokenization_speedup_and_digest_on_medium_corpus(tmp_path, monkeyp
 
 
 def test_muse_glimmer_head_transform_softcap_ce_and_hybrid_norm_cpu():
-    """Verify MuseGlimmerHeadTransform, zero_sync_softcap_linear_ce CPU path, and RMSNorm math match stock HF."""
+    """Verify MuseHeadTransform, zero_sync_softcap_linear_ce CPU path, and RMSNorm math match stock HF."""
     torch.manual_seed(0)
     text_cfg = MuseGlimmerTextConfig(
         vocab_size=128,
@@ -351,7 +350,8 @@ def test_muse_glimmer_head_transform_softcap_ce_and_hybrid_norm_cpu():
         if ws:
             norm.weight.data.normal_(1.0, 0.2)
         expected = norm(x)
-        actual = torch.nn.functional.rms_norm(x, (32,), norm.weight if ws else None, norm.eps)
+        norm_eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))
+        actual = torch.nn.functional.rms_norm(x, (32,), norm.weight if ws else None, norm_eps)
         assert torch.equal(actual, expected)
 
     centered = MuseGlimmerTextCenteredRMSNorm(32, eps=1e-5).to(torch.bfloat16)
@@ -362,5 +362,4 @@ def test_muse_glimmer_head_transform_softcap_ce_and_hybrid_norm_cpu():
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as _td:
-        raise SystemExit(pytest.main([__file__, "-v", "-s"]))
+    raise SystemExit(pytest.main([__file__, "-v"]))
