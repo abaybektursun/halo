@@ -33,10 +33,7 @@ from halo.environments.tasks.kernelforge.environment import (
     KernelForgeEnvironment,
     PrescriberCoderCollector,
     _parse_problem_spec,
-    format_coder_turn0_prompt,
-    format_prescriber_turn0_prompt,
 )
-from halo.environments.tasks.kernelforge.search_space import build_prescriber_coder_prefix
 from halo.log import configure_cli_logging
 from halo.optimizers.spectral_polar import compact_wy_householder
 from halo.rewards.samples import ScoringSample
@@ -103,73 +100,25 @@ def _row_to_problem_dict(row: dict[str, Any], arch: str, idx: int) -> dict[str, 
     return _parse_problem_spec({ANSWER_KEY: raw}, arch) | {"problem_id": str(raw["problem_id"])}
 
 
-class _PrefetchGeneratorWrapper:
-    """Serves pre-batched Turn-0 prompts on cache hit while keeping Turn-1 batched per problem."""
-
-    def __init__(self, inner: LocalInklingGenerator) -> None:
-        self.inner = inner
-        self.prefetched: dict[str, list[str]] = {}
-
-    def prefetch(self, prompts: list[str]) -> None:
-        if not prompts:
-            return
-        outs = self.inner(prompts)
-        for p, o in zip(prompts, outs, strict=True):
-            self.prefetched.setdefault(p, []).append(o)
-
-    def __call__(self, prompts: list[str]) -> list[str]:
-        if prompts and all(len(self.prefetched.get(p, [])) > 0 for p in prompts):
-            return [self.prefetched[p].pop(0) for p in prompts]
-        return self.inner(prompts)
-
-
 def collect_round_batches(
     collector: PrescriberCoderCollector,
     problems: list[dict[str, Any]],
     gen: LocalInklingGenerator,
     *,
-    chunk_size: int = 8,
+    chunk_size: int = 24,
 ) -> list[Any]:
-    """Collect PrescriberCoderRolloutBatch episodes using chunked Turn-0 pre-batching."""
-    wrapper = _PrefetchGeneratorWrapper(gen)
+    """Collect PrescriberCoderRolloutBatch episodes using cross-problem Turn-0 & Turn-1 batching."""
     batches: list[Any] = []
-    for start in range(0, len(problems), chunk_size):
-        chunk = problems[start : start + chunk_size]
-        if collector.num_plans > 0:
-            t0_pr_prompts = [
-                format_prescriber_turn0_prompt(build_prescriber_coder_prefix(prob), num_plans=collector.num_plans)
-                for prob in chunk
-            ]
-            wrapper.prefetch(t0_pr_prompts)
-            parsed_by_idx: dict[int, list[Any]] = {}
-            t0_c_prompts: list[str] = []
-            for idx, (prob, pr_p) in enumerate(zip(chunk, t0_pr_prompts, strict=True)):
-                prefix = build_prescriber_coder_prefix(prob)
-                raw_pr = wrapper.prefetched[pr_p][0]
-                plans, _, _ = collector._parse_portfolio_plans(raw_pr, expected_k=collector.num_plans)
-                parsed_by_idx[idx] = plans
-                for plan in plans:
-                    for _ in range(collector.coders_per_slot):
-                        t0_c_prompts.append(format_coder_turn0_prompt(prefix, plan))
-                if collector.include_null_plan:
-                    for _ in range(collector.coders_per_slot):
-                        t0_c_prompts.append(format_coder_turn0_prompt(prefix, None))
-            wrapper.prefetch(t0_c_prompts)
-        else:
-            t0_c_prompts = []
-            for prob in chunk:
-                prefix = build_prescriber_coder_prefix(prob)
-                for _ in range(collector.coders_per_slot):
-                    t0_c_prompts.append(format_coder_turn0_prompt(prefix, None))
-            wrapper.prefetch(t0_c_prompts)
-
-        for prob in chunk:
-            batch = collector.collect(
-                prob,
-                prescriber_generate_fn=wrapper if collector.num_plans > 0 else None,
-                coder_generate_fn=wrapper,
+    step = max(1, int(chunk_size))
+    for start in range(0, len(problems), step):
+        chunk = problems[start : start + step]
+        batches.extend(
+            collector.collect_batch(
+                chunk,
+                prescriber_generate_fn=gen if collector.num_plans > 0 else None,
+                coder_generate_fn=gen,
             )
-            batches.append(batch)
+        )
     return batches
 
 
@@ -772,7 +721,7 @@ def main() -> None:
             ]
             gen.set_seed(args.seed + r_idx * 1000)
             gen.raw_history.clear()
-            batches = collect_round_batches(collector, probs_raw, gen, chunk_size=max(1, min(args.batch_size, len(probs_raw))))
+            batches = collect_round_batches(collector, probs_raw, gen, chunk_size=len(probs_raw))
             wc_scores: dict[str, dict[str, Any]] | None = None
             wc_cfg = str(args.whitecircle_config or "").strip()
             if wc_cfg and Path(wc_cfg).is_file() and (os.environ.get(API_KEY_VARIABLE) or "").strip():

@@ -1068,324 +1068,419 @@ class PrescriberCoderCollector:
         coder_generate_fn: Callable[[list[str]], list[str]],
     ) -> PrescriberCoderRolloutBatch:
         """Execute Turn-0 Prescriber (+ NULL_PLAN counterfactual) -> top-2 distinct Turn-1 Markovian reset."""
-        spec = _parse_problem_spec(
-            problem.to_dict() if isinstance(problem, OpDAGProblem) else dict(problem),
-            self.env.target_arch,
-        )
-        prefix = build_prescriber_coder_prefix(problem)
-        pid = problem.problem_id if isinstance(problem, OpDAGProblem) else str(problem.get("problem_id", "task"))
-        arch = spec["target_arch"]
+        return self.collect_batch(
+            [problem],
+            prescriber_generate_fn=prescriber_generate_fn,
+            coder_generate_fn=coder_generate_fn,
+        )[0]
+
+    def collect_batch(
+        self,
+        problems: list[OpDAGProblem | dict[str, Any]],
+        *,
+        prescriber_generate_fn: Callable[[list[str]], list[str]] | None,
+        coder_generate_fn: Callable[[list[str]], list[str]],
+    ) -> list[PrescriberCoderRolloutBatch]:
+        """Batched Turn-0 -> Turn-1 Prescriber-Coder rollouts across problems (single batched generate per phase)."""
+        if not problems:
+            return []
+        arch = self.env.target_arch
         mode = "single_agent_markov" if self.num_plans == 0 else "prescriber_coder_sdpg"
+        if self.num_plans > 0 and prescriber_generate_fn is None:
+            raise ValueError("prescriber_generate_fn is required when num_plans > 0.")
 
-        # ------------------------------------------------------------------
-        # Turn 0: Prescriber k-portfolio + optional +1 NULL_PLAN counterfactual
-        # ------------------------------------------------------------------
-        t0_prescriber_raw_comp = ""
-        t0_plans: list[PrescriberPlan] = []
-        t0_port_valid = False
-        t0_port_errs: list[str] = []
-        t0_prescriber_prompt = ""
-
-        if self.num_plans > 0:
-            if prescriber_generate_fn is None:
-                raise ValueError("prescriber_generate_fn is required when num_plans > 0.")
-            t0_prescriber_prompt = format_prescriber_turn0_prompt(prefix, num_plans=self.num_plans)
-            t0_prescriber_raw_comp = list(prescriber_generate_fn([t0_prescriber_prompt]))[0]
-            t0_plans, t0_port_valid, t0_port_errs = self._parse_portfolio_plans(
-                t0_prescriber_raw_comp, expected_k=self.num_plans
+        states: list[dict[str, Any]] = []
+        for problem in problems:
+            spec = _parse_problem_spec(
+                problem.to_dict() if isinstance(problem, OpDAGProblem) else dict(problem),
+                arch,
             )
-
-        t0_prompts: list[str] = []
-        t0_slot_ids: list[str] = []
-        t0_fams: list[str] = []
-        t0_plan_refs: list[PrescriberPlan | None] = []
-        for j, plan in enumerate(t0_plans):
-            for _ in range(self.coders_per_slot):
-                t0_prompts.append(format_coder_turn0_prompt(prefix, plan))
-                t0_slot_ids.append(f"plan_{j}")
-                t0_fams.append(str(plan.layout_family))
-                t0_plan_refs.append(plan)
-
-        if self.include_null_plan:
-            for _ in range(self.coders_per_slot):
-                t0_prompts.append(format_coder_turn0_prompt(prefix, None))
-                t0_slot_ids.append(NULL_PLAN_ID)
-                t0_fams.append(NULL_PLAN_ID)
-                t0_plan_refs.append(None)
-
-        t0_completions = list(coder_generate_fn(t0_prompts)) if t0_prompts else []
-        if len(t0_completions) != len(t0_prompts):
-            raise ValueError(f"Expected {len(t0_prompts)} Turn-0 Coder outputs, got {len(t0_completions)}")
-
-        t0_entries, t0_swarm_rows = self._evaluate_coders(
-            spec,
-            prefix,
-            t0_prompts,
-            t0_completions,
-            slot_ids=t0_slot_ids,
-            layout_families=t0_fams,
-            plans=t0_plan_refs,
-            turn=0,
-        )
-        t0_swarm_xml = format_privileged_swarm_table(t0_swarm_rows, target_arch=arch, problem_id=pid)
-
-        ref_compile_ver = next(
-            (e["ver"] for e in t0_entries if ((e["ver"].get("compile_timing") or {}).get("median_ms") or 0) > 0),
-            None,
-        )
-        r_compile = compile_baseline_reward(spec, ref_compile_ver)
-
-        # Shared LOO across all (k + 1) * n Turn-0 Coder rollouts; gate m_coder = 1[A_coder > 0 and R > R_compile]
-        t0_coder_advs, _ = loo_group_advantages([e["reward"] for e in t0_entries])
-        t0_coder_gates = [
-            1 if (adv > 0.0 and float(e["reward"]) > r_compile) else 0
-            for e, adv in zip(t0_entries, t0_coder_advs, strict=True)
-        ]
-        coders_out: list[CoderOutcome] = [
-            CoderOutcome(
-                coder_id=e["coder_id"],
-                slot_id=e["slot_id"],
-                turn=0,
-                layout_family=e["layout_family"],
-                norm_group=(pid, "coder", 0),
-                loss_weight=self.coder_loss_weight,
-                student_prompt=e["student_prompt"],
-                teacher_prompt=e["teacher_prompt"],
-                completion=e["completion"],
-                code=e["code"],
-                reward=e["reward"],
-                advantage=adv,
-                sdpg_gate=gate,
-                is_null_plan=e["is_null_plan"],
-                verification=e["ver"],
-                reward_breakdown=e["rb"],
-                summary_flags=e["flags"],
-            )
-            for e, adv, gate in zip(t0_entries, t0_coder_advs, t0_coder_gates, strict=True)
-        ]
-
-        # Turn-0 Prescriber: LOO over MEAN child returns (zero linear subtraction) + non-canceling R_bar > R_bar_null gate
-        null_rewards = [c.reward for c in coders_out if c.is_null_plan]
-        null_best = max(null_rewards) if null_rewards else None
-        null_mean = (sum(null_rewards) / len(null_rewards)) if null_rewards else None
-
-        prescribers_out: list[PrescriberOutcome] = []
-        if t0_plans:
-            t0_p_raw: list[float] = []
-            for j in range(len(t0_plans)):
-                slot_r = [c.reward for c in coders_out if c.slot_id == f"plan_{j}"]
-                r_bar = (sum(slot_r) / len(slot_r)) if slot_r else -1.0
-                t0_p_raw.append(round(r_bar, 6))
-            t0_p_advs, _ = loo_group_advantages(t0_p_raw)
-            t0_p_gates = [
-                1 if (adv > 0.0 and (null_mean is None or r_bar > null_mean)) else 0
-                for r_bar, adv in zip(t0_p_raw, t0_p_advs, strict=True)
-            ]
-            t0_p_teacher = format_prescriber_teacher_prompt(
-                prefix, t0_swarm_xml, turn=0, num_plans=self.num_plans
-            )
-            for j, (plan, raw_r, adv, gate) in enumerate(
-                zip(t0_plans, t0_p_raw, t0_p_advs, t0_p_gates, strict=True)
-            ):
-                p_val = validate_strategist_plan(plan)
-                prescribers_out.append(
-                    PrescriberOutcome(
-                        prescriber_id=f"t0_plan_{j}",
-                        slot_id=f"plan_{j}",
-                        turn=0,
-                        layout_family=str(plan.layout_family),
-                        norm_group=(pid, "prescriber", 0),
-                        loss_weight=self.prescriber_loss_weight,
-                        student_prompt=t0_prescriber_prompt,
-                        teacher_prompt=t0_p_teacher,
-                        completion=plan.to_json(indent=2),
-                        plan_valid=t0_port_valid and p_val.valid,
-                        raw_reward=raw_r,
-                        advantage=adv,
-                        sdpg_gate=gate,
-                        validation_errors=t0_port_errs if not t0_port_valid else p_val.errors,
-                    )
-                )
+            prefix = build_prescriber_coder_prefix(problem)
+            pid = problem.problem_id if isinstance(problem, OpDAGProblem) else str(problem.get("problem_id", "task"))
+            states.append({"spec": spec, "prefix": prefix, "pid": pid})
 
         # ------------------------------------------------------------------
-        # Turn 1: Top-2 distinct parents (Code_0^(0) != Code_0^(1)) Markovian reset
+        # Turn 0 Phase A: Batch Prescribers across all problems
         # ------------------------------------------------------------------
-        top_parents = _select_top_distinct_parents(coders_out, k=max(1, self.turn1_branches))
-        best_t0 = top_parents[0]
-        code_0 = best_t0.code
-        r_code_0 = float(best_t0.reward)
-        diag_0 = format_zygote_repair_diag(best_t0.verification, max_chars=200)
-        parent_diags = [format_zygote_repair_diag(p.verification, max_chars=200) for p in top_parents]
-        t1_swarm_xml: str | None = None
+        if self.num_plans > 0 and prescriber_generate_fn is not None:
+            t0_pr_prompts = [format_prescriber_turn0_prompt(st["prefix"], num_plans=self.num_plans) for st in states]
+            t0_pr_replies = list(prescriber_generate_fn(t0_pr_prompts))
+            if len(t0_pr_replies) != len(states):
+                raise ValueError(f"Expected {len(states)} Turn-0 Prescriber outputs, got {len(t0_pr_replies)}")
+            for st, pr_p, pr_raw in zip(states, t0_pr_prompts, t0_pr_replies, strict=True):
+                plans, ok, errs = self._parse_portfolio_plans(pr_raw, expected_k=self.num_plans)
+                st["t0_pr_prompt"] = pr_p
+                st["t0_plans"] = plans
+                st["t0_port_valid"] = ok
+                st["t0_port_errs"] = errs
+        else:
+            for st in states:
+                st["t0_pr_prompt"] = ""
+                st["t0_plans"] = []
+                st["t0_port_valid"] = False
+                st["t0_port_errs"] = []
 
-        if self.enable_turn1 and top_parents and self.turn1_branches > 0:
-            t1_prompts: list[str] = []
-            t1_slot_ids: list[str] = []
-            t1_fams: list[str] = []
-            t1_plans: list[PrescriberPlan | None] = []
-            t1_p_prompts: list[str] = []
-            t1_p_comps: list[str] = []
-            t1_p_valids: list[bool] = []
-            t1_p_errs: list[list[str]] = []
+        # ------------------------------------------------------------------
+        # Turn 0 Phase B: Batch all Coders across all problems
+        # ------------------------------------------------------------------
+        all_t0_prompts: list[str] = []
+        for st in states:
+            p_prompts: list[str] = []
+            sids: list[str] = []
+            fams: list[str] = []
+            plan_refs: list[PrescriberPlan | None] = []
+            prefix = st["prefix"]
+            for j, plan in enumerate(st["t0_plans"]):
+                for _ in range(self.coders_per_slot):
+                    p_prompts.append(format_coder_turn0_prompt(prefix, plan))
+                    sids.append(f"plan_{j}")
+                    fams.append(str(plan.layout_family))
+                    plan_refs.append(plan)
+            if self.include_null_plan:
+                for _ in range(self.coders_per_slot):
+                    p_prompts.append(format_coder_turn0_prompt(prefix, None))
+                    sids.append(NULL_PLAN_ID)
+                    fams.append(NULL_PLAN_ID)
+                    plan_refs.append(None)
+            st["t0_c_slice"] = (len(all_t0_prompts), len(all_t0_prompts) + len(p_prompts))
+            st["t0_c_prompts"] = p_prompts
+            st["t0_slot_ids"] = sids
+            st["t0_fams"] = fams
+            st["t0_plan_refs"] = plan_refs
+            all_t0_prompts.extend(p_prompts)
 
-            if self.num_plans > 0:
-                if prescriber_generate_fn is None:
-                    raise ValueError("prescriber_generate_fn is required for Turn 1 when num_plans > 0.")
-                t1_p_prompts = [
-                    format_prescriber_turn1_prompt(prefix, p.code, d)
-                    for p, d in zip(top_parents, parent_diags, strict=True)
-                ]
-                t1_p_comps = list(prescriber_generate_fn(t1_p_prompts))
-                if len(t1_p_comps) != len(t1_p_prompts):
-                    raise ValueError(f"Expected {len(t1_p_prompts)} Turn-1 Prescriber outputs, got {len(t1_p_comps)}")
-                for b_idx, (parent_b, p_comp) in enumerate(zip(top_parents, t1_p_comps, strict=True)):
-                    plan_1, ok_1, err_1 = self._parse_single_plan(p_comp)
-                    t1_p_valids.append(ok_1)
-                    t1_p_errs.append(err_1)
-                    t1_slot_ids.append(f"turn1_plan_{b_idx}")
-                    t1_fams.append(str(plan_1.layout_family) if plan_1 is not None else "unparsed")
-                    t1_plans.append(plan_1)
-                    t1_prompts.append(format_coder_turn1_prompt(prefix, parent_b.code, plan_1=plan_1))
-            else:
-                for b_idx, (parent_b, diag_b) in enumerate(zip(top_parents, parent_diags, strict=True)):
-                    t1_slot_ids.append(f"turn1_{NULL_PLAN_ID}_{b_idx}")
-                    t1_fams.append(NULL_PLAN_ID)
-                    t1_plans.append(None)
-                    t1_prompts.append(format_coder_turn1_prompt(prefix, parent_b.code, plan_1=None, diag_0=diag_b))
+        all_t0_comps = list(coder_generate_fn(all_t0_prompts)) if all_t0_prompts else []
+        if len(all_t0_comps) != len(all_t0_prompts):
+            raise ValueError(f"Expected {len(all_t0_prompts)} Turn-0 Coder outputs, got {len(all_t0_comps)}")
 
-            t1_completions = list(coder_generate_fn(t1_prompts))
-            if len(t1_completions) != len(t1_prompts):
-                raise ValueError(f"Expected {len(t1_prompts)} Turn-1 Coder outputs, got {len(t1_completions)}")
+        # ------------------------------------------------------------------
+        # Turn 0 Phase C: CUDAZygotePool evaluation + LOO advantages/gates
+        # ------------------------------------------------------------------
+        for st in states:
+            lo, hi = st["t0_c_slice"]
+            t0_comps = all_t0_comps[lo:hi]
+            spec = st["spec"]
+            prefix = st["prefix"]
+            pid = st["pid"]
 
-            t1_entries, t1_swarm_rows = self._evaluate_coders(
+            t0_entries, t0_swarm_rows = self._evaluate_coders(
                 spec,
                 prefix,
-                t1_prompts,
-                t1_completions,
-                slot_ids=t1_slot_ids,
-                layout_families=t1_fams,
-                plans=t1_plans,
-                turn=1,
-                code_0_list=[p.code for p in top_parents],
-                diag_0_list=parent_diags if self.num_plans == 0 else [None] * len(top_parents),
+                st["t0_c_prompts"],
+                t0_comps,
+                slot_ids=st["t0_slot_ids"],
+                layout_families=st["t0_fams"],
+                plans=st["t0_plan_refs"],
+                turn=0,
             )
-            t1_swarm_xml = format_privileged_swarm_table(t1_swarm_rows, target_arch=arch, problem_id=pid)
+            st["t0_swarm_xml"] = format_privileged_swarm_table(t0_swarm_rows, target_arch=spec["target_arch"], problem_id=pid)
+            ref_compile_ver = next(
+                (e["ver"] for e in t0_entries if ((e["ver"].get("compile_timing") or {}).get("median_ms") or 0) > 0),
+                None,
+            )
+            r_compile = compile_baseline_reward(spec, ref_compile_ver)
+            st["ref_compile_ver"] = ref_compile_ver
+            st["r_compile"] = r_compile
 
-            if ref_compile_ver is None:
-                ref_compile_ver = next(
-                    (e["ver"] for e in t1_entries if ((e["ver"].get("compile_timing") or {}).get("median_ms") or 0) > 0),
-                    None,
-                )
-                r_compile = compile_baseline_reward(spec, ref_compile_ver)
-
-            t1_c_advs, _ = loo_group_advantages([e["reward"] for e in t1_entries])
-            t1_c_gates = [
+            t0_coder_advs, _ = loo_group_advantages([e["reward"] for e in t0_entries])
+            t0_coder_gates = [
                 1 if (adv > 0.0 and float(e["reward"]) > r_compile) else 0
-                for e, adv in zip(t1_entries, t1_c_advs, strict=True)
+                for e, adv in zip(t0_entries, t0_coder_advs, strict=True)
             ]
-            for e, adv, gate in zip(t1_entries, t1_c_advs, t1_c_gates, strict=True):
-                coders_out.append(
-                    CoderOutcome(
-                        coder_id=e["coder_id"],
-                        slot_id=e["slot_id"],
-                        turn=1,
-                        layout_family=e["layout_family"],
-                        norm_group=(pid, "coder", 1),
-                        loss_weight=self.coder_loss_weight,
-                        student_prompt=e["student_prompt"],
-                        teacher_prompt=e["teacher_prompt"],
-                        completion=e["completion"],
-                        code=e["code"],
-                        reward=e["reward"],
-                        advantage=adv,
-                        sdpg_gate=gate,
-                        is_null_plan=self.num_plans == 0,
-                        verification=e["ver"],
-                        reward_breakdown=e["rb"],
-                        summary_flags=e["flags"],
-                    )
+            coders_out: list[CoderOutcome] = [
+                CoderOutcome(
+                    coder_id=e["coder_id"],
+                    slot_id=e["slot_id"],
+                    turn=0,
+                    layout_family=e["layout_family"],
+                    norm_group=(pid, "coder", 0),
+                    loss_weight=self.coder_loss_weight,
+                    student_prompt=e["student_prompt"],
+                    teacher_prompt=e["teacher_prompt"],
+                    completion=e["completion"],
+                    code=e["code"],
+                    reward=e["reward"],
+                    advantage=adv,
+                    sdpg_gate=gate,
+                    is_null_plan=e["is_null_plan"],
+                    verification=e["ver"],
+                    reward_breakdown=e["rb"],
+                    summary_flags=e["flags"],
                 )
+                for e, adv, gate in zip(t0_entries, t0_coder_advs, t0_coder_gates, strict=True)
+            ]
 
-            if self.num_plans > 0:
-                # Non-canceling Turn-1 Prescriber Delta R across distinct parents: R(Code_1^(b)) - R(Code_0^(b))
-                delta_rs = [
-                    round(float(e["reward"]) - float(parent_b.reward), 6)
-                    for e, parent_b in zip(t1_entries, top_parents, strict=True)
+            null_rewards = [c.reward for c in coders_out if c.is_null_plan]
+            null_best = max(null_rewards) if null_rewards else None
+            null_mean = (sum(null_rewards) / len(null_rewards)) if null_rewards else None
+            st["null_best"] = null_best
+            st["null_mean"] = null_mean
+
+            prescribers_out: list[PrescriberOutcome] = []
+            t0_plans = st["t0_plans"]
+            if t0_plans:
+                t0_p_raw: list[float] = []
+                for j in range(len(t0_plans)):
+                    slot_r = [c.reward for c in coders_out if c.slot_id == f"plan_{j}"]
+                    r_bar = (sum(slot_r) / len(slot_r)) if slot_r else -1.0
+                    t0_p_raw.append(round(r_bar, 6))
+                t0_p_advs, _ = loo_group_advantages(t0_p_raw)
+                t0_p_gates = [
+                    1 if (adv > 0.0 and (null_mean is None or r_bar > null_mean)) else 0
+                    for r_bar, adv in zip(t0_p_raw, t0_p_advs, strict=True)
                 ]
-                t1_p_advs, _ = loo_group_advantages(delta_rs)
-                t1_p_gates = [1 if (adv > 0.0 and dr > 0.0) else 0 for dr, adv in zip(delta_rs, t1_p_advs, strict=True)]
-                for b_idx, (parent_b, diag_b, p_prompt_b, sid, fam, ok_1, err_1, comp_1, dr, adv, gate) in enumerate(
-                    zip(
-                        top_parents,
-                        parent_diags,
-                        t1_p_prompts,
-                        t1_slot_ids,
-                        t1_fams,
-                        t1_p_valids,
-                        t1_p_errs,
-                        t1_p_comps,
-                        delta_rs,
-                        t1_p_advs,
-                        t1_p_gates,
-                        strict=True,
-                    )
+                t0_p_teacher = format_prescriber_teacher_prompt(
+                    prefix, st["t0_swarm_xml"], turn=0, num_plans=self.num_plans
+                )
+                for j, (plan, raw_r, adv, gate) in enumerate(
+                    zip(t0_plans, t0_p_raw, t0_p_advs, t0_p_gates, strict=True)
                 ):
-                    t1_p_teacher = format_prescriber_teacher_prompt(
-                        prefix, t1_swarm_xml, turn=1, code_0=parent_b.code, diag_0=diag_b
-                    )
+                    p_val = validate_strategist_plan(plan)
                     prescribers_out.append(
                         PrescriberOutcome(
-                            prescriber_id=f"t1_plan_{b_idx}",
-                            slot_id=sid,
-                            turn=1,
-                            layout_family=fam,
-                            norm_group=(pid, "prescriber", 1),
+                            prescriber_id=f"t0_plan_{j}",
+                            slot_id=f"plan_{j}",
+                            turn=0,
+                            layout_family=str(plan.layout_family),
+                            norm_group=(pid, "prescriber", 0),
                             loss_weight=self.prescriber_loss_weight,
-                            student_prompt=p_prompt_b,
-                            teacher_prompt=t1_p_teacher,
-                            completion=comp_1,
-                            plan_valid=ok_1,
-                            raw_reward=dr,
+                            student_prompt=st["t0_pr_prompt"],
+                            teacher_prompt=t0_p_teacher,
+                            completion=plan.to_json(indent=2),
+                            plan_valid=st["t0_port_valid"] and p_val.valid,
+                            raw_reward=raw_r,
                             advantage=adv,
                             sdpg_gate=gate,
-                            validation_errors=err_1,
+                            validation_errors=st["t0_port_errs"] if not st["t0_port_valid"] else p_val.errors,
                         )
                     )
 
-        n_c = len(coders_out)
-        n_p = len(prescribers_out)
-        metrics = {
-            "num_prescribers": float(n_p),
-            "num_coders": float(n_c),
-            "turn0_best_reward": r_code_0,
-            "null_plan_mean_reward": float(null_mean) if null_mean is not None else 0.0,
-            "null_plan_best_reward": float(null_best) if null_best is not None else 0.0,
-            "compile_baseline_reward": float(r_compile),
-            "turn1_distinct_parents": float(len(top_parents)),
-            "best_coder_reward": max((c.reward for c in coders_out), default=-1.0),
-            "best_speedup_vs_compile": max(
-                (float(c.reward_breakdown.get("speedup_vs_compile", 0.0)) for c in coders_out),
-                default=0.0,
-            ),
-            "coder_pass_rate": sum(1.0 for c in coders_out if c.verification.get("correctness_passed")) / max(1, n_c),
-            "coder_positive_gate_rate": sum(float(c.sdpg_gate) for c in coders_out) / max(1, n_c),
-            "prescriber_positive_gate_rate": sum(float(p.sdpg_gate) for p in prescribers_out) / max(1, n_p),
-        }
-        return PrescriberCoderRolloutBatch(
-            problem_id=pid,
-            shared_prefix=prefix,
-            mode=mode,
-            null_plan_mean_reward=null_mean,
-            null_plan_best_reward=null_best,
-            compile_baseline_reward=r_compile,
-            best_turn0_code=code_0,
-            best_turn0_reward=r_code_0,
-            diag_0=diag_0,
-            turn1_parent_codes=[p.code for p in top_parents],
-            turn1_parent_rewards=[float(p.reward) for p in top_parents],
-            turn0_swarm_table_xml=t0_swarm_xml,
-            turn1_swarm_table_xml=t1_swarm_xml,
-            prescribers=prescribers_out,
-            coders=coders_out,
-            metrics=metrics,
-        )
+            top_parents = _select_top_distinct_parents(coders_out, k=max(1, self.turn1_branches))
+            best_t0 = top_parents[0]
+            st["coders_out"] = coders_out
+            st["prescribers_out"] = prescribers_out
+            st["top_parents"] = top_parents
+            st["code_0"] = best_t0.code
+            st["r_code_0"] = float(best_t0.reward)
+            st["diag_0"] = format_zygote_repair_diag(best_t0.verification, max_chars=200)
+            st["parent_diags"] = [format_zygote_repair_diag(p.verification, max_chars=200) for p in top_parents]
+            st["t1_swarm_xml"] = None
+
+        # ------------------------------------------------------------------
+        # Turn 1 Phase A: Batch Turn-1 Prescribers across all problems
+        # ------------------------------------------------------------------
+        if self.enable_turn1 and self.turn1_branches > 0 and self.num_plans > 0 and prescriber_generate_fn is not None:
+            all_t1_pr_prompts: list[str] = []
+            for st in states:
+                pr_list = [
+                    format_prescriber_turn1_prompt(st["prefix"], p.code, d)
+                    for p, d in zip(st["top_parents"], st["parent_diags"], strict=True)
+                ]
+                st["t1_pr_slice"] = (len(all_t1_pr_prompts), len(all_t1_pr_prompts) + len(pr_list))
+                st["t1_pr_prompts"] = pr_list
+                all_t1_pr_prompts.extend(pr_list)
+            all_t1_pr_comps = list(prescriber_generate_fn(all_t1_pr_prompts)) if all_t1_pr_prompts else []
+            if len(all_t1_pr_comps) != len(all_t1_pr_prompts):
+                raise ValueError(f"Expected {len(all_t1_pr_prompts)} Turn-1 Prescriber outputs, got {len(all_t1_pr_comps)}")
+            for st in states:
+                lo, hi = st["t1_pr_slice"]
+                st["t1_pr_comps"] = all_t1_pr_comps[lo:hi]
+
+        # ------------------------------------------------------------------
+        # Turn 1 Phase B: Batch Turn-1 Coders across all problems
+        # ------------------------------------------------------------------
+        all_t1_c_prompts: list[str] = []
+        if self.enable_turn1 and self.turn1_branches > 0:
+            for st in states:
+                prefix = st["prefix"]
+                top_parents = st["top_parents"]
+                parent_diags = st["parent_diags"]
+                t1_prompts: list[str] = []
+                t1_slot_ids: list[str] = []
+                t1_fams: list[str] = []
+                t1_plans: list[PrescriberPlan | None] = []
+                t1_p_valids: list[bool] = []
+                t1_p_errs: list[list[str]] = []
+
+                if self.num_plans > 0:
+                    for b_idx, (parent_b, p_comp) in enumerate(zip(top_parents, st["t1_pr_comps"], strict=True)):
+                        plan_1, ok_1, err_1 = self._parse_single_plan(p_comp)
+                        t1_p_valids.append(ok_1)
+                        t1_p_errs.append(err_1)
+                        t1_slot_ids.append(f"turn1_plan_{b_idx}")
+                        t1_fams.append(str(plan_1.layout_family) if plan_1 is not None else "unparsed")
+                        t1_plans.append(plan_1)
+                        t1_prompts.append(format_coder_turn1_prompt(prefix, parent_b.code, plan_1=plan_1))
+                else:
+                    for b_idx, (parent_b, diag_b) in enumerate(zip(top_parents, parent_diags, strict=True)):
+                        t1_slot_ids.append(f"turn1_{NULL_PLAN_ID}_{b_idx}")
+                        t1_fams.append(NULL_PLAN_ID)
+                        t1_plans.append(None)
+                        t1_prompts.append(format_coder_turn1_prompt(prefix, parent_b.code, plan_1=None, diag_0=diag_b))
+
+                st["t1_c_slice"] = (len(all_t1_c_prompts), len(all_t1_c_prompts) + len(t1_prompts))
+                st["t1_c_prompts"] = t1_prompts
+                st["t1_slot_ids"] = t1_slot_ids
+                st["t1_fams"] = t1_fams
+                st["t1_plans"] = t1_plans
+                st["t1_p_valids"] = t1_p_valids
+                st["t1_p_errs"] = t1_p_errs
+                all_t1_c_prompts.extend(t1_prompts)
+
+        all_t1_c_comps = list(coder_generate_fn(all_t1_c_prompts)) if all_t1_c_prompts else []
+        if len(all_t1_c_comps) != len(all_t1_c_prompts):
+            raise ValueError(f"Expected {len(all_t1_c_prompts)} Turn-1 Coder outputs, got {len(all_t1_c_comps)}")
+
+        # ------------------------------------------------------------------
+        # Turn 1 Phase C: Zygote eval + final batch assembly
+        # ------------------------------------------------------------------
+        batches: list[PrescriberCoderRolloutBatch] = []
+        for st in states:
+            spec = st["spec"]
+            prefix = st["prefix"]
+            pid = st["pid"]
+            coders_out = st["coders_out"]
+            prescribers_out = st["prescribers_out"]
+            top_parents = st["top_parents"]
+            parent_diags = st["parent_diags"]
+            r_compile = st["r_compile"]
+            ref_compile_ver = st["ref_compile_ver"]
+            t1_swarm_xml: str | None = None
+
+            if self.enable_turn1 and top_parents and self.turn1_branches > 0:
+                lo, hi = st["t1_c_slice"]
+                t1_completions = all_t1_c_comps[lo:hi]
+                t1_entries, t1_swarm_rows = self._evaluate_coders(
+                    spec,
+                    prefix,
+                    st["t1_c_prompts"],
+                    t1_completions,
+                    slot_ids=st["t1_slot_ids"],
+                    layout_families=st["t1_fams"],
+                    plans=st["t1_plans"],
+                    turn=1,
+                    code_0_list=[p.code for p in top_parents],
+                    diag_0_list=parent_diags if self.num_plans == 0 else [None] * len(top_parents),
+                )
+                t1_swarm_xml = format_privileged_swarm_table(t1_swarm_rows, target_arch=spec["target_arch"], problem_id=pid)
+
+                if ref_compile_ver is None:
+                    ref_compile_ver = next(
+                        (e["ver"] for e in t1_entries if ((e["ver"].get("compile_timing") or {}).get("median_ms") or 0) > 0),
+                        None,
+                    )
+                    r_compile = compile_baseline_reward(spec, ref_compile_ver)
+
+                t1_c_advs, _ = loo_group_advantages([e["reward"] for e in t1_entries])
+                t1_c_gates = [
+                    1 if (adv > 0.0 and float(e["reward"]) > r_compile) else 0
+                    for e, adv in zip(t1_entries, t1_c_advs, strict=True)
+                ]
+                for e, adv, gate in zip(t1_entries, t1_c_advs, t1_c_gates, strict=True):
+                    coders_out.append(
+                        CoderOutcome(
+                            coder_id=e["coder_id"],
+                            slot_id=e["slot_id"],
+                            turn=1,
+                            layout_family=e["layout_family"],
+                            norm_group=(pid, "coder", 1),
+                            loss_weight=self.coder_loss_weight,
+                            student_prompt=e["student_prompt"],
+                            teacher_prompt=e["teacher_prompt"],
+                            completion=e["completion"],
+                            code=e["code"],
+                            reward=e["reward"],
+                            advantage=adv,
+                            sdpg_gate=gate,
+                            is_null_plan=self.num_plans == 0,
+                            verification=e["ver"],
+                            reward_breakdown=e["rb"],
+                            summary_flags=e["flags"],
+                        )
+                    )
+
+                if self.num_plans > 0:
+                    delta_rs = [
+                        round(float(e["reward"]) - float(parent_b.reward), 6)
+                        for e, parent_b in zip(t1_entries, top_parents, strict=True)
+                    ]
+                    t1_p_advs, _ = loo_group_advantages(delta_rs)
+                    t1_p_gates = [1 if (adv > 0.0 and dr > 0.0) else 0 for dr, adv in zip(delta_rs, t1_p_advs, strict=True)]
+                    for b_idx, (parent_b, diag_b, p_prompt_b, sid, fam, ok_1, err_1, comp_1, dr, adv, gate) in enumerate(
+                        zip(
+                            top_parents,
+                            parent_diags,
+                            st["t1_pr_prompts"],
+                            st["t1_slot_ids"],
+                            st["t1_fams"],
+                            st["t1_p_valids"],
+                            st["t1_p_errs"],
+                            st["t1_pr_comps"],
+                            delta_rs,
+                            t1_p_advs,
+                            t1_p_gates,
+                            strict=True,
+                        )
+                    ):
+                        t1_p_teacher = format_prescriber_teacher_prompt(
+                            prefix, t1_swarm_xml, turn=1, code_0=parent_b.code, diag_0=diag_b
+                        )
+                        prescribers_out.append(
+                            PrescriberOutcome(
+                                prescriber_id=f"t1_plan_{b_idx}",
+                                slot_id=sid,
+                                turn=1,
+                                layout_family=fam,
+                                norm_group=(pid, "prescriber", 1),
+                                loss_weight=self.prescriber_loss_weight,
+                                student_prompt=p_prompt_b,
+                                teacher_prompt=t1_p_teacher,
+                                completion=comp_1,
+                                plan_valid=ok_1,
+                                raw_reward=dr,
+                                advantage=adv,
+                                sdpg_gate=gate,
+                                validation_errors=err_1,
+                            )
+                        )
+
+            n_c = len(coders_out)
+            n_p = len(prescribers_out)
+            metrics = {
+                "num_prescribers": float(n_p),
+                "num_coders": float(n_c),
+                "turn0_best_reward": st["r_code_0"],
+                "null_plan_mean_reward": float(st["null_mean"]) if st["null_mean"] is not None else 0.0,
+                "null_plan_best_reward": float(st["null_best"]) if st["null_best"] is not None else 0.0,
+                "compile_baseline_reward": float(r_compile),
+                "turn1_distinct_parents": float(len(top_parents)),
+                "best_coder_reward": max((c.reward for c in coders_out), default=-1.0),
+                "best_speedup_vs_compile": max(
+                    (float(c.reward_breakdown.get("speedup_vs_compile", 0.0)) for c in coders_out),
+                    default=0.0,
+                ),
+                "coder_pass_rate": sum(1.0 for c in coders_out if c.verification.get("correctness_passed")) / max(1, n_c),
+                "coder_positive_gate_rate": sum(float(c.sdpg_gate) for c in coders_out) / max(1, n_c),
+                "prescriber_positive_gate_rate": sum(float(p.sdpg_gate) for p in prescribers_out) / max(1, n_p),
+            }
+            batches.append(
+                PrescriberCoderRolloutBatch(
+                    problem_id=pid,
+                    shared_prefix=prefix,
+                    mode=mode,
+                    null_plan_mean_reward=st["null_mean"],
+                    null_plan_best_reward=st["null_best"],
+                    compile_baseline_reward=r_compile,
+                    best_turn0_code=st["code_0"],
+                    best_turn0_reward=st["r_code_0"],
+                    diag_0=st["diag_0"],
+                    turn1_parent_codes=[p.code for p in top_parents],
+                    turn1_parent_rewards=[float(p.reward) for p in top_parents],
+                    turn0_swarm_table_xml=st["t0_swarm_xml"],
+                    turn1_swarm_table_xml=t1_swarm_xml,
+                    prescribers=prescribers_out,
+                    coders=coders_out,
+                    metrics=metrics,
+                )
+            )
+        return batches

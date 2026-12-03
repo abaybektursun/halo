@@ -709,6 +709,24 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
             assert {o.norm_group for o in group_objs} == {(prob.problem_id, group_objs[0].norm_group[1], group_objs[0].turn)}
             assert sum(o.advantage for o in group_objs) == pytest.approx(0.0, abs=1e-4)
 
+        # Batched cross-problem Turn-0 & Turn-1 collection matches single-problem collect() structure
+        batched = collector.collect_batch(
+            [prob, prob],
+            prescriber_generate_fn=lambda prompts: [
+                f"```json\n{portfolio.to_json()}\n```" if "[TURN: 0]" in p else f"```json\n{p0.to_json()}\n```"
+                for p in prompts
+            ],
+            coder_generate_fn=lambda prompts: [
+                f"```python\n{(code_plan0_fast if i % 3 == 0 else code_plan0_mid) if 'persistent_rowsweep' in p else code_null_mid}\n```"
+                if "[TURN: 0]" in p
+                else f"```python\n{code_turn1_fix}\n```"
+                for i, p in enumerate(prompts)
+            ],
+        )
+        assert len(batched) == 2 and all(
+            len(b.coders) == len(batch.coders) and len(b.prescribers) == len(batch.prescribers) for b in batched
+        )
+
         train_rows = batch.to_training_rows()
         assert len(train_rows) == 19  # 3 t0_presc + 2 t1_presc + 12 t0_coders + 2 t1_coders
         assert all(r["student_prompt"].startswith(batch.shared_prefix) and r["teacher_prompt"].startswith(batch.shared_prefix) for r in train_rows)
