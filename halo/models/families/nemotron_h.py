@@ -15,8 +15,15 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.kernels.triton_mamba2_ssd import (
+    mamba2_ssd_enabled,
+    mamba2_ssd_supported,
+    triton_mamba2_ssd,
+    warm_mamba2_ssd_kernels,
+)
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -181,6 +188,37 @@ def _document_chunk_scan(
         "dt_softplus": dt_softplus,
         "dt_limit": dt_limit,
     }
+    if mamba2_ssd_enabled() and mamba2_ssd_supported(
+        hidden_states,
+        dt,
+        A,
+        B,
+        C,
+        chunk_size,
+        D=D,
+        dt_bias=dt_bias,
+        initial_states=initial_states,
+        seq_idx=seq_idx,
+    ):
+        if seq_idx is not None and (initial_states is not None or return_final_states):
+            layout = _row_layout(seq_idx)
+            if sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
+                raise ValueError(
+                    "A row holding several documents has no one state to carry through a cache; seq_idx marks "
+                    "training rows, which take none."
+                )
+        with torch.autocast(hidden_states.device.type, enabled=False):
+            return triton_mamba2_ssd(
+                hidden_states,
+                dt,
+                A,
+                B,
+                C,
+                initial_states=initial_states,
+                return_final_states=return_final_states,
+                seq_idx=seq_idx,
+                **scan_arguments,
+            )
     with torch.autocast(hidden_states.device.type, enabled=False):
         layout = None if seq_idx is None else _row_layout(seq_idx)
         if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
@@ -285,6 +323,43 @@ def set_composite_head_accessors(module: ModuleType) -> None:
 set_composite_head_accessors(omni_modeling)
 
 
+def warm_nemotron_ssd(model: nn.Module) -> None:
+    """Compile Triton Mamba-2 SSD kernels for each CUDA mixer geometry at load time. Rank-local."""
+    if not torch.cuda.is_available() or not mamba2_ssd_enabled():
+        return
+    seen: set[tuple[torch.device, torch.dtype, int, int, int, int, int, bool, bool]] = set()
+    for module in model.modules():
+        if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
+            device = module.A_log.device
+            if device.type != "cuda":
+                continue
+            dtype = module.D.dtype if module.D is not None else next(module.in_proj.parameters()).dtype
+            key = (
+                device,
+                dtype,
+                module.num_heads,
+                module.n_groups,
+                module.head_dim,
+                module.ssm_state_size,
+                module.chunk_size,
+                module.D is not None,
+                module.dt_bias is not None,
+            )
+            if key not in seen:
+                seen.add(key)
+                warm_mamba2_ssd_kernels(
+                    device,
+                    key[1],
+                    key[2],
+                    key[3],
+                    key[4],
+                    key[5],
+                    key[6],
+                    has_d=key[7],
+                    has_dt_bias=key[8],
+                )
+
+
 def apply_nemotron_h_patches() -> None:
     if nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan:
         return
@@ -321,6 +396,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_mamba_mixer()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
+    register_kernel_warmup(warm_nemotron_ssd)
     if is_global_main_process():
         logger.info(
             "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "
