@@ -151,12 +151,24 @@ class EPExpertComputeMixin:
         if is_global_main_process():
             logger.info(f"{type(self).__name__}: FP32 experts (compute stays BF16)")
 
+    def _uses_grouped_compute(self, device_is_cuda: bool, dtype: torch.dtype) -> bool:
+        """Use grouped compute on Hopper/Blackwell cutlass OR on SM89+ CUDA via Triton grouped GEMM."""
+        if self._use_grouped_mm:
+            return True
+        return (
+            device_is_cuda
+            and self.ep_config.use_grouped_gemm
+            and dtype in (torch.bfloat16, torch.float16)
+            and type(self)._grouped_expert_ffn is EPExpertComputeMixin._grouped_expert_ffn
+            and (self._lowp is None or not self._lowp.enabled)
+        )
+
     def _warm_expert_kernels(self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int) -> None:
         """Launch this layer's expert kernels, forward and backward, before its first dispatch: a kernel's first launch
         compiles (Triton) and loads (CUDA lazy loading) it, and inside the span either stalls every peer in DeepEP's
         barrier. The grouped path warms at every ``ep_size``: its GEMM tile and ``index_select`` kernel follow the
         receive, and a rank first needing one later still holds up the expert-TP reduce or FSDP's next collective."""
-        grouped, dispatched = self._use_grouped_mm, self.ep_size > 1
+        grouped, dispatched = self._uses_grouped_compute(device.type == "cuda", dtype), self.ep_size > 1
         if self._expert_kernels_warmed or not (grouped or dispatched):
             return
         self._expert_kernels_warmed = True
@@ -229,7 +241,7 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """Grouped GEMM when enabled and non-empty, else the per-expert loop. ``experts``/``weights`` are
         ``[T, top_k]`` local ids and gate weights; ``recv_counts`` counts per local expert, None at ``ep_size`` 1."""
-        if self._use_grouped_mm and tokens.shape[0] > 0:
+        if tokens.shape[0] > 0 and self._uses_grouped_compute(tokens.is_cuda, output_dtype):
             return self._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
