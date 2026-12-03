@@ -5,41 +5,38 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-hf
+- Model: Qwen/Qwen3-4B-Instruct-2507
+- Category (optimization tracks): data-processing
+- Reference row (optimization tracks): qwen3-4b-data-processing-cpu16
+- Best-use tracks: none
+- Team lead: @abaybektursun
+- Branch of the public fork that holds the final code: opt-hf-bfd
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Replaced TRL's per-batch Python segment-tree BFD packing loop in `halo/data/pipeline/coordinated_map.py` with a zero-copy PyArrow C++17 `IS-BFD-FIFO` sequence packer (`halo/data/pipeline/bfd_packer.py` and `halo/data/pipeline/is_bfd_fifo.cpp`). Reading PyArrow list offset and value buffers directly in C++ eliminates Python list boxing and multi-worker dataset pickling, while intrusive FIFO queues over a 64-ary hierarchical successor bitmap preserve TRL's exact tie-breaking and bin assignment bit-for-bit across single-threaded, multi-threaded, and overflow modes (`bfd`, `bfd_split`), with an automatic TRL fallback when `g++` or compatible buffer types are unavailable.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Pending official `compare.py run qwen3-4b-data-processing-cpu16 --base 2e91de0e3aab1387d608845ecc3ec119c7924775` measurement (Milestone 1 correctness and convention push).
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-cpu16
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+1 GPU nominal field in manifest for CPU preparation row (runs CPU-only on 16 pinned CPUs using `scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml`).
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+- TRL `_pack_bfd` specification (HuggingFace TRL 1.14.2)
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Native C++ acceleration handles `ListArray` and `LargeListArray` columns with fixed-width non-boolean primitive elements and no child nulls; unsupported columns or environments without `g++` fall back automatically to TRL `_pack_bfd`. Compilation uses `TMPDIR` only, never modifying interpreter or checkout directories.
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @abaybektursun, 2026-12-03

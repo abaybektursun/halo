@@ -19,8 +19,14 @@ import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, load_from_disk
 from datasets import fingerprint as hf_fingerprint
 from multiprocess.reduction import ForkingPickler
-from trl.data_utils import _pack_bfd, _pack_wrapped
+from trl.data_utils import _pack_wrapped
 
+from halo.data.pipeline.bfd_packer import (
+    arrow_table_from_dataset,
+    is_native_packer_available,
+    pack_bfd,
+    pack_bfd_batches,
+)
 from halo.data.pipeline.map_cache_key import (
     map_cache_file_name,
     packed_cache_file_name,
@@ -62,8 +68,8 @@ def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> 
 
 
 _TRL_PACKERS = {
-    "bfd": functools.partial(_pack_bfd, on_seq_length_overflow="truncate"),
-    "bfd_split": functools.partial(_pack_bfd, on_seq_length_overflow="split"),
+    "bfd": functools.partial(pack_bfd, on_seq_length_overflow="truncate"),
+    "bfd_split": functools.partial(pack_bfd, on_seq_length_overflow="split"),
     "wrapped": _pack_wrapped_with_document_lengths,
 }
 
@@ -423,10 +429,26 @@ def coordinated_map_and_filter(
     return filtered
 
 
-def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:
+def _pack_batches(
+    batch_starts: pa.Table,
+    rows: Dataset,
+    seq_length: int,
+    strategy: str,
+    num_threads: int = 1,
+) -> pa.Table:
     """Packed rows of each ``_PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
-    packer = _TRL_PACKERS[strategy]
     starts = batch_starts.column("batch_start").to_pylist()
+    if strategy in ("bfd", "bfd_split") and is_native_packer_available():
+        expected_starts = list(range(0, len(rows), _PACK_BATCH_ROWS))
+        if starts == expected_starts and expected_starts:
+            return pack_bfd_batches(
+                arrow_table_from_dataset(rows),
+                seq_length,
+                strategy=strategy,
+                batch_size=_PACK_BATCH_ROWS,
+                num_threads=num_threads,
+            )
+    packer = _TRL_PACKERS[strategy]
     return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
 
 
@@ -450,21 +472,38 @@ def coordinated_pack(
     # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
     batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
     num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
+    use_native_batch = strategy in ("bfd", "bfd_split") and is_native_packer_available()
+    threads = min(num_proc, available_cpu_count()) if use_native_batch else 1
+    map_workers = 1 if use_native_batch else num_proc
+    map_batch_size = max(1, len(batch_starts)) if use_native_batch else 1
     pack = functools.partial(
-        _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
+        _pack_batches,
+        rows=documents.with_format("arrow"),
+        seq_length=seq_length,
+        strategy=strategy,
+        num_threads=threads,
     )
-    if _maps_in_workers(num_proc):
+    if _maps_in_workers(map_workers):
         pack = _PickledOnceCallable(pack, None, cache_file_name)
 
     def pack_rows(**operation_kwargs) -> Dataset:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
         return batch_starts.with_format("arrow").map(
-            pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
+            pack,
+            batched=True,
+            batch_size=map_batch_size,
+            remove_columns=["batch_start"],
+            desc=operation_name,
+            **operation_kwargs,
         )
 
     packed = coordinated_dataset_operation(
-        pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
+        pack_rows,
+        dataset=dataset,
+        operation_name=operation_name,
+        num_proc=map_workers,
+        cache_file_name=cache_file_name,
     )
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
     source_format = documents.format
