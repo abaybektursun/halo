@@ -11,6 +11,7 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from peft import PeftConfig
 from transformers import AutoTokenizer
 
 from halo.checkpoint.tools.bf16_conversion import load_model
@@ -21,7 +22,13 @@ from halo.environments.tasks.kernelforge.environment import (
 )
 from halo.model_loading.dtype import DTYPE_BY_NAME
 from halo.model_loading.finalization import finalize_loaded_model
-from halo.model_loading.model_preparation import apply_family_patches, ensure_cudnn_sdpa_off_on_affected_hopper
+from halo.model_loading.model_preparation import (
+    apply_family_patches,
+    ensure_cudnn_sdpa_off_on_affected_hopper,
+    resolve_build_config,
+)
+from halo.models.attention.gpt_oss_sinks import SinksPolicy
+from halo.models.attention.selection import resolve_attn_implementation
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.introspection.config_access import model_type_matches
 from scripts.environments.inference.fast_inkling2_decode import FAST_DECODE_MODES, enable_fast_inkling2_decode
@@ -71,6 +78,22 @@ def load_local_hf_model_and_tokenizer(
         raise ValueError(f"Unsupported fast_decode={fast_decode!r}; expected one of {FAST_DECODE_MODES}")
     torch_dtype = DTYPE_BY_NAME[dtype_name]
     ensure_cudnn_sdpa_off_on_affected_hopper()
+    use_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
+
+    cfg_source = model_id
+    cfg_rev = revision
+    if adapter_path and not model_id:
+        peft_cfg = PeftConfig.from_pretrained(adapter_path)
+        cfg_source = peft_cfg.base_model_name_or_path
+        cfg_rev = peft_cfg.revision or revision
+
+    build_attn: str | None = None
+    if use_cuda and cfg_source:
+        build_cfg = resolve_build_config(cfg_source, revision=cfg_rev, trust_remote_code=False)
+        resolved_attn = resolve_attn_implementation(build_cfg, None, torch_dtype, sinks_policy=SinksPolicy.LIVE)
+        build_attn = apply_family_patches(build_cfg, resolved_attn)
+
+    load_extra = {"attn_implementation": build_attn} if build_attn else {}
     if adapter_path:
         model = load_model(
             adapter_path,
@@ -79,8 +102,9 @@ def load_local_hf_model_and_tokenizer(
             trust_remote_code=False,
             dtype=torch_dtype,
             device_map=device,
+            **load_extra,
         )
-        tok_source = model_id or adapter_path
+        tok_source = cfg_source or adapter_path
     else:
         model = load_model(
             model_id,
@@ -90,12 +114,14 @@ def load_local_hf_model_and_tokenizer(
             trust_remote_code=False,
             dtype=torch_dtype,
             device_map=device,
+            **load_extra,
         )
         tok_source = model_id
 
     base_cfg = getattr(getattr(model, "base_model", model), "config", getattr(model, "config", None))
     if base_cfg is not None:
-        apply_family_patches(base_cfg, getattr(base_cfg, "_attn_implementation", None))
+        if build_attn is None:
+            apply_family_patches(base_cfg, getattr(base_cfg, "_attn_implementation", None))
         if model_type_matches(base_cfg, "inkling2", "inkling2_loop"):
             apply_inkling2_patches()
             enable_fast_inkling2_decode(model, mode=fast_decode)

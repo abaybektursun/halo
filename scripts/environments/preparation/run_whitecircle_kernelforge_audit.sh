@@ -20,7 +20,7 @@ PATCHED_RECIPE_OUT=""
 DRY_RUN=false
 SKIP_OFFLINE_SCORE=false
 USE_DOTENV=true
-ANSWER_FIELD="answer"
+ANSWER_FIELD=""
 
 usage() {
     cat <<'EOF'

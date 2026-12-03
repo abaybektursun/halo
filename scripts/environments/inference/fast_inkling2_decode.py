@@ -24,7 +24,8 @@ from triton.language.extra.libdevice import tanh
 logger = logging.getLogger(__name__)
 
 FAST_DECODE_MODES = ("triton_gather_mm", "grouped_mm", "batched_mm")
-_TRITON_MAX_DECODE_TOKENS = 128
+# Empirical H200 SM90 crossover: triton_gather wins T<=8 (0.080 vs 0.319 ms), F.grouped_mm wins T>8 (0.745 vs 1.145 ms @32).
+_TRITON_MAX_DECODE_TOKENS = 8
 
 
 @triton.jit(do_not_specialize=["num_slots", "stride_xt", "stride_os", "stride_we", "stride_wn"])

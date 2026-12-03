@@ -387,6 +387,13 @@ def batches_to_self_distill_rows(
                     "turn": c.turn,
                     "prompt": sample_msgs["prompt"],
                     "completions": [sample_msgs["completion"]],
+                    "answer": json.dumps(
+                        {
+                            "problem_id": b.problem_id,
+                            "r_compile": b.compile_baseline_reward,
+                            "reward": c.reward,
+                        }
+                    ),
                     "reward": c.reward,
                     "reward_wc_adjusted": round(adj_reward, 4),
                     "sdpg_gate": eff_gate,
