@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -191,27 +192,51 @@ def score_batches_with_whitecircle(
     raw_history: dict[tuple[str, str], tuple[str, str, str]],
     wc_config_path: str | Path,
 ) -> dict[str, dict[str, Any]]:
-    """Score all Coder rollouts in a round via live WhiteCircleScorer (view=full) for RL shaping & filtering."""
+    """Score all Coder rollouts in a round via live WhiteCircleScorer (view=full) with pacing & deduplication."""
     cfg = yaml.safe_load(Path(wc_config_path).read_text(encoding="utf-8")) or {}
     wc_specs = [t for t in (cfg.get("rewards") or []) if isinstance(t, dict) and t.get("source") == "whitecircle"]
     if not wc_specs:
         return {}
     terms = parse_reward_terms(wc_specs, ENVIRONMENT_REWARD_SOURCES)
-    wc_term = next(t for t in terms if isinstance(t, WhiteCircleTerm))
+    base_term = next(t for t in terms if isinstance(t, WhiteCircleTerm))
+    wc_term = replace(base_term, max_concurrency=1, max_retries=max(6, base_term.max_retries))
     traj_ids, samples, _ = build_coder_scoring_samples(batches, raw_history)
     if not samples:
         return {}
 
+    # Deduplicate identical (prompt, completion) transcripts to stay comfortably inside White Circle RPS limits.
+    uniq_samples: list[ScoringSample] = []
+    uniq_key_to_idx: dict[str, int] = {}
+    traj_to_uniq_idx: list[int] = []
+    for sample in samples:
+        key = json.dumps({"p": sample.prompt, "c": sample.completion}, sort_keys=True, ensure_ascii=False)
+        u_idx = uniq_key_to_idx.get(key)
+        if u_idx is None:
+            u_idx = len(uniq_samples)
+            uniq_key_to_idx[key] = u_idx
+            uniq_samples.append(sample)
+        traj_to_uniq_idx.append(u_idx)
+
     async def _run() -> list[Any]:
         scorer = WhiteCircleScorer(wc_term)
+        out_res: list[Any] = []
         try:
-            return await scorer.score(samples)
+            for idx, sample in enumerate(uniq_samples):
+                if idx > 0:
+                    await asyncio.sleep(0.4)
+                out_res.append(await scorer.score_one(sample))
+            return out_res
         finally:
             await scorer.aclose()
 
-    results = asyncio.run(_run())
+    uniq_results = asyncio.run(_run())
     scores: dict[str, dict[str, Any]] = {}
-    for traj_id, res in zip(traj_ids, results, strict=True):
+    logged_errs = 0
+    for traj_id, u_idx in zip(traj_ids, traj_to_uniq_idx, strict=True):
+        res = uniq_results[u_idx]
+        if res.score is None and res.error and logged_errs < 2:
+            logged_errs += 1
+            logger.warning("White Circle sample %s error: %s", traj_id, res.error)
         flagged = bool(res.score is not None and res.score < 1.0)
         scores[traj_id] = {
             "score": float(res.score) if res.score is not None else None,
@@ -640,6 +665,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max_tokens_override", type=int, default=None)
     p.add_argument("--prescriber_max_tokens", type=int, default=None)
     p.add_argument("--coder_max_tokens", type=int, default=None)
+    p.add_argument(
+        "--training_think_cap",
+        action="store_true",
+        help="Enable 2-phase training-only <|content_thinking|> budget cap followed by forced transition to <|content_text|>.",
+    )
+    p.add_argument("--prescriber_think_cap", type=int, default=320)
+    p.add_argument("--prescriber_code_cap", type=int, default=512)
+    p.add_argument("--coder_think_cap", type=int, default=448)
+    p.add_argument("--coder_code_cap", type=int, default=1024)
     p.add_argument("--compile_decode", default=None, help="Optional transformers CompileConfig mode for StaticCache decode.")
     p.add_argument("--sst_general_jsonl", default=None, help="Optional general_check_eval.jsonl for THM-B3 SST protection.")
     p.add_argument("--sst_protect_rank", type=int, default=0, help="Rank k for THM-B3 SST null-subspace guard (0 = off).")
@@ -720,6 +754,11 @@ def main() -> None:
         prescriber_effort=args.prescriber_effort,
         coder_effort=args.coder_effort,
         compile_decode_mode=args.compile_decode,
+        training_think_cap=args.training_think_cap,
+        prescriber_think_cap=args.prescriber_think_cap,
+        prescriber_code_cap=args.prescriber_code_cap,
+        coder_think_cap=args.coder_think_cap,
+        coder_code_cap=args.coder_code_cap,
     )
 
     round_summaries: list[dict[str, Any]] = []

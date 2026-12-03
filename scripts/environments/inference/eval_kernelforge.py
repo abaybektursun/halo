@@ -34,8 +34,8 @@ from halo.environments.tasks.kernelforge.environment import (
 )
 from halo.environments.tasks.kernelforge.search_space import (
     StrategistPlan,
-    StrategistPortfolio,
     build_prescriber_coder_prefix,
+    parse_strategist_portfolio_lenient,
     resolve_hardware_spec,
 )
 from halo.inference.openai_client import build_openai_client, chat_completion
@@ -288,20 +288,33 @@ def evaluate_prescriber_coder_mode(
 
     # Phase 1: Batch Prescriber calls (skipped in single_agent / num_plans=0).
     plans_by_idx: dict[int, list[StrategistPlan]] = {}
+    prescriber_parsed = 0
+    prescriber_valid = 0
     if not direct_single_agent:
         pr_prompts = [format_prescriber_turn0_prompt(prefix, num_plans=k_port) for _, _, _, _, prefix in prepared]
         pr_replies = _batched_gen(pr_prompts)
-        for (idx, _, _, _, _), pr_reply in zip(prepared, pr_replies, strict=True):
+        for (idx, _, pid, _, _), pr_reply in zip(prepared, pr_replies, strict=True):
             raw_json = extract_json_payload(pr_reply)
-            plans: list[StrategistPlan] = []
-            try:
-                plans = StrategistPortfolio.from_json(raw_json).plans[:k_port]
-            except Exception:
-                try:
-                    plans = [StrategistPlan.from_json(raw_json)]
-                except Exception:
-                    plans = []
+            plans, is_valid, _ = parse_strategist_portfolio_lenient(
+                raw_json,
+                expected_k=k_port,
+                default_problem_id=pid,
+                default_target_hardware=env.target_arch,
+            )
+            if plans:
+                prescriber_parsed += 1
+            if is_valid:
+                prescriber_valid += 1
             plans_by_idx[idx] = plans
+        logger.info(
+            "Prescriber Turn-0 parse summary (mode=%s k=%d): parsed=%d/%d strict_valid=%d/%d",
+            mode,
+            k_port,
+            prescriber_parsed,
+            len(prepared),
+            prescriber_valid,
+            len(prepared),
+        )
 
     # Phase 2: Batch all Coder prompts across problems.
     coder_prompts: list[str] = []
@@ -379,7 +392,11 @@ def evaluate_prescriber_coder_mode(
                     best,
                 )
             )
-    return summarize_kernelforge_outcomes(records), records
+    summary_out = summarize_kernelforge_outcomes(records)
+    if not direct_single_agent and prepared:
+        summary_out["prescriber_parse_rate"] = round(prescriber_parsed / len(prepared), 4)
+        summary_out["prescriber_strict_valid_rate"] = round(prescriber_valid / len(prepared), 4)
+    return summary_out, records
 
 
 def role_generation_params(prompt: str, *, max_tokens_override: int | None = None) -> dict[str, Any]:

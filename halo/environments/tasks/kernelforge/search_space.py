@@ -1674,6 +1674,196 @@ NULL_PLAN_ID = "NULL_PLAN"
 PrescriberPlan = StrategistPlan
 PrescriberPortfolio = StrategistPortfolio
 
+_BOTTLENECK_CLASSES: tuple[str, ...] = (
+    "memory_bound_fusion",
+    "reduction_monoid",
+    "l2_tile_reuse",
+    "grouped_gemm_epilogue",
+)
+
+
+def _reject_non_finite_json(val: str) -> Any:
+    raise ValueError(f"Non-finite constant {val!r} in Strategist JSON")
+
+
+def _coerce_layout_family_token(raw: Any) -> str:
+    norm = str(raw or LayoutFamily.PERSISTENT_ROWSWEEP.value).strip().lower().replace("-", "_").replace(" ", "_")
+    if norm in LAYOUT_FAMILIES:
+        return norm
+    for fam in LAYOUT_FAMILIES:
+        if fam in norm or norm in fam:
+            return fam
+    return str(raw or LayoutFamily.PERSISTENT_ROWSWEEP.value).strip().lower()
+
+
+def _coerce_bottleneck_token(raw: Any) -> str:
+    norm = str(raw or "memory_bound_fusion").strip().lower().replace("-", "_").replace(" ", "_")
+    if norm in _BOTTLENECK_CLASSES:
+        return norm
+    return "memory_bound_fusion"
+
+
+def _coerce_int_opt(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_strategist_plan_lenient(
+    raw: dict[str, Any] | str,
+    *,
+    default_problem_id: str = "task",
+    default_target_hardware: str = "SM90",
+) -> tuple[StrategistPlan | None, bool, list[str]]:
+    """Parse a model-emitted StrategistPlan JSON/dict resiliently, then validate strictly."""
+    if isinstance(raw, str):
+        val = validate_strategist_plan(raw)
+        try:
+            plan = StrategistPlan.from_json(raw)
+            return plan, val.valid, val.errors
+        except Exception:
+            try:
+                loaded = json.loads(raw, parse_constant=_reject_non_finite_json)
+            except Exception as exc:
+                return None, False, val.errors or [f"Unparseable StrategistPlan JSON: {exc}"]
+            if isinstance(loaded, dict) and isinstance(loaded.get("plan"), dict):
+                loaded = loaded["plan"]
+            if not isinstance(loaded, dict):
+                return None, False, val.errors or ["Expected JSON object for StrategistPlan"]
+            raw = loaded
+
+    if not isinstance(raw, dict):
+        return None, False, ["Expected dict for StrategistPlan"]
+
+    tb_raw = raw.get("tile_budget")
+    if not isinstance(tb_raw, dict):
+        tb_raw = raw
+    bm = _coerce_int_opt(tb_raw.get("block_m", tb_raw.get("BLOCK_M", tb_raw.get("BM"))))
+    bn = _coerce_int_opt(tb_raw.get("block_n", tb_raw.get("BLOCK_N", tb_raw.get("BN"))))
+    bk = _coerce_int_opt(tb_raw.get("block_k", tb_raw.get("BLOCK_K", tb_raw.get("BK"))))
+    bs = _coerce_int_opt(tb_raw.get("block_size", tb_raw.get("BLOCK_SIZE")))
+    nw = _coerce_int_opt(tb_raw.get("num_warps")) or 4
+    ns = _coerce_int_opt(tb_raw.get("num_stages")) or 3
+    mregs = _coerce_int_opt(tb_raw.get("max_regs_per_thread")) or 128
+    msmem = _coerce_int_opt(tb_raw.get("max_shared_bytes"))
+    tb = TileBudget(
+        block_m=bm,
+        block_n=bn,
+        block_k=bk,
+        block_size=bs,
+        num_warps=nw,
+        num_stages=ns,
+        max_shared_bytes=msmem,
+        max_regs_per_thread=mregs,
+    )
+
+    dns_raw = raw.get("do_not_specialize_contract") or raw.get("do_not_specialize")
+    if isinstance(dns_raw, dict):
+        dyn_args = [str(x) for x in (dns_raw.get("dynamic_scalar_args") or [])]
+        aln_args = [str(x) for x in (dns_raw.get("aligned_static_args") or [])]
+        req_vocab = bool(dns_raw.get("require_vocab_unspecialized", True))
+        dns = DoNotSpecializeContract(
+            dynamic_scalar_args=dyn_args or ["N", "M"],
+            aligned_static_args=aln_args or ["H", "D", "stride_x"],
+            require_vocab_unspecialized=req_vocab,
+        )
+    elif isinstance(dns_raw, list):
+        dns = DoNotSpecializeContract(dynamic_scalar_args=[str(x) for x in dns_raw])
+    else:
+        dns = DoNotSpecializeContract()
+
+    pid = str(raw.get("problem_id") or default_problem_id or "task")
+    hw_raw = raw.get("target_hardware") or default_target_hardware
+    try:
+        hw_key = resolve_hardware_spec(hw_raw).arch_key
+    except ValueError:
+        hw_key = resolve_hardware_spec(default_target_hardware).arch_key
+
+    plan = StrategistPlan(
+        schema_version=str(raw.get("schema_version") or "kernelforge.plan.v1"),
+        problem_id=pid,
+        bottleneck_class=_coerce_bottleneck_token(raw.get("bottleneck_class")),  # type: ignore[arg-type]
+        target_hardware=hw_key,
+        tile_budget=tb,
+        do_not_specialize_contract=dns,
+        layout_family=_coerce_layout_family_token(raw.get("layout_family")),
+        uses_tl_dot=bool(raw.get("uses_tl_dot", False)),
+        math_transform=str(raw.get("math_transform") or ""),
+        invariant_checks=[str(x) for x in (raw.get("invariant_checks") or [])]
+        or ["zero_eager_fallback", "zero_host_sync", "five_shape_distribution_stride_parity"],
+        expected_bytes_moved=_coerce_int_opt(raw.get("expected_bytes_moved")),
+        expected_flops=_coerce_int_opt(raw.get("expected_flops")),
+        notes=str(raw.get("notes") or ""),
+    )
+    val = validate_strategist_plan(plan)
+    return plan, val.valid, val.errors
+
+
+def parse_strategist_portfolio_lenient(
+    raw_json: str,
+    *,
+    expected_k: int = 3,
+    default_problem_id: str = "task",
+    default_target_hardware: str = "SM90",
+) -> tuple[list[StrategistPlan], bool, list[str]]:
+    """Parse StrategistPortfolio (or raw plan list/single plan) resiliently, then validate portfolio strictly."""
+    val = validate_strategist_portfolio(raw_json, expected_k=expected_k)
+    try:
+        parsed = StrategistPortfolio.from_json(raw_json)
+        return parsed.plans[:expected_k], val.valid, val.errors
+    except Exception:
+        pass
+
+    try:
+        loaded = json.loads(raw_json, parse_constant=_reject_non_finite_json)
+    except Exception as exc:
+        return [], False, val.errors or [f"Unparseable StrategistPortfolio JSON: {exc}"]
+
+    parent_pid = default_problem_id
+    parent_hw = default_target_hardware
+    raw_plans: list[Any]
+    if isinstance(loaded, dict):
+        if isinstance(loaded.get("portfolio"), dict):
+            loaded = loaded["portfolio"]
+        parent_pid = str(loaded.get("problem_id") or parent_pid)
+        parent_hw = str(loaded.get("target_hardware") or parent_hw)
+        raw_plans = loaded["plans"] if isinstance(loaded.get("plans"), list) else [loaded]
+    elif isinstance(loaded, list):
+        raw_plans = loaded
+    else:
+        return [], False, val.errors or ["Expected JSON object or list for StrategistPortfolio"]
+
+    plans: list[StrategistPlan] = []
+    for item in raw_plans[: max(1, int(expected_k))]:
+        if isinstance(item, dict):
+            pl, _, _ = parse_strategist_plan_lenient(
+                item,
+                default_problem_id=parent_pid,
+                default_target_hardware=parent_hw,
+            )
+            if pl is not None:
+                plans.append(pl)
+    if not plans:
+        return [], False, val.errors or ["No plans parsed from StrategistPortfolio JSON"]
+
+    try:
+        eff_hw = resolve_hardware_spec(parent_hw).arch_key
+    except ValueError:
+        eff_hw = resolve_hardware_spec(default_target_hardware).arch_key
+    port = StrategistPortfolio(
+        schema_version=str(loaded.get("schema_version") or "kernelforge.portfolio.v1")
+        if isinstance(loaded, dict)
+        else "kernelforge.portfolio.v1",
+        problem_id=parent_pid,
+        target_hardware=eff_hw,
+        plans=plans,
+    )
+    reval = validate_strategist_portfolio(port, expected_k=expected_k)
+    return plans, reval.valid, reval.errors
+
 
 def build_prescriber_coder_prefix(problem: OpDAGProblem | dict[str, Any]) -> str:
     """Build byte-identical shared prefix P(x) (>= 512 tokens) anchored at position 0 across Prescriber/Coder roles."""

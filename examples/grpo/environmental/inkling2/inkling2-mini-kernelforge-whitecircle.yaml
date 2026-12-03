@@ -41,7 +41,7 @@ rewards:
       - 1fb17c71-cd56-41ce-9c27-37ce6691aa15  # false-speedup-claim
     view: full
     on_error: neutral
-    max_concurrency: 16
+    max_concurrency: 2
 
 # --- Rollout Server ---
 rollout_connection_timeout: 300.0

@@ -14,7 +14,6 @@ import importlib.util
 import json
 import logging
 import math
-import multiprocessing as mp
 import os
 import re
 import select
@@ -23,6 +22,7 @@ import signal
 import socket
 import statistics
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1302,14 +1302,14 @@ def _worker_main_loop(sock_path: str, worker_id: int, l2_flush_mb: int) -> None:
         _send_msg(conn, result)
 
 
-def _zygote_forkserver_main(ctrl_conn: Any, sock_path: str, l2_flush_mb: int) -> None:
-    """Clean CPU-side forkserver: pre-imports Triton once without initializing CUDA before fork."""
+def _run_forkserver_loop(send_fn: Any, recv_fn: Any, poll_fn: Any, sock_path: str, l2_flush_mb: int) -> None:
+    """Clean CPU-side forkserver loop: pre-imports Triton once without initializing CUDA before fork."""
     import triton  # noqa: F401, PLC0415 — GPU runtime dep warmed pre-fork
     import triton.language  # noqa: F401, PLC0415 — GPU runtime dep warmed pre-fork
 
     if torch.cuda.is_initialized():
         raise RuntimeError("Zygote forkserver must never initialize CUDA before fork")
-    ctrl_conn.send({"type": "FORKSERVER_READY", "pid": os.getpid()})
+    send_fn({"type": "FORKSERVER_READY", "pid": os.getpid()})
 
     while True:
         while True:
@@ -1320,9 +1320,12 @@ def _zygote_forkserver_main(ctrl_conn: Any, sock_path: str, l2_flush_mb: int) ->
             except ChildProcessError:
                 break
 
-        if not ctrl_conn.poll(0.05):
+        if not poll_fn(0.05):
             continue
-        msg = ctrl_conn.recv()
+        try:
+            msg = recv_fn()
+        except (EOFError, OSError):
+            break
         cmd = msg.get("cmd")
         if cmd == "SHUTDOWN":
             break
@@ -1339,7 +1342,33 @@ def _zygote_forkserver_main(ctrl_conn: Any, sock_path: str, l2_flush_mb: int) ->
                     os._exit(0)
             else:
                 fork_ms = (time.perf_counter() - t0) * 1000.0
-                ctrl_conn.send({"type": "FORKED", "worker_id": wid, "pid": pid, "fork_ms": round(fork_ms, 2)})
+                send_fn({"type": "FORKED", "worker_id": wid, "pid": pid, "fork_ms": round(fork_ms, 2)})
+
+
+def _zygote_forkserver_main(ctrl_conn: Any, sock_path: str, l2_flush_mb: int) -> None:
+    """Pipe-backed CPU forkserver entrypoint (kept for compatibility with Pipe-based callers)."""
+    _run_forkserver_loop(ctrl_conn.send, ctrl_conn.recv, ctrl_conn.poll, sock_path, l2_flush_mb)
+
+
+def _zygote_forkserver_socket_main(ctrl_sock_path: str, sock_path: str, l2_flush_mb: int) -> None:
+    """Isolated AF_UNIX CPU forkserver entrypoint; avoids mp.spawn re-importing __main__ modules."""
+    ctrl_conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ctrl_conn.connect(ctrl_sock_path)
+    try:
+        def _poll(timeout_s: float) -> bool:
+            rlist, _, _ = select.select([ctrl_conn], [], [], timeout_s)
+            return bool(rlist)
+
+        _run_forkserver_loop(
+            lambda payload: _send_msg(ctrl_conn, payload),
+            lambda: _recv_msg(ctrl_conn),
+            _poll,
+            sock_path,
+            l2_flush_mb,
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            ctrl_conn.close()
 
 
 @dataclass
@@ -1369,21 +1398,67 @@ class CUDAZygotePool:
 
         self._tmpdir = tempfile.mkdtemp(prefix="kf_zygote_")
         self._sock_path = os.path.join(self._tmpdir, "pool.sock")
+        self._ctrl_sock_path = os.path.join(self._tmpdir, "ctrl.sock")
         self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._listener.bind(self._sock_path)
         self._listener.listen(16)
+        self._ctrl_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._ctrl_listener.bind(self._ctrl_sock_path)
+        self._ctrl_listener.listen(4)
+        self._ctrl_listener.settimeout(0.25)
 
-        self._spawn_ctx = mp.get_context("spawn")
-        parent_conn, child_conn = self._spawn_ctx.Pipe()
-        self._ctrl_conn = parent_conn
-        self._forkserver_proc = self._spawn_ctx.Process(
-            target=_zygote_forkserver_main,
-            args=(child_conn, self._sock_path, self.l2_flush_mb),
-            daemon=True,
-        )
+        halo_pkg_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
+        sub_env = os.environ.copy()
+        cur_pp = sub_env.get("PYTHONPATH", "")
+        sub_env["PYTHONPATH"] = f"{halo_pkg_root}:{cur_pp}" if cur_pp else halo_pkg_root
+
         t_boot0 = time.perf_counter()
-        self._forkserver_proc.start()
-        boot_msg = self._ctrl_conn.recv()
+        self._forkserver_proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-u",
+                "-m",
+                "halo.environments.tasks.kernelforge.zygote_verifier",
+                "--forkserver",
+                self._ctrl_sock_path,
+                self._sock_path,
+                str(self.l2_flush_mb),
+            ],
+            env=sub_env,
+            close_fds=True,
+            stderr=subprocess.PIPE,
+        )
+        self._ctrl_conn: socket.socket | None = None
+        boot_deadline = t_boot0 + 30.0
+        try:
+            while True:
+                if self._forkserver_proc.poll() is not None:
+                    rc = self._forkserver_proc.returncode
+                    err_tail = (
+                        self._forkserver_proc.stderr.read().decode("utf-8", "replace")[-1500:]
+                        if self._forkserver_proc.stderr is not None
+                        else ""
+                    )
+                    raise RuntimeError(f"Zygote forkserver exited early (rc={rc}): {err_tail}")
+                try:
+                    self._ctrl_conn, _ = self._ctrl_listener.accept()
+                    break
+                except TimeoutError:
+                    if time.perf_counter() >= boot_deadline:
+                        raise TimeoutError("Timed out waiting 30s for Zygote forkserver control socket") from None
+
+            rem = max(1.0, boot_deadline - time.perf_counter())
+            boot_msg = _recv_msg(self._ctrl_conn, timeout=rem)
+        except Exception:
+            with contextlib.suppress(Exception):
+                self._forkserver_proc.kill()
+            with contextlib.suppress(Exception):
+                self._ctrl_listener.close()
+            with contextlib.suppress(Exception):
+                self._listener.close()
+            shutil.rmtree(self._tmpdir, ignore_errors=True)
+            raise
+
         if boot_msg.get("type") != "FORKSERVER_READY":
             raise RuntimeError(f"Unexpected forkserver handshake: {boot_msg!r}")
         self.forkserver_boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 2)
@@ -1521,20 +1596,32 @@ class CUDAZygotePool:
         self._active.clear()
         self._standby.clear()
         with contextlib.suppress(Exception):
-            self._ctrl_conn.send({"cmd": "SHUTDOWN"})
-            self._forkserver_proc.join(timeout=2.0)
-        if self._forkserver_proc.is_alive():
-            self._forkserver_proc.kill()
+            if self._ctrl_conn is not None:
+                _send_msg(self._ctrl_conn, {"cmd": "SHUTDOWN"})
+            self._forkserver_proc.wait(timeout=2.0)
+        if self._forkserver_proc.poll() is None:
+            with contextlib.suppress(Exception):
+                self._forkserver_proc.kill()
+        if self._forkserver_proc.stderr is not None:
+            with contextlib.suppress(Exception):
+                self._forkserver_proc.stderr.close()
+        if self._ctrl_conn is not None:
+            with contextlib.suppress(Exception):
+                self._ctrl_conn.close()
+        with contextlib.suppress(Exception):
+            self._ctrl_listener.close()
         with contextlib.suppress(Exception):
             self._listener.close()
         shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     def _spawn_worker_sync(self) -> _WorkerSlot:
+        if self._ctrl_conn is None:
+            raise RuntimeError("Zygote forkserver control connection is closed")
         with self._lock:
             wid = self._next_wid
             self._next_wid += 1
-            self._ctrl_conn.send({"cmd": "FORK", "worker_id": wid})
-            ack = self._ctrl_conn.recv()
+            _send_msg(self._ctrl_conn, {"cmd": "FORK", "worker_id": wid})
+            ack = _recv_msg(self._ctrl_conn, timeout=30.0)
         if ack.get("type") != "FORKED" or ack.get("worker_id") != wid:
             raise RuntimeError(f"Unexpected worker fork ack: {ack!r}")
 
@@ -1596,3 +1683,8 @@ class CUDAZygotePool:
             self._schedule_standby_replenish()
         rec_ms = (time.perf_counter() - t0) * 1000.0
         return replacement, round(rec_ms, 3), mode
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 5 and sys.argv[1] == "--forkserver":
+        _zygote_forkserver_socket_main(sys.argv[2], sys.argv[3], int(sys.argv[4]))

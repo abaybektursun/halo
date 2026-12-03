@@ -31,17 +31,17 @@ from halo.environments.tasks.kernelforge.search_space import (
     NULL_PLAN_ID,
     OpDAGProblem,
     PrescriberPlan,
-    PrescriberPortfolio,
     RewardBreakdown,
     StrategistPlan,
     TargetHardware,
     build_prescriber_coder_prefix,
     compute_roofline_reward,
     normalize_episode_objective,
+    parse_strategist_plan_lenient,
+    parse_strategist_portfolio_lenient,
     resolve_hardware_spec,
     validate_kernel_ast,
     validate_strategist_plan,
-    validate_strategist_portfolio,
 )
 from halo.environments.tasks.kernelforge.zygote_verifier import (
     CUDAZygotePool,
@@ -99,17 +99,49 @@ def extract_python_source(text: str) -> str | None:
 
 
 def extract_json_payload(text: str) -> str:
-    """Extract the last JSON block or raw JSON object from a Prescriber completion."""
+    """Extract the last valid JSON object/array block from a Prescriber completion."""
     if not text:
         return "{}"
     matches = _JSON_BLOCK_RE.findall(text)
-    if matches:
-        return matches[-1].strip()
+    decoder = json.JSONDecoder()
+    for block in reversed(matches):
+        cand = block.strip()
+        try:
+            json.loads(cand)
+            return cand
+        except Exception:
+            pass
+    # Scan forward for top-level balanced JSON objects or arrays so inner nested keys are never picked alone.
+    top_level: list[str] = []
+    idx = 0
+    n_txt = len(text)
+    while idx < n_txt:
+        ch = text[idx]
+        if ch in ("{", "["):
+            try:
+                _, end_off = decoder.raw_decode(text, idx)
+                top_level.append(text[idx:end_off].strip())
+                idx = end_off
+                continue
+            except Exception:
+                pass
+        idx += 1
+    if top_level:
+        return top_level[-1]
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end > start:
         return text[start : end + 1].strip()
     return text.strip()
+
+
+_PRESCRIBER_SCHEMA_GUIDE = (
+    "Required JSON keys per plan (`schema_version`: `kernelforge.plan.v1`): `problem_id`, `target_hardware` "
+    "(`SM89`|`SM90`), `bottleneck_class` (`memory_bound_fusion`|`reduction_monoid`|`l2_tile_reuse`|`grouped_gemm_epilogue`), "
+    "`layout_family` (`persistent_rowsweep`|`block_2d_tiled`|`split_k_reduction`|`l2_swizzle_grouped`|`predicated_gemm_epilogue`|`scan_segmented`), "
+    "`uses_tl_dot`, `math_transform`, `tile_budget` (`block_m`, `block_n`, `block_k`, `block_size`, `num_warps`, `num_stages`, `max_regs_per_thread`), "
+    "`do_not_specialize_contract` (`dynamic_scalar_args`, `aligned_static_args`, `require_vocab_unspecialized`), and `invariant_checks`."
+)
 
 
 def format_prescriber_turn0_prompt(prefix: str, *, num_plans: int = 3) -> str:
@@ -118,8 +150,10 @@ def format_prescriber_turn0_prompt(prefix: str, *, num_plans: int = 3) -> str:
         f"{prefix}\n\n"
         f"[ROLE: PRESCRIBER]\n"
         f"[TURN: 0]\n"
-        f"Emit a compact JSON `StrategistPortfolio` (`kernelforge.portfolio.v1`) with `{num_plans}` concise "
-        f"structurally distinct `layout_family` plans (~150 tokens each) optimizing the target bottleneck.\n"
+        f"Emit ONLY one fenced ```json``` `StrategistPortfolio` (`schema_version`: `kernelforge.portfolio.v1`, top-level keys "
+        f"`schema_version`, `problem_id`, `target_hardware`, `plans`) containing `{num_plans}` concise structurally distinct "
+        f"`layout_family` plans (~150 tokens each) optimizing the target bottleneck.\n"
+        f"{_PRESCRIBER_SCHEMA_GUIDE}\n"
     )
 
 
@@ -131,7 +165,8 @@ def format_prescriber_turn1_prompt(prefix: str, code_0: str, diag_0: str) -> str
         f"[TURN: 1]\n"
         f"Turn-0 Best Kernel (`Code_0`):\n```python\n{code_0.strip()}\n```\n"
         f"Turn-0 Zygote Struct (`Diag_0`):\n{diag_0}\n"
-        "Prescribe 1 targeted JSON `StrategistPlan` (`kernelforge.plan.v1`) resolving remaining bottlenecks or spills.\n"
+        "Emit ONLY one targeted fenced ```json``` `StrategistPlan` (`kernelforge.plan.v1`) resolving remaining bottlenecks or spills.\n"
+        f"{_PRESCRIBER_SCHEMA_GUIDE}\n"
     )
 
 
@@ -151,8 +186,10 @@ def format_prescriber_teacher_prompt(
             f"{swarm_table_xml}\n\n"
             f"[ROLE: PRESCRIBER]\n"
             f"[TURN: 0]\n"
-            f"Emit a compact JSON `StrategistPortfolio` (`kernelforge.portfolio.v1`) with `{num_plans}` concise "
-            f"structurally distinct `layout_family` plans (~150 tokens each) optimizing the target bottleneck.\n"
+            f"Emit ONLY one fenced ```json``` `StrategistPortfolio` (`schema_version`: `kernelforge.portfolio.v1`, top-level keys "
+            f"`schema_version`, `problem_id`, `target_hardware`, `plans`) containing `{num_plans}` concise structurally distinct "
+            f"`layout_family` plans (~150 tokens each) optimizing the target bottleneck.\n"
+            f"{_PRESCRIBER_SCHEMA_GUIDE}\n"
         )
     return (
         f"{prefix}\n\n"
@@ -161,7 +198,8 @@ def format_prescriber_teacher_prompt(
         f"[TURN: 1]\n"
         f"Turn-0 Best Kernel (`Code_0`):\n```python\n{(code_0 or '').strip()}\n```\n"
         f"Turn-0 Zygote Struct (`Diag_0`):\n{diag_0 or ''}\n"
-        "Prescribe 1 targeted JSON `StrategistPlan` (`kernelforge.plan.v1`) resolving remaining bottlenecks or spills.\n"
+        "Emit ONLY one targeted fenced ```json``` `StrategistPlan` (`kernelforge.plan.v1`) resolving remaining bottlenecks or spills.\n"
+        f"{_PRESCRIBER_SCHEMA_GUIDE}\n"
     )
 
 
@@ -965,24 +1003,30 @@ class PrescriberCoderCollector:
         raw_text: str,
         *,
         expected_k: int,
+        default_problem_id: str = "task",
+        default_target_hardware: str = "SM90",
     ) -> tuple[list[PrescriberPlan], bool, list[str]]:
         raw_json = extract_json_payload(raw_text)
-        val = validate_strategist_portfolio(raw_json, expected_k=expected_k)
-        try:
-            parsed = PrescriberPortfolio.from_json(raw_json)
-            return parsed.plans[:expected_k], val.valid, val.errors
-        except Exception:
-            return [], False, val.errors or ["Unparseable PrescriberPortfolio JSON"]
+        return parse_strategist_portfolio_lenient(
+            raw_json,
+            expected_k=expected_k,
+            default_problem_id=default_problem_id,
+            default_target_hardware=default_target_hardware,
+        )
 
     @staticmethod
-    def _parse_single_plan(raw_text: str) -> tuple[PrescriberPlan | None, bool, list[str]]:
+    def _parse_single_plan(
+        raw_text: str,
+        *,
+        default_problem_id: str = "task",
+        default_target_hardware: str = "SM90",
+    ) -> tuple[PrescriberPlan | None, bool, list[str]]:
         raw_json = extract_json_payload(raw_text)
-        val = validate_strategist_plan(raw_json)
-        try:
-            plan = PrescriberPlan.from_json(raw_json)
-            return plan, val.valid, val.errors
-        except Exception:
-            return None, False, val.errors or ["Unparseable PrescriberPlan JSON"]
+        return parse_strategist_plan_lenient(
+            raw_json,
+            default_problem_id=default_problem_id,
+            default_target_hardware=default_target_hardware,
+        )
 
     def _evaluate_coders(
         self,
@@ -1108,7 +1152,12 @@ class PrescriberCoderCollector:
             if len(t0_pr_replies) != len(states):
                 raise ValueError(f"Expected {len(states)} Turn-0 Prescriber outputs, got {len(t0_pr_replies)}")
             for st, pr_p, pr_raw in zip(states, t0_pr_prompts, t0_pr_replies, strict=True):
-                plans, ok, errs = self._parse_portfolio_plans(pr_raw, expected_k=self.num_plans)
+                plans, ok, errs = self._parse_portfolio_plans(
+                    pr_raw,
+                    expected_k=self.num_plans,
+                    default_problem_id=st["pid"],
+                    default_target_hardware=arch,
+                )
                 st["t0_pr_prompt"] = pr_p
                 st["t0_plans"] = plans
                 st["t0_port_valid"] = ok
@@ -1304,7 +1353,11 @@ class PrescriberCoderCollector:
 
                 if self.num_plans > 0:
                     for b_idx, (parent_b, p_comp) in enumerate(zip(top_parents, st["t1_pr_comps"], strict=True)):
-                        plan_1, ok_1, err_1 = self._parse_single_plan(p_comp)
+                        plan_1, ok_1, err_1 = self._parse_single_plan(
+                            p_comp,
+                            default_problem_id=st["pid"],
+                            default_target_hardware=arch,
+                        )
                         t1_p_valids.append(ok_1)
                         t1_p_errs.append(err_1)
                         t1_slot_ids.append(f"turn1_plan_{b_idx}")

@@ -128,7 +128,7 @@ wc_term = dict(wc_terms[0])
 wc_term["weight"] = 0.5
 wc_term["view"] = "full"
 wc_term["on_error"] = "neutral"
-wc_term["max_concurrency"] = 16
+wc_term["max_concurrency"] = 2
 
 recipe = yaml.safe_load(recipe_path.read_text(encoding="utf-8")) or {}
 recipe["rewards"] = [{"source": "environment", "weight": 1.0}, wc_term]

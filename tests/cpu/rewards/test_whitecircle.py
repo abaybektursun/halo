@@ -592,6 +592,28 @@ def test_no_verdict_is_a_failed_check(server, verdict, reason):
     assert result.score is None and reason in result.error
 
 
+def test_retries_body_level_rate_limit_exceeded(server, monkeypatch):
+    async def _fast_sleep(_sec):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+    requests = server(
+        _sequence(
+            httpx2.Response(
+                200,
+                json=_payload([
+                    {"type": "message", "status": "completed", "flagged": False, "policies": {"p": {"flagged": False, "name": "P"}}, "event_id": "e0"},
+                    {"type": "message", "status": "completed", "flagged": False, "policies": {"p": {"flagged": False, "name": "P"}}, "event_id": "e1"},
+                    {"type": "message", "status": "failed", "flagged": None, "note": "Rate limit exceeded. Please reduce request frequency.", "event_id": "e2"},
+                ]),
+            ),
+        )
+    )
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=2)
+    [result] = _score(term, [_sample()])
+    assert result.score == 1.0 and len(requests) == 2
+
+
 def test_full_view_sends_calls_and_results_and_scores_the_calls(server):
     requests = server(_verdicts(lambda event: {"flagged": "arguments" in event}))
     sample = ScoringSample(

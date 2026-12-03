@@ -155,6 +155,11 @@ class LocalInklingGenerator:
         coder_effort: str | None = None,
         compile_decode_mode: str | None = None,
         max_cache_len: int = 4096,
+        training_think_cap: bool = False,
+        prescriber_think_cap: int = 320,
+        prescriber_code_cap: int = 512,
+        coder_think_cap: int = 448,
+        coder_code_cap: int = 1024,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -170,16 +175,38 @@ class LocalInklingGenerator:
         self.coder_effort = coder_effort
         self.compile_decode_mode = compile_decode_mode
         self.max_cache_len = int(max_cache_len)
+        self.training_think_cap = bool(training_think_cap)
+        self.prescriber_think_cap = max(32, int(prescriber_think_cap))
+        self.prescriber_code_cap = max(32, int(prescriber_code_cap))
+        self.coder_think_cap = max(32, int(coder_think_cap))
+        self.coder_code_cap = max(32, int(coder_code_cap))
         self.raw_history: dict[tuple[str, str], tuple[str, str, str]] = {}
         self._role_stats: dict[str, dict[str, int]] = {}
+        self._ct_id, self._end_msg_id, self._msg_model_id = self._resolve_special_ids()
         self.reset_stats()
+
+    def _resolve_special_ids(self) -> tuple[int | None, int | None, int | None]:
+        def _single_id(tok_str: str) -> int | None:
+            try:
+                ids = self.tokenizer.encode(tok_str, add_special_tokens=False)
+                if len(ids) == 1:
+                    return int(ids[0])
+            except Exception:
+                pass
+            return None
+
+        return (
+            _single_id("<|content_text|>"),
+            _single_id("<|end_message|>"),
+            _single_id("<|message_model|>"),
+        )
 
     def set_seed(self, seed: int) -> None:
         self.seed = int(seed)
 
     def reset_stats(self) -> None:
         self._role_stats = {
-            role: {"calls": 0, "content_text_hits": 0, "eos_stops": 0, "gen_tokens": 0}
+            role: {"calls": 0, "content_text_hits": 0, "eos_stops": 0, "gen_tokens": 0, "forced_think_caps": 0}
             for role in ("prescriber", "coder")
         }
 
@@ -189,23 +216,27 @@ class LocalInklingGenerator:
         tot_toks = 0
         tot_ct = 0
         tot_eos = 0
+        tot_forced = 0
         for role, s in self._role_stats.items():
             n = s["calls"]
             tot_calls += n
             tot_toks += s["gen_tokens"]
             tot_ct += s["content_text_hits"]
             tot_eos += s["eos_stops"]
+            tot_forced += s["forced_think_caps"]
             out[role] = {
                 "calls": n,
                 "mean_gen_tokens": round(s["gen_tokens"] / max(1, n), 2),
                 "content_text_rate": round(s["content_text_hits"] / max(1, n), 4),
                 "eos_stop_rate": round(s["eos_stops"] / max(1, n), 4),
+                "forced_think_cap_rate": round(s["forced_think_caps"] / max(1, n), 4),
             }
         out["overall"] = {
             "calls": tot_calls,
             "mean_gen_tokens": round(tot_toks / max(1, tot_calls), 2),
             "content_text_rate": round(tot_ct / max(1, tot_calls), 4),
             "eos_stop_rate": round(tot_eos / max(1, tot_calls), 4),
+            "forced_think_cap_rate": round(tot_forced / max(1, tot_calls), 4),
         }
         return out
 
@@ -306,23 +337,109 @@ class LocalInklingGenerator:
                             gen_kwargs["temperature"] = self.temperature
                             gen_kwargs["top_p"] = self.top_p
 
+                        def _trim_gen(toks: list[int]) -> tuple[list[int], bool]:
+                            if eos_id is not None and eos_id in toks:
+                                pos = toks.index(eos_id)
+                                return toks[: pos + 1], True
+                            if pad_id is not None and pad_id != eos_id:
+                                while toks and toks[-1] == pad_id:
+                                    toks.pop()
+                            return toks, False
+
                         t_gen = time.perf_counter()
-                        seq_out = self.model.generate(**gen_kwargs)
+                        chunk_forced = 0
+                        per_row_gen_ids: list[tuple[list[int], bool]] = []
+                        if self.training_think_cap:
+                            t_cap = self.prescriber_think_cap if role == "prescriber" else self.coder_think_cap
+                            c_cap = self.prescriber_code_cap if role == "prescriber" else self.coder_code_cap
+                            phase1_kwargs = dict(gen_kwargs)
+                            phase1_kwargs["max_new_tokens"] = min(max_tok, t_cap)
+                            if compile_cfg is not None:
+                                phase1_kwargs.pop("compile_config", None)
+                                phase1_kwargs.pop("cache_implementation", None)
+                                phase1_kwargs.pop("max_cache_len", None)
+                            seq_1 = self.model.generate(**phase1_kwargs)
+                            prompt_w1 = input_ids.size(1)
+
+                            p2_rows: list[int] = []
+                            p2_prefixes: list[list[int]] = []
+                            p1_gen_by_row: list[list[int]] = []
+                            p1_done_by_row: list[bool] = []
+                            for b_i in range(len(chunk)):
+                                g1, hit_eos_1 = _trim_gen(seq_1[b_i, prompt_w1:].tolist())
+                                if hit_eos_1:
+                                    p1_gen_by_row.append(g1)
+                                    p1_done_by_row.append(True)
+                                    continue
+                                has_ct_1 = (self._ct_id is not None and self._ct_id in g1) or (
+                                    self._ct_id is None
+                                    and "<|content_text|>" in self.tokenizer.decode(g1, skip_special_tokens=False)
+                                )
+                                if not has_ct_1:
+                                    chunk_forced += 1
+                                    if self._ct_id is not None and self._msg_model_id is not None:
+                                        if self._end_msg_id is not None and (not g1 or g1[-1] != self._end_msg_id):
+                                            g1 = [*g1, self._end_msg_id, self._msg_model_id, self._ct_id]
+                                        else:
+                                            g1 = [*g1, self._msg_model_id, self._ct_id]
+                                    else:
+                                        g1 = [*g1, *self.tokenizer.encode("<|end_message|><|message_model|><|content_text|>", add_special_tokens=False)]
+                                p_ids = input_ids[b_i][attention_mask[b_i].bool()].tolist()
+                                p2_rows.append(b_i)
+                                p2_prefixes.append([*p_ids, *g1])
+                                p1_gen_by_row.append(g1)
+                                p1_done_by_row.append(False)
+
+                            p2_tails: dict[int, tuple[list[int], bool]] = {}
+                            if p2_rows:
+                                max_w2 = max(len(seq) for seq in p2_prefixes)
+                                eff_pad = pad_id if pad_id is not None else 0
+                                inp2 = torch.full((len(p2_prefixes), max_w2), eff_pad, dtype=torch.long, device=device)
+                                attn2 = torch.zeros((len(p2_prefixes), max_w2), dtype=torch.long, device=device)
+                                for k_i, seq in enumerate(p2_prefixes):
+                                    inp2[k_i, max_w2 - len(seq) :] = torch.tensor(seq, dtype=torch.long, device=device)
+                                    attn2[k_i, max_w2 - len(seq) :] = 1
+                                torch.manual_seed(self.seed + gen_step)
+                                if torch.cuda.is_available():
+                                    torch.cuda.manual_seed_all(self.seed + gen_step)
+                                gen_step += 1
+                                phase2_kwargs = {
+                                    "input_ids": inp2,
+                                    "attention_mask": attn2,
+                                    "max_new_tokens": c_cap,
+                                    "do_sample": do_sample,
+                                    "use_cache": True,
+                                    "eos_token_id": eos_id,
+                                    "pad_token_id": pad_id,
+                                }
+                                if do_sample:
+                                    phase2_kwargs["temperature"] = self.temperature
+                                    phase2_kwargs["top_p"] = self.top_p
+                                seq_2 = self.model.generate(**phase2_kwargs)
+                                for k_i, b_i in enumerate(p2_rows):
+                                    g2, hit_eos_2 = _trim_gen(seq_2[k_i, max_w2:].tolist())
+                                    p2_tails[b_i] = ([*p1_gen_by_row[b_i], *g2], hit_eos_2)
+
+                            for b_i in range(len(chunk)):
+                                if p1_done_by_row[b_i]:
+                                    per_row_gen_ids.append((p1_gen_by_row[b_i], True))
+                                else:
+                                    per_row_gen_ids.append(p2_tails[b_i])
+                        else:
+                            seq_out = self.model.generate(**gen_kwargs)
+                            prompt_w = input_ids.size(1)
+                            for b_i in range(len(chunk)):
+                                per_row_gen_ids.append(_trim_gen(seq_out[b_i, prompt_w:].tolist()))
+
                         dt_gen = time.perf_counter() - t_gen
-                        prompt_w = input_ids.size(1)
                         chunk_toks = 0
                         chunk_ct = 0
                         chunk_eos = 0
                         rs = self._role_stats[role]
                         for b_i, (orig_idx, orig_prompt, _) in enumerate(chunk):
-                            new_ids = seq_out[b_i, prompt_w:]
-                            if pad_id is not None and pad_id != eos_id:
-                                n_tok = int((new_ids != pad_id).sum().item())
-                            else:
-                                eos_pos = (new_ids == eos_id).nonzero(as_tuple=False) if eos_id is not None else torch.empty(0)
-                                n_tok = int(eos_pos[0].item()) + 1 if eos_pos.numel() > 0 else int(new_ids.numel())
-                            hit_eos = bool(eos_id is not None and (new_ids == eos_id).any().item())
-                            raw_txt = self.tokenizer.decode(new_ids[:n_tok], skip_special_tokens=False)
+                            gen_ids, hit_eos = per_row_gen_ids[b_i]
+                            n_tok = len(gen_ids)
+                            raw_txt = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
                             has_ct = "<|content_text|>" in raw_txt
                             chunk_toks += n_tok
                             chunk_ct += int(has_ct)
@@ -336,13 +453,15 @@ class LocalInklingGenerator:
                             out_text = content or _INKLING_SPECIAL_RE.sub("", raw_txt).strip()
                             self.raw_history[(orig_prompt, out_text)] = (reasoning, content, raw_txt)
                             outputs_out[orig_idx] = out_text
+                        rs["forced_think_caps"] += chunk_forced
                         logger.info(
-                            "LocalInklingGenerator [%s chunk %d/%d bs=%d max=%d] wall=%.1fs mean_tok=%.1f ct=%.0f%% eos=%.0f%%",
+                            "LocalInklingGenerator [%s chunk %d/%d bs=%d max=%d forced=%d] wall=%.1fs mean_tok=%.1f ct=%.0f%% eos=%.0f%%",
                             role,
                             c_i,
                             n_chunks,
                             len(chunk),
                             max_tok,
+                            chunk_forced,
                             dt_gen,
                             chunk_toks / max(1, len(chunk)),
                             100.0 * chunk_ct / max(1, len(chunk)),

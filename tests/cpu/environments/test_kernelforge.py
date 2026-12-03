@@ -45,6 +45,7 @@ from halo.environments.tasks.kernelforge.search_space import (
     build_prescriber_coder_prefix,
     compute_roofline_reward,
     normalize_episode_objective,
+    parse_strategist_portfolio_lenient,
     resolve_hardware_spec,
     validate_kernel_ast,
     validate_strategist_plan,
@@ -68,7 +69,7 @@ from scripts.environments.inference.eval_kernelforge import (
     evaluate_prescriber_coder_mode,
     role_generation_params,
 )
-from scripts.environments.inference.local_hf_generator import parse_inkling_raw_completion
+from scripts.environments.inference.local_hf_generator import LocalInklingGenerator, parse_inkling_raw_completion
 from scripts.environments.preparation.generate_kernelforge_dataset import (
     assert_disjoint_seed_ranges,
     build_dataset_splits,
@@ -855,6 +856,81 @@ def test_inkling_raw_parser_and_kernelbench_roofline_estimator():
     ym, tm = compact_wy_householder(vk)
     w_proj = _project_perp_right(torch.randn(4, 32), ym, tm, 8)
     assert (w_proj @ vk).abs().max().item() < 1e-5
+
+    # Lenient Prescriber JSON parsing preserves schema enforcement while rescuing minor wrapper/missing-field formats.
+    sloppy_portfolio = json.dumps({
+        "plans": [
+            {"layout_family": "persistent_rowsweep", "tile_budget": {"BLOCK_M": 64, "num_warps": 4}, "notes": "fast"},
+            {"layout_family": "split-k reduction", "uses_tl_dot": True, "tile_budget": {"block_m": 32}},
+        ]
+    })
+    parsed_plans, is_valid, errs = parse_strategist_portfolio_lenient(
+        sloppy_portfolio, expected_k=2, default_problem_id="dag_p1", default_target_hardware="SM90"
+    )
+    assert len(parsed_plans) == 2
+    assert parsed_plans[0].problem_id == "dag_p1" and parsed_plans[1].layout_family == "split_k_reduction"
+    assert not is_valid and any("Lesson #2" in e for e in errs)
+
+    # 2-phase training_think_cap cleanly appends transition IDs and stitches reasoning + content.
+    class _FakeTok:
+        eos_token_id = 2
+        pad_token_id = 0
+        padding_side = "left"
+        chat_template = None
+
+        def encode(self, text, add_special_tokens=False):
+            mapping = {"<|content_text|>": [91], "<|end_message|>": [92], "<|message_model|>": [93]}
+            if text in mapping:
+                return mapping[text]
+            if text == "<|end_message|><|message_model|><|content_text|>":
+                return [92, 93, 91]
+            return [10 + (ord(c) % 20) for c in text[:8]]
+
+        def __call__(self, texts, return_tensors="pt", padding=True, truncation=True, max_length=8192):
+            ids = torch.tensor([[11, 12, 13]] * len(texts), dtype=torch.long)
+            return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+
+        def decode(self, ids, skip_special_tokens=False):
+            toks = ids.tolist() if hasattr(ids, "tolist") else list(ids)
+            rev = {
+                91: "<|content_text|>",
+                92: "<|end_message|>",
+                93: "<|message_model|>",
+                2: "<|content_model_end_sampling|>",
+                30: "<|content_thinking|>",
+                31: "plan ",
+                32: "code",
+            }
+            return "".join(rev.get(t, "x") for t in toks)
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(1))
+            self.config = types.SimpleNamespace(use_cache=True)
+
+        def generate(self, input_ids, attention_mask=None, max_new_tokens=16, **kwargs):
+            bsz = input_ids.size(0)
+            if 91 not in input_ids[0].tolist():
+                tail = torch.cat([torch.full((bsz, 1), 30, dtype=torch.long), torch.full((bsz, 3), 31, dtype=torch.long)], dim=1)
+            else:
+                tail = torch.cat([torch.full((bsz, 3), 32, dtype=torch.long), torch.full((bsz, 1), 2, dtype=torch.long)], dim=1)
+            return torch.cat([input_ids, tail], dim=1)
+
+    lgen = LocalInklingGenerator(
+        _FakeModel(),
+        _FakeTok(),
+        batch_size=2,
+        temperature=0.0,
+        training_think_cap=True,
+        coder_think_cap=32,
+        coder_code_cap=64,
+    )
+    outs = lgen(["dummy coder prompt"])
+    assert outs == ["codecodecode"]
+    r_txt, c_txt, raw_txt = lgen.raw_history[("dummy coder prompt", outs[0])]
+    assert "plan" in r_txt and "codecodecode" in c_txt and "<|content_text|>" in raw_txt
+    assert lgen.get_generation_summary()["coder"]["forced_think_cap_rate"] == 1.0
 
 
 if __name__ == "__main__":

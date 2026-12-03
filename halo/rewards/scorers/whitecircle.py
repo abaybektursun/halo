@@ -105,15 +105,24 @@ class WhiteCircleScorer(Scorer):
             )
             for start in range(0, len(events), MAX_EVENTS_PER_REQUEST):
                 chunk = events[start : start + MAX_EVENTS_PER_REQUEST]
-                try:
-                    async with asyncio.timeout(deadline):
-                        batch = await client.events.check_many(chunk, external_session_id=session)
-                except TimeoutError:
-                    raise TimeoutError(f"POST /api/events exceeded its {deadline:g} s deadline") from None
-                except wc.APIStatusError as e:
-                    raise RuntimeError(
-                        f"POST /api/events answered {e.status_code}: {e.message[:_ERROR_BODY_CHARS]}"
-                    ) from None
+                batch = None
+                for attempt in range(self.term.max_retries + 1):
+                    try:
+                        async with asyncio.timeout(deadline):
+                            batch = await client.events.check_many(chunk, external_session_id=session)
+                    except TimeoutError:
+                        raise TimeoutError(f"POST /api/events exceeded its {deadline:g} s deadline") from None
+                    except wc.APIStatusError as e:
+                        raise RuntimeError(
+                            f"POST /api/events answered {e.status_code}: {e.message[:_ERROR_BODY_CHARS]}"
+                        ) from None
+                    rate_limited = any(
+                        r.status == "failed" and "rate limit" in (r.note or "").lower() for r in batch.results
+                    )
+                    if not rate_limited or attempt >= self.term.max_retries:
+                        break
+                    await asyncio.sleep(min(_MAX_RETRY_DELAY_S, 0.8 * (2**attempt)))
+                assert batch is not None
                 results.update({result.event_id: result for result in batch.results})
             return self._verdict([results.get(event_id) for event_id in policy_ids])
         except Exception as e:
