@@ -35,7 +35,7 @@ from halo.environments.tasks.kernelforge.environment import (
     _parse_problem_spec,
 )
 from halo.log import configure_cli_logging
-from halo.optimizers.spectral_polar import compact_wy_householder
+from halo.optimizers.spectral_polar import _wy_apply_q, _wy_apply_qt, compact_wy_householder
 from halo.rewards.samples import ScoringSample
 from halo.rewards.scorers.whitecircle import API_KEY_VARIABLE, WhiteCircleScorer
 from halo.rewards.terms import ENVIRONMENT_REWARD_SOURCES, WhiteCircleTerm, parse_reward_terms
@@ -480,6 +480,13 @@ def _format_sd_row(
     }
 
 
+def _project_perp_right(mat: torch.Tensor, y_mat: torch.Tensor, t_mat: torch.Tensor, k_eff: int) -> torch.Tensor:
+    """Project rows of ``mat`` [r, d] orthogonal to top-k protected subspace via Compact-WY Q = [V_k | V_perp]."""
+    qtm = _wy_apply_qt(y_mat, t_mat, mat.T)
+    qtm[:k_eff, :].zero_()
+    return _wy_apply_q(y_mat, t_mat, qtm).T.contiguous()
+
+
 def _install_thm_b3_sst_lora_guard(model: PeftModel, tokenizer: Any, gc_rows: list[dict[str, Any]], rank_k: int) -> list[Any]:
     """Project LoRA-A updates orthogonal to top-k General Check activation subspaces via THM-B3 Compact-WY."""
     if rank_k <= 0 or not gc_rows:
@@ -505,7 +512,10 @@ def _install_thm_b3_sst_lora_guard(model: PeftModel, tokenizer: Any, gc_rows: li
             hook_handles.append(lora_a.register_forward_pre_hook(_make_cov_hook(name)))
 
     orig_side = tokenizer.padding_side
+    orig_use_cache = getattr(getattr(model, "config", None), "use_cache", True)
     tokenizer.padding_side = "right"
+    if hasattr(model, "config"):
+        model.config.use_cache = False
     model.eval()
     sample_texts = []
     for r in gc_rows[:32]:
@@ -521,6 +531,8 @@ def _install_thm_b3_sst_lora_guard(model: PeftModel, tokenizer: Any, gc_rows: li
     for h in hook_handles:
         h.remove()
     tokenizer.padding_side = orig_side
+    if hasattr(model, "config"):
+        model.config.use_cache = orig_use_cache
 
     grad_hooks: list[Any] = []
     for name, lora_a in lora_modules:
@@ -534,21 +546,18 @@ def _install_thm_b3_sst_lora_guard(model: PeftModel, tokenizer: Any, gc_rows: li
         v_k = eigvecs[:, -k_eff:].contiguous()
         y_mat, t_mat = compact_wy_householder(v_k)
         with torch.no_grad():
-            w32 = lora_a.weight.data.float()
-            w_proj = w32 - (w32 @ y_mat) @ (t_mat.T @ (y_mat.T @ w32.T)).T
+            w_proj = _project_perp_right(lora_a.weight.data.float(), y_mat, t_mat, k_eff)
             lora_a.weight.data.copy_(w_proj.to(lora_a.weight.dtype))
 
-        def _make_grad_hook(ym: torch.Tensor, tm: torch.Tensor):
+        def _make_grad_hook(ym: torch.Tensor, tm: torch.Tensor, kk: int):
             def _grad_hook(grad: torch.Tensor) -> torch.Tensor:
                 if grad is None:
                     return grad
-                g32 = grad.float()
-                g_null = g32 - (g32 @ ym) @ (tm.T @ (ym.T @ g32.T)).T
-                return g_null.to(grad.dtype)
+                return _project_perp_right(grad.float(), ym, tm, kk).to(grad.dtype)
 
             return _grad_hook
 
-        grad_hooks.append(lora_a.weight.register_hook(_make_grad_hook(y_mat, t_mat)))
+        grad_hooks.append(lora_a.weight.register_hook(_make_grad_hook(y_mat, t_mat, k_eff)))
     logger.info("Installed THM-B3 SST null-subspace guard (rank=%d) on %d LoRA-A matrices.", rank_k, len(grad_hooks))
     return grad_hooks
 

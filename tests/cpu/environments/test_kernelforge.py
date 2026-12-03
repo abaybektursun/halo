@@ -61,6 +61,7 @@ from halo.environments.tasks.kernelforge.zygote_verifier import (
     format_privileged_teacher_feedback,
     runtime_cap_autotune_configs,
 )
+from halo.optimizers.spectral_polar import compact_wy_householder
 from scripts.environments.inference.eval_kernelforge import (
     _aggregate_seed_summaries,
     evaluate_predictions_offline,
@@ -75,7 +76,10 @@ from scripts.environments.preparation.generate_kernelforge_dataset import (
 from scripts.environments.preparation.generate_kernelforge_dataset import (
     main as generate_dataset_main,
 )
-from scripts.environments.preparation.kernelforge_sdpg_bakeoff import batches_to_self_distill_rows
+from scripts.environments.preparation.kernelforge_sdpg_bakeoff import (
+    _project_perp_right,
+    batches_to_self_distill_rows,
+)
 from scripts.environments.preparation.prepare_kernelforge_suites import _estimate_kb_roofline
 
 CLEAN_TRITON_KERNEL = """import torch
@@ -845,6 +849,12 @@ def test_inkling_raw_parser_and_kernelbench_roofline_estimator():
 
     shapes, mb, fl = _estimate_kb_roofline("batch_size = 1024\nin_features = 4096\nout_features = 2048\n", "grouped_gemm_epilogue")
     assert shapes["batch_size"] == 1024 and mb > 0 and fl > 0
+
+    torch.manual_seed(0)
+    vk = torch.linalg.eigh(torch.randn(16, 32).T @ torch.randn(16, 32))[1][:, -8:].contiguous()
+    ym, tm = compact_wy_householder(vk)
+    w_proj = _project_perp_right(torch.randn(4, 32), ym, tm, 8)
+    assert (w_proj @ vk).abs().max().item() < 1e-5
 
 
 if __name__ == "__main__":
