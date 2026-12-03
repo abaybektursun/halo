@@ -9,8 +9,14 @@ from contextlib import AbstractContextManager, nullcontext
 
 import torch
 
+from halo.env import fast_weight_sync_enabled
 from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES
-from halo.weight_sync.transport.packed_broadcast import allocate_send_buffer, hold_for_stream, pack_tensors
+from halo.weight_sync.transport.packed_broadcast import (
+    PACKED_BUFFER_BYTES,
+    allocate_send_buffer,
+    hold_for_stream,
+    pack_tensors,
+)
 
 
 def _on(stream: torch.cuda.Stream | None) -> AbstractContextManager:
@@ -96,21 +102,80 @@ class ChunkStager(ABC):
 
 
 class PackedChunkStager(ChunkStager):
-    """A chunk packed into byte buffers of the packed wire format, one fresh allocation per chunk."""
+    """A chunk packed into byte buffers of the packed wire format, reusing a 2-slot CUDA ring when
+    ``HALO_FAST_WEIGHT_SYNC`` is enabled so one slot streams over NCCL while the next stages."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._slots: list[torch.Tensor | None] = [None, None]
+        self._slot_chunks: list[StagedChunk | None] = [None, None]
+        self._next_slot = 0
+        self._stream: torch.cuda.Stream | None = None
 
     @property
     def staged_bytes(self) -> int:
+        slot_bytes = sum(slot.nbytes for slot in self._slots if slot is not None)
+        if slot_bytes:
+            return slot_bytes
         return 0 if self._staged is None else sum(buffer.nbytes for buffer in self._staged.wire)
 
-    def _stage(self, tensors: Sequence[torch.Tensor], readers: list[torch.cuda.Event]) -> StagedChunk:
+    def _stage_fallback(self, tensors: Sequence[torch.Tensor]) -> StagedChunk:
         stream = torch.cuda.current_stream(tensors[0].device) if tensors[0].is_cuda else None
         if stream is not None:
             for tensor in tensors:
                 hold_for_stream(tensor, stream)
         return StagedChunk(tensors, pack_tensors(tensors), _record_ready(stream))
 
+    def _stage(self, tensors: Sequence[torch.Tensor], readers: list[torch.cuda.Event]) -> StagedChunk:
+        if not tensors:
+            return StagedChunk(tensors, [], None)
+        if not (tensors[0].is_cuda and fast_weight_sync_enabled()):
+            return self._stage_fallback(tensors)
+        groups = 1
+        group_bytes = 0
+        for index, tensor in enumerate(tensors):
+            group_bytes += tensor.nbytes
+            if group_bytes > PACKED_BUFFER_BYTES and index < len(tensors) - 1:
+                groups += 1
+                break
+        if groups > 1:
+            return self._stage_fallback(tensors)
+        total = group_bytes
+        device = tensors[0].device
+        caller = torch.cuda.current_stream(device)
+        if self._stream is None:
+            self._stream = torch.cuda.Stream(device=device)
+        slot = self._next_slot
+        self._next_slot ^= 1
+        prior = self._slot_chunks[slot]
+        self._slot_chunks[slot] = None
+        # Slot reuse waits only on senders still reading this same slot and on caller snapshots before copying.
+        self._stream.wait_stream(caller)
+        if prior is not None:
+            for reader in prior.readers:
+                self._stream.wait_event(reader)
+        if self._slots[slot] is None or self._slots[slot].numel() < total:
+            size = max(total, min(WEIGHT_SYNC_CHUNK_BYTES, PACKED_BUFFER_BYTES))
+            self._slots[slot] = allocate_send_buffer(size, device, pool_stream=caller, send_stream=self._stream)
+        wire_buf = self._slots[slot][:total]
+        offset = 0
+        with _on(self._stream):
+            for tensor in tensors:
+                flat = tensor.contiguous().view(torch.uint8).view(-1)
+                nbytes = flat.numel()
+                wire_buf[offset : offset + nbytes].copy_(flat, non_blocking=True)
+                hold_for_stream(tensor, self._stream)
+                if flat is not tensor:
+                    hold_for_stream(flat, self._stream)
+                offset += nbytes
+        staged = StagedChunk(tensors, [wire_buf], _record_ready(self._stream))
+        self._slot_chunks[slot] = staged
+        return staged
+
     def _drop_buffers(self) -> None:
-        """Nothing is held between chunks beyond the last one."""
+        self._slots = [None, None]
+        self._slot_chunks = [None, None]
+        self._next_slot = 0
 
 
 class ArenaChunkStager(ChunkStager):

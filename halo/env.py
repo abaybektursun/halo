@@ -123,6 +123,11 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def fast_weight_sync_enabled() -> bool:
+    """Coalesced FSDP2 unsharding and 2-slot GPU staging ring during weight sync; ``0`` keeps the baseline path."""
+    return env_flag("HALO_FAST_WEIGHT_SYNC", True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

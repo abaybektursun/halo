@@ -17,10 +17,10 @@ from halo.checkpoint.hub_layout import export_conversions, reversed_export_trans
 from halo.diagnostics.profiling import log_cuda_memory
 from halo.distributed.expert_parallel.families.roster import ep_layer_classes, ep_layer_classes_for_config
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
-from halo.distributed.fsdp import reshard_fsdp2_modules
+from halo.distributed.fsdp import fsdp2_param_groups, reshard_fsdp2_modules
 from halo.distributed.lora_fold import lora_folded_data
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, iter_hand_sliced_full
-from halo.env import env_flag, weight_sync_gather_ahead
+from halo.env import env_flag, fast_weight_sync_enabled, weight_sync_gather_ahead
 from halo.model_loading.dtype import has_packed_quantized_params
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, neutralized_gpt_oss_sinks, stamped_sinks_policy
 from halo.models.fp8_rollout import Fp8RolloutPlan, RolloutWeightPrecision, fp8_rollout_refusal
@@ -425,14 +425,14 @@ class _HubForwarder:
         self._conversions = export_conversions(self._model)
         self._renamings, self._converters = reversed_export_transforms(self._conversions)
 
-    def send(self, name: str, tensor: torch.Tensor, *, bounded: bool = True) -> None:
+    def send(self, name: str, tensor: torch.Tensor, *, bounded: bool = True, clone_held: bool = False) -> None:
         """``bounded=False`` for a tensor the caller keeps alive and flushes itself, whose hold adds no bytes."""
-        self._guard.run(partial(self._forward, name, tensor, bounded))
+        self._guard.run(partial(self._forward, name, tensor, bounded, clone_held))
 
     def flush(self) -> None:
         self._guard.run(self._revert_held)
 
-    def _forward(self, name: str, tensor: torch.Tensor, bounded: bool) -> None:
+    def _forward(self, name: str, tensor: torch.Tensor, bounded: bool, clone_held: bool) -> None:
         for layer_name, layer in self._ep_layers.items():
             prefix = f"{layer_name}."
             if name.startswith(prefix):
@@ -449,7 +449,7 @@ class _HubForwarder:
         if claimed_by is None:
             self._emit(renamed, tensor)
             return
-        self._held[name] = tensor
+        self._held[name] = tensor.clone() if clone_held else tensor
         if not bounded:
             return
         self._held_bytes += tensor.nbytes
@@ -542,25 +542,133 @@ def _send_engine_loaded_buffers(ep_layers: dict[str, EPMoELayerBase], forwarder:
                 forwarder.send(f"{layer_name}.{attr}", data)
 
 
+def _fsdp_param_casts_dtype(fsdp_param, group) -> bool:
+    """Whether FSDP2 casts ``fsdp_param`` on unshard, checking ``mp_policy`` even before lazy init sets ``param_dtype``."""
+    if getattr(fsdp_param, "param_dtype", None) is not None:
+        return True
+    mp_policy = getattr(fsdp_param, "mp_policy", None) or getattr(group, "mp_policy", None)
+    if mp_policy is None or mp_policy.param_dtype is None:
+        return False
+    orig_dtype = fsdp_param.sharded_param.dtype
+    return orig_dtype.is_floating_point and mp_policy.param_dtype != orig_dtype
+
+
+def _coalescable_fsdp2_plan(model: torch.nn.Module, folds: LoraFolds):
+    """Map sharded dense param ids to cast-free FSDP2 groups that can safely unshard as one unit."""
+    groups = fsdp2_param_groups(model) if fast_weight_sync_enabled() else []
+    if not groups:
+        return {}, {}, set()
+    param_to_group: dict[int, object] = {}
+    param_map: dict[int, object] = {}
+    group_members: dict[int, set[int]] = {}
+    for group in groups:
+        members = group_members[id(group)] = set()
+        for fsdp_param in group.fsdp_params:
+            sid = id(fsdp_param.sharded_param)
+            members.add(sid)
+            param_to_group[sid] = group
+            param_map[sid] = fsdp_param
+    coalescable_ids: set[int] = set()
+    for group in groups:
+        if any(_fsdp_param_casts_dtype(fsdp_param, group) for fsdp_param in group.fsdp_params):
+            continue
+        members = group_members[id(group)]
+        split_fold = any(
+            id(sub) in param_to_group and id(sub) not in members
+            for fsdp_param in group.fsdp_params
+            for layer in folds.get(id(fsdp_param.sharded_param), ())
+            for sub in layer.parameters()
+        )
+        if not split_fold:
+            coalescable_ids.add(id(group))
+    return param_to_group, param_map, coalescable_ids
+
+
+def _emit_dense_param(
+    name: str,
+    target: torch.nn.Parameter,
+    folds: LoraFolds,
+    forwarder: _HubForwarder | None,
+    *,
+    clone_held: bool,
+) -> None:
+    data = materialize_dtensor(lora_folded_data(target, folds))
+    if forwarder is not None:
+        forwarder.send(name, data, clone_held=clone_held)
+    del data
+
+
 def _send_dense_weights(
     model: torch.nn.Module,
     ep_layers: dict[str, EPMoELayerBase],
     forwarder: _HubForwarder | None,
     folds: LoraFolds,
 ) -> None:
-    """COLLECTIVE. One ``full_tensor()`` over FSDP2 DP and TP, the hand-sliced TP shards through their own drain;
-    refuses a PEFT fold target the push did not send."""
+    """COLLECTIVE. Unshards FSDP2 units coalesced with 1-group async prefetch when enabled, else per-param
+    ``full_tensor()``, then the hand-sliced TP shards through their own drain; refuses an unpushed PEFT fold."""
     folded: set[int] = set()
-    # Stream gather→send→drop (a dict = full dense copy/rank: OOM at 70B+); param order keeps collectives in step.
-    for name, param in _dense_params(model, ep_layers):
-        if id(param) in folds:
-            folded.add(id(param))
-        data = materialize_dtensor(lora_folded_data(param, folds))
-        if forwarder is not None:
-            # An unfolded param aliases the live weight; the client snapshots it, so no clone.
-            forwarder.send(name, data)
-        # Dropped before the next gather, so two full tensors are never alive at once.
-        del data
+    dense = list(_dense_params(model, ep_layers))
+    param_to_group, param_map, coalescable_ids = _coalescable_fsdp2_plan(model, folds)
+    if not coalescable_ids:
+        for name, param in dense:
+            if id(param) in folds:
+                folded.add(id(param))
+            _emit_dense_param(name, param, folds, forwarder, clone_held=False)
+    else:
+        runs: list[tuple[object | None, list[tuple[str, torch.nn.Parameter]]]] = []
+        for name, param in dense:
+            group = param_to_group.get(id(param))
+            active = group if group is not None and id(group) in coalescable_ids else None
+            if runs and runs[-1][0] is active and active is not None:
+                runs[-1][1].append((name, param))
+            else:
+                runs.append((active, [(name, param)]))
+        active_group = None
+        prefetched_group = None
+        try:
+            for index, (group, items) in enumerate(runs):
+                if group is None:
+                    for name, param in items:
+                        if id(param) in folds:
+                            folded.add(id(param))
+                        _emit_dense_param(name, param, folds, forwarder, clone_held=False)
+                    continue
+                if prefetched_group is group:
+                    prefetched_group = None
+                else:
+                    group.lazy_init()
+                    group.unshard(async_op=True)
+                group.wait_for_unshard()
+                active_group = group
+                if index + 1 < len(runs):
+                    next_group = runs[index + 1][0]
+                    if next_group is not None and next_group is not group and not next_group.is_unsharded:
+                        next_group.lazy_init()
+                        next_group.unshard(async_op=True)
+                        prefetched_group = next_group
+                group_folds = (
+                    {
+                        id(fp.unsharded_param): folds[id(fp.sharded_param)]
+                        for fp in group.fsdp_params
+                        if id(fp.sharded_param) in folds
+                    }
+                    if folds
+                    else {}
+                )
+                for name, sharded_param in items:
+                    sid = id(sharded_param)
+                    if sid in folds:
+                        folded.add(sid)
+                    _emit_dense_param(name, param_map[sid].unsharded_param, group_folds, forwarder, clone_held=True)
+                active_group = None
+                group.reshard()
+        finally:
+            if active_group is not None:
+                active_group.reshard()
+            if prefetched_group is not None:
+                if getattr(prefetched_group, "_all_gather_result", None) is not None:
+                    prefetched_group.wait_for_unshard()
+                prefetched_group.reshard()
     _reject_unpushed_folds(model, folds, folded)
 
     for name, full_tensor in iter_hand_sliced_full(model):
