@@ -72,7 +72,7 @@ run:
   command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1"
   config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"
   gpus: 1
-  hardware: "H100"
+  hardware: "H200"
   minutes: null
 
 # ------------------------------------------------------------------------------------------------------------
@@ -83,50 +83,73 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: "tokens per second per GPU, geometric mean over 7 matched points"
-  unit: "tok/s/GPU"
-  baseline: 1638.3
-  value: 7119.9
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  conditions: >-
-    Same-job interleaved Modal proxy benchmark (base_commit 2e91de0e3aab1387d608845ecc3ec119c7924775 vs head) on
-    NVIDIA H100 80GB HBM3 (CC 9.0) and NVIDIA L40S (CC 8.9, 44.44 GiB), synthetic seed-42 sequences, 2 warmup + 3
-    timed steps per point (artifacts/inkling2_w1_modal_h100_l40s_results.json). Model: 8-layer Inkling2LoopForCausalLM
-    (H=2304, M=1152, E=128, top_k=8, V=200058, loop [2,6)x3=16 passes) with attention LoRA r16, gradient
-    checkpointing, and adamw_torch_fused. Primary H100 NVFP4 frozen EP bank + inkling2_relative_flex sweep (7
-    matched points above): geomean 1638.3 -> 7119.9 tok/s/GPU (4.346x), peak allocated GiB 10.37->8.59
-    (1024x1_active100), 10.37->8.59 (1024x1_mask50), 21.95->11.00 (1024x4_mask50), 14.23->9.39 (2048x1_mask50),
-    21.95->11.00 (4096x1_mask50), 37.40->14.21 (8192x1_mask50), 68.29->20.71 (16384x1_mask50); 32768x1_mask50
-    OOMs on base (>79.19 GiB) and runs on head at 7836.0 tok/s/GPU (34.26 GiB); step-0 loss diff 8.0e-6..5.3e-4.
-    H100 BF16 sweep (1k..8k, 6 matched points): geomean 5207.5 -> 7020.3 tok/s/GPU (1.348x); 1024x1_active100
-    3639.0->3579.6 (0.98x, 21.29->18.29 GiB), 1024x1_mask50 3628.3->3590.5 (0.99x, 21.29->18.29 GiB), 1024x4_mask50
-    6385.6->11743.0 (1.84x, 32.87->20.82 GiB), 2048x1_mask50 5731.5->7166.5 (1.25x, 25.15->19.15 GiB), 4096x1_mask50
-    6381.1->10495.3 (1.64x, 32.87->20.82 GiB), 8192x1_mask50 6467.5->10545.4 (1.63x, 48.32->24.21 GiB).
-    L40S eager-attention 1k..4k zero-confound sweeps (base fails SM89 inkling2_relative_flex SMEM limit 131584 >
-    101376): NVFP4 geomean 335.8 -> 1528.8 tok/s/GPU (4.553x; 1024x1_active100 205.2->1411.6, 1024x1_mask50
-    202.5->1421.4, 1024x4_mask50 605.6->2215.6, 2048x1_mask50 344.5->1579.0, 4096x1_mask50 492.6->1189.7); BF16
-    geomean 536.4 -> 2162.4 tok/s/GPU (4.031x; 1024x1_active100 335.5->2449.6, 1024x1_mask50 334.6->2494.3,
-    1024x4_mask50 989.9->2757.1, 2048x1_mask50 561.2->2111.8, 4096x1_mask50 712.1->1329.0); head-only L40S
-    inkling2_relative_flex NVFP4 fits 32768x1_mask50 at 2833.9 tok/s/GPU (34.22 GiB).
-    Component microbenchmarks (H100 / L40S): nvfp4_dequant mini_down_k1152 25.988->0.604 ms (43.03x) / 57.603->2.228 ms
-    (25.85x), mini_gateup_k2304 1.658->0.803 ms (2.06x) / 3.671->4.251 ms (0.86x); softcap_ce T8192_mask50
-    111.748->45.709 ms (2.44x, 31223->890 MiB) / 322.559->68.074 ms (4.74x); short_conv S8192 4.487->1.622 ms (2.77x) /
-    12.179->1.614 ms (7.55x); ep_moe_layer T1024 2.310->2.027 ms (1.14x) / 16.787->2.479 ms (6.77x);
-    grad_clip_240tensors 1.520->0.168 ms (9.05x) / 1.469->0.231 ms (6.36x); expert_lora_pack_24L_128E_r16
-    1147.965->29.518 ms (38.89x) / 933.121->63.562 ms (14.68x).
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
+  baseline: 2394.3
+  value: 3701.5
+  conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base 2e91de0e3aab1387d608845ecc3ec119c7924775, gain 1.5460 (+54.60%):
+    the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 32k, batch 1 does not fit on the base; seq 32k, largest batch that fits (1) does not fit on the base. Checks passed
+    on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head:
+    seq 1k, batch 1 53.6/50.8; seq 1k, largest batch that fits (16) 119.2/73.4; seq 2k, batch 1 58.0/52.4; seq 2k, largest
+    batch that fits (8) 119.2/73.4; seq 4k, batch 1 66.7/55.3; seq 4k, largest batch that fits (5) 136.6/79.4; seq 8k, batch
+    1 84.2/61.3; seq 8k, largest batch that fits (2) 119.2/73.4; seq 16k, batch 1 119.2/73.4; seq 16k, largest batch that
+    fits (1) 119.2/73.4; seq 32k, batch 1 -/97.5; seq 32k, largest batch that fits (1) -/97.5. Median seconds from launch
+    to the end of step 1, base/head: seq 1k, batch 1 47.9/45.9; seq 1k, largest batch that fits (16) 55.5/48.1; seq 2k, batch
+    1 49.2/48.0; seq 2k, largest batch that fits (8) 53.5/50.3; seq 4k, batch 1 48.9/46.8; seq 4k, largest batch that fits
+    (5) 52.9/48.7; seq 8k, batch 1 48.7/46.9; seq 8k, largest batch that fits (2) 51.5/48.1; seq 16k, batch 1 52.7/49.5; seq
+    16k, largest batch that fits (1) 52.7/49.5; seq 32k, batch 1 -/54.8; seq 32k, largest batch that fits (1) -/54.8. Median
+    seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 52.2/49.4; seq 1k, largest batch that
+    fits (16) 79.7/59.7; seq 2k, batch 1 53.1/51.4; seq 2k, largest batch that fits (8) 76.4/62.9; seq 4k, batch 1 55.0/50.8;
+    seq 4k, largest batch that fits (5) 81.9/65.3; seq 8k, batch 1 60.6/54.8; seq 8k, largest batch that fits (2) 74.9/62.9;
+    seq 16k, batch 1 77.9/66.5; seq 16k, largest batch that fits (1) 77.9/66.5; seq 32k, batch 1 -/96.6; seq 32k, largest
+    batch that fits (1) -/96.6. Step-1 gradient norm, the base''s median and range and the head''s median, printed and not
+    judged: seq 1k, batch 1 0.5 (0.5 to 0.5)/0.5; seq 1k, largest batch that fits (16) 0.3 (0.3 to 0.3)/0.3; seq 2k, batch
+    1 0.4 (0.4 to 0.4)/0.4; seq 2k, largest batch that fits (8) 0.2 (0.2 to 0.2)/0.2; seq 4k, batch 1 0.3 (0.3 to 0.3)/0.3;
+    seq 4k, largest batch that fits (5) 0.2 (0.2 to 0.2)/0.2; seq 8k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 8k, largest batch
+    that fits (2) 0.2 (0.2 to 0.2)/0.2; seq 16k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 16k, largest batch that fits (1) 0.2 (0.2
+    to 0.2)/0.2; seq 32k, batch 1 - (- to -)/0.2; seq 32k, largest batch that fits (1) - (- to -)/0.2. The update record,
+    printed and not judged: the fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether
+    every repeat''s optimizer steps matched the first base repeat''s: seq 1k, batch 1 240/240, as the first base repeat; seq
+    1k, largest batch that fits (16) 240/240, as the first base repeat; seq 2k, batch 1 240/240, as the first base repeat;
+    seq 2k, largest batch that fits (8) 240/240, as the first base repeat; seq 4k, batch 1 240/240, as the first base repeat;
+    seq 4k, largest batch that fits (5) 240/240, as the first base repeat; seq 8k, batch 1 240/240, as the first base repeat;
+    seq 8k, largest batch that fits (2) 240/240, as the first base repeat; seq 16k, batch 1 240/240, as the first base repeat;
+    seq 16k, largest batch that fits (1) 240/240, as the first base repeat.'
   points:
-    - {label: "1024x1_active100", baseline: 670.0, value: 4001.3}
-    - {label: "1024x1_mask50", baseline: 669.7, value: 3948.1}
-    - {label: "1024x4_mask50", baseline: 2096.9, value: 10064.2}
-    - {label: "2048x1_mask50", baseline: 1223.5, value: 7026.6}
-    - {label: "4096x1_mask50", baseline: 2095.3, value: 9067.3}
-    - {label: "8192x1_mask50", baseline: 3180.6, value: 9805.2}
-    - {label: "16384x1_mask50", baseline: 4129.4, value: 9338.1}
+  - label: seq 1k, batch 1
+    baseline: 1013.9
+    value: 1278.8
+  - label: seq 1k, largest batch that fits (16)
+    baseline: 2697.6
+    value: 5680.2
+  - label: seq 2k, batch 1
+    baseline: 2133.5
+    value: 2391.5
+  - label: seq 2k, largest batch that fits (8)
+    baseline: 2863.3
+    value: 5231.3
+  - label: seq 4k, batch 1
+    baseline: 2667.6
+    value: 4025.7
+  - label: seq 4k, largest batch that fits (5)
+    baseline: 2891.1
+    value: 4919.2
+  - label: seq 8k, batch 1
+    baseline: 2738.8
+    value: 4209.1
+  - label: seq 8k, largest batch that fits (2)
+    baseline: 2809.1
+    value: 4460.1
+  - label: seq 16k, batch 1
+    baseline: 2608.5
+    value: 3860.8
+  - label: seq 16k, largest batch that fits (1)
+    baseline: 2608.5
+    value: 3860.8
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -141,7 +164,7 @@ optimization:
   # explain why in `dataset_reason`.
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
-  dataset_reason: "Reference row inkling2-mini-sft-lora-1gpu pins ultrachat_200k; Modal 8-layer proxy measurements used synthetic seed-42 tokens (HF UltraChat download skipped)."
+  dataset_reason: "Reference row inkling2-mini-sft-lora-1gpu trains on HuggingFaceH4/ultrachat_200k (split train_sft), the dataset of examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml, which FineWeb's raw text cannot replace."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -202,16 +225,26 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: ["artifacts/inkling2_w1_modal_h100_l40s_results.json"]
+artifacts:
+  - "competition/artifacts/inkling2-mini-sft-lora-1gpu/result.json"
+  - "competition/artifacts/inkling2-mini-sft-lora-1gpu/report.log"
+  - "competition/artifacts/inkling2-mini-sft-lora-1gpu/compare_run.log"
+  - "artifacts/inkling2_w1_modal_h100_l40s_results.json"
 agents:
   - {name: "Antigravity", model: "gemini-3.1-pro"}
-notes: "GPU parity verified in halo:hopper-1.3.0 on NVIDIA H100 80GB HBM3 (5/5 scripts + 6/6 extra Workstream-1 parity checks PASS) and NVIDIA L40S (3/4 scripts PASS, relative_flex 6/7 checks pass with 61.3 GiB eager baseline OOM on 44.44 GiB + 6/6 extra Workstream-1 parity checks PASS)."
+notes: >-
+  Official compare.py run inkling2-mini-sft-lora-1gpu on 1x NVIDIA H200 (141 GiB, image
+  public.ecr.aws/whitecircle/halo:hopper-1.3.0, base 2e91de0e3aab1387d608845ecc3ec119c7924775 vs head
+  feaa30a25016c597084108cd699f20e979c3a014, 87 launches across 12 row points, repeats=3) PASSES all judging.py
+  checks (finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean; stepped_parameters 240/240
+  matching base repeat 1; result_block_problems: []). Earlier Modal H100/L40S parity and component benchmarks also
+  stored in artifacts/inkling2_w1_modal_h100_l40s_results.json.
 limitations: >-
-  Full 24-layer compare.py run inkling2-mini-sft-lora-1gpu over HF ultrachat_200k requires a 96GB+ GPU and was not
-  run; Modal benchmarks used an 8-layer (16-pass) true-width proxy on 80GB H100 and 44.44GB L40S with synthetic
-  seed-42 sequences. H100 BF16 1024x1 shows -1%..-2% step throughput (3639.0->3579.6 active100, 3628.3->3590.5 mask50)
-  while saving 3.00 GiB allocated HBM, and isolated L40S K=2304 NVFP4 dequant measures 3.671->4.251 ms (0.86x).
-  INKLING2_LOOP vLLM adapter sync stays gated off by default unless HALO_ALLOW_INKLING2_LOOP_ADAPTER_SYNC=1.
+  seq 32k, batch 1 fits on head (97.5 GiB, 3,139.9 tokens/s/GPU) while OOMing on base (>140.4 GiB), so 32k sits
+  in points_fit_on_head_only outside the 9-point geometric mean. Multi-GPU inkling2-small-sft-lora-ep4 was not
+  measured with compare.py. Standalone compare.py measure --point 4096x1 was not timed outside compare.py run, so
+  run.minutes is left null. INKLING2_LOOP vLLM adapter sync stays gated off by default unless
+  HALO_ALLOW_INKLING2_LOOP_ADAPTER_SYNC=1.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
