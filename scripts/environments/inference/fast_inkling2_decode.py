@@ -12,153 +12,196 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
-import triton
-import triton.language as tl
 from transformers.integrations.moe import (
     ALL_EXPERTS_FUNCTIONS,
     batched_mm_experts_forward,
     grouped_mm_experts_forward,
 )
-from triton.language.extra.libdevice import tanh
+
+try:
+    import triton
+    import triton.language as tl
+    from triton.language.extra.libdevice import tanh
+
+    _HAS_TRITON = True
+except Exception:  # pragma: no cover - CPU-only environments without triton
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    tanh = None  # type: ignore[assignment]
+    _HAS_TRITON = False
 
 logger = logging.getLogger(__name__)
 
 FAST_DECODE_MODES = ("triton_gather_mm", "grouped_mm", "batched_mm")
 # Empirical H200 SM90 crossover: triton_gather wins T<=8 (0.080 vs 0.319 ms), F.grouped_mm wins T>8 (0.745 vs 1.145 ms @32).
 _TRITON_MAX_DECODE_TOKENS = 8
+_GROUPED_MM_SUPPORT_CACHE: dict[str, tuple[bool, str]] = {}
 
 
-@triton.jit(do_not_specialize=["num_slots", "stride_xt", "stride_os", "stride_we", "stride_wn"])
-def _gather_gate_up_swiglu_kernel(
-    x_ptr,
-    expert_ids_ptr,
-    w_ptr,
-    out_ptr,
-    num_slots,
-    stride_xt,
-    stride_xk,
-    stride_we,
-    stride_wn,
-    stride_wk,
-    stride_os,
-    stride_on,
-    gate_softcap,
-    up_softcap,
-    K_TOP: tl.constexpr,
-    H: tl.constexpr,
-    M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    EVEN_K: tl.constexpr,
-    EVEN_N: tl.constexpr,
-):
-    slot = tl.program_id(0).to(tl.int64)
-    if slot >= num_slots:
-        return
-    nb = tl.program_id(1)
-    n_offs = nb * BLOCK_N + tl.arange(0, BLOCK_N)
-    n_mask = n_offs < M
+def check_grouped_mm_available(device: torch.device | str = "cuda") -> tuple[bool, str]:
+    """Probe whether ``torch.nn.functional.grouped_mm`` executes cleanly on ``device`` (cached)."""
+    dev_key = str(device)
+    if dev_key in _GROUPED_MM_SUPPORT_CACHE:
+        return _GROUPED_MM_SUPPORT_CACHE[dev_key]
+    if not hasattr(F, "grouped_mm"):
+        res = (False, "torch.nn.functional.grouped_mm attribute missing")
+        _GROUPED_MM_SUPPORT_CACHE[dev_key] = res
+        return res
+    dev = torch.device(device)
+    if dev.type == "cuda" and not torch.cuda.is_available():
+        res = (False, "CUDA unavailable")
+        _GROUPED_MM_SUPPORT_CACHE[dev_key] = res
+        return res
+    try:
+        dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+        a = torch.zeros((16, 32), device=dev, dtype=dtype)
+        b = torch.zeros((2, 32, 32), device=dev, dtype=dtype)
+        offs = torch.tensor([8, 16], device=dev, dtype=torch.int32)
+        with torch.inference_mode():
+            out = F.grouped_mm(a, b, offs=offs)
+        ok = tuple(out.shape) == (16, 32)
+        res = (ok, "ok" if ok else f"unexpected shape {tuple(out.shape)}")
+    except Exception as exc:
+        res = (False, f"{type(exc).__name__}: {exc}")
+    _GROUPED_MM_SUPPORT_CACHE[dev_key] = res
+    return res
 
-    tok_id = slot // K_TOP
-    e_id = tl.load(expert_ids_ptr + slot).to(tl.int64)
 
-    x_base = x_ptr + tok_id * stride_xt
-    gate_base = w_ptr + e_id * stride_we + n_offs[:, None] * stride_wn
-    up_base = gate_base + M * stride_wn
+if _HAS_TRITON:
 
-    acc_g = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
-    acc_u = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
+    @triton.jit(do_not_specialize=["num_slots", "stride_xt", "stride_os", "stride_we", "stride_wn"])
+    def _gather_gate_up_swiglu_kernel(
+        x_ptr,
+        expert_ids_ptr,
+        w_ptr,
+        out_ptr,
+        num_slots,
+        stride_xt,
+        stride_xk,
+        stride_we,
+        stride_wn,
+        stride_wk,
+        stride_os,
+        stride_on,
+        gate_softcap,
+        up_softcap,
+        K_TOP: tl.constexpr,
+        H: tl.constexpr,
+        M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        EVEN_K: tl.constexpr,
+        EVEN_N: tl.constexpr,
+    ):
+        slot = tl.program_id(0).to(tl.int64)
+        if slot >= num_slots:
+            return
+        nb = tl.program_id(1)
+        n_offs = nb * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask = n_offs < M
 
-    for k0 in range(0, H, BLOCK_K):
-        k_offs = k0 + tl.arange(0, BLOCK_K)
-        if EVEN_K:
-            x_tile = tl.load(x_base + k_offs * stride_xk).to(tl.float32)
-            if EVEN_N:
-                wg = tl.load(gate_base + k_offs[None, :] * stride_wk).to(tl.float32)
-                wu = tl.load(up_base + k_offs[None, :] * stride_wk).to(tl.float32)
+        tok_id = slot // K_TOP
+        e_id = tl.load(expert_ids_ptr + slot).to(tl.int64)
+
+        x_base = x_ptr + tok_id * stride_xt
+        gate_base = w_ptr + e_id * stride_we + n_offs[:, None] * stride_wn
+        up_base = gate_base + M * stride_wn
+
+        acc_g = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
+        acc_u = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
+
+        for k0 in range(0, H, BLOCK_K):
+            k_offs = k0 + tl.arange(0, BLOCK_K)
+            if EVEN_K:
+                x_tile = tl.load(x_base + k_offs * stride_xk).to(tl.float32)
+                if EVEN_N:
+                    wg = tl.load(gate_base + k_offs[None, :] * stride_wk).to(tl.float32)
+                    wu = tl.load(up_base + k_offs[None, :] * stride_wk).to(tl.float32)
+                else:
+                    wg = tl.load(gate_base + k_offs[None, :] * stride_wk, mask=n_mask[:, None], other=0.0).to(tl.float32)
+                    wu = tl.load(up_base + k_offs[None, :] * stride_wk, mask=n_mask[:, None], other=0.0).to(tl.float32)
             else:
-                wg = tl.load(gate_base + k_offs[None, :] * stride_wk, mask=n_mask[:, None], other=0.0).to(tl.float32)
-                wu = tl.load(up_base + k_offs[None, :] * stride_wk, mask=n_mask[:, None], other=0.0).to(tl.float32)
+                k_mask = k_offs < H
+                nk_mask = n_mask[:, None] & k_mask[None, :]
+                x_tile = tl.load(x_base + k_offs * stride_xk, mask=k_mask, other=0.0).to(tl.float32)
+                wg = tl.load(gate_base + k_offs[None, :] * stride_wk, mask=nk_mask, other=0.0).to(tl.float32)
+                wu = tl.load(up_base + k_offs[None, :] * stride_wk, mask=nk_mask, other=0.0).to(tl.float32)
+            acc_g += wg * x_tile[None, :]
+            acc_u += wu * x_tile[None, :]
+
+        gate = tl.sum(acc_g, axis=1)
+        up = tl.sum(acc_u, axis=1)
+
+        gate_cap = tanh(gate / gate_softcap) * gate_softcap
+        up_cap = tanh(up / up_softcap) * up_softcap
+        act = gate_cap * tl.sigmoid(gate) * up_cap
+
+        out_ptrs = out_ptr + slot * stride_os + n_offs * stride_on
+        if EVEN_N:
+            tl.store(out_ptrs, act.to(out_ptr.dtype.element_ty))
         else:
-            k_mask = k_offs < H
-            nk_mask = n_mask[:, None] & k_mask[None, :]
-            x_tile = tl.load(x_base + k_offs * stride_xk, mask=k_mask, other=0.0).to(tl.float32)
-            wg = tl.load(gate_base + k_offs[None, :] * stride_wk, mask=nk_mask, other=0.0).to(tl.float32)
-            wu = tl.load(up_base + k_offs[None, :] * stride_wk, mask=nk_mask, other=0.0).to(tl.float32)
-        acc_g += wg * x_tile[None, :]
-        acc_u += wu * x_tile[None, :]
+            tl.store(out_ptrs, act.to(out_ptr.dtype.element_ty), mask=n_mask)
 
-    gate = tl.sum(acc_g, axis=1)
-    up = tl.sum(acc_u, axis=1)
+    @triton.jit(do_not_specialize=["num_slots", "stride_is", "stride_os", "stride_we", "stride_wn"])
+    def _gather_down_weighted_kernel(
+        interm_ptr,
+        expert_ids_ptr,
+        weights_ptr,
+        w_ptr,
+        out_ptr,
+        num_slots,
+        stride_is,
+        stride_ik,
+        stride_we,
+        stride_wn,
+        stride_wk,
+        stride_os,
+        stride_on,
+        H: tl.constexpr,
+        M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        EVEN_K: tl.constexpr,
+        EVEN_N: tl.constexpr,
+    ):
+        slot = tl.program_id(0).to(tl.int64)
+        if slot >= num_slots:
+            return
+        nb = tl.program_id(1)
+        n_offs = nb * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask = n_offs < H
 
-    gate_cap = tanh(gate / gate_softcap) * gate_softcap
-    up_cap = tanh(up / up_softcap) * up_softcap
-    act = gate_cap * tl.sigmoid(gate) * up_cap
+        e_id = tl.load(expert_ids_ptr + slot).to(tl.int64)
+        scale = tl.load(weights_ptr + slot).to(tl.float32)
 
-    out_ptrs = out_ptr + slot * stride_os + n_offs * stride_on
-    if EVEN_N:
-        tl.store(out_ptrs, act.to(out_ptr.dtype.element_ty))
-    else:
-        tl.store(out_ptrs, act.to(out_ptr.dtype.element_ty), mask=n_mask)
+        i_base = interm_ptr + slot * stride_is
+        w_base = w_ptr + e_id * stride_we + n_offs[:, None] * stride_wn
 
-
-@triton.jit(do_not_specialize=["num_slots", "stride_is", "stride_os", "stride_we", "stride_wn"])
-def _gather_down_weighted_kernel(
-    interm_ptr,
-    expert_ids_ptr,
-    weights_ptr,
-    w_ptr,
-    out_ptr,
-    num_slots,
-    stride_is,
-    stride_ik,
-    stride_we,
-    stride_wn,
-    stride_wk,
-    stride_os,
-    stride_on,
-    H: tl.constexpr,
-    M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    EVEN_K: tl.constexpr,
-    EVEN_N: tl.constexpr,
-):
-    slot = tl.program_id(0).to(tl.int64)
-    if slot >= num_slots:
-        return
-    nb = tl.program_id(1)
-    n_offs = nb * BLOCK_N + tl.arange(0, BLOCK_N)
-    n_mask = n_offs < H
-
-    e_id = tl.load(expert_ids_ptr + slot).to(tl.int64)
-    scale = tl.load(weights_ptr + slot).to(tl.float32)
-
-    i_base = interm_ptr + slot * stride_is
-    w_base = w_ptr + e_id * stride_we + n_offs[:, None] * stride_wn
-
-    acc = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
-    for k0 in range(0, M, BLOCK_K):
-        k_offs = k0 + tl.arange(0, BLOCK_K)
-        if EVEN_K:
-            x_tile = tl.load(i_base + k_offs * stride_ik).to(tl.float32)
-            if EVEN_N:
-                wd = tl.load(w_base + k_offs[None, :] * stride_wk).to(tl.float32)
+        acc = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
+        for k0 in range(0, M, BLOCK_K):
+            k_offs = k0 + tl.arange(0, BLOCK_K)
+            if EVEN_K:
+                x_tile = tl.load(i_base + k_offs * stride_ik).to(tl.float32)
+                if EVEN_N:
+                    wd = tl.load(w_base + k_offs[None, :] * stride_wk).to(tl.float32)
+                else:
+                    wd = tl.load(w_base + k_offs[None, :] * stride_wk, mask=n_mask[:, None], other=0.0).to(tl.float32)
             else:
-                wd = tl.load(w_base + k_offs[None, :] * stride_wk, mask=n_mask[:, None], other=0.0).to(tl.float32)
-        else:
-            k_mask = k_offs < M
-            nk_mask = n_mask[:, None] & k_mask[None, :]
-            x_tile = tl.load(i_base + k_offs * stride_ik, mask=k_mask, other=0.0).to(tl.float32)
-            wd = tl.load(w_base + k_offs[None, :] * stride_wk, mask=nk_mask, other=0.0).to(tl.float32)
-        acc += wd * x_tile[None, :]
+                k_mask = k_offs < M
+                nk_mask = n_mask[:, None] & k_mask[None, :]
+                x_tile = tl.load(i_base + k_offs * stride_ik, mask=k_mask, other=0.0).to(tl.float32)
+                wd = tl.load(w_base + k_offs[None, :] * stride_wk, mask=nk_mask, other=0.0).to(tl.float32)
+            acc += wd * x_tile[None, :]
 
-    y = tl.sum(acc, axis=1) * scale
-    out_ptrs = out_ptr + slot * stride_os + n_offs * stride_on
-    if EVEN_N:
-        tl.store(out_ptrs, y.to(out_ptr.dtype.element_ty))
-    else:
-        tl.store(out_ptrs, y.to(out_ptr.dtype.element_ty), mask=n_mask)
+        y = tl.sum(acc, axis=1) * scale
+        out_ptrs = out_ptr + slot * stride_os + n_offs * stride_on
+        if EVEN_N:
+            tl.store(out_ptrs, y.to(out_ptr.dtype.element_ty))
+        else:
+            tl.store(out_ptrs, y.to(out_ptr.dtype.element_ty), mask=n_mask)
+else:  # pragma: no cover
+    _gather_gate_up_swiglu_kernel = None
+    _gather_down_weighted_kernel = None
 
 
 def triton_gather_experts_forward(
@@ -169,8 +212,11 @@ def triton_gather_experts_forward(
 ) -> torch.Tensor:
     """Zero-copy Triton Indexed Gather-GEMM + fused SoftcappedSwiGLU for decode; grouped_mm fallback for large T."""
     num_tokens, hidden_dim = hidden_states.shape
+    is_compiling = hasattr(torch, "compiler") and torch.compiler.is_compiling()
     if (
-        torch.is_grad_enabled()
+        not _HAS_TRITON
+        or is_compiling
+        or torch.is_grad_enabled()
         or not hidden_states.is_cuda
         or num_tokens == 0
         or num_tokens > _TRITON_MAX_DECODE_TOKENS
@@ -183,7 +229,9 @@ def triton_gather_experts_forward(
         or not hasattr(self.act_fn, "up_softcap")
     ):
         if hidden_states.is_cuda:
-            return grouped_mm_experts_forward(self, hidden_states, top_k_index, top_k_weights)
+            gmm_ok = _GROUPED_MM_SUPPORT_CACHE.get(str(hidden_states.device), (True, "assumed"))[0]
+            if gmm_ok:
+                return grouped_mm_experts_forward(self, hidden_states, top_k_index, top_k_weights)
         return batched_mm_experts_forward(self, hidden_states, top_k_index, top_k_weights)
 
     if hidden_states.stride(-1) != 1:
@@ -322,12 +370,27 @@ def enable_fast_inkling2_decode(model: Any, *, mode: str = "triton_gather_mm") -
     if mode not in FAST_DECODE_MODES:
         raise ValueError(f"Unsupported fast decode mode {mode!r}; expected one of {FAST_DECODE_MODES}")
 
-    if mode in ("triton_gather_mm", "grouped_mm"):
-        if mode == "triton_gather_mm":
+    effective_mode = mode
+    try:
+        dev = next(model.parameters()).device
+    except StopIteration:
+        dev = torch.device("cpu")
+    if dev.type == "cuda":
+        gmm_ok, gmm_reason = check_grouped_mm_available(dev)
+        if not gmm_ok and effective_mode == "grouped_mm":
+            logger.warning(
+                "F.grouped_mm unavailable on %s (%s); falling back from grouped_mm to batched_mm",
+                dev,
+                gmm_reason,
+            )
+            effective_mode = "batched_mm"
+
+    if effective_mode in ("triton_gather_mm", "grouped_mm"):
+        if effective_mode == "triton_gather_mm":
             register_triton_gather_experts()
         _patch_dynamic_short_conv_decode()
         if hasattr(model, "set_experts_implementation"):
-            model.set_experts_implementation(mode)
+            model.set_experts_implementation(effective_mode)
         # Prevent HF generate() from silently overriding grouped_mm/triton_gather_mm back to batched_mm.
         if not getattr(model, "_preserve_fast_experts", False):
             @contextlib.contextmanager
@@ -338,6 +401,6 @@ def enable_fast_inkling2_decode(model: Any, *, mode: str = "triton_gather_mm") -
             model._preserve_fast_experts = True
     else:
         if hasattr(model, "set_experts_implementation"):
-            model.set_experts_implementation("grouped_mm")
-    logger.info("Configured Inkling-2-Mini decode mode: %s", mode)
-    return mode
+            model.set_experts_implementation("batched_mm" if dev.type == "cuda" else "grouped_mm")
+    logger.info("Configured Inkling-2-Mini decode mode: %s", effective_mode)
+    return effective_mode

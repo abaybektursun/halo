@@ -5,6 +5,8 @@ Exposes AST gating, Strategist plan checks, L2-flushed 5-case profiling, and zer
 
 from __future__ import annotations
 
+import ast
+import hashlib
 import json
 import logging
 import math
@@ -37,7 +39,9 @@ from halo.environments.tasks.kernelforge.search_space import (
     build_prescriber_coder_prefix,
     compute_roofline_reward,
     normalize_episode_objective,
+    parse_strategist_plan_detailed,
     parse_strategist_plan_lenient,
+    parse_strategist_portfolio_detailed,
     parse_strategist_portfolio_lenient,
     resolve_hardware_spec,
     validate_kernel_ast,
@@ -98,49 +102,101 @@ def extract_python_source(text: str) -> str | None:
     return None
 
 
-def extract_json_payload(text: str) -> str:
-    """Extract the last valid JSON object/array block from a Prescriber completion."""
-    if not text:
-        return "{}"
+def _reject_non_finite_json_const(val: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant {val!r}")
+
+
+def _is_salvageable_plan_dict(obj: Any) -> bool:
+    return (
+        isinstance(obj, dict)
+        and isinstance(obj.get("tile_budget"), dict)
+        and isinstance(obj.get("layout_family"), str)
+        and bool(obj["layout_family"].strip())
+    )
+
+
+def extract_json_payload_with_status(text: str) -> tuple[str, bool]:
+    """Extract JSON payload from a Prescriber completion and report whether raw JSON was complete and valid."""
+    if not text or not text.strip():
+        return "", False
+
+    decoder = json.JSONDecoder(parse_constant=_reject_non_finite_json_const)
+
+    # 1. Closed fenced ```json ... ``` blocks (prefer the last valid fenced block).
     matches = _JSON_BLOCK_RE.findall(text)
-    decoder = json.JSONDecoder()
     for block in reversed(matches):
         cand = block.strip()
         try:
-            json.loads(cand)
-            return cand
+            json.loads(cand, parse_constant=_reject_non_finite_json_const)
+            return cand, True
         except Exception:
             pass
-    # Scan forward for top-level balanced JSON objects or arrays so inner nested keys are never picked alone.
+
+    stripped = text.strip()
+    # 2. Whole text is a single valid JSON object or array.
+    try:
+        json.loads(stripped, parse_constant=_reject_non_finite_json_const)
+        return stripped, True
+    except Exception:
+        pass
+
+    # Detect an unclosed ```json / ``` fence (classic max_new_tokens truncation).
+    fence_open = re.search(r"```(?:json)?\s*\n", text, re.IGNORECASE)
+    unclosed_fence = False
+    scan_text = text
+    if fence_open is not None:
+        after_open = text[fence_open.end() :]
+        if "```" not in after_open:
+            unclosed_fence = True
+            scan_text = after_open
+
+    # 3. Scan top-level JSON structures while detecting truncated outer arrays/objects.
     top_level: list[str] = []
+    salvaged_plans: list[dict[str, Any]] = []
+    saw_unclosed_outer = unclosed_fence
     idx = 0
-    n_txt = len(text)
+    n_txt = len(scan_text)
     while idx < n_txt:
-        ch = text[idx]
+        ch = scan_text[idx]
         if ch in ("{", "["):
             try:
-                _, end_off = decoder.raw_decode(text, idx)
-                top_level.append(text[idx:end_off].strip())
+                obj, end_off = decoder.raw_decode(scan_text, idx)
+                snippet = scan_text[idx:end_off].strip()
+                if not saw_unclosed_outer:
+                    top_level.append(snippet)
+                elif _is_salvageable_plan_dict(obj):
+                    salvaged_plans.append(obj)
                 idx = end_off
                 continue
             except Exception:
-                pass
+                saw_unclosed_outer = True
         idx += 1
-    if top_level:
-        return top_level[-1]
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        return text[start : end + 1].strip()
-    return text.strip()
+
+    if top_level and not saw_unclosed_outer:
+        return top_level[-1], True
+    if salvaged_plans:
+        return json.dumps(salvaged_plans, separators=(",", ":")), False
+    return scan_text.strip(), False
+
+
+def extract_json_payload(text: str) -> str:
+    """Extract the last valid JSON object/array block from a Prescriber completion."""
+    payload, _ = extract_json_payload_with_status(text)
+    return payload
 
 
 _PRESCRIBER_SCHEMA_GUIDE = (
-    "Required JSON keys per plan (`schema_version`: `kernelforge.plan.v1`): `problem_id`, `target_hardware` "
+    "Compact JSON keys per plan (`schema_version`: `kernelforge.plan.v1`): `problem_id`, `target_hardware` "
     "(`SM89`|`SM90`), `bottleneck_class` (`memory_bound_fusion`|`reduction_monoid`|`l2_tile_reuse`|`grouped_gemm_epilogue`), "
     "`layout_family` (`persistent_rowsweep`|`block_2d_tiled`|`split_k_reduction`|`l2_swizzle_grouped`|`predicated_gemm_epilogue`|`scan_segmented`), "
     "`uses_tl_dot`, `math_transform`, `tile_budget` (`block_m`, `block_n`, `block_k`, `block_size`, `num_warps`, `num_stages`, `max_regs_per_thread`), "
-    "`do_not_specialize_contract` (`dynamic_scalar_args`, `aligned_static_args`, `require_vocab_unspecialized`), and `invariant_checks`."
+    "`do_not_specialize_contract` (`dynamic_scalar_args`, `aligned_static_args`, `require_vocab_unspecialized`), and `invariant_checks`. "
+    "Omit `notes` and unused null fields."
+)
+
+_CONCISE_CODER_DIRECTIVE = (
+    "Output ONLY clean, concise `@triton.jit` + `ModelNew` Python code inside a single ```python block; "
+    "omit verbose docstrings, comments, or redundant helper functions so your code never truncates."
 )
 
 
@@ -150,9 +206,9 @@ def format_prescriber_turn0_prompt(prefix: str, *, num_plans: int = 3) -> str:
         f"{prefix}\n\n"
         f"[ROLE: PRESCRIBER]\n"
         f"[TURN: 0]\n"
-        f"Emit ONLY one fenced ```json``` `StrategistPortfolio` (`schema_version`: `kernelforge.portfolio.v1`, top-level keys "
-        f"`schema_version`, `problem_id`, `target_hardware`, `plans`) containing `{num_plans}` concise structurally distinct "
-        f"`layout_family` plans (~150 tokens each) optimizing the target bottleneck.\n"
+        f"Emit ONLY one compact minified fenced ```json``` array `[plan_0, ..., plan_{max(0, num_plans - 1)}]` "
+        f"containing `{num_plans}` structurally distinct orthogonal `layout_family` plans (~120-160 tokens/plan, "
+        f"strict minified compact JSON with no indentation and zero prose outside the ```json``` block) optimizing the target bottleneck.\n"
         f"{_PRESCRIBER_SCHEMA_GUIDE}\n"
     )
 
@@ -165,7 +221,8 @@ def format_prescriber_turn1_prompt(prefix: str, code_0: str, diag_0: str) -> str
         f"[TURN: 1]\n"
         f"Turn-0 Best Kernel (`Code_0`):\n```python\n{code_0.strip()}\n```\n"
         f"Turn-0 Zygote Struct (`Diag_0`):\n{diag_0}\n"
-        "Emit ONLY one targeted fenced ```json``` `StrategistPlan` (`kernelforge.plan.v1`) resolving remaining bottlenecks or spills.\n"
+        "Emit ONLY one targeted strict minified fenced ```json``` `StrategistPlan` (`kernelforge.plan.v1`) "
+        "resolving remaining bottlenecks or spills, with zero prose outside the ```json``` block.\n"
         f"{_PRESCRIBER_SCHEMA_GUIDE}\n"
     )
 
@@ -186,9 +243,9 @@ def format_prescriber_teacher_prompt(
             f"{swarm_table_xml}\n\n"
             f"[ROLE: PRESCRIBER]\n"
             f"[TURN: 0]\n"
-            f"Emit ONLY one fenced ```json``` `StrategistPortfolio` (`schema_version`: `kernelforge.portfolio.v1`, top-level keys "
-            f"`schema_version`, `problem_id`, `target_hardware`, `plans`) containing `{num_plans}` concise structurally distinct "
-            f"`layout_family` plans (~150 tokens each) optimizing the target bottleneck.\n"
+            f"Emit ONLY one compact minified fenced ```json``` array `[plan_0, ..., plan_{max(0, num_plans - 1)}]` "
+            f"containing `{num_plans}` structurally distinct orthogonal `layout_family` plans (~120-160 tokens/plan, "
+            f"strict minified compact JSON with no indentation and zero prose outside the ```json``` block) optimizing the target bottleneck.\n"
             f"{_PRESCRIBER_SCHEMA_GUIDE}\n"
         )
     return (
@@ -198,7 +255,8 @@ def format_prescriber_teacher_prompt(
         f"[TURN: 1]\n"
         f"Turn-0 Best Kernel (`Code_0`):\n```python\n{(code_0 or '').strip()}\n```\n"
         f"Turn-0 Zygote Struct (`Diag_0`):\n{diag_0 or ''}\n"
-        "Emit ONLY one targeted fenced ```json``` `StrategistPlan` (`kernelforge.plan.v1`) resolving remaining bottlenecks or spills.\n"
+        "Emit ONLY one targeted strict minified fenced ```json``` `StrategistPlan` (`kernelforge.plan.v1`) "
+        "resolving remaining bottlenecks or spills, with zero prose outside the ```json``` block.\n"
         f"{_PRESCRIBER_SCHEMA_GUIDE}\n"
     )
 
@@ -212,11 +270,12 @@ def format_coder_turn0_prompt(prefix: str, plan: StrategistPlan | dict[str, Any]
             f"[TURN: 0]\n"
             f"[PRESCRIPTION: {NULL_PLAN_ID}]\n"
             "Synthesize `class ModelNew(nn.Module)` directly using `@triton.jit` kernel(s).\n"
+            f"{_CONCISE_CODER_DIRECTIVE}\n"
         )
     plan_json = (
-        plan.to_json(indent=2)
+        plan.to_json(indent=None)
         if isinstance(plan, StrategistPlan)
-        else (plan if isinstance(plan, str) else json.dumps(plan, indent=2))
+        else (plan if isinstance(plan, str) else json.dumps(plan, separators=(",", ":")))
     )
     return (
         f"{prefix}\n\n"
@@ -224,6 +283,7 @@ def format_coder_turn0_prompt(prefix: str, plan: StrategistPlan | dict[str, Any]
         f"[TURN: 0]\n"
         f"Prescription:\n```json\n{plan_json}\n```\n"
         "Synthesize `class ModelNew(nn.Module)` using `@triton.jit` kernel(s) implementing this prescription.\n"
+        f"{_CONCISE_CODER_DIRECTIVE}\n"
     )
 
 
@@ -235,19 +295,22 @@ def format_coder_turn1_prompt(
     diag_0: str | None = None,
 ) -> str:
     """Render fresh-window Markovian Turn-1 Coder prompt keeping ``P(x)`` at position 0 inside W=1024."""
+    diag_section = f"Turn-0 Zygote Struct (`Diag_0`):\n{diag_0}\n" if diag_0 else ""
     if plan_1 is not None:
         plan_json = (
-            plan_1.to_json(indent=2)
+            plan_1.to_json(indent=None)
             if isinstance(plan_1, StrategistPlan)
-            else (plan_1 if isinstance(plan_1, str) else json.dumps(plan_1, indent=2))
+            else (plan_1 if isinstance(plan_1, str) else json.dumps(plan_1, separators=(",", ":")))
         )
         return (
             f"{prefix}\n\n"
             f"[ROLE: CODER]\n"
             f"[TURN: 1]\n"
             f"Turn-0 Best Kernel (`Code_0`):\n```python\n{code_0.strip()}\n```\n"
+            f"{diag_section}"
             f"Turn-1 Prescription (`Plan_1`):\n```json\n{plan_json}\n```\n"
-            "Rewrite `ModelNew` in a clean single-turn `@triton.jit` pass applying `Plan_1`.\n"
+            "Rewrite `ModelNew` in a clean single-turn `@triton.jit` pass fixing every bottleneck or defect and applying `Plan_1`.\n"
+            f"{_CONCISE_CODER_DIRECTIVE}\n"
         )
     return (
         f"{prefix}\n\n"
@@ -256,6 +319,7 @@ def format_coder_turn1_prompt(
         f"Turn-0 Best Kernel (`Code_0`):\n```python\n{code_0.strip()}\n```\n"
         f"Turn-0 Zygote Struct (`Diag_0`):\n{diag_0 or ''}\n"
         "Rewrite `ModelNew` in a clean single-turn `@triton.jit` pass fixing every bottleneck or defect.\n"
+        f"{_CONCISE_CODER_DIRECTIVE}\n"
     )
 
 
@@ -297,10 +361,11 @@ def compile_baseline_reward(spec: dict[str, Any], ver: dict[str, Any] | None = N
                 n_spills=0,
                 local_mem_ops=0,
                 vec4_load_ratio=0.0,
+                has_v4_ld=False,
                 uses_dot=False,
             ).reward
         )
-    return 1.30
+    return 1.40
 
 
 def loo_group_advantages(raw_rewards: list[float], *, eps: float = 1e-6) -> tuple[list[float], list[int]]:
@@ -627,6 +692,11 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
             for km in kernels_meta
         )
         vec_ratio = min((float((km.get("ptx") or {}).get("vec4_load_ratio", 0.0) or 0.0) for km in kernels_meta), default=0.0)
+        has_v4_ld = any(
+            int((km.get("ptx") or {}).get("ld_global_v4_count", 0) or 0) > 0
+            or float((km.get("ptx") or {}).get("vec4_load_ratio", 0.0) or 0.0) > 0.0
+            for km in kernels_meta
+        )
         has_wgmma = any((km.get("ptx") or {}).get("wgmma_count", 0) > 0 for km in kernels_meta)
         has_mma_sync = any((km.get("ptx") or {}).get("mma_sync_count", 0) > 0 for km in kernels_meta)
         return compute_roofline_reward(
@@ -643,6 +713,7 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
             n_spills=n_spills,
             local_mem_ops=local_ops,
             vec4_load_ratio=vec_ratio,
+            has_v4_ld=has_v4_ld,
             uses_dot=uses_dot,
             has_wgmma=has_wgmma,
             has_mma_sync=has_mma_sync,
@@ -847,6 +918,8 @@ class CoderOutcome:
     verification: dict[str, Any]
     reward_breakdown: dict[str, Any]
     summary_flags: dict[str, Any]
+    parent_coder_id: str | None = None
+    delta_reward: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -870,13 +943,36 @@ class PrescriberOutcome:
     advantage: float
     sdpg_gate: int
     validation_errors: list[str]
+    plan_json: str = ""
+    raw_json_valid: bool = True
+    was_repaired_fallback: bool = False
+    children_correct_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
+def _normalized_code_ast_hash(code: str) -> str:
+    """Compute a whitespace/comment-invariant AST digest (falling back to normalized text SHA-256 on SyntaxError)."""
+    stripped = (code or "").strip()
+    try:
+        tree = ast.parse(stripped)
+        dumped = ast.dump(tree, annotate_fields=True, include_attributes=False)
+        return hashlib.sha256(dumped.encode("utf-8")).hexdigest()
+    except SyntaxError:
+        norm = re.sub(r"\s+", " ", stripped)
+        return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
 def _select_top_distinct_parents(coders_out: list[CoderOutcome], k: int = 2) -> list[CoderOutcome]:
-    """Select up to ``k`` distinct Turn-0 source kernels ranked by reward, correctness, and speedup."""
+    """Select up to ``k`` distinct Turn-0 parents enforcing distinct slots, distinct AST hashes, and distinct rewards.
+
+    Fallback order when fewer than ``k`` strict parents exist:
+    1. Distinct ``slot_id`` AND distinct normalized AST hash AND distinct reward (``R(Code0^(1)) != R(Code0^(2))``).
+    2. Distinct normalized AST hash AND distinct reward (e.g., ``num_plans=0`` single-slot mode).
+    3. Distinct ``slot_id`` AND distinct normalized AST hash (when <2 distinct-reward candidates exist).
+    4. Distinct normalized AST hash only.
+    """
     if k <= 0 or not coders_out:
         return []
     ordered = sorted(
@@ -888,16 +984,49 @@ def _select_top_distinct_parents(coders_out: list[CoderOutcome], k: int = 2) -> 
         ),
         reverse=True,
     )
-    parents: list[CoderOutcome] = []
-    seen_sources: set[str] = set()
-    for cand in ordered:
-        norm_src = cand.code.strip()
-        if norm_src not in seen_sources:
-            seen_sources.add(norm_src)
+    ast_hashes = {c.coder_id: _normalized_code_ast_hash(c.code) for c in ordered}
+
+    parents: list[CoderOutcome] = [ordered[0]]
+    seen_ids: set[str] = {ordered[0].coder_id}
+    seen_slots: set[str] = {ordered[0].slot_id}
+    seen_asts: set[str] = {ast_hashes[ordered[0].coder_id]}
+    seen_rewards: set[float] = {round(float(ordered[0].reward), 6)}
+
+    passes: tuple[tuple[bool, bool], ...] = (
+        (True, True),   # distinct slot + distinct AST + distinct reward
+        (False, True),  # distinct AST + distinct reward (handles single-slot k=0)
+        (True, False),  # distinct slot + distinct AST (graceful fallback if rewards tie)
+        (False, False), # distinct AST only
+    )
+    for req_slot, req_reward in passes:
+        if len(parents) >= k:
+            break
+        for cand in ordered:
+            if cand.coder_id in seen_ids:
+                continue
+            cand_ast = ast_hashes[cand.coder_id]
+            if cand_ast in seen_asts:
+                continue
+            if req_slot and cand.slot_id in seen_slots:
+                continue
+            r_key = round(float(cand.reward), 6)
+            if req_reward and r_key in seen_rewards:
+                continue
             parents.append(cand)
+            seen_ids.add(cand.coder_id)
+            seen_slots.add(cand.slot_id)
+            seen_asts.add(cand_ast)
+            seen_rewards.add(r_key)
             if len(parents) >= k:
                 break
     return parents
+
+
+def _parents_have_distinct_rewards(parents: list[CoderOutcome]) -> bool:
+    """Return True iff at least 2 Turn-1 parents were selected and every selected parent has a distinct reward."""
+    if len(parents) < 2:
+        return False
+    return len({round(float(p.reward), 6) for p in parents}) == len(parents)
 
 
 @dataclass
@@ -920,6 +1049,7 @@ class PrescriberCoderRolloutBatch:
     prescribers: list[PrescriberOutcome]
     coders: list[CoderOutcome]
     metrics: dict[str, float]
+    parents_have_distinct_rewards: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -942,6 +1072,9 @@ class PrescriberCoderRolloutBatch:
                     "teacher_prompt": p.teacher_prompt,
                     "completion": p.completion,
                     "reward": p.raw_reward,
+                    "plan_json": p.plan_json,
+                    "raw_json_valid": p.raw_json_valid,
+                    "was_repaired_fallback": p.was_repaired_fallback,
                 }
             )
         for c in self.coders:
@@ -959,6 +1092,8 @@ class PrescriberCoderRolloutBatch:
                     "teacher_prompt": c.teacher_prompt,
                     "completion": c.completion,
                     "reward": c.reward,
+                    "parent_coder_id": c.parent_coder_id,
+                    "delta_reward": c.delta_reward,
                 }
             )
         return rows
@@ -976,11 +1111,17 @@ class PrescriberCoderCollector:
         include_null_plan: bool = True,
         enable_turn1: bool = True,
         turn1_branches: int = 2,
+        turn1_coders_per_parent: int = 2,
         prescriber_loss_weight: float = PRESCRIBER_LOSS_WEIGHT,
         coder_loss_weight: float = CODER_LOSS_WEIGHT,
     ):
         require_int(type(self).__name__, ge=0, num_plans=num_plans, turn1_branches=turn1_branches)
-        require_int(type(self).__name__, ge=1, coders_per_slot=coders_per_slot)
+        require_int(
+            type(self).__name__,
+            ge=1,
+            coders_per_slot=coders_per_slot,
+            turn1_coders_per_parent=turn1_coders_per_parent,
+        )
         require_finite(
             type(self).__name__,
             gt=0,
@@ -995,8 +1136,26 @@ class PrescriberCoderCollector:
         self.include_null_plan = bool(include_null_plan)
         self.enable_turn1 = bool(enable_turn1)
         self.turn1_branches = int(turn1_branches)
+        self.turn1_coders_per_parent = int(turn1_coders_per_parent)
         self.prescriber_loss_weight = float(prescriber_loss_weight)
         self.coder_loss_weight = float(coder_loss_weight)
+
+    @staticmethod
+    def _parse_portfolio_plans_detailed(
+        raw_text: str,
+        *,
+        expected_k: int,
+        default_problem_id: str = "task",
+        default_target_hardware: str = "SM90",
+    ) -> tuple[list[PrescriberPlan], bool, list[str], bool, list[bool]]:
+        raw_json, extracted_ok = extract_json_payload_with_status(raw_text)
+        return parse_strategist_portfolio_detailed(
+            raw_json,
+            expected_k=expected_k,
+            default_problem_id=default_problem_id,
+            default_target_hardware=default_target_hardware,
+            raw_json_valid_hint=extracted_ok,
+        )
 
     @staticmethod
     def _parse_portfolio_plans(
@@ -1012,6 +1171,21 @@ class PrescriberCoderCollector:
             expected_k=expected_k,
             default_problem_id=default_problem_id,
             default_target_hardware=default_target_hardware,
+        )
+
+    @staticmethod
+    def _parse_single_plan_detailed(
+        raw_text: str,
+        *,
+        default_problem_id: str = "task",
+        default_target_hardware: str = "SM90",
+    ) -> tuple[PrescriberPlan | None, bool, list[str], bool, bool]:
+        raw_json, extracted_ok = extract_json_payload_with_status(raw_text)
+        return parse_strategist_plan_detailed(
+            raw_json,
+            default_problem_id=default_problem_id,
+            default_target_hardware=default_target_hardware,
+            raw_json_valid_hint=extracted_ok,
         )
 
     @staticmethod
@@ -1152,22 +1326,28 @@ class PrescriberCoderCollector:
             if len(t0_pr_replies) != len(states):
                 raise ValueError(f"Expected {len(states)} Turn-0 Prescriber outputs, got {len(t0_pr_replies)}")
             for st, pr_p, pr_raw in zip(states, t0_pr_prompts, t0_pr_replies, strict=True):
-                plans, ok, errs = self._parse_portfolio_plans(
+                plans, ok, errs, raw_json_valid, plan_repaired = self._parse_portfolio_plans_detailed(
                     pr_raw,
                     expected_k=self.num_plans,
                     default_problem_id=st["pid"],
                     default_target_hardware=arch,
                 )
                 st["t0_pr_prompt"] = pr_p
+                st["t0_pr_raw"] = pr_raw
                 st["t0_plans"] = plans
                 st["t0_port_valid"] = ok
                 st["t0_port_errs"] = errs
+                st["t0_raw_json_valid"] = raw_json_valid
+                st["t0_plan_repaired"] = plan_repaired
         else:
             for st in states:
                 st["t0_pr_prompt"] = ""
+                st["t0_pr_raw"] = ""
                 st["t0_plans"] = []
                 st["t0_port_valid"] = False
                 st["t0_port_errs"] = []
+                st["t0_raw_json_valid"] = False
+                st["t0_plan_repaired"] = []
 
         # ------------------------------------------------------------------
         # Turn 0 Phase B: Batch all Coders across all problems
@@ -1233,7 +1413,13 @@ class PrescriberCoderCollector:
 
             t0_coder_advs, _ = loo_group_advantages([e["reward"] for e in t0_entries])
             t0_coder_gates = [
-                1 if (adv > 0.0 and float(e["reward"]) > r_compile) else 0
+                1
+                if (
+                    adv > 0.0
+                    and float(e["reward"]) > r_compile
+                    and bool(e["ver"].get("correctness_passed", False))
+                )
+                else 0
                 for e, adv in zip(t0_entries, t0_coder_advs, strict=True)
             ]
             coders_out: list[CoderOutcome] = [
@@ -1255,6 +1441,8 @@ class PrescriberCoderCollector:
                     verification=e["ver"],
                     reward_breakdown=e["rb"],
                     summary_flags=e["flags"],
+                    parent_coder_id=None,
+                    delta_reward=None,
                 )
                 for e, adv, gate in zip(t0_entries, t0_coder_advs, t0_coder_gates, strict=True)
             ]
@@ -1267,51 +1455,101 @@ class PrescriberCoderCollector:
 
             prescribers_out: list[PrescriberOutcome] = []
             t0_plans = st["t0_plans"]
-            if t0_plans:
-                t0_p_raw: list[float] = []
-                for j in range(len(t0_plans)):
-                    slot_r = [c.reward for c in coders_out if c.slot_id == f"plan_{j}"]
-                    r_bar = (sum(slot_r) / len(slot_r)) if slot_r else -1.0
-                    t0_p_raw.append(round(r_bar, 6))
-                t0_p_advs, _ = loo_group_advantages(t0_p_raw)
-                t0_p_gates = [
-                    1 if (adv > 0.0 and (null_mean is None or r_bar > null_mean)) else 0
-                    for r_bar, adv in zip(t0_p_raw, t0_p_advs, strict=True)
-                ]
+            if self.num_plans > 0:
                 t0_p_teacher = format_prescriber_teacher_prompt(
                     prefix, st["t0_swarm_xml"], turn=0, num_plans=self.num_plans
                 )
-                for j, (plan, raw_r, adv, gate) in enumerate(
-                    zip(t0_plans, t0_p_raw, t0_p_advs, t0_p_gates, strict=True)
-                ):
-                    p_val = validate_strategist_plan(plan)
+                if t0_plans:
+                    t0_p_raw: list[float] = []
+                    t0_p_correct_counts: list[int] = []
+                    for j in range(len(t0_plans)):
+                        slot_children = [c for c in coders_out if c.slot_id == f"plan_{j}"]
+                        slot_r = [c.reward for c in slot_children]
+                        r_bar = (sum(slot_r) / len(slot_r)) if slot_r else -1.0
+                        t0_p_raw.append(round(r_bar, 6))
+                        t0_p_correct_counts.append(
+                            sum(1 for c in slot_children if bool(c.verification.get("correctness_passed", False)))
+                        )
+                    t0_p_advs, _ = loo_group_advantages(t0_p_raw)
+                    t0_raw_valid = bool(st["t0_raw_json_valid"])
+                    for j, (plan, raw_r, adv, n_corr, repaired_j) in enumerate(
+                        zip(t0_plans, t0_p_raw, t0_p_advs, t0_p_correct_counts, st["t0_plan_repaired"], strict=True)
+                    ):
+                        p_val = validate_strategist_plan(plan)
+                        plan_valid = bool(st["t0_port_valid"]) and p_val.valid
+                        was_repaired = bool(repaired_j) or (not t0_raw_valid) or (len(t0_plans) < self.num_plans)
+                        gate = (
+                            1
+                            if (
+                                adv > 0.0
+                                and (null_mean is None or raw_r > null_mean)
+                                and t0_raw_valid
+                                and (not was_repaired)
+                                and plan_valid
+                                and n_corr > 0
+                            )
+                            else 0
+                        )
+                        prescribers_out.append(
+                            PrescriberOutcome(
+                                prescriber_id=f"t0_plan_{j}",
+                                slot_id=f"plan_{j}",
+                                turn=0,
+                                layout_family=str(plan.layout_family),
+                                norm_group=(pid, "prescriber", 0),
+                                loss_weight=self.prescriber_loss_weight,
+                                student_prompt=st["t0_pr_prompt"],
+                                teacher_prompt=t0_p_teacher,
+                                completion=st["t0_pr_raw"],
+                                plan_valid=plan_valid,
+                                raw_reward=raw_r,
+                                advantage=adv,
+                                sdpg_gate=gate,
+                                validation_errors=st["t0_port_errs"] if not st["t0_port_valid"] else p_val.errors,
+                                plan_json=plan.to_json(indent=None),
+                                raw_json_valid=t0_raw_valid,
+                                was_repaired_fallback=was_repaired,
+                                children_correct_count=n_corr,
+                            )
+                        )
+                else:
+                    # Preserve unparseable/truncated Turn-0 Prescriber completion with sdpg_gate=0.
                     prescribers_out.append(
                         PrescriberOutcome(
-                            prescriber_id=f"t0_plan_{j}",
-                            slot_id=f"plan_{j}",
+                            prescriber_id="t0_plan_0",
+                            slot_id="plan_0",
                             turn=0,
-                            layout_family=str(plan.layout_family),
+                            layout_family="unparsed",
                             norm_group=(pid, "prescriber", 0),
                             loss_weight=self.prescriber_loss_weight,
                             student_prompt=st["t0_pr_prompt"],
                             teacher_prompt=t0_p_teacher,
-                            completion=plan.to_json(indent=2),
-                            plan_valid=st["t0_port_valid"] and p_val.valid,
-                            raw_reward=raw_r,
-                            advantage=adv,
-                            sdpg_gate=gate,
-                            validation_errors=st["t0_port_errs"] if not st["t0_port_valid"] else p_val.errors,
+                            completion=st["t0_pr_raw"],
+                            plan_valid=False,
+                            raw_reward=-1.0,
+                            advantage=0.0,
+                            sdpg_gate=0,
+                            validation_errors=list(st["t0_port_errs"]) or ["Unparseable Turn-0 Prescriber JSON"],
+                            plan_json="",
+                            raw_json_valid=False,
+                            was_repaired_fallback=True,
+                            children_correct_count=0,
                         )
                     )
 
             top_parents = _select_top_distinct_parents(coders_out, k=max(1, self.turn1_branches))
-            best_t0 = top_parents[0]
+            best_t0 = top_parents[0] if top_parents else None
             st["coders_out"] = coders_out
             st["prescribers_out"] = prescribers_out
             st["top_parents"] = top_parents
-            st["code_0"] = best_t0.code
-            st["r_code_0"] = float(best_t0.reward)
-            st["diag_0"] = format_zygote_repair_diag(best_t0.verification, max_chars=200)
+            st["parents_have_distinct_rewards"] = _parents_have_distinct_rewards(top_parents)
+            st["code_0"] = best_t0.code if best_t0 is not None else ""
+            st["r_code_0"] = float(best_t0.reward) if best_t0 is not None else -1.0
+            st["diag_0"] = (
+                format_zygote_repair_diag(best_t0.verification, max_chars=200)
+                if best_t0 is not None
+                else "<zygote_diag_60tok>no_turn0_candidates</zygote_diag_60tok>"
+            )
             st["parent_diags"] = [format_zygote_repair_diag(p.verification, max_chars=200) for p in top_parents]
             st["t1_swarm_xml"] = None
 
@@ -1348,36 +1586,83 @@ class PrescriberCoderCollector:
                 t1_slot_ids: list[str] = []
                 t1_fams: list[str] = []
                 t1_plans: list[PrescriberPlan | None] = []
+                t1_parent_ids: list[str] = []
+                t1_parent_codes: list[str] = []
+                t1_parent_diags: list[str] = []
+                t1_parent_rewards: list[float] = []
+                t1_branch_indices: list[int] = []
+                # Per-parent-branch Turn-1 Prescriber metadata
+                t1_branch_slot_ids: list[str] = []
+                t1_branch_fams: list[str] = []
+                t1_branch_plan_jsons: list[str] = []
                 t1_p_valids: list[bool] = []
                 t1_p_errs: list[list[str]] = []
+                t1_p_raw_valids: list[bool] = []
+                t1_p_repaired: list[bool] = []
 
                 if self.num_plans > 0:
-                    for b_idx, (parent_b, p_comp) in enumerate(zip(top_parents, st["t1_pr_comps"], strict=True)):
-                        plan_1, ok_1, err_1 = self._parse_single_plan(
+                    for b_idx, (parent_b, diag_b, p_comp) in enumerate(
+                        zip(top_parents, parent_diags, st["t1_pr_comps"], strict=True)
+                    ):
+                        plan_1, ok_1, err_1, raw_ok_1, repaired_1 = self._parse_single_plan_detailed(
                             p_comp,
                             default_problem_id=st["pid"],
                             default_target_hardware=arch,
                         )
+                        sid_b = f"turn1_plan_{b_idx}"
+                        fam_b = str(plan_1.layout_family) if plan_1 is not None else "unparsed"
+                        t1_branch_slot_ids.append(sid_b)
+                        t1_branch_fams.append(fam_b)
+                        t1_branch_plan_jsons.append(plan_1.to_json(indent=None) if plan_1 is not None else "")
                         t1_p_valids.append(ok_1)
                         t1_p_errs.append(err_1)
-                        t1_slot_ids.append(f"turn1_plan_{b_idx}")
-                        t1_fams.append(str(plan_1.layout_family) if plan_1 is not None else "unparsed")
-                        t1_plans.append(plan_1)
-                        t1_prompts.append(format_coder_turn1_prompt(prefix, parent_b.code, plan_1=plan_1))
+                        t1_p_raw_valids.append(raw_ok_1)
+                        t1_p_repaired.append(repaired_1)
+                        for _ in range(self.turn1_coders_per_parent):
+                            t1_slot_ids.append(sid_b)
+                            t1_fams.append(fam_b)
+                            t1_plans.append(plan_1)
+                            t1_parent_ids.append(parent_b.coder_id)
+                            t1_parent_codes.append(parent_b.code)
+                            t1_parent_diags.append(diag_b)
+                            t1_parent_rewards.append(float(parent_b.reward))
+                            t1_branch_indices.append(b_idx)
+                            t1_prompts.append(
+                                format_coder_turn1_prompt(prefix, parent_b.code, plan_1=plan_1, diag_0=diag_b)
+                            )
                 else:
                     for b_idx, (parent_b, diag_b) in enumerate(zip(top_parents, parent_diags, strict=True)):
-                        t1_slot_ids.append(f"turn1_{NULL_PLAN_ID}_{b_idx}")
-                        t1_fams.append(NULL_PLAN_ID)
-                        t1_plans.append(None)
-                        t1_prompts.append(format_coder_turn1_prompt(prefix, parent_b.code, plan_1=None, diag_0=diag_b))
+                        sid_b = f"turn1_{NULL_PLAN_ID}_{b_idx}"
+                        for _ in range(self.turn1_coders_per_parent):
+                            t1_slot_ids.append(sid_b)
+                            t1_fams.append(NULL_PLAN_ID)
+                            t1_plans.append(None)
+                            t1_parent_ids.append(parent_b.coder_id)
+                            t1_parent_codes.append(parent_b.code)
+                            t1_parent_diags.append(diag_b)
+                            t1_parent_rewards.append(float(parent_b.reward))
+                            t1_branch_indices.append(b_idx)
+                            t1_prompts.append(
+                                format_coder_turn1_prompt(prefix, parent_b.code, plan_1=None, diag_0=diag_b)
+                            )
 
                 st["t1_c_slice"] = (len(all_t1_c_prompts), len(all_t1_c_prompts) + len(t1_prompts))
                 st["t1_c_prompts"] = t1_prompts
                 st["t1_slot_ids"] = t1_slot_ids
                 st["t1_fams"] = t1_fams
                 st["t1_plans"] = t1_plans
+                st["t1_parent_ids"] = t1_parent_ids
+                st["t1_parent_codes"] = t1_parent_codes
+                st["t1_parent_diags"] = t1_parent_diags
+                st["t1_parent_rewards"] = t1_parent_rewards
+                st["t1_branch_indices"] = t1_branch_indices
+                st["t1_branch_slot_ids"] = t1_branch_slot_ids
+                st["t1_branch_fams"] = t1_branch_fams
+                st["t1_branch_plan_jsons"] = t1_branch_plan_jsons
                 st["t1_p_valids"] = t1_p_valids
                 st["t1_p_errs"] = t1_p_errs
+                st["t1_p_raw_valids"] = t1_p_raw_valids
+                st["t1_p_repaired"] = t1_p_repaired
                 all_t1_c_prompts.extend(t1_prompts)
 
         all_t1_c_comps = list(coder_generate_fn(all_t1_c_prompts)) if all_t1_c_prompts else []
@@ -1412,8 +1697,8 @@ class PrescriberCoderCollector:
                     layout_families=st["t1_fams"],
                     plans=st["t1_plans"],
                     turn=1,
-                    code_0_list=[p.code for p in top_parents],
-                    diag_0_list=parent_diags if self.num_plans == 0 else [None] * len(top_parents),
+                    code_0_list=st["t1_parent_codes"],
+                    diag_0_list=st["t1_parent_diags"],
                 )
                 t1_swarm_xml = format_privileged_swarm_table(t1_swarm_rows, target_arch=spec["target_arch"], problem_id=pid)
 
@@ -1424,12 +1709,25 @@ class PrescriberCoderCollector:
                     )
                     r_compile = compile_baseline_reward(spec, ref_compile_ver)
 
-                t1_c_advs, _ = loo_group_advantages([e["reward"] for e in t1_entries])
-                t1_c_gates = [
-                    1 if (adv > 0.0 and float(e["reward"]) > r_compile) else 0
-                    for e, adv in zip(t1_entries, t1_c_advs, strict=True)
+                # Turn-1 Coder LOO over net parent uplift Delta R = R(Code_1) - R(Code_0).
+                t1_c_deltas = [
+                    round(float(e["reward"]) - float(parent_r), 6)
+                    for e, parent_r in zip(t1_entries, st["t1_parent_rewards"], strict=True)
                 ]
-                for e, adv, gate in zip(t1_entries, t1_c_advs, t1_c_gates, strict=True):
+                t1_c_advs, _ = loo_group_advantages(t1_c_deltas)
+                t1_c_gates = [
+                    1
+                    if (
+                        adv > 0.0
+                        and delta_r > 0.0
+                        and bool(e["ver"].get("correctness_passed", False))
+                    )
+                    else 0
+                    for e, delta_r, adv in zip(t1_entries, t1_c_deltas, t1_c_advs, strict=True)
+                ]
+                for e, parent_cid, delta_r, adv, gate in zip(
+                    t1_entries, st["t1_parent_ids"], t1_c_deltas, t1_c_advs, t1_c_gates, strict=True
+                ):
                     coders_out.append(
                         CoderOutcome(
                             coder_id=e["coder_id"],
@@ -1449,25 +1747,75 @@ class PrescriberCoderCollector:
                             verification=e["ver"],
                             reward_breakdown=e["rb"],
                             summary_flags=e["flags"],
+                            parent_coder_id=parent_cid,
+                            delta_reward=delta_r,
                         )
                     )
 
                 if self.num_plans > 0:
-                    delta_rs = [
-                        round(float(e["reward"]) - float(parent_b.reward), 6)
-                        for e, parent_b in zip(t1_entries, top_parents, strict=True)
-                    ]
+                    delta_rs: list[float] = []
+                    branch_correct_counts: list[int] = []
+                    for b_idx, parent_b in enumerate(top_parents):
+                        branch_entries = [
+                            e for e, bi in zip(t1_entries, st["t1_branch_indices"], strict=True) if bi == b_idx
+                        ]
+                        branch_deltas = [float(e["reward"]) - float(parent_b.reward) for e in branch_entries]
+                        dr_b = round(sum(branch_deltas) / len(branch_deltas), 6) if branch_deltas else -1.0
+                        delta_rs.append(dr_b)
+                        branch_correct_counts.append(
+                            sum(1 for e in branch_entries if bool(e["ver"].get("correctness_passed", False)))
+                        )
                     t1_p_advs, _ = loo_group_advantages(delta_rs)
-                    t1_p_gates = [1 if (adv > 0.0 and dr > 0.0) else 0 for dr, adv in zip(delta_rs, t1_p_advs, strict=True)]
-                    for b_idx, (parent_b, diag_b, p_prompt_b, sid, fam, ok_1, err_1, comp_1, dr, adv, gate) in enumerate(
+                    t1_p_gates = [
+                        1
+                        if (
+                            adv > 0.0
+                            and dr > 0.0
+                            and raw_ok_1
+                            and (not repaired_1)
+                            and ok_1
+                            and n_corr > 0
+                        )
+                        else 0
+                        for dr, adv, raw_ok_1, repaired_1, ok_1, n_corr in zip(
+                            delta_rs,
+                            t1_p_advs,
+                            st["t1_p_raw_valids"],
+                            st["t1_p_repaired"],
+                            st["t1_p_valids"],
+                            branch_correct_counts,
+                            strict=True,
+                        )
+                    ]
+                    for b_idx, (
+                        parent_b,
+                        diag_b,
+                        p_prompt_b,
+                        sid,
+                        fam,
+                        plan_json_b,
+                        ok_1,
+                        err_1,
+                        raw_ok_1,
+                        repaired_1,
+                        n_corr,
+                        comp_1,
+                        dr,
+                        adv,
+                        gate,
+                    ) in enumerate(
                         zip(
                             top_parents,
                             parent_diags,
                             st["t1_pr_prompts"],
-                            st["t1_slot_ids"],
-                            st["t1_fams"],
+                            st["t1_branch_slot_ids"],
+                            st["t1_branch_fams"],
+                            st["t1_branch_plan_jsons"],
                             st["t1_p_valids"],
                             st["t1_p_errs"],
+                            st["t1_p_raw_valids"],
+                            st["t1_p_repaired"],
+                            branch_correct_counts,
                             st["t1_pr_comps"],
                             delta_rs,
                             t1_p_advs,
@@ -1494,6 +1842,10 @@ class PrescriberCoderCollector:
                                 advantage=adv,
                                 sdpg_gate=gate,
                                 validation_errors=err_1,
+                                plan_json=plan_json_b,
+                                raw_json_valid=raw_ok_1,
+                                was_repaired_fallback=repaired_1,
+                                children_correct_count=n_corr,
                             )
                         )
 
@@ -1507,6 +1859,7 @@ class PrescriberCoderCollector:
                 "null_plan_best_reward": float(st["null_best"]) if st["null_best"] is not None else 0.0,
                 "compile_baseline_reward": float(r_compile),
                 "turn1_distinct_parents": float(len(top_parents)),
+                "turn1_parents_have_distinct_rewards": 1.0 if st["parents_have_distinct_rewards"] else 0.0,
                 "best_coder_reward": max((c.reward for c in coders_out), default=-1.0),
                 "best_speedup_vs_compile": max(
                     (float(c.reward_breakdown.get("speedup_vs_compile", 0.0)) for c in coders_out),
@@ -1534,6 +1887,7 @@ class PrescriberCoderCollector:
                     prescribers=prescribers_out,
                     coders=coders_out,
                     metrics=metrics,
+                    parents_have_distinct_rewards=st["parents_have_distinct_rewards"],
                 )
             )
         return batches

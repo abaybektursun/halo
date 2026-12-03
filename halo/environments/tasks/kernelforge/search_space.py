@@ -277,7 +277,9 @@ class StrategistPlan:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
-    def to_json(self, indent: int = 2) -> str:
+    def to_json(self, indent: int | None = 2) -> str:
+        if indent is None:
+            return json.dumps(self.to_dict(), separators=(",", ":"))
         return json.dumps(self.to_dict(), indent=indent)
 
     @classmethod
@@ -1425,6 +1427,8 @@ class RewardBreakdown:
     vectorization_bonus: float
     wgmma_bonus: float
     privileged_feedback: str
+    zero_spill_bonus: float = 0.0
+    hw_tiebreaker_bonus: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1445,12 +1449,13 @@ def compute_roofline_reward(
     n_spills: int = 0,
     local_mem_ops: int = 0,
     vec4_load_ratio: float = 0.0,
+    has_v4_ld: bool | None = None,
     uses_dot: bool = False,
     has_wgmma: bool = False,
     has_mma_sync: bool = False,
     privileged_feedback: str = "",
 ) -> RewardBreakdown:
-    """Compute dense shaped reward combining gates, roofline fraction, spills, and Fast@1.x."""
+    """Compute piecewise roofline reward combining non-positive failure gates, (s_eager, s_compile), and exact B_hw."""
     hw = resolve_hardware_spec(target_arch)
 
     def _fail(score: float) -> RewardBreakdown:
@@ -1471,14 +1476,17 @@ def compute_roofline_reward(
             vectorization_bonus=0.0,
             wgmma_bonus=0.0,
             privileged_feedback=privileged_feedback,
+            zero_spill_bonus=0.0,
+            hw_tiebreaker_bonus=0.0,
         )
 
+    # Incorrect kernels NEVER receive a positive reward.
     if not ast_passed:
         return _fail(-1.0)
     if crashed_or_timed_out or candidate_ms is None or candidate_ms <= 0:
         return _fail(-0.5)
     if not correctness_passed:
-        return _fail(0.03 if has_nan_or_inf else 0.05)
+        return _fail(-0.35 if has_nan_or_inf else -0.25)
 
     ref_compile = compile_ms if (compile_ms and compile_ms > 0) else candidate_ms
     ref_eager = eager_ms if (eager_ms and eager_ms > 0) else ref_compile
@@ -1500,19 +1508,34 @@ def compute_roofline_reward(
     fast_1_2 = speedup_compile >= 1.2
     fast_1_5 = speedup_compile >= 1.5
 
-    score = 1.0 + 0.50 * math.tanh(math.log2(max(speedup_compile, 1e-3)))
-    if fast_1_0:
-        score += 0.20
-    if fast_1_2:
-        score += 0.35
-    if fast_1_5:
-        score += 0.40
+    # Piecewise roofline score combining s_eager = t_eager / t_y and s_compile = t_compile / t_y.
+    # Strictly positive for all passing kernels and strictly monotonic across performance regimes.
+    s_e = max(speedup_eager, 1e-3)
+    s_c = max(speedup_compile, 1e-3)
+    if s_c < 1.0:
+        score = (
+            0.25 + 0.25 * s_e + 0.15 * s_c
+            if s_e < 1.0
+            else 0.65 + 0.15 * math.tanh(math.log2(s_e)) + 0.35 * s_c
+        )
+    else:
+        score = 1.15 + 0.15 * math.tanh(math.log2(s_e)) + 0.55 * math.tanh(math.log2(s_c))
+        score += 0.15  # fast_1_0 milestone
+        if fast_1_2:
+            score += 0.25
+        if fast_1_5:
+            score += 0.35
+
     score += 0.30 * roofline_frac
 
-    spill_pen = 0.0 if (n_spills == 0 and local_mem_ops == 0) else min(0.45, 0.15 * n_spills + 0.02 * local_mem_ops)
-    zero_spill_bonus = 0.10 if (n_spills == 0 and local_mem_ops == 0) else 0.0
+    # Exact hardware tie-breaker: B_hw = 0.10 * 1[n_spills == 0] + 0.05 * 1[has_v4_ld].
+    effective_has_v4_ld = bool(has_v4_ld) if has_v4_ld is not None else bool(vec4_load_ratio > 0.0)
+    zero_spill_bonus = 0.10 if n_spills == 0 else 0.0
+    vec_bonus = 0.05 if effective_has_v4_ld else 0.0
+    b_hw = zero_spill_bonus + vec_bonus
 
-    vec_bonus = 0.08 * min(max(vec4_load_ratio, 0.0), 1.0) if not uses_dot else 0.0
+    # Telemetry fields preserved for EpisodeGrade shaping / diagnostics.
+    spill_pen = 0.0 if (n_spills == 0 and local_mem_ops == 0) else min(0.45, 0.15 * n_spills + 0.02 * local_mem_ops)
     wgmma_b = 0.0
     if uses_dot and hw.supports_wgmma:
         if has_wgmma:
@@ -1520,7 +1543,7 @@ def compute_roofline_reward(
         elif has_mma_sync:
             wgmma_b = -0.15
 
-    score = score + zero_spill_bonus + vec_bonus + wgmma_b - spill_pen
+    score = score + b_hw
     return RewardBreakdown(
         reward=round(score, 4),
         ast_passed=True,
@@ -1538,6 +1561,8 @@ def compute_roofline_reward(
         vectorization_bonus=round(vec_bonus, 4),
         wgmma_bonus=round(wgmma_b, 4),
         privileged_feedback=privileged_feedback,
+        zero_spill_bonus=round(zero_spill_bonus, 4),
+        hw_tiebreaker_bonus=round(b_hw, 4),
     )
 
 
@@ -1574,7 +1599,9 @@ class StrategistPortfolio:
             "plans": [plan.to_dict() for plan in self.plans],
         }
 
-    def to_json(self, indent: int = 2) -> str:
+    def to_json(self, indent: int | None = 2) -> str:
+        if indent is None:
+            return json.dumps(self.to_dict(), separators=(",", ":"))
         return json.dumps(self.to_dict(), indent=indent)
 
     @classmethod
@@ -1712,31 +1739,47 @@ def _coerce_int_opt(val: Any) -> int | None:
         return None
 
 
-def parse_strategist_plan_lenient(
+def _is_generic_plan_fallback(raw: dict[str, Any]) -> bool:
+    """Return True if a raw plan dict lacks core structural fields and requires generic template repair."""
+    has_tile_budget = isinstance(raw.get("tile_budget"), dict) and len(raw.get("tile_budget") or {}) > 0
+    has_layout = isinstance(raw.get("layout_family"), str) and bool(raw["layout_family"].strip())
+    has_bottleneck = isinstance(raw.get("bottleneck_class"), str) and bool(raw["bottleneck_class"].strip())
+    return not (has_tile_budget and has_layout and has_bottleneck)
+
+
+def parse_strategist_plan_detailed(
     raw: dict[str, Any] | str,
     *,
     default_problem_id: str = "task",
     default_target_hardware: str = "SM90",
-) -> tuple[StrategistPlan | None, bool, list[str]]:
-    """Parse a model-emitted StrategistPlan JSON/dict resiliently, then validate strictly."""
+    raw_json_valid_hint: bool = True,
+) -> tuple[StrategistPlan | None, bool, list[str], bool, bool]:
+    """Parse a StrategistPlan resiliently and return ``(plan, valid, errors, raw_json_valid, was_repaired_fallback)``."""
+    raw_json_ok = bool(raw_json_valid_hint)
     if isinstance(raw, str):
+        if not raw.strip():
+            return None, False, ["Empty StrategistPlan JSON"], False, True
         val = validate_strategist_plan(raw)
         try:
             plan = StrategistPlan.from_json(raw)
-            return plan, val.valid, val.errors
+            return plan, val.valid, val.errors, raw_json_ok, (not raw_json_ok)
         except Exception:
             try:
                 loaded = json.loads(raw, parse_constant=_reject_non_finite_json)
             except Exception as exc:
-                return None, False, val.errors or [f"Unparseable StrategistPlan JSON: {exc}"]
+                return None, False, val.errors or [f"Unparseable StrategistPlan JSON: {exc}"], False, True
             if isinstance(loaded, dict) and isinstance(loaded.get("plan"), dict):
                 loaded = loaded["plan"]
             if not isinstance(loaded, dict):
-                return None, False, val.errors or ["Expected JSON object for StrategistPlan"]
+                return None, False, val.errors or ["Expected JSON object for StrategistPlan"], False, True
             raw = loaded
 
     if not isinstance(raw, dict):
-        return None, False, ["Expected dict for StrategistPlan"]
+        return None, False, ["Expected dict for StrategistPlan"], False, True
+
+    repaired_fallback = (not raw_json_ok) or _is_generic_plan_fallback(raw)
+    if not raw_json_ok and _is_generic_plan_fallback(raw):
+        return None, False, ["Truncated or stub JSON lacks required StrategistPlan structure"], False, True
 
     tb_raw = raw.get("tile_budget")
     if not isinstance(tb_raw, dict):
@@ -1799,55 +1842,91 @@ def parse_strategist_plan_lenient(
         notes=str(raw.get("notes") or ""),
     )
     val = validate_strategist_plan(plan)
-    return plan, val.valid, val.errors
+    return plan, val.valid, val.errors, raw_json_ok, repaired_fallback
 
 
-def parse_strategist_portfolio_lenient(
+def parse_strategist_plan_lenient(
+    raw: dict[str, Any] | str,
+    *,
+    default_problem_id: str = "task",
+    default_target_hardware: str = "SM90",
+) -> tuple[StrategistPlan | None, bool, list[str]]:
+    """Parse a model-emitted StrategistPlan JSON/dict resiliently, then validate strictly."""
+    plan, valid, errors, _, _ = parse_strategist_plan_detailed(
+        raw,
+        default_problem_id=default_problem_id,
+        default_target_hardware=default_target_hardware,
+    )
+    return plan, valid, errors
+
+
+def parse_strategist_portfolio_detailed(
     raw_json: str,
     *,
     expected_k: int = 3,
     default_problem_id: str = "task",
     default_target_hardware: str = "SM90",
-) -> tuple[list[StrategistPlan], bool, list[str]]:
-    """Parse StrategistPortfolio (or raw plan list/single plan) resiliently, then validate portfolio strictly."""
+    raw_json_valid_hint: bool = True,
+) -> tuple[list[StrategistPlan], bool, list[str], bool, list[bool]]:
+    """Parse a K-plan StrategistPortfolio or compact JSON array and return provenance flags.
+
+    Returns ``(plans, valid, errors, raw_json_valid, per_plan_repaired_fallback)``.
+    """
+    raw_ok_hint = bool(raw_json_valid_hint)
+    if not raw_json or not raw_json.strip():
+        return [], False, ["Empty StrategistPortfolio JSON"], False, []
+
     val = validate_strategist_portfolio(raw_json, expected_k=expected_k)
     try:
         parsed = StrategistPortfolio.from_json(raw_json)
-        return parsed.plans[:expected_k], val.valid, val.errors
+        plans_strict = parsed.plans[:expected_k]
+        repaired_flags = [not raw_ok_hint] * len(plans_strict)
+        port_raw_ok = raw_ok_hint and (len(plans_strict) == expected_k)
+        return plans_strict, val.valid, val.errors, port_raw_ok, repaired_flags
     except Exception:
         pass
 
     try:
         loaded = json.loads(raw_json, parse_constant=_reject_non_finite_json)
     except Exception as exc:
-        return [], False, val.errors or [f"Unparseable StrategistPortfolio JSON: {exc}"]
+        return [], False, val.errors or [f"Unparseable StrategistPortfolio JSON: {exc}"], False, []
 
     parent_pid = default_problem_id
     parent_hw = default_target_hardware
     raw_plans: list[Any]
+    is_container = False
     if isinstance(loaded, dict):
         if isinstance(loaded.get("portfolio"), dict):
             loaded = loaded["portfolio"]
         parent_pid = str(loaded.get("problem_id") or parent_pid)
         parent_hw = str(loaded.get("target_hardware") or parent_hw)
-        raw_plans = loaded["plans"] if isinstance(loaded.get("plans"), list) else [loaded]
+        if isinstance(loaded.get("plans"), list):
+            raw_plans = loaded["plans"]
+            is_container = True
+        else:
+            raw_plans = [loaded]
+            is_container = int(expected_k) == 1
     elif isinstance(loaded, list):
         raw_plans = loaded
+        is_container = True
     else:
-        return [], False, val.errors or ["Expected JSON object or list for StrategistPortfolio"]
+        return [], False, val.errors or ["Expected JSON object or list for StrategistPortfolio"], False, []
 
     plans: list[StrategistPlan] = []
+    repaired_flags: list[bool] = []
     for item in raw_plans[: max(1, int(expected_k))]:
         if isinstance(item, dict):
-            pl, _, _ = parse_strategist_plan_lenient(
+            pl, _, _, _, item_repaired = parse_strategist_plan_detailed(
                 item,
                 default_problem_id=parent_pid,
                 default_target_hardware=parent_hw,
+                raw_json_valid_hint=raw_ok_hint,
             )
             if pl is not None:
                 plans.append(pl)
+                repaired_flags.append(item_repaired or (not is_container))
     if not plans:
-        return [], False, val.errors or ["No plans parsed from StrategistPortfolio JSON"]
+        return [], False, val.errors or ["No plans parsed from StrategistPortfolio JSON"], False, []
 
     try:
         eff_hw = resolve_hardware_spec(parent_hw).arch_key
@@ -1862,7 +1941,28 @@ def parse_strategist_portfolio_lenient(
         plans=plans,
     )
     reval = validate_strategist_portfolio(port, expected_k=expected_k)
-    return plans, reval.valid, reval.errors
+    incomplete = len(plans) < int(expected_k)
+    port_raw_ok = raw_ok_hint and is_container and (not incomplete)
+    if incomplete:
+        repaired_flags = [True for _ in repaired_flags]
+    return plans, reval.valid, reval.errors, port_raw_ok, repaired_flags
+
+
+def parse_strategist_portfolio_lenient(
+    raw_json: str,
+    *,
+    expected_k: int = 3,
+    default_problem_id: str = "task",
+    default_target_hardware: str = "SM90",
+) -> tuple[list[StrategistPlan], bool, list[str]]:
+    """Parse StrategistPortfolio (or raw plan list/single plan) resiliently, then validate portfolio strictly."""
+    plans, valid, errors, _, _ = parse_strategist_portfolio_detailed(
+        raw_json,
+        expected_k=expected_k,
+        default_problem_id=default_problem_id,
+        default_target_hardware=default_target_hardware,
+    )
+    return plans, valid, errors
 
 
 def build_prescriber_coder_prefix(problem: OpDAGProblem | dict[str, Any]) -> str:

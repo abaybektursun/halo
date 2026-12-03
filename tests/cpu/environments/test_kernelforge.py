@@ -19,9 +19,13 @@ from halo.environments.tasks.kernelforge.environment import (
     CODER_LOSS_WEIGHT,
     PRESCRIBER_GENERATION_PARAMS,
     PRESCRIBER_LOSS_WEIGHT,
+    CoderOutcome,
     KernelForgeEnvironment,
     PrescriberCoderCollector,
+    _normalized_code_ast_hash,
+    _select_top_distinct_parents,
     compile_baseline_reward,
+    extract_json_payload_with_status,
     format_coder_turn0_prompt,
     format_coder_turn1_prompt,
     format_prescriber_teacher_prompt,
@@ -581,32 +585,39 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
     try:
         # ------------------------------------------------------------------
         # (a) k=3 + NULL_PLAN, n=3 (12 Turn-0 Coders), mean-return LOO, non-canceling m_presc & m_coder,
-        #     and top-2 distinct parents (Code_0^(0) != Code_0^(1)) Turn-1 Delta R refinement
+        #     and top-2 distinct parents (distinct slot + AST + reward) x 2 Turn-1 coders Delta R refinement
         # ------------------------------------------------------------------
-        collector = PrescriberCoderCollector(env)  # verifies locked defaults: k=3, n=3, turn1_branches=2
-        assert collector.num_plans == 3 and collector.coders_per_slot == 3 and collector.turn1_branches == 2
+        collector = PrescriberCoderCollector(env)  # verifies locked defaults: k=3, n=3, turn1_branches=2, turn1_coders_per_parent=2
+        assert (
+            collector.num_plans == 3
+            and collector.coders_per_slot == 3
+            and collector.turn1_branches == 2
+            and collector.turn1_coders_per_parent == 2
+        )
 
         turn0_counts: dict[str, int] = {}
+        raw_t0_portfolio_comp = f"```json\n{portfolio.to_json(indent=None)}\n```"
 
         def _prescriber_gen(prompts: list[str]) -> list[str]:
             outs = []
             for idx, p in enumerate(prompts):
                 assert "[ROLE: PRESCRIBER]" in p
                 if "[TURN: 0]" in p:
-                    outs.append(f"```json\n{portfolio.to_json()}\n```")
+                    outs.append(raw_t0_portfolio_comp)
                 else:
-                    # Distinct parents passed to branch 0 vs branch 1; Turn-0 failure code never leaks in.
+                    # Distinct-slot parents passed to branch 0 (plan_0: BLOCK_V=1024) vs branch 1 (NULL_PLAN: BLOCK_V=2048).
                     assert "<zygote_diag_60tok>" in p and "BLOCK_V=256" not in p
-                    expected_marker = "BLOCK_V=1024" if idx == 0 else "BLOCK_V=3072"
+                    expected_marker = "BLOCK_V=1024" if idx == 0 else "BLOCK_V=2048"
                     assert expected_marker in p
                     chosen = p0 if idx == 0 else p1
-                    outs.append(f"```json\n{chosen.to_json()}\n```")
+                    outs.append(f"```json\n{chosen.to_json(indent=None)}\n```")
             return outs
 
         def _coder_gen(prompts: list[str]) -> list[str]:
             outs = []
             for p in prompts:
                 assert "[ROLE: CODER]" in p
+                assert "never truncates" in p
                 if "[TURN: 0]" in p:
                     if NULL_PLAN_ID in p:
                         outs.append(f"```python\n{code_null_mid}\n```")
@@ -620,9 +631,8 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
                     else:
                         outs.append(f"```python\n{code_plan2_fail}\n```")
                 else:
-                    # Fresh Turn-1 Coder conditioned only on parent_b + Plan_1^(b), never failing Turn-0 drafts!
-                    assert "BLOCK_V=256" not in p
-                    # Emit the SAME fast code on branch 0 and 1! Because parent_0 != parent_1, Delta R differs!
+                    # Turn-1 Coder receives <zygote_diag_60tok> + parent_b + Plan_1^(b), never failing Turn-0 drafts!
+                    assert "<zygote_diag_60tok>" in p and "BLOCK_V=256" not in p
                     code_out = code_turn1_fix if "persistent_rowsweep" in p else code_plan1_slow
                     outs.append(f"```python\n{code_out}\n```")
             return outs
@@ -633,7 +643,10 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
         t1_presc = [p for p in batch.prescribers if p.turn == 1]
         t0_coders = [c for c in batch.coders if c.turn == 0]
         t1_coders = [c for c in batch.coders if c.turn == 1]
-        assert len(t0_presc) == 3 and len(t1_presc) == 2 and len(t0_coders) == 12 and len(t1_coders) == 2
+        assert len(t0_presc) == 3 and len(t1_presc) == 2 and len(t0_coders) == 12 and len(t1_coders) == 4
+        # Turn-0 Prescriber preserves the exact raw portfolio completion (never overwritten with single plan.to_json).
+        assert all(p.completion == raw_t0_portfolio_comp and p.raw_json_valid and not p.was_repaired_fallback for p in t0_presc)
+        assert len({p.plan_json for p in t0_presc}) == 3
 
         # Turn-0 Prescriber raw_reward = mean child return (NOT max, zero - R_null inside LOO)
         p0_child_r = [c.reward for c in t0_coders if c.slot_id == "plan_0"]
@@ -653,9 +666,9 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
         batch_null_wins = collector.collect(
             prob,
             prescriber_generate_fn=lambda prompts: [
-                f"```json\n{portfolio.to_json()}\n```"
+                f"```json\n{portfolio.to_json(indent=None)}\n```"
                 if "[TURN: 0]" in p
-                else f"```json\n{p0.to_json()}\n```"
+                else f"```json\n{p0.to_json(indent=None)}\n```"
                 for p in prompts
             ],
             coder_generate_fn=lambda prompts: [
@@ -670,23 +683,33 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
         assert t0_presc_nw[0].raw_reward < batch_null_wins.null_plan_mean_reward  # yet trails NULL_PLAN!
         assert all(p.sdpg_gate == 0 for p in t0_presc_nw)  # non-canceling gate blocks bad-plan distillation!
 
-        # Exact R_compile gate on Coder: m_coder = 1[A_coder > 0 and R > R_compile]
+        # Exact R_compile gate on Turn-0 Coder & Delta R gate on Turn-1 Coder
         assert batch.compile_baseline_reward == pytest.approx(
             compile_baseline_reward(prob.to_dict(), {"compile_timing": {"median_ms": 0.15}, "eager_timing": {"median_ms": 1.0}}),
             abs=1e-5,
         )
         assert all(
-            c.sdpg_gate == (1 if (c.advantage > 0.0 and c.reward > batch.compile_baseline_reward) else 0)
-            for c in batch.coders
+            c.sdpg_gate
+            == (1 if (c.advantage > 0.0 and c.reward > batch.compile_baseline_reward and c.verification.get("correctness_passed")) else 0)
+            for c in t0_coders
         )
+        assert all(
+            c.sdpg_gate
+            == (1 if (c.advantage > 0.0 and (c.delta_reward or 0.0) > 0.0 and c.verification.get("correctness_passed")) else 0)
+            for c in t1_coders
+        )
+        assert all(c.parent_coder_id is not None for c in t1_coders)
         assert all(c.sdpg_gate == 0 for c in t0_coders if c.slot_id == "plan_1")
 
-        # Top-2 distinct Turn-0 parents (Code_0^(0) != Code_0^(1)) prevent Turn-1 Delta R cancellation!
+        # Top-2 distinct Turn-0 parents (distinct slot + AST + reward) prevent Turn-1 Delta R cancellation!
         assert len(batch.turn1_parent_codes) == 2
+        assert batch.parents_have_distinct_rewards is True
         assert batch.turn1_parent_codes[0].strip() != batch.turn1_parent_codes[1].strip()
         assert batch.turn1_parent_rewards[0] != batch.turn1_parent_rewards[1]
-        assert t1_presc[0].raw_reward == pytest.approx(t1_coders[0].reward - batch.turn1_parent_rewards[0], abs=1e-5)
-        assert t1_presc[1].raw_reward == pytest.approx(t1_coders[1].reward - batch.turn1_parent_rewards[1], abs=1e-5)
+        b0_deltas = [c.reward - batch.turn1_parent_rewards[0] for c in t1_coders if c.slot_id == "turn1_plan_0"]
+        b1_deltas = [c.reward - batch.turn1_parent_rewards[1] for c in t1_coders if c.slot_id == "turn1_plan_1"]
+        assert t1_presc[0].raw_reward == pytest.approx(sum(b0_deltas) / len(b0_deltas), abs=1e-5)
+        assert t1_presc[1].raw_reward == pytest.approx(sum(b1_deltas) / len(b1_deltas), abs=1e-5)
         assert t1_presc[0].advantage > 0.0 and t1_presc[0].sdpg_gate == 1
         assert t1_presc[1].advantage < 0.0 and t1_presc[1].sdpg_gate == 0
 
@@ -718,7 +741,7 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
         batched = collector.collect_batch(
             [prob, prob],
             prescriber_generate_fn=lambda prompts: [
-                f"```json\n{portfolio.to_json()}\n```" if "[TURN: 0]" in p else f"```json\n{p0.to_json()}\n```"
+                f"```json\n{portfolio.to_json(indent=None)}\n```" if "[TURN: 0]" in p else f"```json\n{p0.to_json(indent=None)}\n```"
                 for p in prompts
             ],
             coder_generate_fn=lambda prompts: [
@@ -733,7 +756,7 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
         )
 
         train_rows = batch.to_training_rows()
-        assert len(train_rows) == 19  # 3 t0_presc + 2 t1_presc + 12 t0_coders + 2 t1_coders
+        assert len(train_rows) == 21  # 3 t0_presc + 2 t1_presc + 12 t0_coders + 4 t1_coders
         assert all(r["student_prompt"].startswith(batch.shared_prefix) and r["teacher_prompt"].startswith(batch.shared_prefix) for r in train_rows)
 
         # ------------------------------------------------------------------
@@ -751,6 +774,7 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
             outs = []
             for p in prompts:
                 if "[TURN: 1]" in p:
+                    assert "<zygote_diag_60tok>" in p
                     outs.append(f"```python\n{code_turn1_fix}\n```")
                 else:
                     outs.append(f"```python\n{sa_t0[sa_idx % len(sa_t0)]}\n```")
@@ -764,8 +788,16 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
         )
         assert not prescriber_called and len(sa_batch.prescribers) == 0
         assert sa_batch.mode == "single_agent_markov"
-        assert len(sa_batch.coders) == 5  # 3 Turn-0 direct + 2 Turn-1 top-distinct resets
+        assert len(sa_batch.coders) == 7  # 3 Turn-0 direct + (2 parents x 2 coders) Turn-1 resets
         assert all(c.is_null_plan and c.student_prompt.startswith(sa_batch.shared_prefix) for c in sa_batch.coders)
+
+        # Verify callers can still explicitly pass turn1_coders_per_parent=1
+        sa_idx = 0
+        sa_collector_1 = PrescriberCoderCollector(
+            env, num_plans=0, coders_per_slot=3, include_null_plan=True, enable_turn1=True, turn1_branches=2, turn1_coders_per_parent=1
+        )
+        sa_batch_1 = sa_collector_1.collect(prob, prescriber_generate_fn=None, coder_generate_fn=_sa_coder_gen)
+        assert len(sa_batch_1.coders) == 5  # 3 Turn-0 + 2 Turn-1
 
         # Dual eval modes (oneshot 0 retries vs swarm k=3+NULL_PLAN vs single_agent / num_plans=0)
         rows = [{"id": prob.problem_id, "answer": {**prob.to_dict()}}]
@@ -931,6 +963,269 @@ def test_inkling_raw_parser_and_kernelbench_roofline_estimator():
     r_txt, c_txt, raw_txt = lgen.raw_history[("dummy coder prompt", outs[0])]
     assert "plan" in r_txt and "codecodecode" in c_txt and "<|content_text|>" in raw_txt
     assert lgen.get_generation_summary()["coder"]["forced_think_cap_rate"] == 1.0
+
+
+def test_turn0_prescriber_completion_preservation_and_fallback_repair_gating():
+    prob = build_op_dag(seed=505, target_arch="SM90", family="online_softcap_kl_reduction", scale_profile="small")
+    bp = prob.recommended_plan
+    p0 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=512, num_warps=4, num_stages=2), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.PERSISTENT_ROWSWEEP.value})
+    p1 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=1024, num_warps=8, num_stages=2), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.SPLIT_K_REDUCTION.value})
+    p2 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=256, num_warps=4, num_stages=3), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.BLOCK_2D_TILED.value})
+
+    compact_array = json.dumps([p0.to_dict(), p1.to_dict(), p2.to_dict()], separators=(",", ":"))
+    raw_array_comp = f"```json\n{compact_array}\n```"
+    truncated_array_comp = f"```json\n[{p0.to_json(indent=None)},{p1.to_json(indent=None)},{{\"layout_family\":\"block_2d"
+    stub_fallback_comp = "```json\n[{\"notes\":\"a\"},{\"notes\":\"b\"},{\"notes\":\"c\"}]\n```"
+
+    _, ok_full = extract_json_payload_with_status(raw_array_comp)
+    _, ok_trunc = extract_json_payload_with_status(truncated_array_comp)
+    assert ok_full is True and ok_trunc is False
+
+    code_fast = CLEAN_TRITON_KERNEL
+    code_crash = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=512")
+    code_ast_bad = "def broken(:"
+
+    def _verifier(payload: dict) -> dict:
+        cand = payload["raw_candidate_code"]
+        if "BLOCK_V=512" in cand:
+            return {"ast_passed": True, "correctness_passed": False, "crashed": True, "candidate_timing": None}
+        return {
+            "ast_passed": True,
+            "correctness_passed": True,
+            "candidate_timing": {"median_ms": 0.08},
+            "compile_timing": {"median_ms": 0.15},
+            "eager_timing": {"median_ms": 1.00},
+            "kernels_metadata": [{"kernel_name": "_k", "n_regs": 40, "n_spills": 0, "ptx": {"vec4_load_ratio": 1.0}}],
+            "privileged_feedback": "<privileged_compiler_feedback arch='SM90'>ok</privileged_compiler_feedback>",
+        }
+
+    env = KernelForgeEnvironment(target_arch="SM90", verifier_fn=_verifier)
+    try:
+        collector = PrescriberCoderCollector(env, num_plans=3, coders_per_slot=2, enable_turn1=False)
+
+        # (1) Compact 3-plan JSON array preserves exact raw completion for raw_history lookup + gates winner cleanly
+        b_ok = collector.collect(
+            prob,
+            prescriber_generate_fn=lambda prompts: [raw_array_comp for _ in prompts],
+            coder_generate_fn=lambda prompts: [
+                f"```python\n{code_fast if 'persistent_rowsweep' in p else code_crash}\n```" for p in prompts
+            ],
+        )
+        t0_p = [p for p in b_ok.prescribers if p.turn == 0]
+        assert len(t0_p) == 3
+        assert all(p.completion == raw_array_comp for p in t0_p)
+        assert all(p.raw_json_valid is True and p.was_repaired_fallback is False for p in t0_p)
+        assert t0_p[0].sdpg_gate == 1 and t0_p[0].children_correct_count == 2
+        assert t0_p[1].sdpg_gate == 0 and t0_p[2].sdpg_gate == 0
+
+        # Verify raw_history lookup hits with preserved Turn-0 Prescriber completion
+        raw_hist = {(t0_p[0].student_prompt, raw_array_comp): ("prescriber_cot_xyz", raw_array_comp, raw_array_comp)}
+        sd_rows, _, _ = batches_to_self_distill_rows([b_ok], raw_hist, num_plans=3)
+        pr_rows = [r for r in sd_rows if r["role"] == "prescriber"]
+        assert pr_rows and any("prescriber_cot_xyz" in r["messages"][-1].get("reasoning_content", "") for r in pr_rows)
+
+        # (2) Truncated JSON array -> raw_json_valid=False, was_repaired_fallback=True, sdpg_gate=0 even if plan_0 wins!
+        b_trunc = collector.collect(
+            prob,
+            prescriber_generate_fn=lambda prompts: [truncated_array_comp for _ in prompts],
+            coder_generate_fn=lambda prompts: [
+                f"```python\n{code_fast if 'persistent_rowsweep' in p else code_crash}\n```" for p in prompts
+            ],
+        )
+        t0_trunc = [p for p in b_trunc.prescribers if p.turn == 0]
+        assert t0_trunc and all(p.completion == truncated_array_comp for p in t0_trunc)
+        assert all(p.raw_json_valid is False and p.was_repaired_fallback is True and p.sdpg_gate == 0 for p in t0_trunc)
+
+        # (3) Generic fallback-repaired stub JSON -> was_repaired_fallback=True, sdpg_gate=0
+        b_stub = collector.collect(
+            prob,
+            prescriber_generate_fn=lambda prompts: [stub_fallback_comp for _ in prompts],
+            coder_generate_fn=lambda prompts: [
+                f"```python\n{code_fast if 'plan_0' in p or 'persistent_rowsweep' in p else code_crash}\n```" for p in prompts
+            ],
+        )
+        assert all(p.was_repaired_fallback is True and p.sdpg_gate == 0 for p in b_stub.prescribers)
+
+        # (4) Zero correct children (-0.5 runtime crash beating -1.0 AST fail) -> sdpg_gate=0!
+        b_zero_corr = collector.collect(
+            prob,
+            prescriber_generate_fn=lambda prompts: [raw_array_comp for _ in prompts],
+            coder_generate_fn=lambda prompts: [
+                f"```python\n{code_crash if 'persistent_rowsweep' in p else code_ast_bad}\n```" for p in prompts
+            ],
+        )
+        t0_zc = [p for p in b_zero_corr.prescribers if p.turn == 0]
+        assert t0_zc[0].raw_reward == pytest.approx(-0.5, abs=1e-5)
+        assert t0_zc[0].advantage > 0.0 and t0_zc[0].children_correct_count == 0
+        assert all(p.sdpg_gate == 0 for p in t0_zc)
+    finally:
+        env.close()
+
+
+def test_turn1_topology_zygote_diag_distinct_parents_and_delta_r_loo():
+    prob = build_op_dag(seed=606, target_arch="SM89", family="online_softcap_kl_reduction", scale_profile="small")
+    bp = prob.recommended_plan
+    p0 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=512, num_warps=4, num_stages=2), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.PERSISTENT_ROWSWEEP.value})
+    p1 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=1024, num_warps=8, num_stages=2), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.SPLIT_K_REDUCTION.value})
+    p2 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=256, num_warps=4, num_stages=3), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.BLOCK_2D_TILED.value})
+
+    # Normalized AST hash ignores comments and whitespace differences
+    code_a = CLEAN_TRITON_KERNEL
+    code_a_comment = "# extra comment\n" + CLEAN_TRITON_KERNEL.replace("B, V = p.shape", "B, V = p.shape  # inline")
+    code_b = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=512")
+    code_c = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=256")
+    assert _normalized_code_ast_hash(code_a) == _normalized_code_ast_hash(code_a_comment)
+    assert _normalized_code_ast_hash(code_a) != _normalized_code_ast_hash(code_b)
+
+    def _mk_coder(cid: str, slot: str, code: str, reward: float, corr: bool = True) -> CoderOutcome:
+        return CoderOutcome(
+            coder_id=cid,
+            slot_id=slot,
+            turn=0,
+            layout_family=slot,
+            norm_group=("p", "coder", 0),
+            loss_weight=1.0,
+            student_prompt="sp",
+            teacher_prompt="tp",
+            completion=code,
+            code=code,
+            reward=reward,
+            advantage=0.0,
+            sdpg_gate=0,
+            is_null_plan=(slot == NULL_PLAN_ID),
+            verification={"ast_passed": True, "correctness_passed": corr},
+            reward_breakdown={"speedup_vs_compile": 1.0 if corr else 0.0},
+            summary_flags={},
+        )
+
+    # Distinct slot + distinct AST + distinct reward skips comment-duplicate and same-slot/same-reward candidates
+    cands = [
+        _mk_coder("c0", "plan_0", code_a, 2.0),
+        _mk_coder("c1", "plan_1", code_a_comment, 1.9),  # duplicate AST hash -> must skip
+        _mk_coder("c2", "plan_0", code_b, 1.8),          # same slot as c0 -> deferred behind distinct slot
+        _mk_coder("c3", "plan_1", code_b, 2.0),          # same reward as c0 -> deferred behind distinct reward
+        _mk_coder("c4", "plan_2", code_c, 1.5),          # distinct slot + AST + reward -> MUST BE PICKED!
+    ]
+    picked = _select_top_distinct_parents(cands, k=2)
+    assert [p.coder_id for p in picked] == ["c0", "c4"]
+
+    # Graceful fallback when all candidates have identical reward
+    tied_cands = [
+        _mk_coder("t0", "plan_0", code_a, -0.5, corr=False),
+        _mk_coder("t1", "plan_1", code_b, -0.5, corr=False),
+    ]
+    picked_tied = _select_top_distinct_parents(tied_cands, k=2)
+    assert [p.coder_id for p in picked_tied] == ["t0", "t1"]
+
+    # End-to-end Turn-1 Coder Delta R LOO gating: never rewards broken code (-1.0 -> -0.5)
+    code_ast_bad = "def bad(:"
+    code_crash = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=512")
+    code_pass = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=2048")
+
+    def _ver_broken(payload: dict) -> dict:
+        cand = payload["raw_candidate_code"]
+        if "BLOCK_V=2048" in cand:
+            return {
+                "ast_passed": True,
+                "correctness_passed": True,
+                "candidate_timing": {"median_ms": 0.20},
+                "compile_timing": {"median_ms": 0.15},
+                "eager_timing": {"median_ms": 1.00},
+                "kernels_metadata": [{"kernel_name": "_k", "n_regs": 40, "n_spills": 0, "ptx": {"vec4_load_ratio": 1.0}}],
+            }
+        return {"ast_passed": True, "correctness_passed": False, "crashed": True, "candidate_timing": None}
+
+    env = KernelForgeEnvironment(target_arch="SM89", verifier_fn=_ver_broken)
+    try:
+        collector = PrescriberCoderCollector(env, num_plans=3, coders_per_slot=1, enable_turn1=True, turn1_branches=2, turn1_coders_per_parent=2)
+        arr_comp = f"```json\n{json.dumps([p0.to_dict(), p1.to_dict(), p2.to_dict()], separators=(',', ':'))}\n```"
+        t1_seen_prompts: list[str] = []
+
+        def _p_gen(prompts: list[str]) -> list[str]:
+            return [arr_comp if "[TURN: 0]" in p else f"```json\n{p0.to_json(indent=None)}\n```" for p in prompts]
+
+        def _c_gen_all_broken(prompts: list[str]) -> list[str]:
+            outs = []
+            for p in prompts:
+                if "[TURN: 0]" in p:
+                    # plan_0 gets crash (-0.5), others get AST fail (-1.0) -> distinct parents with distinct rewards!
+                    outs.append(f"```python\n{code_crash if 'persistent_rowsweep' in p else code_ast_bad}\n```")
+                else:
+                    t1_seen_prompts.append(p)
+                    # Turn-1 emits runtime crash (-0.5) on both branches: branch 1 has Delta R = +0.5 > 0 yet correctness=False!
+                    outs.append(f"```python\n{code_crash}\n```")
+            return outs
+
+        b_brk = collector.collect(prob, prescriber_generate_fn=_p_gen, coder_generate_fn=_c_gen_all_broken)
+        assert len(t1_seen_prompts) == 4 and all("<zygote_diag_60tok>" in p for p in t1_seen_prompts)
+        assert b_brk.parents_have_distinct_rewards is True
+        t1_c = [c for c in b_brk.coders if c.turn == 1]
+        assert len(t1_c) == 4
+        # Branch 1 coders achieved Delta R = +0.5 and advantage > 0, yet MUST have sdpg_gate == 0 since correctness_passed is False!
+        assert any((c.delta_reward or 0.0) > 0.0 and c.advantage > 0.0 for c in t1_c)
+        assert all(c.sdpg_gate == 0 for c in t1_c)
+        assert all(p.sdpg_gate == 0 for p in b_brk.prescribers if p.turn == 1)
+
+        # Now make Turn-1 branch 1 emit a passing kernel (even slower than compile, 0.20ms vs 0.15ms):
+        # Delta R > 0 AND correctness_passed=True AND advantage > 0 -> Turn-1 Coder gets sdpg_gate=1!
+        t1_idx = 0
+
+        def _c_gen_pass_b1(prompts: list[str]) -> list[str]:
+            nonlocal t1_idx
+            outs = []
+            for p in prompts:
+                if "[TURN: 0]" in p:
+                    outs.append(f"```python\n{code_crash if 'persistent_rowsweep' in p else code_ast_bad}\n```")
+                else:
+                    outs.append(f"```python\n{code_crash if t1_idx < 2 else code_pass}\n```")
+                    t1_idx += 1
+            return outs
+
+        b_fix = collector.collect(prob, prescriber_generate_fn=_p_gen, coder_generate_fn=_c_gen_pass_b1)
+        t1_c_fix = [c for c in b_fix.coders if c.turn == 1]
+        assert [c.sdpg_gate for c in t1_c_fix] == [0, 0, 1, 1]
+        assert all(c.parent_coder_id in {c0.coder_id for c0 in b_fix.coders if c0.turn == 0} for c in t1_c_fix)
+    finally:
+        env.close()
+
+
+def test_piecewise_roofline_reward_monotonicity_speedups_and_exact_bhw():
+    common = {"min_bytes_moved": 16 * 1024 * 1024, "flops": 64_000_000, "target_arch": "SM90"}
+
+    # Failure / incorrect tiers are strictly <= 0.0
+    r_ast = compute_roofline_reward(ast_passed=False, correctness_passed=False, candidate_ms=None, compile_ms=0.20, eager_ms=1.0, **common)
+    r_crash = compute_roofline_reward(ast_passed=True, correctness_passed=False, crashed_or_timed_out=True, candidate_ms=None, compile_ms=0.20, eager_ms=1.0, **common)
+    r_nan = compute_roofline_reward(ast_passed=True, correctness_passed=False, has_nan_or_inf=True, candidate_ms=0.10, compile_ms=0.20, eager_ms=1.0, **common)
+    r_parity = compute_roofline_reward(ast_passed=True, correctness_passed=False, has_nan_or_inf=False, candidate_ms=0.10, compile_ms=0.20, eager_ms=1.0, **common)
+    assert r_ast.reward == -1.0
+    assert r_crash.reward == -0.5
+    assert r_ast.reward < r_crash.reward < r_nan.reward < r_parity.reward <= 0.0
+
+    # Passing piecewise monotonicity across (s_eager, s_compile) regimes
+    r_sub_eager = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=2.0, compile_ms=0.20, eager_ms=1.0, n_spills=2, has_v4_ld=False, **common)
+    r_beat_eager = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.40, compile_ms=0.20, eager_ms=1.0, n_spills=2, has_v4_ld=False, **common)
+    r_fast_1_0 = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.20, compile_ms=0.20, eager_ms=1.0, n_spills=2, has_v4_ld=False, **common)
+    r_fast_1_2 = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.16, compile_ms=0.20, eager_ms=1.0, n_spills=2, has_v4_ld=False, **common)
+    r_fast_1_5 = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.12, compile_ms=0.20, eager_ms=1.0, n_spills=2, has_v4_ld=False, **common)
+
+    assert 0.0 < r_sub_eager.reward < r_beat_eager.reward < r_fast_1_0.reward < r_fast_1_2.reward < r_fast_1_5.reward
+    assert not r_beat_eager.fast_1_0 and r_fast_1_0.fast_1_0 and r_fast_1_2.fast_1_2 and r_fast_1_5.fast_1_5
+    assert r_fast_1_5.speedup_vs_compile == pytest.approx(0.20 / 0.12, abs=1e-3)
+    assert r_fast_1_5.speedup_vs_eager == pytest.approx(1.0 / 0.12, abs=1e-3)
+
+    # s_eager independently raises reward when s_compile is held fixed
+    r_low_eager = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.25, compile_ms=0.20, eager_ms=0.20, n_spills=0, has_v4_ld=False, **common)
+    r_high_eager = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.25, compile_ms=0.20, eager_ms=2.00, n_spills=0, has_v4_ld=False, **common)
+    assert r_high_eager.reward > r_low_eager.reward
+
+    # Exact hardware tie-breaker B_hw = 0.10 * 1[n_spills == 0] + 0.05 * 1[has_v4_ld]
+    r_spill_nov4 = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.16, compile_ms=0.20, eager_ms=1.0, n_spills=3, has_v4_ld=False, **common)
+    r_nospill_nov4 = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.16, compile_ms=0.20, eager_ms=1.0, n_spills=0, has_v4_ld=False, **common)
+    r_nospill_v4 = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.16, compile_ms=0.20, eager_ms=1.0, n_spills=0, has_v4_ld=True, **common)
+    assert r_nospill_nov4.reward - r_spill_nov4.reward == pytest.approx(0.10, abs=1e-4)
+    assert r_nospill_v4.reward - r_nospill_nov4.reward == pytest.approx(0.05, abs=1e-4)
+    assert r_nospill_v4.reward - r_spill_nov4.reward == pytest.approx(0.15, abs=1e-4)
+    assert r_nospill_v4.hw_tiebreaker_bonus == pytest.approx(0.15, abs=1e-4)
 
 
 if __name__ == "__main__":

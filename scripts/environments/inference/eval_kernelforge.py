@@ -27,17 +27,22 @@ from halo.environments.tasks.kernelforge.environment import (
     PRESCRIBER_GENERATION_PARAMS,
     KernelForgeEnvironment,
     _parse_problem_spec,
+    _worker_telemetry_flags,
     extract_json_payload,
     extract_python_source,
     format_coder_turn0_prompt,
+    format_coder_turn1_prompt,
     format_prescriber_turn0_prompt,
+    format_prescriber_turn1_prompt,
 )
 from halo.environments.tasks.kernelforge.search_space import (
     StrategistPlan,
     build_prescriber_coder_prefix,
+    parse_strategist_plan_lenient,
     parse_strategist_portfolio_lenient,
     resolve_hardware_spec,
 )
+from halo.environments.tasks.kernelforge.zygote_verifier import format_zygote_repair_diag
 from halo.inference.openai_client import build_openai_client, chat_completion
 from halo.log import configure_cli_logging
 from scripts.cli_arguments import add_openai_endpoint_args
@@ -104,12 +109,25 @@ def summarize_kernelforge_outcomes(records: list[dict[str, Any]]) -> dict[str, A
     }
 
 
+def _extract_n_spills(ver: dict[str, Any]) -> int:
+    """Extract total register spills from ``kernels_metadata`` (with fallback to legacy keys)."""
+    kms = ver.get("kernels_metadata") or []
+    if kms:
+        return sum(int(km.get("n_spills", 0) or 0) for km in kms if isinstance(km, dict))
+    ck = ver.get("compiled_kernel")
+    if isinstance(ck, dict) and ck.get("n_spills") is not None:
+        return int(ck.get("n_spills", 0) or 0)
+    return int(ver.get("n_spills", 0) or 0)
+
+
 def evaluate_predictions_offline(
     env: KernelForgeEnvironment,
     dataset_rows: list[dict[str, Any]],
     predictions_by_id: dict[str, str],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Score precomputed Triton kernel submissions deterministically through ``KernelForgeEnvironment``."""
+    t_start = time.perf_counter()
+    zygote_eval_s = 0.0
     records: list[dict[str, Any]] = []
     for idx, row in enumerate(dataset_rows):
         pid = str(row.get("id") or f"row_{idx}")
@@ -125,6 +143,7 @@ def evaluate_predictions_offline(
         prompt = row.get("prompt", f"Synthesize Triton kernel for {pid}")
         episode_ids, _ = env.reset([prompt], [ctx])
         try:
+            t_ev = time.perf_counter()
             code = predictions_by_id.get(pid, "")
             if code:
                 step_out = env.step(
@@ -146,12 +165,12 @@ def evaluate_predictions_offline(
                     step_out = env.step(episode_ids, [f"```python\n{code}\n```"], [{}])[0]
             else:
                 step_out = env.step(episode_ids, ["No submission provided."], [{}])[0]
+            zygote_eval_s += time.perf_counter() - t_ev
 
             traj = step_out.trajectory
             info = traj.info
             ver = info.get("submitted_verification") or {}
             rb = info.get("reward_breakdown") or {}
-            ck = ver.get("compiled_kernel") or {}
             records.append(
                 {
                     "id": pid,
@@ -159,7 +178,7 @@ def evaluate_predictions_offline(
                     "solve_rate": float(info.get(SOLVE_RATE_KEY, 0.0)),
                     "ast_passed": bool(ver.get("ast_passed", False)),
                     "correctness_passed": bool(ver.get("correctness_passed", False)),
-                    "n_spills": int(ck.get("n_spills", 0)),
+                    "n_spills": _extract_n_spills(ver),
                     "fast_1_0": bool(rb.get("fast_1_0", False)),
                     "fast_1_2": bool(rb.get("fast_1_2", False)),
                     "fast_1_5": bool(rb.get("fast_1_5", False)),
@@ -168,7 +187,12 @@ def evaluate_predictions_offline(
             )
         finally:
             env.cleanup(episode_ids)
-    return summarize_kernelforge_outcomes(records), records
+    summary = summarize_kernelforge_outcomes(records)
+    summary["timing_s"] = {
+        "zygote_eval_s": round(zygote_eval_s, 3),
+        "total_s": round(time.perf_counter() - t_start, 3),
+    }
+    return summary, records
 
 
 def _row_to_spec(row: dict[str, Any], arch: str, idx: int) -> dict[str, Any]:
@@ -189,17 +213,22 @@ def _row_to_spec(row: dict[str, Any], arch: str, idx: int) -> dict[str, Any]:
     return raw
 
 
-def _summarize_worker_record(pid: str, env: KernelForgeEnvironment, spec: dict[str, Any], code: str, elapsed_ms: float) -> dict[str, Any]:
+def _evaluate_worker_candidate(
+    pid: str,
+    env: KernelForgeEnvironment,
+    spec: dict[str, Any],
+    code: str,
+    elapsed_ms: float,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     ver = env.verify_source_for_spec(spec, code)
     rb = env._compute_breakdown_from_result(spec, ver)
-    kms = ver.get("kernels_metadata") or []
-    n_spills = sum(int(km.get("n_spills", 0) or 0) for km in kms)
+    n_spills = _extract_n_spills(ver)
     solved = (
         bool(ver.get("ast_passed"))
         and bool(ver.get("correctness_passed"))
         and float(rb.get("speedup_vs_compile", 0.0)) >= env.solve_speedup_threshold
     )
-    return {
+    rec = {
         "id": pid,
         "reward": float(rb.get("reward", 0.0)),
         "solve_rate": 1.0 if solved else 0.0,
@@ -212,6 +241,12 @@ def _summarize_worker_record(pid: str, env: KernelForgeEnvironment, spec: dict[s
         "speedup_vs_compile": float(rb.get("speedup_vs_compile", 0.0)),
         "selection_ms": round(elapsed_ms, 3),
     }
+    return rec, ver
+
+
+def _summarize_worker_record(pid: str, env: KernelForgeEnvironment, spec: dict[str, Any], code: str, elapsed_ms: float) -> dict[str, Any]:
+    rec, _ = _evaluate_worker_candidate(pid, env, spec, code, elapsed_ms)
+    return rec
 
 
 def _best_candidate_record(candidates: list[dict[str, Any]]) -> dict[str, Any]:
@@ -258,11 +293,17 @@ def evaluate_prescriber_coder_mode(
     num_plans: int = 3,
     prompt_batch_size: int = 16,
     seed: int = 42,
+    swarm_refine_turn1: bool = True,
     trajectories_out: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Zero-confound Prescriber-Coder evaluation: ``oneshot`` (0 retries) vs ``swarm`` (k plans + NULL_PLAN)."""
+    """Zero-confound Prescriber-Coder evaluation: ``oneshot`` (0 retries) vs ``swarm`` (k plans + NULL_PLAN + optional Turn-1)."""
     if mode not in ("oneshot", "swarm", "single_agent"):
         raise ValueError(f"Expected mode in ('oneshot', 'swarm', 'single_agent'), got {mode!r}")
+
+    t_eval_start = time.perf_counter()
+    prescriber_gen_s = 0.0
+    coder_gen_s = 0.0
+    zygote_eval_s = 0.0
 
     direct_single_agent = mode == "single_agent" or (mode in ("oneshot", "swarm") and int(num_plans) == 0)
     k_port = 1 if mode == "oneshot" else max(1, int(num_plans))
@@ -292,7 +333,9 @@ def evaluate_prescriber_coder_mode(
     prescriber_valid = 0
     if not direct_single_agent:
         pr_prompts = [format_prescriber_turn0_prompt(prefix, num_plans=k_port) for _, _, _, _, prefix in prepared]
+        t_pg = time.perf_counter()
         pr_replies = _batched_gen(pr_prompts)
+        prescriber_gen_s += time.perf_counter() - t_pg
         for (idx, _, pid, _, _), pr_reply in zip(prepared, pr_replies, strict=True):
             raw_json = extract_json_payload(pr_reply)
             plans, is_valid, _ = parse_strategist_portfolio_lenient(
@@ -307,16 +350,17 @@ def evaluate_prescriber_coder_mode(
                 prescriber_valid += 1
             plans_by_idx[idx] = plans
         logger.info(
-            "Prescriber Turn-0 parse summary (mode=%s k=%d): parsed=%d/%d strict_valid=%d/%d",
+            "Prescriber Turn-0 parse summary (mode=%s k=%d): parsed=%d/%d strict_valid=%d/%d (strict_valid_rate=%.4f)",
             mode,
             k_port,
             prescriber_parsed,
             len(prepared),
             prescriber_valid,
             len(prepared),
+            prescriber_valid / max(1, len(prepared)),
         )
 
-    # Phase 2: Batch all Coder prompts across problems.
+    # Phase 2: Batch all Turn-0 Coder prompts across problems.
     coder_prompts: list[str] = []
     prompt_slices: dict[int, tuple[int, int, str]] = {}
     for idx, _, _, _, prefix in prepared:
@@ -336,11 +380,14 @@ def evaluate_prescriber_coder_mode(
         coder_prompts.extend(c_list)
         prompt_slices[idx] = (start_c, len(coder_prompts), mode)
 
+    t_cg = time.perf_counter()
     coder_replies = _batched_gen(coder_prompts)
+    coder_gen_s += time.perf_counter() - t_cg
 
-    # Phase 3: Deterministic CUDAZygotePool verification & selection.
+    # Phase 3: Deterministic CUDAZygotePool verification & Turn-0 selection.
     records: list[dict[str, Any]] = []
-    for idx, row, pid, parsed_spec, _ in prepared:
+    best_state_by_pos: list[dict[str, Any]] = []
+    for pos, (idx, row, pid, parsed_spec, prefix) in enumerate(prepared):
         lo, hi, tag_mode = prompt_slices[idx]
         if lo == hi:
             fail_rec = {
@@ -358,44 +405,170 @@ def evaluate_prescriber_coder_mode(
                 "eval_mode": tag_mode,
             }
             records.append(fail_rec)
+            best_state_by_pos.append(
+                {
+                    "pos": pos,
+                    "idx": idx,
+                    "row": row,
+                    "pid": pid,
+                    "parsed_spec": parsed_spec,
+                    "prefix": prefix,
+                    "tag_mode": tag_mode,
+                    "best": fail_rec,
+                    "best_ver": {"ast_passed": False, "correctness_passed": False},
+                    "best_code": "",
+                    "best_prompt": "",
+                    "best_reply": "",
+                    "needs_repair": True,
+                }
+            )
             continue
 
         c_prompts_i = coder_prompts[lo:hi]
         c_replies_i = coder_replies[lo:hi]
         t0 = time.perf_counter_ns()
+        t_zev = time.perf_counter()
         if len(c_replies_i) == 1:
             code = extract_python_source(c_replies_i[0]) or c_replies_i[0]
-            best = _summarize_worker_record(pid, env, parsed_spec, code, (time.perf_counter_ns() - t0) / 1e6)
+            best, best_ver = _evaluate_worker_candidate(pid, env, parsed_spec, code, (time.perf_counter_ns() - t0) / 1e6)
             best_idx = 0
+            best_code = code
         else:
-            candidates = [
-                _summarize_worker_record(
-                    pid, env, parsed_spec, extract_python_source(rep) or rep, (time.perf_counter_ns() - t0) / 1e6
+            evals: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+            for rep in c_replies_i:
+                code_i = extract_python_source(rep) or rep
+                rec_i, ver_i = _evaluate_worker_candidate(
+                    pid, env, parsed_spec, code_i, (time.perf_counter_ns() - t0) / 1e6
                 )
-                for rep in c_replies_i
-            ]
+                evals.append((rec_i, ver_i, code_i))
+            candidates = [ev[0] for ev in evals]
             best = _best_candidate_record(candidates)
             best_idx = candidates.index(best)
+            best_ver = evals[best_idx][1]
+            best_code = evals[best_idx][2]
             best["selection_ms"] = round((time.perf_counter_ns() - t0) / 1e6, 3)
+        zygote_eval_s += time.perf_counter() - t_zev
         best["eval_mode"] = tag_mode
         records.append(best)
-        if trajectories_out is not None:
+        needs_repair, _ = _worker_telemetry_flags(best_ver, env.target_arch)
+        best_state_by_pos.append(
+            {
+                "pos": pos,
+                "idx": idx,
+                "row": row,
+                "pid": pid,
+                "parsed_spec": parsed_spec,
+                "prefix": prefix,
+                "tag_mode": tag_mode,
+                "best": best,
+                "best_ver": best_ver,
+                "best_code": best_code,
+                "best_prompt": c_prompts_i[best_idx],
+                "best_reply": c_replies_i[best_idx],
+                "needs_repair": needs_repair,
+            }
+        )
+
+    # Phase 4: Optional Turn-1 Markovian refinement in swarm mode when Turn-0 fails compile/parity or spills.
+    turn1_attempted = 0
+    turn1_improved = 0
+    if mode == "swarm" and swarm_refine_turn1:
+        repair_states = [st for st in best_state_by_pos if st["needs_repair"]]
+        if repair_states:
+            turn1_attempted = len(repair_states)
+            diags = [format_zygote_repair_diag(st["best_ver"], max_chars=200) for st in repair_states]
+            t1_plans: list[StrategistPlan | None] = [None] * len(repair_states)
+            if not direct_single_agent:
+                t1_pr_prompts = [
+                    format_prescriber_turn1_prompt(st["prefix"], st["best_code"], d0)
+                    for st, d0 in zip(repair_states, diags, strict=True)
+                ]
+                t_pg1 = time.perf_counter()
+                t1_pr_replies = _batched_gen(t1_pr_prompts)
+                prescriber_gen_s += time.perf_counter() - t_pg1
+                for k_i, (st, rep) in enumerate(zip(repair_states, t1_pr_replies, strict=True)):
+                    plan_1, _, _ = parse_strategist_plan_lenient(
+                        extract_json_payload(rep),
+                        default_problem_id=st["pid"],
+                        default_target_hardware=env.target_arch,
+                    )
+                    t1_plans[k_i] = plan_1
+
+            t1_c_prompts = [
+                format_coder_turn1_prompt(
+                    st["prefix"],
+                    st["best_code"],
+                    plan_1=pl1,
+                    diag_0=None if pl1 is not None else d0,
+                )
+                for st, pl1, d0 in zip(repair_states, t1_plans, diags, strict=True)
+            ]
+            t_cg1 = time.perf_counter()
+            t1_c_replies = _batched_gen(t1_c_prompts)
+            coder_gen_s += time.perf_counter() - t_cg1
+
+            for st, c_p1, c_r1 in zip(repair_states, t1_c_prompts, t1_c_replies, strict=True):
+                t1_ns = time.perf_counter_ns()
+                t_zev1 = time.perf_counter()
+                code_1 = extract_python_source(c_r1) or c_r1
+                cand_1, _ = _evaluate_worker_candidate(
+                    st["pid"], env, st["parsed_spec"], code_1, (time.perf_counter_ns() - t1_ns) / 1e6
+                )
+                zygote_eval_s += time.perf_counter() - t_zev1
+                cand_1["eval_mode"] = st["tag_mode"]
+                winner = _best_candidate_record([st["best"], cand_1])
+                if winner is cand_1:
+                    turn1_improved += 1
+                    cand_1["refined_turn1"] = True
+                    records[st["pos"]] = cand_1
+                    st["best"] = cand_1
+                    st["best_prompt"] = c_p1
+                    st["best_reply"] = c_r1
+
+    if trajectories_out is not None:
+        for st in best_state_by_pos:
+            if not st["best_prompt"] and not st["best_reply"]:
+                continue
             trajectories_out.append(
                 _trajectory_entry(
-                    row,
-                    pid,
+                    st["row"],
+                    st["pid"],
                     seed,
-                    tag_mode,
+                    st["tag_mode"],
                     int(num_plans),
-                    c_prompts_i[best_idx],
-                    c_replies_i[best_idx],
-                    best,
+                    st["best_prompt"],
+                    st["best_reply"],
+                    st["best"],
                 )
             )
+
+    total_eval_s = time.perf_counter() - t_eval_start
     summary_out = summarize_kernelforge_outcomes(records)
     if not direct_single_agent and prepared:
         summary_out["prescriber_parse_rate"] = round(prescriber_parsed / len(prepared), 4)
         summary_out["prescriber_strict_valid_rate"] = round(prescriber_valid / len(prepared), 4)
+    if mode == "swarm":
+        summary_out["swarm_refine_turn1"] = bool(swarm_refine_turn1)
+        summary_out["turn1_refine_attempted"] = turn1_attempted
+        summary_out["turn1_refine_improved"] = turn1_improved
+    summary_out["timing_s"] = {
+        "prescriber_gen_s": round(prescriber_gen_s, 3),
+        "coder_gen_s": round(coder_gen_s, 3),
+        "zygote_eval_s": round(zygote_eval_s, 3),
+        "total_s": round(total_eval_s, 3),
+    }
+    logger.info(
+        "KernelForge eval timing (mode=%s seed=%d): prescriber_gen=%.2fs coder_gen=%.2fs zygote_eval=%.2fs total=%.2fs | prescriber_strict_valid_rate=%s | turn1=%d/%d",
+        mode,
+        seed,
+        prescriber_gen_s,
+        coder_gen_s,
+        zygote_eval_s,
+        total_eval_s,
+        summary_out.get("prescriber_strict_valid_rate", "n/a"),
+        turn1_improved,
+        turn1_attempted,
+    )
     return summary_out, records
 
 
@@ -436,7 +609,7 @@ def _openai_batch_generator(
     return lambda prompts: asyncio.run(_run_all(prompts))
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Evaluate KernelForge-SDPG policies on PyTorch Op-DAG tasks.")
     p.add_argument("--dataset", required=True, help="JSONL eval split produced by generate_kernelforge_dataset.py.")
     add_openai_endpoint_args(p, model_help=None)
@@ -465,6 +638,12 @@ def parse_args() -> argparse.Namespace:
         help="Evaluation mode: 0-retry oneshot, Prescriber+Coder+NULL_PLAN swarm, single_agent, or legacy endpoint/offline.",
     )
     p.add_argument(
+        "--swarm_refine_turn1",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="In --mode swarm, run Turn-1 Markovian refinement when Turn-0 best fails compile/parity or spills (default: True).",
+    )
+    p.add_argument(
         "--portfolio_size",
         "--num_plans",
         dest="portfolio_size",
@@ -490,7 +669,7 @@ def parse_args() -> argparse.Namespace:
     trajectories.add_argument("--save_trajectories", default=None, help="Output JSONL file path for collected trajectories.")
     trajectories.add_argument("--trajectory_dir", default=None, help="Directory to write per-episode trajectory JSON files.")
     p.add_argument("--predictions_jsonl", default=None, help="Optional JSONL {id, code} for offline verification.")
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 def _aggregate_seed_summaries(per_seed: dict[int, dict[str, Any]]) -> dict[str, Any]:
@@ -506,6 +685,8 @@ def _aggregate_seed_summaries(per_seed: dict[int, dict[str, Any]]) -> dict[str, 
         "solve_rate",
         "geomean_speedup_vs_compile",
         "mean_reward",
+        "prescriber_parse_rate",
+        "prescriber_strict_valid_rate",
     ]
     agg: dict[str, Any] = {"num_seeds": len(per_seed)}
     for k in keys:
@@ -521,6 +702,7 @@ def _aggregate_seed_summaries(per_seed: dict[int, dict[str, Any]]) -> dict[str, 
 def main() -> None:
     configure_cli_logging()
     args = parse_args()
+    t_main_start = time.perf_counter()
     if not args.predictions_jsonl and args.mode != "offline" and not args.model and not args.local_hf_model:
         raise SystemExit("--model or --local_hf_model is required when running live rollouts (without --predictions_jsonl).")
     arch = resolve_hardware_spec(args.target_arch).arch_key
@@ -533,6 +715,7 @@ def main() -> None:
     )
     hf_model_obj = None
     hf_tokenizer = None
+    model_load_s = 0.0
     try:
         if args.predictions_jsonl or args.mode == "offline":
             preds = {
@@ -545,17 +728,27 @@ def main() -> None:
                 "mode": "offline_predictions",
                 "summary": summary,
                 "records": records,
+                "timing_s": {
+                    "model_load_s": 0.0,
+                    "prescriber_gen_s": 0.0,
+                    "coder_gen_s": 0.0,
+                    "zygote_eval_s": float((summary.get("timing_s") or {}).get("zygote_eval_s", 0.0)),
+                    "total_s": round(time.perf_counter() - t_main_start, 3),
+                },
             }
         elif args.mode in ("oneshot", "swarm", "single_agent", "both"):
             contract = load_training_contract(args.training_config)
             rollout = rollout_config_from_args(args, contract, env, default_temperature=RolloutConfig.temperature)
             if args.local_hf_model:
+                t_ml = time.perf_counter()
                 hf_model_obj, hf_tokenizer = load_local_hf_model_and_tokenizer(
                     args.local_hf_model,
                     revision=args.model_revision,
                     adapter_path=args.adapter_path,
                     fast_decode=args.fast_decode,
                 )
+                model_load_s = time.perf_counter() - t_ml
+                logger.info("Loaded local HF model %s in %.2fs", args.local_hf_model, model_load_s)
                 local_gen = LocalInklingGenerator(
                     hf_model_obj,
                     hf_tokenizer,
@@ -580,10 +773,14 @@ def main() -> None:
             modes = ["oneshot", "swarm"] if args.mode == "both" else [args.mode]
             results_by_mode: dict[str, Any] = {}
             all_trajectories: list[dict[str, Any]] = []
+            tot_presc_gen_s = 0.0
+            tot_coder_gen_s = 0.0
+            tot_zygote_eval_s = 0.0
             payload: dict[str, Any] = {
                 "target_arch": arch,
                 "mode": args.mode,
                 "num_plans": args.portfolio_size,
+                "swarm_refine_turn1": bool(args.swarm_refine_turn1),
                 "seeds": [int(s) for s in args.seeds],
                 "generation_params": {
                     "prescriber": {
@@ -613,8 +810,13 @@ def main() -> None:
                         num_plans=args.portfolio_size,
                         prompt_batch_size=(len(dataset_rows) * 5) if local_gen is not None else 16,
                         seed=int(eval_seed),
+                        swarm_refine_turn1=bool(args.swarm_refine_turn1),
                         trajectories_out=all_trajectories if args.save_trajectories else None,
                     )
+                    ts = summary_s.get("timing_s") or {}
+                    tot_presc_gen_s += float(ts.get("prescriber_gen_s", 0.0))
+                    tot_coder_gen_s += float(ts.get("coder_gen_s", 0.0))
+                    tot_zygote_eval_s += float(ts.get("zygote_eval_s", 0.0))
                     per_seed_m[int(eval_seed)] = summary_s
                     records_by_seed[int(eval_seed)] = recs_s
                     results_by_mode[m] = {
@@ -623,6 +825,13 @@ def main() -> None:
                         "records_by_seed": records_by_seed,
                         "summary": per_seed_m[int(args.seeds[0])],
                         "records": records_by_seed[int(args.seeds[0])],
+                    }
+                    payload["timing_s"] = {
+                        "model_load_s": round(model_load_s, 3),
+                        "prescriber_gen_s": round(tot_presc_gen_s, 3),
+                        "coder_gen_s": round(tot_coder_gen_s, 3),
+                        "zygote_eval_s": round(tot_zygote_eval_s, 3),
+                        "total_s": round(time.perf_counter() - t_main_start, 3),
                     }
                     if local_gen is not None:
                         payload["token_efficiency"] = local_gen.get_generation_summary()
@@ -646,6 +855,14 @@ def main() -> None:
                     gc_rows,
                     batch_size=max(1, args.batch_size),
                 )
+            payload["timing_s"] = {
+                "model_load_s": round(model_load_s, 3),
+                "prescriber_gen_s": round(tot_presc_gen_s, 3),
+                "coder_gen_s": round(tot_coder_gen_s, 3),
+                "zygote_eval_s": round(tot_zygote_eval_s, 3),
+                "total_s": round(time.perf_counter() - t_main_start, 3),
+            }
+            logger.info("Total KernelForge eval timing breakdown: %s", json.dumps(payload["timing_s"]))
         else:
             examples = [
                 {

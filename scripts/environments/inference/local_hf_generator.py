@@ -5,36 +5,33 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import torch
 import torch.nn.functional as F
-from peft import PeftConfig
-from transformers import AutoTokenizer, CompileConfig
+from transformers import AutoTokenizer, CompileConfig, LogitsProcessor, LogitsProcessorList
 
-from halo.checkpoint.tools.bf16_conversion import load_model
-from halo.environments.tasks.kernelforge.environment import (
-    CODER_GENERATION_PARAMS,
-    KERNELFORGE_SYSTEM_PROMPT,
-    PRESCRIBER_GENERATION_PARAMS,
-)
-from halo.model_loading.dtype import DTYPE_BY_NAME
-from halo.model_loading.finalization import finalize_loaded_model
-from halo.model_loading.model_preparation import (
-    apply_family_patches,
-    ensure_cudnn_sdpa_off_on_affected_hopper,
-    resolve_build_config,
-)
-from halo.models.attention.gpt_oss_sinks import SinksPolicy
-from halo.models.attention.selection import resolve_attn_implementation
-from halo.models.families.inkling2 import apply_inkling2_patches
-from halo.models.introspection.config_access import model_type_matches
 from scripts.environments.inference.fast_inkling2_decode import FAST_DECODE_MODES, enable_fast_inkling2_decode
 
+try:
+    from halo.environments.tasks.kernelforge.environment import (
+        CODER_GENERATION_PARAMS,
+        KERNELFORGE_SYSTEM_PROMPT,
+        PRESCRIBER_GENERATION_PARAMS,
+    )
+except Exception:  # pragma: no cover - standalone CPU venv fallback without full halo package
+    KERNELFORGE_SYSTEM_PROMPT = ""
+    PRESCRIBER_GENERATION_PARAMS = {"reasoning_effort": "high", "max_new_tokens": 1024}
+    CODER_GENERATION_PARAMS = {"reasoning_effort": "medium", "max_new_tokens": 2048}
+
 logger = logging.getLogger(__name__)
+
+_DEFAULT_COMPILE_BUCKETS: tuple[int, ...] = (4, 8, 16, 24, 32, 40, 48, 56, 64)
 
 _INKLING_THINK_RE = re.compile(r"<\|content_thinking\|>(.*?)(?:<\|end_message\|>|$)", re.DOTALL)
 _INKLING_TEXT_RE = re.compile(
@@ -75,6 +72,21 @@ def load_local_hf_model_and_tokenizer(
     fast_decode: str = "triton_gather_mm",
 ) -> tuple[Any, Any]:
     """Load base or PEFT-adapted HF CausalLM via Halo's verified loader with Inkling-2-Mini patches."""
+    from peft import PeftConfig  # noqa: PLC0415
+
+    from halo.checkpoint.tools.bf16_conversion import load_model  # noqa: PLC0415
+    from halo.model_loading.dtype import DTYPE_BY_NAME  # noqa: PLC0415
+    from halo.model_loading.finalization import finalize_loaded_model  # noqa: PLC0415
+    from halo.model_loading.model_preparation import (  # noqa: PLC0415
+        apply_family_patches,
+        ensure_cudnn_sdpa_off_on_affected_hopper,
+        resolve_build_config,
+    )
+    from halo.models.attention.gpt_oss_sinks import SinksPolicy  # noqa: PLC0415
+    from halo.models.attention.selection import resolve_attn_implementation  # noqa: PLC0415
+    from halo.models.families.inkling2 import apply_inkling2_patches  # noqa: PLC0415
+    from halo.models.introspection.config_access import model_type_matches  # noqa: PLC0415
+
     if fast_decode not in FAST_DECODE_MODES:
         raise ValueError(f"Unsupported fast_decode={fast_decode!r}; expected one of {FAST_DECODE_MODES}")
     torch_dtype = DTYPE_BY_NAME[dtype_name]
@@ -136,6 +148,199 @@ def load_local_hf_model_and_tokenizer(
     return model, tokenizer
 
 
+class ThinkCapTransitionProcessor(LogitsProcessor):
+    """Single-pass think-cap logits processor preserving StaticCache and torch.compile.
+
+    Tracks per-row generated token count since ``prompt_len``. If a row has not yet
+    emitted ``content_text_id`` (nor EOS) when ``gen_len == think_cap``, forces the
+    exact transition token sequence (e.g., ``<|end_message|><|message_model|><|content_text|>``)
+    over the next ``len(transition_ids)`` decode steps, then restores unconstrained
+    decoding for the remainder of the same ``model.generate()`` call.
+    """
+
+    def __init__(
+        self,
+        *,
+        prompt_len: int,
+        think_cap: int,
+        content_text_id: int,
+        transition_ids: Sequence[int],
+        end_msg_id: int | None = None,
+        eos_token_id: int | Sequence[int] | None = None,
+    ) -> None:
+        if not transition_ids:
+            raise ValueError("transition_ids must be non-empty")
+        self.prompt_len = int(prompt_len)
+        self.think_cap = max(0, int(think_cap))
+        self.content_text_id = int(content_text_id)
+        self.transition_ids: tuple[int, ...] = tuple(int(t) for t in transition_ids)
+        self._n_trans = len(self.transition_ids)
+        self.end_msg_id = int(end_msg_id) if end_msg_id is not None else None
+        if eos_token_id is None:
+            self._eos_ids: tuple[int, ...] = ()
+        elif isinstance(eos_token_id, int):
+            self._eos_ids = (int(eos_token_id),)
+        else:
+            self._eos_ids = tuple(int(x) for x in eos_token_id if x is not None)
+
+        self.steps_called: int = 0
+        self._forced_mask: torch.Tensor | None = None
+        self._cursor: torch.Tensor | None = None
+        self._trans_tensor_cache: dict[torch.device, torch.Tensor] = {}
+
+    def _get_trans_tensor(self, device: torch.device) -> torch.Tensor:
+        t = self._trans_tensor_cache.get(device)
+        if t is None:
+            t = torch.tensor(self.transition_ids, dtype=torch.long, device=device)
+            self._trans_tensor_cache[device] = t
+        return t
+
+    @property
+    def forced_mask(self) -> torch.Tensor | None:
+        return self._forced_mask
+
+    def forced_count(self, valid_rows: int | None = None) -> int:
+        if self._forced_mask is None:
+            return 0
+        mask = self._forced_mask if valid_rows is None else self._forced_mask[:valid_rows]
+        return int(mask.sum().item())
+
+    def forced_rows(self, valid_rows: int | None = None) -> list[bool]:
+        if self._forced_mask is None:
+            return [False] * valid_rows if valid_rows is not None else []
+        mask = self._forced_mask if valid_rows is None else self._forced_mask[:valid_rows]
+        return [bool(v) for v in mask.tolist()]
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
+        self.steps_called += 1
+        gen_len = int(input_ids.shape[1]) - self.prompt_len
+        if gen_len < self.think_cap or gen_len >= self.think_cap + self._n_trans:
+            return scores
+
+        device = scores.device
+        batch_size = input_ids.shape[0]
+
+        if gen_len == self.think_cap:
+            generated = input_ids[:, self.prompt_len :]
+            if generated.shape[1] > 0:
+                has_ct = (generated == self.content_text_id).any(dim=1)
+                has_eos = torch.zeros(batch_size, dtype=torch.bool, device=generated.device)
+                for eid in self._eos_ids:
+                    has_eos = has_eos | (generated == eid).any(dim=1)
+            else:
+                has_ct = torch.zeros(batch_size, dtype=torch.bool, device=device)
+                has_eos = torch.zeros(batch_size, dtype=torch.bool, device=device)
+            needs_force = (~has_ct) & (~has_eos)
+            needs_force = needs_force.to(device=device)
+            self._forced_mask = needs_force
+
+            # If a row just ended with <|end_message|> right at think_cap, skip duplicating it.
+            if (
+                self.end_msg_id is not None
+                and self._n_trans >= 2
+                and self.transition_ids[0] == self.end_msg_id
+                and generated.shape[1] > 0
+            ):
+                already_ended = (generated[:, -1] == self.end_msg_id).to(device=device)
+                start_offset = torch.where(
+                    already_ended,
+                    torch.ones(batch_size, dtype=torch.long, device=device),
+                    torch.zeros(batch_size, dtype=torch.long, device=device),
+                )
+            else:
+                start_offset = torch.zeros(batch_size, dtype=torch.long, device=device)
+
+            done_val = torch.full((batch_size,), self._n_trans, dtype=torch.long, device=device)
+            self._cursor = torch.where(needs_force, start_offset, done_val)
+
+        if self._cursor is None:
+            return scores
+
+        active = self._cursor < self._n_trans
+        trans_t = self._get_trans_tensor(device)
+        clamped_idx = self._cursor.clamp(max=self._n_trans - 1)
+        target_ids = trans_t[clamped_idx]
+        forced_scores = torch.full_like(scores, -math.inf)
+        forced_scores.scatter_(1, target_ids.unsqueeze(1), 0.0)
+        scores_out = torch.where(active.unsqueeze(1), forced_scores, scores)
+        self._cursor = torch.where(active, self._cursor + 1, self._cursor)
+        return scores_out
+
+
+class _GenerationTimingProcessor(LogitsProcessor):
+    """Records exact prefill completion timestamp on decode step 0 with zero overhead on steps 1..T."""
+
+    def __init__(self, *, sync_cuda: bool = False) -> None:
+        self.sync_cuda = bool(sync_cuda)
+        self.t_first_token: float | None = None
+        self.steps_called: int = 0
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
+        self.steps_called += 1
+        if self.t_first_token is None:
+            if self.sync_cuda and torch.cuda.is_available():
+                torch.cuda.synchronize()
+            self.t_first_token = time.perf_counter()
+        return scores
+
+
+def plan_generation_chunks(
+    items: Sequence[Any],
+    batch_size: int,
+    *,
+    tail_absorb_ratio: float = 1.25,
+    balance_chunks: bool = True,
+) -> list[list[Any]]:
+    """Partition ``items`` into decode chunks while eliminating wasteful tiny tail chunks.
+
+    When ``tail_absorb_ratio > 1.0`` reduces the number of chunks (e.g. 49 items with
+    ``batch_size=40`` -> 1 chunk of 49 instead of 40+9, or 89 -> [45, 44] instead of 40+40+9),
+    all items are distributed evenly across the smaller chunk count.
+    """
+    n = len(items)
+    if n == 0:
+        return []
+    bs = max(1, int(batch_size))
+    ratio = max(1.0, float(tail_absorb_ratio))
+    max_bs = max(bs, int(bs * ratio))
+    k_std = (n + bs - 1) // bs
+    k_abs = (n + max_bs - 1) // max_bs
+    k = k_abs if k_abs < k_std else k_std
+    if k == 1:
+        return [list(items)]
+    if balance_chunks or k < k_std:
+        q, rem = divmod(n, k)
+        chunks: list[list[Any]] = []
+        pos = 0
+        for i in range(k):
+            sz = q + (1 if i < rem else 0)
+            chunks.append(list(items[pos : pos + sz]))
+            pos += sz
+        return chunks
+    return [list(items[i : i + bs]) for i in range(0, n, bs)]
+
+
+def select_compile_bucket(
+    real_bs: int,
+    *,
+    buckets: Sequence[int],
+    max_bs: int,
+) -> int:
+    """Pick the smallest fixed batch-size bucket ``>= real_bs`` (bounded by ``max_bs``) for torch.compile."""
+    if real_bs <= 0 or not buckets:
+        return real_bs
+    cap = max(real_bs, int(max_bs))
+    candidates = sorted({int(b) for b in buckets if real_bs <= int(b) <= cap})
+    return candidates[0] if candidates else real_bs
+
+
+def _model_supports_prefill_chunk_size(model: Any) -> bool:
+    if hasattr(model, "_prefill"):
+        return True
+    base = getattr(model, "base_model", None)
+    return base is not None and hasattr(base, "_prefill")
+
+
 class LocalInklingGenerator:
     """Batched HF ``model.generate`` callable compatible with ``eval_kernelforge`` and ``PrescriberCoderCollector``."""
 
@@ -161,6 +366,11 @@ class LocalInklingGenerator:
         prescriber_code_cap: int = 512,
         coder_think_cap: int = 448,
         coder_code_cap: int = 1024,
+        tail_absorb_ratio: float = 1.25,
+        balance_chunks: bool = True,
+        compile_bucket_sizes: Sequence[int] | None = None,
+        prefill_chunk_size: int | None = None,
+        prefill_token_budget: int = 32768,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -177,12 +387,19 @@ class LocalInklingGenerator:
         self.compile_decode_mode = compile_decode_mode
         self.max_cache_len = int(max_cache_len)
         self.training_think_cap = bool(training_think_cap)
-        self.prescriber_think_cap = max(32, int(prescriber_think_cap))
-        self.prescriber_code_cap = max(32, int(prescriber_code_cap))
-        self.coder_think_cap = max(32, int(coder_think_cap))
-        self.coder_code_cap = max(32, int(coder_code_cap))
+        self.prescriber_think_cap = max(1, int(prescriber_think_cap))
+        self.prescriber_code_cap = max(1, int(prescriber_code_cap))
+        self.coder_think_cap = max(1, int(coder_think_cap))
+        self.coder_code_cap = max(1, int(coder_code_cap))
+        self.tail_absorb_ratio = max(1.0, float(tail_absorb_ratio))
+        self.balance_chunks = bool(balance_chunks)
+        self.compile_bucket_sizes: tuple[int, ...] | None = (
+            tuple(int(b) for b in compile_bucket_sizes) if compile_bucket_sizes is not None else None
+        )
+        self.prefill_chunk_size = int(prefill_chunk_size) if prefill_chunk_size is not None else None
+        self.prefill_token_budget = max(0, int(prefill_token_budget))
         self.raw_history: dict[tuple[str, str], tuple[str, str, str]] = {}
-        self._role_stats: dict[str, dict[str, int]] = {}
+        self._role_stats: dict[str, dict[str, Any]] = {}
         self._ct_id, self._end_msg_id, self._msg_model_id = self._resolve_special_ids()
         self.reset_stats()
 
@@ -202,12 +419,56 @@ class LocalInklingGenerator:
             _single_id("<|message_model|>"),
         )
 
+    def _build_transition_ids(self) -> list[int]:
+        if self._ct_id is not None and self._msg_model_id is not None:
+            if self._end_msg_id is not None:
+                return [self._end_msg_id, self._msg_model_id, self._ct_id]
+            return [self._msg_model_id, self._ct_id]
+        if self._ct_id is not None:
+            try:
+                enc = self.tokenizer.encode(
+                    "<|end_message|><|message_model|><|content_text|>", add_special_tokens=False
+                )
+                if enc and int(enc[-1]) == self._ct_id:
+                    return [int(t) for t in enc]
+            except Exception:
+                pass
+            if self._end_msg_id is not None:
+                return [self._end_msg_id, self._ct_id]
+            return [self._ct_id]
+        return []
+
+    def _resolve_compile_buckets(self, max_bs: int) -> tuple[int, ...]:
+        if self.compile_bucket_sizes is not None:
+            return self.compile_bucket_sizes
+        return tuple(sorted({*_DEFAULT_COMPILE_BUCKETS, self.batch_size, max_bs}))
+
+    def _resolve_prefill_chunk_size(self, eff_bs: int, prompt_len: int) -> int | None:
+        if prompt_len <= 1 or not _model_supports_prefill_chunk_size(self.model):
+            return None
+        if self.prefill_chunk_size is not None:
+            return self.prefill_chunk_size if 0 < self.prefill_chunk_size < prompt_len else None
+        if self.prefill_token_budget > 0 and eff_bs * prompt_len > self.prefill_token_budget:
+            raw_c = max(128, (self.prefill_token_budget // max(1, eff_bs) // 64) * 64)
+            return raw_c if raw_c < prompt_len else None
+        return None
+
     def set_seed(self, seed: int) -> None:
         self.seed = int(seed)
 
     def reset_stats(self) -> None:
         self._role_stats = {
-            role: {"calls": 0, "content_text_hits": 0, "eos_stops": 0, "gen_tokens": 0, "forced_think_caps": 0}
+            role: {
+                "calls": 0,
+                "content_text_hits": 0,
+                "eos_stops": 0,
+                "gen_tokens": 0,
+                "forced_think_caps": 0,
+                "wall_s": 0.0,
+                "prefill_s": 0.0,
+                "num_chunks": 0,
+                "peak_vram_gb": 0.0,
+            }
             for role in ("prescriber", "coder")
         }
 
@@ -218,26 +479,56 @@ class LocalInklingGenerator:
         tot_ct = 0
         tot_eos = 0
         tot_forced = 0
+        tot_wall = 0.0
+        tot_prefill = 0.0
+        tot_chunks = 0
+        max_vram_gb = 0.0
         for role, s in self._role_stats.items():
-            n = s["calls"]
+            n = int(s["calls"])
+            gen_toks = int(s["gen_tokens"])
+            wall_s = float(s["wall_s"])
+            prefill_s = float(s["prefill_s"])
+            decode_s = max(1e-9, wall_s - prefill_s) if wall_s > 0.0 else 0.0
+            decode_tok_s = (gen_toks / decode_s) if decode_s > 0.0 else 0.0
+            peak_vram = float(s["peak_vram_gb"])
+
             tot_calls += n
-            tot_toks += s["gen_tokens"]
-            tot_ct += s["content_text_hits"]
-            tot_eos += s["eos_stops"]
-            tot_forced += s["forced_think_caps"]
+            tot_toks += gen_toks
+            tot_ct += int(s["content_text_hits"])
+            tot_eos += int(s["eos_stops"])
+            tot_forced += int(s["forced_think_caps"])
+            tot_wall += wall_s
+            tot_prefill += prefill_s
+            tot_chunks += int(s["num_chunks"])
+            max_vram_gb = max(max_vram_gb, peak_vram)
+
             out[role] = {
                 "calls": n,
-                "mean_gen_tokens": round(s["gen_tokens"] / max(1, n), 2),
-                "content_text_rate": round(s["content_text_hits"] / max(1, n), 4),
-                "eos_stop_rate": round(s["eos_stops"] / max(1, n), 4),
-                "forced_think_cap_rate": round(s["forced_think_caps"] / max(1, n), 4),
+                "total_gen_tokens": gen_toks,
+                "mean_gen_tokens": round(gen_toks / max(1, n), 2),
+                "content_text_rate": round(int(s["content_text_hits"]) / max(1, n), 4),
+                "eos_stop_rate": round(int(s["eos_stops"]) / max(1, n), 4),
+                "forced_think_cap_rate": round(int(s["forced_think_caps"]) / max(1, n), 4),
+                "wall_s": round(wall_s, 4),
+                "prefill_s": round(prefill_s, 4),
+                "decode_tok_s": round(decode_tok_s, 2),
+                "num_chunks": int(s["num_chunks"]),
+                "peak_vram_gb": round(peak_vram, 3),
             }
+        tot_decode_s = max(1e-9, tot_wall - tot_prefill) if tot_wall > 0.0 else 0.0
+        tot_decode_tok_s = (tot_toks / tot_decode_s) if tot_decode_s > 0.0 else 0.0
         out["overall"] = {
             "calls": tot_calls,
+            "total_gen_tokens": tot_toks,
             "mean_gen_tokens": round(tot_toks / max(1, tot_calls), 2),
             "content_text_rate": round(tot_ct / max(1, tot_calls), 4),
             "eos_stop_rate": round(tot_eos / max(1, tot_calls), 4),
             "forced_think_cap_rate": round(tot_forced / max(1, tot_calls), 4),
+            "wall_s": round(tot_wall, 4),
+            "prefill_s": round(tot_prefill, 4),
+            "decode_tok_s": round(tot_decode_tok_s, 2),
+            "num_chunks": tot_chunks,
+            "peak_vram_gb": round(max_vram_gb, 3),
         }
         return out
 
@@ -270,6 +561,108 @@ class LocalInklingGenerator:
                 return self.tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
         return f"{self.system_prompt}\n\n{user_prompt}\n"
 
+    def _run_two_phase_fallback(
+        self,
+        *,
+        seq_1: torch.Tensor | None,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        real_bs: int,
+        gen_kwargs: dict[str, Any],
+        t_cap: int,
+        c_cap: int,
+        max_tok: int,
+        eos_id: int | None,
+        pad_id: int | None,
+        do_sample: bool,
+        device: torch.device,
+        gen_step: int,
+        trim_fn: Any,
+    ) -> tuple[list[tuple[list[int], bool]], int, int]:
+        """Fallback 2-phase think-cap for stub models that ignore logits_processor or lack single special IDs."""
+        if seq_1 is None:
+            phase1_kwargs = dict(gen_kwargs)
+            phase1_kwargs["max_new_tokens"] = min(max_tok, t_cap)
+            phase1_kwargs.pop("compile_config", None)
+            phase1_kwargs.pop("cache_implementation", None)
+            phase1_kwargs.pop("max_cache_len", None)
+            phase1_kwargs.pop("logits_processor", None)
+            seq_1 = self.model.generate(**phase1_kwargs)
+        prompt_w1 = input_ids.size(1)
+
+        chunk_forced = 0
+        p2_rows: list[int] = []
+        p2_prefixes: list[list[int]] = []
+        p1_gen_by_row: list[list[int]] = []
+        p1_done_by_row: list[bool] = []
+        for b_i in range(real_bs):
+            g1, hit_eos_1 = trim_fn(seq_1[b_i, prompt_w1:].tolist())
+            if hit_eos_1:
+                p1_gen_by_row.append(g1)
+                p1_done_by_row.append(True)
+                continue
+            has_ct_1 = (self._ct_id is not None and self._ct_id in g1) or (
+                self._ct_id is None
+                and "<|content_text|>" in self.tokenizer.decode(g1, skip_special_tokens=False)
+            )
+            if not has_ct_1:
+                chunk_forced += 1
+                if self._ct_id is not None and self._msg_model_id is not None:
+                    if self._end_msg_id is not None and (not g1 or g1[-1] != self._end_msg_id):
+                        g1 = [*g1, self._end_msg_id, self._msg_model_id, self._ct_id]
+                    else:
+                        g1 = [*g1, self._msg_model_id, self._ct_id]
+                else:
+                    g1 = [
+                        *g1,
+                        *self.tokenizer.encode(
+                            "<|end_message|><|message_model|><|content_text|>", add_special_tokens=False
+                        ),
+                    ]
+            p_ids = input_ids[b_i][attention_mask[b_i].bool()].tolist()
+            p2_rows.append(b_i)
+            p2_prefixes.append([*p_ids, *g1])
+            p1_gen_by_row.append(g1)
+            p1_done_by_row.append(False)
+
+        p2_tails: dict[int, tuple[list[int], bool]] = {}
+        if p2_rows:
+            max_w2 = max(len(seq) for seq in p2_prefixes)
+            eff_pad = pad_id if pad_id is not None else 0
+            inp2 = torch.full((len(p2_prefixes), max_w2), eff_pad, dtype=torch.long, device=device)
+            attn2 = torch.zeros((len(p2_prefixes), max_w2), dtype=torch.long, device=device)
+            for k_i, seq in enumerate(p2_prefixes):
+                inp2[k_i, max_w2 - len(seq) :] = torch.tensor(seq, dtype=torch.long, device=device)
+                attn2[k_i, max_w2 - len(seq) :] = 1
+            torch.manual_seed(self.seed + gen_step)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(self.seed + gen_step)
+            gen_step += 1
+            phase2_kwargs: dict[str, Any] = {
+                "input_ids": inp2,
+                "attention_mask": attn2,
+                "max_new_tokens": c_cap,
+                "do_sample": do_sample,
+                "use_cache": True,
+                "eos_token_id": eos_id,
+                "pad_token_id": pad_id,
+            }
+            if do_sample:
+                phase2_kwargs["temperature"] = self.temperature
+                phase2_kwargs["top_p"] = self.top_p
+            seq_2 = self.model.generate(**phase2_kwargs)
+            for k_i, b_i in enumerate(p2_rows):
+                g2, hit_eos_2 = trim_fn(seq_2[k_i, max_w2:].tolist())
+                p2_tails[b_i] = ([*p1_gen_by_row[b_i], *g2], hit_eos_2)
+
+        per_row_gen_ids: list[tuple[list[int], bool]] = []
+        for b_i in range(real_bs):
+            if p1_done_by_row[b_i]:
+                per_row_gen_ids.append((p1_gen_by_row[b_i], True))
+            else:
+                per_row_gen_ids.append(p2_tails[b_i])
+        return per_row_gen_ids, chunk_forced, gen_step
+
     def __call__(self, prompts: list[str]) -> list[str]:
         if not prompts:
             return []
@@ -281,6 +674,7 @@ class LocalInklingGenerator:
         was_training = bool(getattr(self.model, "training", False))
         self.model.eval()
         device = next(self.model.parameters()).device
+        is_cuda = device.type == "cuda" and torch.cuda.is_available()
 
         # Group by (role, effort, max_tokens) while preserving exact output index order.
         buckets: dict[tuple[str, str, int], list[tuple[int, str, str]]] = {}
@@ -298,14 +692,52 @@ class LocalInklingGenerator:
             if self.compile_decode_mode
             else None
         )
+        max_bs = max(self.batch_size, int(self.batch_size * self.tail_absorb_ratio))
+        compile_buckets = self._resolve_compile_buckets(max_bs) if compile_cfg is not None else ()
+        transition_ids = self._build_transition_ids() if self.training_think_cap else []
+
+        def _trim_gen(toks: list[int]) -> tuple[list[int], bool]:
+            if eos_id is not None and eos_id in toks:
+                pos = toks.index(eos_id)
+                return toks[: pos + 1], True
+            if pad_id is not None and pad_id != eos_id:
+                while toks and toks[-1] == pad_id:
+                    toks.pop()
+            return toks, False
+
         try:
             with torch.inference_mode():
                 for (role, _effort, max_tok), items in buckets.items():
                     # Length-sort chunks to avoid unnecessary left-padding waste across heterogeneous prompts.
                     sorted_items = sorted(items, key=lambda x: len(x[2]))
-                    n_chunks = max(1, (len(sorted_items) + self.batch_size - 1) // self.batch_size)
-                    for c_i, start in enumerate(range(0, len(sorted_items), self.batch_size), start=1):
-                        chunk = sorted_items[start : start + self.batch_size]
+                    chunks = plan_generation_chunks(
+                        sorted_items,
+                        self.batch_size,
+                        tail_absorb_ratio=self.tail_absorb_ratio,
+                        balance_chunks=self.balance_chunks,
+                    )
+                    n_chunks = len(chunks)
+                    n_std = max(1, (len(sorted_items) + self.batch_size - 1) // self.batch_size)
+                    if n_chunks < n_std:
+                        logger.info(
+                            "LocalInklingGenerator [%s] absorbed tiny tail: %d prompts -> %d balanced chunk(s) %s (saved %d decode pass(es), bs=%d)",
+                            role,
+                            len(sorted_items),
+                            n_chunks,
+                            [len(c) for c in chunks],
+                            n_std - n_chunks,
+                            self.batch_size,
+                        )
+                    elif n_chunks > 1 and min(len(c) for c in chunks) < max(2, self.batch_size // 2):
+                        logger.warning(
+                            "LocalInklingGenerator [%s] small tail chunk detected: chunk_sizes=%s for batch_size=%d (consider raising batch_size or tail_absorb_ratio)",
+                            role,
+                            [len(c) for c in chunks],
+                            self.batch_size,
+                        )
+
+                    for c_i, chunk in enumerate(chunks, start=1):
+                        real_bs = len(chunk)
                         rendered_list = [c[2] for c in chunk]
                         enc = self.tokenizer(
                             rendered_list,
@@ -316,21 +748,45 @@ class LocalInklingGenerator:
                         )
                         input_ids = enc["input_ids"].to(device)
                         attention_mask = enc["attention_mask"].to(device)
+                        prompt_w = input_ids.size(1)
+
+                        # When torch.compile is enabled, pad batch rows up to a fixed compile bucket to avoid recompile storms.
+                        padded_bs = real_bs
+                        if compile_cfg is not None and compile_buckets:
+                            padded_bs = select_compile_bucket(real_bs, buckets=compile_buckets, max_bs=max_bs)
+                            if padded_bs > real_bs:
+                                extra = padded_bs - real_bs
+                                input_ids = torch.cat([input_ids, input_ids[:1].expand(extra, -1).clone()], dim=0)
+                                attention_mask = torch.cat(
+                                    [attention_mask, attention_mask[:1].expand(extra, -1).clone()], dim=0
+                                )
+
                         torch.manual_seed(self.seed + gen_step)
                         if torch.cuda.is_available():
                             torch.cuda.manual_seed_all(self.seed + gen_step)
                         gen_step += 1
 
+                        use_single_pass_think_cap = bool(
+                            self.training_think_cap and self._ct_id is not None and transition_ids
+                        )
+                        t_cap = self.prescriber_think_cap if role == "prescriber" else self.coder_think_cap
+                        c_cap = self.prescriber_code_cap if role == "prescriber" else self.coder_code_cap
+                        eff_max_new = (
+                            min(max_tok, t_cap + len(transition_ids) + c_cap)
+                            if use_single_pass_think_cap
+                            else max_tok
+                        )
+
                         gen_kwargs: dict[str, Any] = {
                             "input_ids": input_ids,
                             "attention_mask": attention_mask,
-                            "max_new_tokens": max_tok,
+                            "max_new_tokens": eff_max_new,
                             "do_sample": do_sample,
                             "use_cache": True,
                             "eos_token_id": eos_id,
                             "pad_token_id": pad_id,
                         }
-                        if compile_cfg is not None and input_ids.size(1) + max_tok <= self.max_cache_len:
+                        if compile_cfg is not None and prompt_w + eff_max_new <= self.max_cache_len:
                             gen_kwargs["cache_implementation"] = "static"
                             gen_kwargs["max_cache_len"] = self.max_cache_len
                             gen_kwargs["compile_config"] = compile_cfg
@@ -338,101 +794,93 @@ class LocalInklingGenerator:
                             gen_kwargs["temperature"] = self.temperature
                             gen_kwargs["top_p"] = self.top_p
 
-                        def _trim_gen(toks: list[int]) -> tuple[list[int], bool]:
-                            if eos_id is not None and eos_id in toks:
-                                pos = toks.index(eos_id)
-                                return toks[: pos + 1], True
-                            if pad_id is not None and pad_id != eos_id:
-                                while toks and toks[-1] == pad_id:
-                                    toks.pop()
-                            return toks, False
+                        eff_prefill_chunk = self._resolve_prefill_chunk_size(padded_bs, prompt_w)
+                        if eff_prefill_chunk is not None:
+                            gen_kwargs["prefill_chunk_size"] = eff_prefill_chunk
 
+                        timer_proc = _GenerationTimingProcessor(sync_cuda=is_cuda)
+                        think_proc: ThinkCapTransitionProcessor | None = None
+                        processors: list[LogitsProcessor] = [timer_proc]
+                        if use_single_pass_think_cap:
+                            assert self._ct_id is not None
+                            think_proc = ThinkCapTransitionProcessor(
+                                prompt_len=prompt_w,
+                                think_cap=min(t_cap, eff_max_new),
+                                content_text_id=self._ct_id,
+                                transition_ids=transition_ids,
+                                end_msg_id=self._end_msg_id,
+                                eos_token_id=eos_id,
+                            )
+                            processors.append(think_proc)
+                        gen_kwargs["logits_processor"] = LogitsProcessorList(processors)
+
+                        if is_cuda:
+                            torch.cuda.synchronize()
                         t_gen = time.perf_counter()
                         chunk_forced = 0
                         per_row_gen_ids: list[tuple[list[int], bool]] = []
-                        if self.training_think_cap:
-                            t_cap = self.prescriber_think_cap if role == "prescriber" else self.coder_think_cap
-                            c_cap = self.prescriber_code_cap if role == "prescriber" else self.coder_code_cap
-                            phase1_kwargs = dict(gen_kwargs)
-                            phase1_kwargs["max_new_tokens"] = min(max_tok, t_cap)
-                            if compile_cfg is not None:
-                                phase1_kwargs.pop("compile_config", None)
-                                phase1_kwargs.pop("cache_implementation", None)
-                                phase1_kwargs.pop("max_cache_len", None)
-                            seq_1 = self.model.generate(**phase1_kwargs)
-                            prompt_w1 = input_ids.size(1)
 
-                            p2_rows: list[int] = []
-                            p2_prefixes: list[list[int]] = []
-                            p1_gen_by_row: list[list[int]] = []
-                            p1_done_by_row: list[bool] = []
-                            for b_i in range(len(chunk)):
-                                g1, hit_eos_1 = _trim_gen(seq_1[b_i, prompt_w1:].tolist())
-                                if hit_eos_1:
-                                    p1_gen_by_row.append(g1)
-                                    p1_done_by_row.append(True)
-                                    continue
-                                has_ct_1 = (self._ct_id is not None and self._ct_id in g1) or (
-                                    self._ct_id is None
-                                    and "<|content_text|>" in self.tokenizer.decode(g1, skip_special_tokens=False)
-                                )
-                                if not has_ct_1:
-                                    chunk_forced += 1
-                                    if self._ct_id is not None and self._msg_model_id is not None:
-                                        if self._end_msg_id is not None and (not g1 or g1[-1] != self._end_msg_id):
-                                            g1 = [*g1, self._end_msg_id, self._msg_model_id, self._ct_id]
-                                        else:
-                                            g1 = [*g1, self._msg_model_id, self._ct_id]
-                                    else:
-                                        g1 = [*g1, *self.tokenizer.encode("<|end_message|><|message_model|><|content_text|>", add_special_tokens=False)]
-                                p_ids = input_ids[b_i][attention_mask[b_i].bool()].tolist()
-                                p2_rows.append(b_i)
-                                p2_prefixes.append([*p_ids, *g1])
-                                p1_gen_by_row.append(g1)
-                                p1_done_by_row.append(False)
-
-                            p2_tails: dict[int, tuple[list[int], bool]] = {}
-                            if p2_rows:
-                                max_w2 = max(len(seq) for seq in p2_prefixes)
-                                eff_pad = pad_id if pad_id is not None else 0
-                                inp2 = torch.full((len(p2_prefixes), max_w2), eff_pad, dtype=torch.long, device=device)
-                                attn2 = torch.zeros((len(p2_prefixes), max_w2), dtype=torch.long, device=device)
-                                for k_i, seq in enumerate(p2_prefixes):
-                                    inp2[k_i, max_w2 - len(seq) :] = torch.tensor(seq, dtype=torch.long, device=device)
-                                    attn2[k_i, max_w2 - len(seq) :] = 1
-                                torch.manual_seed(self.seed + gen_step)
-                                if torch.cuda.is_available():
-                                    torch.cuda.manual_seed_all(self.seed + gen_step)
-                                gen_step += 1
-                                phase2_kwargs = {
-                                    "input_ids": inp2,
-                                    "attention_mask": attn2,
-                                    "max_new_tokens": c_cap,
-                                    "do_sample": do_sample,
-                                    "use_cache": True,
-                                    "eos_token_id": eos_id,
-                                    "pad_token_id": pad_id,
-                                }
-                                if do_sample:
-                                    phase2_kwargs["temperature"] = self.temperature
-                                    phase2_kwargs["top_p"] = self.top_p
-                                seq_2 = self.model.generate(**phase2_kwargs)
-                                for k_i, b_i in enumerate(p2_rows):
-                                    g2, hit_eos_2 = _trim_gen(seq_2[k_i, max_w2:].tolist())
-                                    p2_tails[b_i] = ([*p1_gen_by_row[b_i], *g2], hit_eos_2)
-
-                            for b_i in range(len(chunk)):
-                                if p1_done_by_row[b_i]:
-                                    per_row_gen_ids.append((p1_gen_by_row[b_i], True))
-                                else:
-                                    per_row_gen_ids.append(p2_tails[b_i])
+                        if self.training_think_cap and not use_single_pass_think_cap:
+                            per_row_gen_ids, chunk_forced, gen_step = self._run_two_phase_fallback(
+                                seq_1=None,
+                                input_ids=input_ids[:real_bs],
+                                attention_mask=attention_mask[:real_bs],
+                                real_bs=real_bs,
+                                gen_kwargs=gen_kwargs,
+                                t_cap=t_cap,
+                                c_cap=c_cap,
+                                max_tok=max_tok,
+                                eos_id=eos_id,
+                                pad_id=pad_id,
+                                do_sample=do_sample,
+                                device=device,
+                                gen_step=gen_step,
+                                trim_fn=_trim_gen,
+                            )
                         else:
                             seq_out = self.model.generate(**gen_kwargs)
-                            prompt_w = input_ids.size(1)
-                            for b_i in range(len(chunk)):
-                                per_row_gen_ids.append(_trim_gen(seq_out[b_i, prompt_w:].tolist()))
+                            if think_proc is not None and think_proc.steps_called == 0:
+                                # Stub mock model.generate() ignored logits_processor; fall back cleanly to 2-phase stitch.
+                                per_row_gen_ids, chunk_forced, gen_step = self._run_two_phase_fallback(
+                                    seq_1=seq_out[:real_bs],
+                                    input_ids=input_ids[:real_bs],
+                                    attention_mask=attention_mask[:real_bs],
+                                    real_bs=real_bs,
+                                    gen_kwargs=gen_kwargs,
+                                    t_cap=t_cap,
+                                    c_cap=c_cap,
+                                    max_tok=max_tok,
+                                    eos_id=eos_id,
+                                    pad_id=pad_id,
+                                    do_sample=do_sample,
+                                    device=device,
+                                    gen_step=gen_step,
+                                    trim_fn=_trim_gen,
+                                )
+                            else:
+                                if think_proc is not None:
+                                    chunk_forced = think_proc.forced_count(valid_rows=real_bs)
+                                for b_i in range(real_bs):
+                                    per_row_gen_ids.append(_trim_gen(seq_out[b_i, prompt_w:].tolist()))
 
+                        if is_cuda:
+                            torch.cuda.synchronize()
                         dt_gen = time.perf_counter() - t_gen
+                        dt_prefill = (
+                            max(0.0, min(dt_gen, timer_proc.t_first_token - t_gen))
+                            if timer_proc.t_first_token is not None
+                            else 0.0
+                        )
+                        peak_vram_gb = (
+                            max(
+                                torch.cuda.memory_allocated(device),
+                                torch.cuda.max_memory_allocated(device),
+                            )
+                            / (1024**3)
+                            if is_cuda
+                            else 0.0
+                        )
+
                         chunk_toks = 0
                         chunk_ct = 0
                         chunk_eos = 0
@@ -455,18 +903,31 @@ class LocalInklingGenerator:
                             self.raw_history[(orig_prompt, out_text)] = (reasoning, content, raw_txt)
                             outputs_out[orig_idx] = out_text
                         rs["forced_think_caps"] += chunk_forced
+                        rs["wall_s"] += dt_gen
+                        rs["prefill_s"] += dt_prefill
+                        rs["num_chunks"] += 1
+                        rs["peak_vram_gb"] = max(float(rs["peak_vram_gb"]), peak_vram_gb)
+
+                        decode_s = max(1e-9, dt_gen - dt_prefill)
+                        chunk_tok_s = chunk_toks / decode_s
                         logger.info(
-                            "LocalInklingGenerator [%s chunk %d/%d bs=%d max=%d forced=%d] wall=%.1fs mean_tok=%.1f ct=%.0f%% eos=%.0f%%",
+                            "LocalInklingGenerator [%s chunk %d/%d bs=%d(pad=%d) max=%d pchunk=%s forced=%d] "
+                            "wall=%.2fs prefill=%.2fs tok/s=%.1f mean_tok=%.1f ct=%.0f%% eos=%.0f%% vram=%.2fGB",
                             role,
                             c_i,
                             n_chunks,
-                            len(chunk),
-                            max_tok,
+                            real_bs,
+                            padded_bs,
+                            eff_max_new,
+                            eff_prefill_chunk,
                             chunk_forced,
                             dt_gen,
-                            chunk_toks / max(1, len(chunk)),
-                            100.0 * chunk_ct / max(1, len(chunk)),
-                            100.0 * chunk_eos / max(1, len(chunk)),
+                            dt_prefill,
+                            chunk_tok_s,
+                            chunk_toks / max(1, real_bs),
+                            100.0 * chunk_ct / max(1, real_bs),
+                            100.0 * chunk_eos / max(1, real_bs),
+                            peak_vram_gb,
                         )
         finally:
             self.tokenizer.padding_side = orig_side
