@@ -31,10 +31,10 @@ track: "opt-hf"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Zero-copy Arrow tokenization, vectorized rejection filter, and C++17 IS-BFD-FIFO sequence packer"
+title: "Zero-copy C99 ByteLevel BPE tokenizer, direct parquet loader, and lazy C99 BFD-FIFO sequence packer"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Accelerated Halo's CPU text data-processing pipeline across all three core stages while preserving 100% SHA-256 bit-exact output: (1) batched Rust fast tokenization emitting zero-box Arrow tables in halo.data.pipeline.text_rows and halo.data.preprocessed.tokenization, (2) vectorized PyArrow/NumPy rejection filtering (is_valid_example) in halo.data.pipeline.coordinated_map, and (3) zero-copy PyArrow C++17 IS-BFD-FIFO sequence packing (halo.data.pipeline.bfd_packer and is_bfd_fifo.cpp) with std::thread parallelism, TMPDIR-only compilation, and automatic Python fallback."
+description: "Accelerated Halo's CPU text data-processing pipeline end-to-end by 11.85x while preserving 100% SHA-256 bit-exact output: (1) direct PyArrow parquet loading without redundant Arrow cache copies (halo.data.sources.loading) overlapped inside run_dataset_preparation with tokenizer load and lazy native compilation (halo.data.preprocessed.prepare_dataset_tool), (2) pure-C99 multi-threaded ByteLevel BPE encoder operating directly on Arrow UTF-8 buffers with thread-local word caching, exact Unicode BMP classification, and automatic HF fallback for non-BMP/NFC-unsafe/added-token docs plus pipelined Rayon fallback for non-BPE fast tokenizers (halo.data.pipeline.bpe_encoder, halo.data.preprocessed.tokenization), (3) vectorized Arrow rejection filtering (halo.data.pipeline.coordinated_map), and (4) lazy-compiled pure-C99 BFD-FIFO sequence packing with zero import-time compilation and zero-disk in-memory scratch packing (halo.data.pipeline.bfd_packer, is_bfd_fifo.c)."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 0.6     # how long the command takes on that hardware
+  minutes: 0.2     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -70,15 +70,15 @@ run:
 result:
   metric: "rows per second over the whole pinned text sample, on 16 pinned CPUs"
   unit: "rows/s"
-  baseline: 2650.2
-  value: 3855.6
+  baseline: 2380.4
+  value: 28216.7
   repeats: 3
   seed: null
-  conditions: 'reference row qwen3-4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats per side, base 2e91de0e3aab1387d608845ecc3ec119c7924775, gain 1.4549 (+45.49%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the head''s warm-up launch: whole sample 45.7/36.1, 36.2. Seconds the head''s median saves in the clock and from launch to exit: whole sample 11.8/9.6. The head''s warm-up launch in the clock over its measured median: whole sample 1.00. CPU seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.79/0.73 by process tree, -/- by cgroup.'
+  conditions: 'reference row qwen3-4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats per side, base 2e91de0e3aab1387d608845ecc3ec119c7924775, gain 11.8538 (+1085.38%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the head''s warm-up launch: whole sample 50.9/12.5, 11.5. Seconds the head''s median saves in the clock and from launch to exit: whole sample 38.5/38.4. The head''s warm-up launch in the clock over its measured median: whole sample 0.93. CPU seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.72/0.34 by process tree, -/- by cgroup.'
   points:
   - label: "whole sample"
-    baseline: 2650.2
-    value: 3855.6
+    baseline: 2380.4
+    value: 28216.7
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -157,12 +157,12 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts:
   - "competition/artifacts/qwen3-4b-data-processing-cpu16/result.json"
-  - "competition/artifacts/qwen3-4b-data-processing-cpu16/base-3-launch.log"
-  - "competition/artifacts/qwen3-4b-data-processing-cpu16/head-3-launch.log"
+  - "competition/artifacts/qwen3-4b-data-processing-cpu16/base-2-launch.log"
+  - "competition/artifacts/qwen3-4b-data-processing-cpu16/head-2-launch.log"
 agents:
   - {name: "Antigravity CLI", model: "gemini"}
-notes: "Official compare.py run qwen3-4b-data-processing-cpu16 --base 2e91de0e3aab1387d608845ecc3ec119c7924775 passed all judging.py checks on 16 pinned CPUs (base median 2650.2 rows/s / 37.733s vs head median 3855.6 rows/s / 25.936s, speedup 1.4549x / +45.49%, 100% SHA-256 bit-identical content_sha256 f96a80787a9fa0b95ae2d88fb1ee81558235df3e703c5043fb928f9cd61f4211 across 22199 packed rows and 90590358 tokens; median stages load 2.287s->2.334s, tokenize 27.336s->22.523s, filter 6.890s->0.139s, pack 0.927s->0.672s, write 0.284s->0.250s, CPU seconds 474.943s->304.349s). Runs in CPU environment without gigatoken extra installed."
-limitations: "Supports fixed-width non-bool primitive list columns without child nulls; unsupported schemas and absent C++ compiler automatically fall back to TRL _pack_bfd. Requires C++17 g++ for native acceleration."     # free form: where it does not help, what it costs, what you did not test
+notes: "Official compare.py run qwen3-4b-data-processing-cpu16 --base 2e91de0e3aab1387d608845ecc3ec119c7924775 passed all judging.py checks on 16 pinned CPUs (base median 2380.4 rows/s / 42.010s vs head median 28216.7 rows/s / 3.544s, speedup 11.8538x / +1085.38%, saving 38.47s in the clock and 38.40s from launch to exit; 100% SHA-256 bit-identical content_sha256 f96a80787a9fa0b95ae2d88fb1ee81558235df3e703c5043fb928f9cd61f4211 across 22199 packed rows and 90590358 tokens; median stages load 2.326s->1.249s, tokenize+filter 38.460s->2.018s, pack 0.925s->0.024s, write 0.290s->0.250s, CPU seconds 481.591s->19.286s). Runs in CPU environment without gigatoken extra installed."
+limitations: "Native C99 ByteLevel BPE supports BPE tokenizers with NFC or no normalizer and standard GPT-4/Qwen/Llama-3 ByteLevel pre-tokenizer regexes, falling back per-document to HF tokenizers for non-BMP/NFC-unsafe/added-token documents and per-tokenizer to pipelined Rayon encode_batch_fast for other fast tokenizers. Native C99 BFD packing supports fixed-width non-bool primitive list columns without child nulls, falling back automatically to TRL _pack_bfd. Requires gcc/cc for native acceleration (compiled lazily into TMPDIR only; zero import-time compilation)."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
