@@ -12,7 +12,14 @@ from typing import Any
 import pytest
 import torch
 from peft import LoraConfig, PeftModel, get_peft_model
-from transformers import CompileConfig, Inkling2LoopForCausalLM, Inkling2LoopTextConfig, PretrainedConfig
+from transformers import (
+    CompileConfig,
+    Inkling2LoopConfig,
+    Inkling2LoopForCausalLM,
+    Inkling2LoopForConditionalGeneration,
+    Inkling2LoopTextConfig,
+    PretrainedConfig,
+)
 
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.rewards.samples import ScoringSample
@@ -21,6 +28,10 @@ from halo.rewards.terms import WhiteCircleTerm
 from scripts.environments.inference import eval_kernelforge, local_hf_generator
 from scripts.environments.inference.local_hf_generator import (
     LocalInklingGenerator,
+    _cache_kwarg_name,
+    _GenerationTimingProcessor,
+    _model_supports_logits_to_keep,
+    _unwrap_base_causal_lm,
     load_local_hf_model_and_tokenizer,
     maybe_merge_peft_adapter,
     select_compile_prompt_bucket,
@@ -466,3 +477,245 @@ def test_audit_trajectories_whitecircle_cli_and_mock_scoring(tmp_path: Path) -> 
     assert len(scored_lines) == 5
     assert sum(1 for r in scored_lines if r["whitecircle_flagged"]) == 3
     assert sum(1 for r in scored_lines if r["whitecircle_error"] is not None) == 1
+
+
+def test_eager_chunked_prefill_compiled_decode_two_frames_zero_recompiles_and_parity() -> None:
+    """V4 Fix 1 regression: prefill_chunk_size + compile_decode_mode='default' runs eager chunked prefill
+    via _eager_prefill_only, compiles 2 frames total with 0 recompiles across heterogeneous prompt_w chunks,
+    matches eager bit-for-bit, and caps StaticCache auto prefill_chunk_size to <=256 (budget=8192)."""
+    apply_inkling2_patches()
+    torch._dynamo.reset()
+
+    model = _make_tiny_inkling2_loop(seed=41)
+    tok = _VarLenTokenizer()
+    # Two chunks of batch_size=2 with very different prompt widths (16 vs 30, 30 not divisible by 8).
+    prompts = [
+        "a" * 11,
+        "b" * 13,
+        "c" * 22,
+        "d" * 27,
+    ]
+    max_new = 6
+
+    eager_gen = LocalInklingGenerator(
+        model,
+        tok,
+        system_prompt="",
+        batch_size=2,
+        temperature=0.0,
+        max_tokens_override=max_new,
+        compile_decode_mode=None,
+        tail_absorb_ratio=1.0,
+        compact_finished=False,
+    )
+    eager_outs = eager_gen(prompts)
+
+    compiled_gen = LocalInklingGenerator(
+        model,
+        tok,
+        system_prompt="",
+        batch_size=2,
+        temperature=0.0,
+        max_tokens_override=max_new,
+        compile_decode_mode="default",
+        compile_bucket_sizes=(2,),
+        prefill_chunk_size=8,
+        max_cache_len=64,
+        tail_absorb_ratio=1.0,
+        compact_finished=False,
+    )
+
+    def _cpu_compile_cfg() -> CompileConfig:
+        cfg = CompileConfig(mode="default", fullgraph=False)
+        cfg._compile_all_devices = True
+        return cfg
+
+    compiled_gen._build_compile_config = _cpu_compile_cfg  # type: ignore[method-assign]
+
+    call_log: list[dict[str, Any]] = []
+    orig_generate = model.generate
+    base_frames_ok = int(torch._dynamo.utils.counters["frames"]["ok"])
+    base_frames_total = int(torch._dynamo.utils.counters["frames"]["total"])
+
+    def _spy_generate(*args: Any, **kwargs: Any) -> Any:
+        out = orig_generate(*args, **kwargs)
+        inp = kwargs["input_ids"]
+        call_log.append(
+            {
+                "shape": (int(inp.size(0)), int(inp.size(1))),
+                "prefill_chunk_size": kwargs.get("prefill_chunk_size"),
+                "frames_ok": int(torch._dynamo.utils.counters["frames"]["ok"]) - base_frames_ok,
+                "frames_total": int(torch._dynamo.utils.counters["frames"]["total"]) - base_frames_total,
+            }
+        )
+        return out
+
+    model.generate = _spy_generate  # type: ignore[method-assign]
+    try:
+        compiled_outs = compiled_gen(prompts)
+    finally:
+        model.generate = orig_generate  # type: ignore[method-assign]
+
+    assert len(call_log) == 2
+    assert call_log[0]["shape"][0] == 2 and call_log[1]["shape"][0] == 2
+    assert call_log[0]["shape"][1] != call_log[1]["shape"][1]
+    assert call_log[0]["prefill_chunk_size"] == 8
+    assert call_log[1]["prefill_chunk_size"] == 8
+    assert hasattr(model, "_compiled_call")
+    # Compiled q_len=1 decode compiles exactly 2 frames total and 0 recompiles across heterogeneous prompt_w!
+    assert call_log[0]["frames_total"] == 2
+    assert call_log[0]["frames_ok"] == 2
+    assert call_log[1]["frames_total"] == 2
+    assert call_log[1]["frames_ok"] == 2
+    assert compiled_outs == eager_outs
+    # _eager_prefill_only must leave zero residue on the model instance.
+    assert "_prefill" not in model.__dict__
+
+    # Verify StaticCache prefill budget (8192) + <=256 cap keeps bs=32 StaticCache VRAM at ~78-82 GB on H200.
+    auto_gen = LocalInklingGenerator(model, tok, batch_size=32, temperature=0.0, compile_decode_mode="default")
+    assert auto_gen._resolve_prefill_chunk_size(32, 2048, static_compile=True) == 256
+    assert auto_gen._resolve_prefill_chunk_size(32, 320, static_compile=True) == 256
+    assert auto_gen._resolve_prefill_chunk_size(16, 2048, static_compile=True) == 256
+    assert auto_gen._resolve_prefill_chunk_size(64, 1536, static_compile=True) == 128
+
+
+def test_model_supports_logits_to_keep_bare_and_merged_inkling2() -> None:
+    """V4 Fix 2 regression: _unwrap_base_causal_lm must not unwrap PreTrainedModel.base_model on bare or
+    merge_and_unload() Inkling2Loop models, so _model_supports_logits_to_keep() returns True."""
+    bare_causal = _make_tiny_inkling2_loop(seed=29)
+    assert _unwrap_base_causal_lm(bare_causal) is bare_causal
+    assert _model_supports_logits_to_keep(bare_causal) is True
+    assert _cache_kwarg_name(bare_causal) == "cache"
+
+    vlm_cfg = Inkling2LoopConfig(
+        text_config=bare_causal.config,
+        vision_config={
+            "text_hidden_size": bare_causal.config.hidden_size,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+        },
+    )
+    bare_vlm = Inkling2LoopForConditionalGeneration(vlm_cfg).eval()
+    assert _unwrap_base_causal_lm(bare_vlm) is bare_vlm
+    assert _model_supports_logits_to_keep(bare_vlm) is True
+    assert _cache_kwarg_name(bare_vlm) == "cache"
+
+    peft_causal = get_peft_model(
+        _make_tiny_inkling2_loop(seed=31),
+        LoraConfig(r=2, lora_alpha=4, target_modules=["linear"], bias="none"),
+    ).eval()
+    assert _model_supports_logits_to_keep(peft_causal) is True
+    assert _cache_kwarg_name(peft_causal) == "cache"
+
+    merged_causal = maybe_merge_peft_adapter(peft_causal, merge_adapter=True)
+    assert not isinstance(merged_causal, PeftModel)
+    assert _unwrap_base_causal_lm(merged_causal) is merged_causal
+    assert _model_supports_logits_to_keep(merged_causal) is True
+    assert _cache_kwarg_name(merged_causal) == "cache"
+
+
+def test_compacting_prefill_logits_copy_does_not_pin_full_sequence_storage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """V4 Fix 3 regression: prefill logits slicing uses copy=True so sub_logits/next_logits never share storage
+    with full-sequence [pbs, pw, V] pf_out.logits tensors."""
+    vocab_size = 64
+    prompt_w = 16
+    pf_storage_ptrs: list[int] = []
+    pf_storage_nbytes: list[int] = []
+
+    class _FullSeqLogitsStub(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(1))
+            self.config = PretrainedConfig(model_type="stub", use_cache=True)
+
+        def prepare_inputs_for_generation(self, input_ids: torch.Tensor, **kwargs: Any) -> dict[str, Any]:
+            return {"input_ids": input_ids, **kwargs}
+
+        # Intentionally omits logits_to_keep so full [pbs, pw, V] float32 logits are returned on CPU.
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            attention_mask: torch.Tensor | None = None,
+            position_ids: torch.Tensor | None = None,
+            past_key_values: Any = None,
+            use_cache: bool = True,
+        ) -> Any:
+            bsz, seq_len = input_ids.shape
+            logits = torch.randn((bsz, seq_len, vocab_size), dtype=torch.float32, device=input_ids.device)
+            if seq_len > 1:
+                pf_storage_ptrs.append(int(logits.untyped_storage().data_ptr()))
+                pf_storage_nbytes.append(int(logits.untyped_storage().nbytes()))
+            kv = (torch.zeros((bsz, 1, seq_len, 4), dtype=torch.float32, device=input_ids.device),)
+            return type("_Out", (), {"logits": logits, "past_key_values": (kv,)})()
+
+    stub = _FullSeqLogitsStub().eval()
+    assert _model_supports_logits_to_keep(stub) is False
+    gen = LocalInklingGenerator(stub, _VarLenTokenizer(), batch_size=4, temperature=0.0, compact_finished=True)
+
+    inp = torch.randint(10, 50, (4, prompt_w), dtype=torch.long)
+    mask = torch.ones_like(inp)
+
+    # 1. Micro-batched prefill path (eff_prefill_bs=2 < real_bs=4): inspect exact sub_logits tensors passed to torch.cat.
+    cat_inputs: list[list[torch.Tensor]] = []
+    orig_cat = torch.cat
+
+    def _spy_cat(tensors: Any, dim: int = 0, **kwargs: Any) -> torch.Tensor:
+        t_list = list(tensors)
+        if t_list and t_list[0].ndim == 2 and t_list[0].shape == (2, vocab_size) and dim == 0:
+            cat_inputs.append(t_list)
+        return orig_cat(t_list, dim=dim, **kwargs)
+
+    monkeypatch.setattr(torch, "cat", _spy_cat)
+    pf_storage_ptrs.clear()
+    pf_storage_nbytes.clear()
+    with torch.inference_mode():
+        gen._generate_with_row_compaction(
+            input_ids=inp,
+            attention_mask=mask,
+            max_new_tokens=1,
+            do_sample=False,
+            eos_id=EOS_ID,
+            pad_id=PAD_ID,
+            timer_proc=_GenerationTimingProcessor(sync_cuda=False),
+            think_proc=None,
+            eff_prefill_bs=2,
+            trim_fn=lambda toks: (toks, False),
+        )
+    assert len(pf_storage_ptrs) == 2
+    assert len(cat_inputs) == 1 and len(cat_inputs[0]) == 2
+    for sub_t, pf_ptr, pf_nbytes in zip(cat_inputs[0], pf_storage_ptrs, pf_storage_nbytes, strict=True):
+        assert int(sub_t.untyped_storage().data_ptr()) != pf_ptr
+        assert int(sub_t.untyped_storage().nbytes()) == 2 * vocab_size * 4
+        assert int(sub_t.untyped_storage().nbytes()) < pf_nbytes
+
+    # 2. Single-batch prefill path (eff_prefill_bs == real_bs == 4): inspect next_logits received by timer_proc.
+    seen_next_logits: list[torch.Tensor] = []
+
+    class _SpyTimer(_GenerationTimingProcessor):
+        def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
+            seen_next_logits.append(scores)
+            return super().__call__(input_ids, scores)
+
+    pf_storage_ptrs.clear()
+    pf_storage_nbytes.clear()
+    with torch.inference_mode():
+        gen._generate_with_row_compaction(
+            input_ids=inp,
+            attention_mask=mask,
+            max_new_tokens=1,
+            do_sample=False,
+            eos_id=EOS_ID,
+            pad_id=PAD_ID,
+            timer_proc=_SpyTimer(sync_cuda=False),
+            think_proc=None,
+            eff_prefill_bs=4,
+            trim_fn=lambda toks: (toks, False),
+        )
+    assert len(pf_storage_ptrs) == 1
+    assert len(seen_next_logits) == 1
+    nl = seen_next_logits[0]
+    assert int(nl.untyped_storage().data_ptr()) != pf_storage_ptrs[0]
+    assert int(nl.untyped_storage().nbytes()) == 4 * vocab_size * 4
+    assert int(nl.untyped_storage().nbytes()) < pf_storage_nbytes[0]

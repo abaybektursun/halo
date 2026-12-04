@@ -386,10 +386,58 @@ def _unwrap_base_causal_lm(model: Any) -> Any:
     if hasattr(target, "get_base_model") and callable(target.get_base_model):
         with contextlib.suppress(Exception):
             target = target.get_base_model()
-    elif hasattr(target, "base_model"):
+    elif hasattr(target, "peft_config") and hasattr(target, "base_model"):
         base = target.base_model
         target = getattr(base, "model", base)
     return target
+
+
+@contextlib.contextmanager
+def _eager_prefill_only(model: Any) -> Any:
+    """Run ``model._prefill`` eagerly (``disable_compile=True``) while keeping compiled ``q_len=1`` decode."""
+    targets: list[Any] = []
+    for candidate in (model, _unwrap_base_causal_lm(model)):
+        if candidate is not None and hasattr(candidate, "_prefill") and all(candidate is not t for t in targets):
+            targets.append(candidate)
+
+    saved: list[tuple[Any, bool, Any]] = []
+    try:
+        for target in targets:
+            inst_dict = getattr(target, "__dict__", {})
+            had_inst_attr = "_prefill" in inst_dict
+            prev_attr = inst_dict.get("_prefill")
+            orig_prefill = target._prefill
+
+            def _make_wrapper(orig_fn: Any) -> Any:
+                def _wrapped_prefill(*args: Any, **kwargs: Any) -> Any:
+                    gen_cfg = kwargs.get("generation_config")
+                    if gen_cfg is None and len(args) >= 2:
+                        gen_cfg = args[1]
+                    if gen_cfg is None:
+                        return orig_fn(*args, **kwargs)
+                    had_attr = hasattr(gen_cfg, "disable_compile")
+                    orig_disable = getattr(gen_cfg, "disable_compile", False)
+                    gen_cfg.disable_compile = True
+                    try:
+                        return orig_fn(*args, **kwargs)
+                    finally:
+                        if had_attr:
+                            gen_cfg.disable_compile = orig_disable
+                        elif hasattr(gen_cfg, "disable_compile"):
+                            delattr(gen_cfg, "disable_compile")
+
+                return _wrapped_prefill
+
+            target._prefill = _make_wrapper(orig_prefill)
+            saved.append((target, had_inst_attr, prev_attr))
+        yield
+    finally:
+        for target, had_inst_attr, prev_attr in reversed(saved):
+            if had_inst_attr:
+                target._prefill = prev_attr
+            else:
+                with contextlib.suppress(AttributeError):
+                    delattr(target, "_prefill")
 
 
 def _cache_kwarg_name(model: Any) -> str | None:
@@ -406,11 +454,13 @@ def _cache_kwarg_name(model: Any) -> str | None:
 
 
 def _model_supports_logits_to_keep(model: Any) -> bool:
-    target = _unwrap_base_causal_lm(model)
-    try:
-        return "logits_to_keep" in inspect.signature(target.forward).parameters
-    except (TypeError, ValueError):
-        return False
+    for candidate in (model, _unwrap_base_causal_lm(model)):
+        try:
+            if "logits_to_keep" in inspect.signature(candidate.forward).parameters:
+                return True
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return False
 
 
 def _model_supports_compacting_decode(model: Any) -> bool:
@@ -662,13 +712,23 @@ class LocalInklingGenerator:
             return None
         return CompileConfig(mode=self.compile_decode_mode, fullgraph=False)
 
-    def _resolve_prefill_chunk_size(self, eff_bs: int, prompt_len: int) -> int | None:
+    def _resolve_prefill_chunk_size(
+        self, eff_bs: int, prompt_len: int, *, static_compile: bool = False
+    ) -> int | None:
         if prompt_len <= 1 or not _model_supports_prefill_chunk_size(self.model):
             return None
         if self.prefill_chunk_size is not None:
-            return self.prefill_chunk_size if 0 < self.prefill_chunk_size < prompt_len else None
-        if self.prefill_token_budget > 0 and eff_bs * prompt_len > self.prefill_token_budget:
-            raw_c = max(128, (self.prefill_token_budget // max(1, eff_bs) // 64) * 64)
+            chunk = min(self.prefill_chunk_size, 256) if static_compile else self.prefill_chunk_size
+            return chunk if 0 < chunk < prompt_len else None
+        budget = (
+            min(self.prefill_token_budget, 8192)
+            if (static_compile and self.prefill_token_budget > 0)
+            else self.prefill_token_budget
+        )
+        if budget > 0 and eff_bs * prompt_len > budget:
+            raw_c = max(128, (budget // max(1, eff_bs) // 64) * 64)
+            if static_compile:
+                raw_c = min(raw_c, 256)
             return raw_c if raw_c < prompt_len else None
         return None
 
@@ -729,7 +789,7 @@ class LocalInklingGenerator:
                 if use_ltk:
                     pf_kw["logits_to_keep"] = 1
                 pf_out = self.model(**pf_kw)
-                sub_logits.append(pf_out.logits[:, -1, :].to(dtype=torch.float32, device=device))
+                sub_logits.append(pf_out.logits[:, -1, :].to(dtype=torch.float32, device=device, copy=True))
                 sub_caches.append(_extract_cache_from_outputs(pf_out))
                 del pf_out
             next_logits = torch.cat(sub_logits, dim=0)
@@ -745,7 +805,7 @@ class LocalInklingGenerator:
             if use_ltk:
                 pf_kw["logits_to_keep"] = 1
             pf_out = self.model(**pf_kw)
-            next_logits = pf_out.logits[:, -1, :].to(dtype=torch.float32, device=device)
+            next_logits = pf_out.logits[:, -1, :].to(dtype=torch.float32, device=device, copy=True)
             cache = _extract_cache_from_outputs(pf_out)
             del pf_out
 
@@ -831,7 +891,7 @@ class LocalInklingGenerator:
             if use_ltk:
                 step_kw["logits_to_keep"] = 1
             step_out = self.model(**step_kw)
-            next_logits = step_out.logits[:, -1, :].to(dtype=torch.float32, device=device)
+            next_logits = step_out.logits[:, -1, :].to(dtype=torch.float32, device=device, copy=True)
             cache = _extract_cache_from_outputs(step_out)
 
         per_row = [trim_fn(generated_by_orig[i]) for i in range(real_bs)]
@@ -1215,7 +1275,9 @@ class LocalInklingGenerator:
                             gen_kwargs["temperature"] = self.temperature
                             gen_kwargs["top_p"] = self.top_p
 
-                        eff_prefill_chunk = self._resolve_prefill_chunk_size(padded_bs, prompt_w)
+                        eff_prefill_chunk = self._resolve_prefill_chunk_size(
+                            padded_bs, prompt_w, static_compile=can_use_static_compile
+                        )
                         if eff_prefill_chunk is not None:
                             gen_kwargs["prefill_chunk_size"] = eff_prefill_chunk
 
@@ -1285,7 +1347,13 @@ class LocalInklingGenerator:
                                 trim_fn=_trim_gen,
                             )
                         else:
-                            seq_out = self.model.generate(**gen_kwargs)
+                            prefill_ctx = (
+                                _eager_prefill_only(self.model)
+                                if (can_use_static_compile and eff_prefill_chunk is not None)
+                                else contextlib.nullcontext()
+                            )
+                            with prefill_ctx:
+                                seq_out = self.model.generate(**gen_kwargs)
                             if think_proc is not None and think_proc.steps_called == 0:
                                 # Stub mock model.generate() ignored logits_processor; fall back cleanly to 2-phase stitch.
                                 per_row_gen_ids, chunk_forced, gen_step = self._run_two_phase_fallback(

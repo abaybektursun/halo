@@ -204,7 +204,8 @@ _PRESCRIBER_SCHEMA_GUIDE = (
 _CONCISE_CODER_DIRECTIVE = (
     "Output ONLY clean, concise Python inside a single ```python block: write ONE concise `@triton.jit` kernel "
     "immediately followed by `class ModelNew(nn.Module)` (no verbose docstrings, comments, debug prints, "
-    "self-tests, or redundant helpers) so your code never truncates. "
+    "self-tests, or redundant helpers) so your code never truncates; reason from hardware physics without quoting "
+    "prescription tags. "
     "Specialize unit inner stride (`1` instead of runtime `stride_d`) on `.contiguous()` tensors for "
     "vectorized `ld.global.v4`, fuse all ops into ONE `@triton.jit` launch, never call `tl.tanh`/`tl.math.tanh` "
     "(use `2.0 * tl.sigmoid(2.0 * z) - 1.0`), and never pass `do_not_specialize` at kernel launch."
@@ -1119,6 +1120,7 @@ class PrescriberCoderCollector:
         *,
         num_plans: int = 3,
         coders_per_slot: int = 3,
+        null_plan_coders: int | None = None,
         include_null_plan: bool = True,
         enable_turn1: bool = True,
         turn1_branches: int = 2,
@@ -1133,6 +1135,8 @@ class PrescriberCoderCollector:
             coders_per_slot=coders_per_slot,
             turn1_coders_per_parent=turn1_coders_per_parent,
         )
+        if null_plan_coders is not None:
+            require_int(type(self).__name__, ge=1, null_plan_coders=null_plan_coders)
         require_finite(
             type(self).__name__,
             gt=0,
@@ -1144,6 +1148,7 @@ class PrescriberCoderCollector:
         self.env = env
         self.num_plans = int(num_plans)
         self.coders_per_slot = int(coders_per_slot)
+        self.null_plan_coders: int | None = int(null_plan_coders) if null_plan_coders is not None else None
         self.include_null_plan = bool(include_null_plan)
         self.enable_turn1 = bool(enable_turn1)
         self.turn1_branches = int(turn1_branches)
@@ -1245,6 +1250,12 @@ class PrescriberCoderCollector:
             ver = self.env.verify_source_for_spec(spec, code)
             rb = self.env._compute_breakdown_from_result(spec, ver)
             _, flags = _worker_telemetry_flags(ver, arch)
+            if plan is not None:
+                flags["plan_json"] = (
+                    plan.to_compact_json()
+                    if isinstance(plan, StrategistPlan)
+                    else (plan if isinstance(plan, str) else json.dumps(plan, separators=(",", ":")))
+                )
             feedback_xml = str(ver.get("privileged_feedback", "")).strip()
             if not feedback_xml:
                 feedback_xml = (
@@ -1382,7 +1393,12 @@ class PrescriberCoderCollector:
                     fams.append(str(plan.layout_family))
                     plan_refs.append(plan)
             if self.include_null_plan:
-                for _ in range(self.coders_per_slot):
+                n_null = (
+                    self.null_plan_coders
+                    if (self.num_plans > 0 and self.null_plan_coders is not None)
+                    else self.coders_per_slot
+                )
+                for _ in range(n_null):
                     p_prompts.append(format_coder_turn0_prompt(prefix, None))
                     sids.append(NULL_PLAN_ID)
                     fams.append(NULL_PLAN_ID)

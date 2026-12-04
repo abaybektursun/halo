@@ -77,6 +77,7 @@ def _score_and_filter_config(
     cfg: _ParsedTritonConfig,
     hw: HardwareSpec,
     uses_tl_dot: bool,
+    elem_bytes: int = 2,
 ) -> tuple[bool, float, str]:
     if cfg.num_warps not in (1, 2, 4, 8, 16, 32):
         return False, -1e9, f"invalid num_warps={cfg.num_warps}"
@@ -100,11 +101,12 @@ def _score_and_filter_config(
     if uses_tl_dot and hw.supports_wgmma and bm is not None and bm < hw.min_dot_bm:
         return False, -1e9, f"SM90 wgmma requires BM>={hw.min_dot_bm}, got {bm}"
 
+    eb = max(1, int(elem_bytes))
     est_smem = 0
     if bm and bn and bk:
-        est_smem = (bm * bk + bk * bn) * 2 * cfg.num_stages
+        est_smem = (bm * bk + bk * bn) * eb * cfg.num_stages
     elif bm and bk:
-        est_smem = bm * bk * 2 * cfg.num_stages
+        est_smem = bm * bk * eb * cfg.num_stages
     if est_smem > hw.max_shared_bytes_per_sm:
         return False, -1e9, f"est_smem={est_smem}B > {hw.max_shared_bytes_per_sm}B"
 
@@ -235,11 +237,42 @@ def _try_eval_config_listcomp(node: ast.ListComp) -> list[_ParsedTritonConfig] |
     return None
 
 
+def _infer_elem_bytes(
+    ref_src: str = "",
+    *,
+    base_inputs: list[Any] | None = None,
+    ref_mod: Any = None,
+    req_elem_bytes: int | None = None,
+    req_dtype: str | None = None,
+) -> int:
+    """Infer element byte width (4 for float32, 2 for bf16/fp16) for SMEM autotune config capping."""
+    if req_elem_bytes is not None and int(req_elem_bytes) > 0:
+        return int(req_elem_bytes)
+    if base_inputs:
+        fp_sizes = [t.element_size() for t in base_inputs if isinstance(t, torch.Tensor) and t.is_floating_point()]
+        if fp_sizes:
+            return max(fp_sizes)
+    if ref_mod is not None and hasattr(ref_mod, "parameters"):
+        p_sizes = [p.element_size() for p in ref_mod.parameters() if isinstance(p, torch.Tensor) and p.is_floating_point()]
+        if p_sizes:
+            return max(p_sizes)
+    if req_dtype:
+        norm = str(req_dtype).strip().lower()
+        if norm in ("bfloat16", "float16", "bf16", "fp16", "torch.bfloat16", "torch.float16"):
+            return 2
+        if norm in ("float32", "fp32", "float", "torch.float32"):
+            return 4
+    if ref_src and "torch.float32" in ref_src and "torch.bfloat16" not in ref_src and "torch.float16" not in ref_src:
+        return 4
+    return 2
+
+
 def runtime_cap_autotune_configs(
     configs: list[Any],
     max_configs: int = 4,
     target_arch: str = "SM89",
     uses_tl_dot: bool = False,
+    elem_bytes: int = 2,
 ) -> list[Any]:
     """Runtime fallback capper injected when @triton.autotune configs are dynamic expressions."""
     hw = resolve_hardware_spec(target_arch)
@@ -252,7 +285,7 @@ def runtime_cap_autotune_configs(
             num_ctas=int(getattr(cfg, "num_ctas", 1)),
             extra_kw={},
         )
-        ok, sc, _ = _score_and_filter_config(parsed, hw, uses_tl_dot)
+        ok, sc, _ = _score_and_filter_config(parsed, hw, uses_tl_dot, elem_bytes=elem_bytes)
         if ok:
             scored.append((sc, -idx, cfg))
     if not scored:
@@ -265,9 +298,11 @@ def cap_autotune_configs(
     source: str,
     target_arch: TargetHardware = "SM89",
     max_configs: int = 4,
+    elem_bytes: int = 2,
 ) -> tuple[str, AutotuneBombReport]:
     """Parse candidate AST and deterministically cap/strip @triton.autotune configs to <= max_configs."""
     hw = resolve_hardware_spec(target_arch)
+    eb = max(1, int(elem_bytes))
     tree = ast.parse(source)
     orig_total = 0
     kept_total = 0
@@ -320,7 +355,7 @@ def cap_autotune_configs(
                 local_dropped_invalid = 0
                 valid_scored: list[tuple[float, int, _ParsedTritonConfig]] = []
                 for idx, cfg in enumerate(parsed_list):
-                    ok, sc, rsn = _score_and_filter_config(cfg, hw, uses_dot)
+                    ok, sc, rsn = _score_and_filter_config(cfg, hw, uses_dot, elem_bytes=eb)
                     if ok:
                         valid_scored.append((sc, -idx, cfg))
                     else:
@@ -341,6 +376,15 @@ def cap_autotune_configs(
                                 fallback.kwargs_dict["BLOCK_M"] = max(64, fallback.kwargs_dict["BLOCK_M"])
                             if "BM" in fallback.kwargs_dict:
                                 fallback.kwargs_dict["BM"] = max(64, fallback.kwargs_dict["BM"])
+                        ok_fb, _, _ = _score_and_filter_config(fallback, hw, uses_dot, elem_bytes=eb)
+                        if not ok_fb:
+                            for k_name in ("BLOCK_N", "BN", "BLOCK_K", "BK"):
+                                if k_name in fallback.kwargs_dict and fallback.kwargs_dict[k_name] > 32:
+                                    fallback.kwargs_dict[k_name] = 32
+                            for m_name in ("BLOCK_M", "BM"):
+                                if m_name in fallback.kwargs_dict and fallback.kwargs_dict[m_name] > 64:
+                                    fallback.kwargs_dict[m_name] = 64
+                        fallback.ast_node = None
                         kept_cfgs = [fallback]
                     kept_total += len(kept_cfgs)
                     new_list_node = ast.List(
@@ -362,6 +406,7 @@ def cap_autotune_configs(
                         ast.keyword(arg="max_configs", value=ast.Constant(value=max_configs)),
                         ast.keyword(arg="target_arch", value=ast.Constant(value=hw.arch_key)),
                         ast.keyword(arg="uses_tl_dot", value=ast.Constant(value=uses_dot)),
+                        ast.keyword(arg="elem_bytes", value=ast.Constant(value=eb)),
                     ],
                 )
                 if cfg_kw_idx is not None:
@@ -1275,16 +1320,11 @@ def _worker_main_loop(sock_path: str, worker_id: int, l2_flush_mb: int) -> None:
                 continue
             result["ast_passed"] = True
 
-            capped_src, at_report = cap_autotune_configs(cand_src, target_arch=arch_key, max_configs=max_at_cfg)
-            result["autotune_report"] = at_report.to_dict()
-
             eval_dir = tempfile.mkdtemp(prefix="kf_eval_")
             ref_path = os.path.join(eval_dir, f"ref_mod_{seed}.py")
             cand_path = os.path.join(eval_dir, f"cand_mod_{seed}.py")
             with open(ref_path, "w", encoding="utf-8") as f:
                 f.write(ref_src)
-            with open(cand_path, "w", encoding="utf-8") as f:
-                f.write(capped_src)
 
             def _load_mod(mod_name: str, file_path: str):
                 spec = importlib.util.spec_from_file_location(mod_name, file_path)
@@ -1306,6 +1346,23 @@ def _worker_main_loop(sock_path: str, worker_id: int, l2_flush_mb: int) -> None:
             ref_mod = ref_module.Model(*ref_init_args).to(device).eval()
             torch.manual_seed(seed)
             base_inputs = _to_device_inputs(ref_module.get_inputs())
+
+            elem_bytes = _infer_elem_bytes(
+                ref_src,
+                base_inputs=base_inputs,
+                ref_mod=ref_mod,
+                req_elem_bytes=req.get("elem_bytes"),
+                req_dtype=req.get("dtype"),
+            )
+            capped_src, at_report = cap_autotune_configs(
+                cand_src,
+                target_arch=arch_key,
+                max_configs=max_at_cfg,
+                elem_bytes=elem_bytes,
+            )
+            result["autotune_report"] = at_report.to_dict()
+            with open(cand_path, "w", encoding="utf-8") as f:
+                f.write(capped_src)
 
             cand_module = _load_mod(cand_mod_name, cand_path)
             # Always initialize ModelNew with reference init args (never let candidate get_init_inputs() spoof args).

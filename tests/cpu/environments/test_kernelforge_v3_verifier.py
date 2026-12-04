@@ -345,9 +345,9 @@ def test_op_dag_seed_diversity_fp32_mix_and_zero_train_eval_overlap():
     eval_shapes = {_shape_only_key(p) for p in eval_problems}
     assert train_shapes.isdisjoint(eval_shapes), f"Structural shape overlap: {len(train_shapes & eval_shapes)}"
 
-    # Check ~30% fp32 / ~70% bf16 distribution on training seeds
+    # Check ~50% fp32 / ~50% bf16 distribution on training seeds (V4 curriculum)
     fp32_frac = sum(1 for p in train_problems if p.dtype == "float32") / len(train_problems)
-    assert 0.25 <= fp32_frac <= 0.35, f"Unexpected fp32 fraction: {fp32_frac:.3f}"
+    assert 0.45 <= fp32_frac <= 0.55, f"Unexpected fp32 fraction: {fp32_frac:.3f}"
 
     # 3. Explicit split="train" vs split="eval" on identical seed is structurally disjoint & runs cleanly on CPU
     for fam in DAG_FAMILIES:

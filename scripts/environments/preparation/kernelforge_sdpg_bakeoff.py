@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import functools
 import inspect
 import json
@@ -24,10 +25,12 @@ from typing import Any
 
 import datasets
 import torch
+import torch.nn.functional as F
 import yaml
 from peft import LoraConfig, PeftModel, get_peft_model
 from torch.utils.data import Sampler
 from transformers import TrainerCallback
+from transformers.modeling_outputs import CausalLMOutputWithPast
 from trl import SFTConfig
 
 from halo.data.collators.self_distill import SelfDistillTextCollator, confidence_normalizer
@@ -42,8 +45,10 @@ from halo.environments.tasks.kernelforge.environment import (
     KernelForgeEnvironment,
     PrescriberCoderCollector,
     _parse_problem_spec,
+    format_coder_turn0_prompt,
 )
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.environments.tasks.kernelforge.search_space import NULL_PLAN_ID
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows
 from halo.log import configure_cli_logging
 from halo.models.gradient_checkpointing_plan import apply_checkpointing_policy
 from halo.optimizers.muon import build_muon_optimizer
@@ -51,7 +56,13 @@ from halo.optimizers.spectral_polar import _wy_apply_q, _wy_apply_qt, compact_wy
 from halo.rewards.samples import ScoringSample
 from halo.rewards.scorers.whitecircle import API_KEY_VARIABLE, WhiteCircleScorer
 from halo.rewards.terms import ENVIRONMENT_REWARD_SOURCES, WhiteCircleTerm, parse_reward_terms
-from halo.trainers.distillation.divergences import ProjectedTarget, masked_token_mean, require_divergence
+from halo.trainers.distillation.divergences import (
+    ProjectedTarget,
+    logits_forward_inputs,
+    masked_token_mean,
+    require_divergence,
+    shifted_token_cross_entropy,
+)
 from halo.trainers.distillation.opd_term import privileged_teacher_pass
 from halo.trainers.distillation.self_distillation import (
     DistributedSelfDistillationTrainer,
@@ -285,7 +296,13 @@ def score_batches_with_whitecircle(
     return scores
 
 
-_MAX_CODER_SPEED_MULT = 1.25
+_MAX_CODER_SPEED_MULT = 2.25
+_NATURAL_EOS_BONUS = 1.15
+_CONFIDENCE_WEIGHT_CEILING = _MAX_CODER_SPEED_MULT * _NATURAL_EOS_BONUS
+_NATURAL_EOS_MARKERS = ("<|content_model_end_sampling|>", "<|endoftext|>", "<eos>", "</s>")
+_P2S_HYGIENE_RE = re.compile(r"\b(prescription|plan_[0-9]|turn[- ]?0|diag_0|code_0)\b", re.IGNORECASE)
+_PRESCRIPTION_JSON_RE = re.compile(r"Prescription(?:\s*\(`Plan_1`\))?:\s*```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_DAG_FAMILY_RE = re.compile(r"^dag_(.+)_s\d+$")
 DEFAULT_LR_BY_OPTIMIZER: dict[str, float] = {
     "muon": 4e-4,
     "adamw": 8e-5,
@@ -331,19 +348,101 @@ def build_cosine_schedule_with_nonzero_warmup(
 
 
 def _coder_speed_tier_multiplier(speedup_vs_compile: float, *, n_spills: int = 0) -> float:
-    """Speed-tiered Coder confidence multiplier with register-spill penalty."""
+    """V4 sharpened speed-tiered Coder confidence multiplier with register-spill penalty."""
     s = float(speedup_vs_compile)
-    if s >= 1.2:
-        mult = 1.25
+    if s >= 1.35:
+        mult = 2.25
+    elif s >= 1.15:
+        mult = 1.75
     elif s >= 1.0:
-        mult = 1.00
-    elif s >= 0.8:
-        mult = 0.65
+        mult = 1.25
+    elif s >= 0.85:
+        mult = 0.45
     else:
-        mult = 0.35
+        mult = 0.15
     if int(n_spills) > 0:
-        mult *= 0.50
+        mult *= 0.40
     return mult
+
+
+def _natural_eos_concise_bonus(
+    reasoning: str,
+    content: str,
+    raw_txt: str,
+    *,
+    forced_think_cap: bool = False,
+) -> float:
+    """Return 1.15x confidence multiplier when a winning row finished naturally with EOS,
+    did not hit forced think-cap, and stayed concise (<1600 est. tokens)."""
+    if forced_think_cap or not raw_txt:
+        return 1.0
+    has_eos = any(marker in raw_txt for marker in _NATURAL_EOS_MARKERS)
+    est_tokens = (len(reasoning) + len(content)) / 3.5
+    if has_eos and est_tokens < 1600.0:
+        return _NATURAL_EOS_BONUS
+    return 1.0
+
+
+def _extract_problem_family(row: dict[str, Any]) -> str:
+    fam = row.get("family")
+    if isinstance(fam, str) and fam.strip():
+        return fam.strip()
+    pid = str(row.get("problem_id", "") or "")
+    m = _DAG_FAMILY_RE.match(pid)
+    if m:
+        return m.group(1)
+    if pid.startswith("kb_"):
+        return "kernelbench"
+    return "unknown"
+
+
+def _extract_row_speedup(row: dict[str, Any]) -> float:
+    if "speedup_vs_compile" in row and row["speedup_vs_compile"] is not None:
+        return float(row["speedup_vs_compile"])
+    ans = row.get("answer")
+    if isinstance(ans, dict) and ans.get("speedup_vs_compile") is not None:
+        return float(ans["speedup_vs_compile"])
+    if isinstance(ans, str) and ans.strip().startswith("{"):
+        try:
+            loaded = json.loads(ans)
+            if isinstance(loaded, dict) and loaded.get("speedup_vs_compile") is not None:
+                return float(loaded["speedup_vs_compile"])
+        except json.JSONDecodeError:
+            pass
+    return 0.0
+
+
+def _extract_plan_json_from_coder(c: Any, batch: Any) -> str:
+    """Recover the compact winning StrategistPlan JSON for a plan-conditioned Coder outcome."""
+    plan_json = getattr(c, "plan_json", None)
+    if isinstance(plan_json, str) and plan_json.strip():
+        return plan_json.strip()
+    flags = getattr(c, "summary_flags", None)
+    if isinstance(flags, dict):
+        fpj = flags.get("plan_json")
+        if isinstance(fpj, str) and fpj.strip():
+            return fpj.strip()
+    m = _PRESCRIPTION_JSON_RE.search(str(getattr(c, "student_prompt", "") or ""))
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+    slot_id = str(getattr(c, "slot_id", "") or "")
+    prescribers = list(getattr(batch, "prescribers", None) or [])
+    if slot_id.startswith("plan_"):
+        suffix = slot_id[len("plan_") :]
+        if suffix.isdigit():
+            p_idx = int(suffix)
+            for p in prescribers:
+                if int(getattr(p, "turn", -1)) == 0 and getattr(p, "plan_json", ""):
+                    try:
+                        parsed = json.loads(p.plan_json)
+                        if isinstance(parsed, list) and 0 <= p_idx < len(parsed):
+                            return json.dumps(parsed[p_idx], separators=(",", ":"))
+                    except Exception:
+                        pass
+    for p in prescribers:
+        if str(getattr(p, "slot_id", "")) == slot_id and getattr(p, "plan_json", ""):
+            return str(p.plan_json).strip()
+    return ""
 
 
 def _compute_role_confidence(
@@ -359,11 +458,144 @@ def _compute_role_confidence(
     if power <= 0.0:
         raise ValueError(f"confidence_power must be > 0, got {confidence_power}")
     eff_weight = max(1e-4, float(role_weight) * max(1e-4, float(tier_multiplier)))
-    norm_weight = min(1.0, max(1e-4, eff_weight / _MAX_CODER_SPEED_MULT))
+    norm_weight = min(1.0, max(1e-4, eff_weight / _CONFIDENCE_WEIGHT_CEILING))
     adv_factor = 0.70 + 0.30 * min(1.0, max(0.0, float(advantage)))
     # Pre-apply (1/power) root to norm_weight so collator's (conf ** power) yields exact linear ratios!
     role_base = norm_weight ** (1.0 / power)
     return round(min(1.0, max(1e-4, role_base * adv_factor)), 6)
+
+
+class VerifiedReplayBuffer:
+    """V4 speed-filtered stratified experience replay buffer with zero-spill gating & bootstrap auto-eviction."""
+
+    def __init__(self, *, fast_threshold: float = 1.0, bootstrap_threshold: float = 0.85) -> None:
+        self.fast_threshold = float(fast_threshold)
+        self.bootstrap_threshold = float(bootstrap_threshold)
+        self._entries: dict[tuple[str, str, int, bool], dict[str, Any]] = {}
+
+    @staticmethod
+    def _dedup_key(row: dict[str, Any]) -> tuple[str, str, int, bool]:
+        return (
+            str(row.get("problem_id", "")),
+            str(row.get("role", "coder")),
+            int(row.get("turn", 0)),
+            bool(row.get("is_plan_to_1shot", False)),
+        )
+
+    def _family_has_fast(self, family: str) -> bool:
+        return any(
+            _extract_problem_family(e) == family and _extract_row_speedup(e) >= self.fast_threshold
+            for e in self._entries.values()
+        )
+
+    def add(self, row: dict[str, Any]) -> bool:
+        """Admit a strictly verified zero-spill row into the buffer; returns True if admitted/updated."""
+        if not bool(row.get("correctness_passed", False)):
+            return False
+        if not bool(row.get("ast_passed", True)):
+            return False
+        if bool(row.get("whitecircle_flagged", False)):
+            return False
+        if int(row.get("n_spills", 0) or 0) != 0:
+            return False
+        if int(row.get("pair_role", 0)) == -1 or float(row.get("sft_weight", 1.0)) <= 0.0:
+            return False
+
+        speedup = _extract_row_speedup(row)
+        family = _extract_problem_family(row)
+        has_fast = self._family_has_fast(family)
+
+        if speedup >= self.fast_threshold:
+            # Auto-evict any sub-1.0x bootstrap entries for this family once a >=1.0x winner arrives.
+            evict_keys = [
+                k
+                for k, v in self._entries.items()
+                if _extract_problem_family(v) == family and _extract_row_speedup(v) < self.fast_threshold
+            ]
+            for ek in evict_keys:
+                del self._entries[ek]
+        elif speedup >= self.bootstrap_threshold and not has_fast:
+            pass
+        else:
+            return False
+
+        key = self._dedup_key(row)
+        prev = self._entries.get(key)
+        if prev is not None and _extract_row_speedup(prev) >= speedup:
+            return False
+        stored = dict(row)
+        stored["speedup_vs_compile"] = float(speedup)
+        stored["family"] = family
+        self._entries[key] = stored
+        return True
+
+    def add_many(self, rows: list[dict[str, Any]]) -> int:
+        return sum(1 for r in rows if self.add(r))
+
+    def family_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for v in self._entries.values():
+            fam = _extract_problem_family(v)
+            counts[fam] = counts.get(fam, 0) + 1
+        return counts
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def entries(self) -> list[dict[str, Any]]:
+        return list(self._entries.values())
+
+    def sample(
+        self,
+        current_round_rows: list[dict[str, Any]],
+        *,
+        max_fraction: float = 0.30,
+        seed: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Sample up to ``floor(max_fraction * len(current_round_rows))`` replay rows prioritized by
+        ``max(1.0, speedup)^2 / (1 + count_curr(family))``, with ``opd_weight = 0.0`` (``1.0`` for Plan-to-1Shot)."""
+        n_curr = len(current_round_rows)
+        cap = int(math.floor(float(max_fraction) * float(n_curr) + 1e-9))
+        if cap <= 0 or not self._entries:
+            return []
+
+        curr_keys = {self._dedup_key(r) for r in current_round_rows if int(r.get("pair_role", 0)) != -1}
+        curr_family_counts: dict[str, int] = {}
+        for r in current_round_rows:
+            if int(r.get("pair_role", 0)) == -1:
+                continue
+            fam = _extract_problem_family(r)
+            curr_family_counts[fam] = curr_family_counts.get(fam, 0) + 1
+
+        eligible = [
+            (key, entry)
+            for key, entry in sorted(self._entries.items(), key=lambda kv: kv[0])
+            if key not in curr_keys
+        ]
+        if not eligible:
+            return []
+
+        rng = random.Random(int(seed))
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for _, entry in eligible:
+            sp = max(1.0, _extract_row_speedup(entry))
+            fam = _extract_problem_family(entry)
+            w = (sp * sp) / (1.0 + float(curr_family_counts.get(fam, 0)))
+            u = max(1e-12, rng.random())
+            scored.append((math.log(u) / max(1e-9, w), entry))
+        scored.sort(key=lambda item: item[0], reverse=True)
+
+        out: list[dict[str, Any]] = []
+        for _, entry in scored[:cap]:
+            clone = dict(entry)
+            is_p2s = bool(clone.get("is_plan_to_1shot", False))
+            clone["opd_weight"] = 1.0 if is_p2s else 0.0
+            clone["sft_weight"] = 1.0
+            clone["pair_role"] = 0
+            clone.pop("dpo_pair_id", None)
+            clone["is_replay"] = True
+            out.append(clone)
+        return out
 
 
 def role_stratified_energy_is_subsample(
@@ -375,8 +607,19 @@ def role_stratified_energy_is_subsample(
     min_rows_to_subsample: int = 16,
     seed: int = 0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Role-stratified Energy-IS subsampling weighted by ``|advantage|`` independently across Prescriber and Coder."""
-    n_in = len(rows)
+    """Role-stratified Energy-IS subsampling weighted by ``|advantage|`` independently across Prescriber and Coder,
+    preserving any ``(pair_role=+1, pair_role=-1)`` DPO pairs atomically."""
+    # Separate DPO losers so sampling acts on positive rows and keeps paired losers attached to kept winners.
+    dpo_losers_by_pid: dict[str, list[dict[str, Any]]] = {}
+    positive_rows: list[dict[str, Any]] = []
+    for r in rows:
+        if int(r.get("pair_role", 0)) == -1:
+            key = str(r.get("dpo_pair_id") or r.get("problem_id", ""))
+            dpo_losers_by_pid.setdefault(key, []).append(r)
+        else:
+            positive_rows.append(r)
+
+    n_in = len(positive_rows)
     frac = float(keep_frac)
     if n_in == 0 or frac >= 1.0 or n_in < int(min_rows_to_subsample) or n_in <= int(min_total_rows):
         by_role: dict[str, dict[str, int]] = {}
@@ -387,8 +630,8 @@ def role_stratified_energy_is_subsample(
             entry["kept"] += 1
         return list(rows), {
             "keep_frac": frac,
-            "input_rows": n_in,
-            "kept_rows": n_in,
+            "input_rows": len(rows),
+            "kept_rows": len(rows),
             "bypassed": True,
             "by_role": by_role,
         }
@@ -396,7 +639,7 @@ def role_stratified_energy_is_subsample(
         raise ValueError(f"energy_is_keep_frac must be in (0, 1], got {keep_frac}")
 
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for r in rows:
+    for r in positive_rows:
         grouped.setdefault(str(r.get("role", "coder")), []).append(r)
 
     # Determine per-role keep targets with per-role floor and overall min_total_rows floor.
@@ -440,9 +683,21 @@ def role_stratified_energy_is_subsample(
         kept_rows.extend(chosen)
         by_role_stats[role] = {"input": len(r_rows), "kept": len(chosen)}
 
+    # Re-attach DPO loser rows whose paired winner survived subsampling.
+    if dpo_losers_by_pid:
+        used_loser_keys: set[str] = set()
+        attached: list[dict[str, Any]] = []
+        for r in kept_rows:
+            if int(r.get("pair_role", 0)) == 1:
+                key = str(r.get("dpo_pair_id") or r.get("problem_id", ""))
+                if key not in used_loser_keys and key in dpo_losers_by_pid:
+                    attached.extend(dpo_losers_by_pid[key])
+                    used_loser_keys.add(key)
+        kept_rows.extend(attached)
+
     return kept_rows, {
         "keep_frac": frac,
-        "input_rows": n_in,
+        "input_rows": len(rows),
         "kept_rows": len(kept_rows),
         "bypassed": False,
         "by_role": by_role_stats,
@@ -456,12 +711,39 @@ def order_rows_problem_grouped(
     seed: int = 0,
 ) -> list[dict[str, Any]]:
     """Order rows into contiguous same-``problem_id`` blocks aligned to ``micro_batch_size`` so
-    ``DistributedSelfDistillationTrainer`` shared-prefix KV caching activates whenever ``bs >= 2``."""
+    ``DistributedSelfDistillationTrainer`` shared-prefix KV caching activates whenever ``bs >= 2``.
+
+    DPO ``(+1, -1)`` winner/loser pairs are always kept consecutive as atomic size-2 blocks ``[row_w, row_l]``."""
     if len(rows) <= 1:
         return list(rows)
     bs = max(1, int(micro_batch_size))
-    by_problem: dict[str, list[dict[str, Any]]] = {}
+
+    # Extract atomic [row_w, row_l] DPO pairs first so they stay adjacent in the same micro-batch.
+    pair_buckets: dict[str, dict[int, list[dict[str, Any]]]] = {}
+    unpaired_rows: list[dict[str, Any]] = []
     for r in rows:
+        pr = int(r.get("pair_role", 0))
+        if pr in (1, -1):
+            pkey = str(r.get("dpo_pair_id") or r.get("problem_id", ""))
+            pair_buckets.setdefault(pkey, {1: [], -1: []})[pr].append(r)
+        else:
+            unpaired_rows.append(r)
+
+    dpo_pairs: list[list[dict[str, Any]]] = []
+    for pkey in sorted(pair_buckets):
+        ws = pair_buckets[pkey][1]
+        ls = pair_buckets[pkey][-1]
+        n_pair = min(len(ws), len(ls))
+        for i in range(n_pair):
+            dpo_pairs.append([ws[i], ls[i]])
+        for extra_w in ws[n_pair:]:
+            w_clean = dict(extra_w)
+            w_clean["pair_role"] = 0
+            unpaired_rows.append(w_clean)
+        # Drop any orphaned pair_role == -1 losers (sft_weight=0, opd_weight=0).
+
+    by_problem: dict[str, list[dict[str, Any]]] = {}
+    for r in unpaired_rows:
         by_problem.setdefault(str(r.get("problem_id", "")), []).append(r)
 
     rng = random.Random(int(seed))
@@ -470,6 +752,26 @@ def order_rows_problem_grouped(
 
     full_blocks: list[list[dict[str, Any]]] = []
     remainders: list[dict[str, Any]] = []
+
+    # Pack DPO pairs into full blocks aligned to micro_batch_size (exact size-2 block when bs == 2).
+    if dpo_pairs:
+        rng.shuffle(dpo_pairs)
+        if bs <= 2:
+            for pair in dpo_pairs:
+                full_blocks.append(pair)
+        else:
+            cur_blk: list[dict[str, Any]] = []
+            for pair in dpo_pairs:
+                if len(cur_blk) + 2 > bs:
+                    remainders.extend(cur_blk)
+                    cur_blk = []
+                cur_blk.extend(pair)
+                if len(cur_blk) == bs:
+                    full_blocks.append(cur_blk)
+                    cur_blk = []
+            if cur_blk:
+                remainders.extend(cur_blk)
+
     for pid in problem_ids:
         # Keep identical (role, turn) rows adjacent within each problem so system/effort/prefix tokens match maximally.
         grp = sorted(
@@ -525,7 +827,7 @@ def compute_round_max_steps(
     num_train_rows: int,
     micro_batch_size: int,
     grad_accum_steps: int,
-    max_epochs_per_round: float = 3.0,
+    max_epochs_per_round: float = 2.0,
 ) -> int:
     """Cap per-round optimizer steps to at most ``max_epochs_per_round`` epochs over ``num_train_rows``."""
     base_steps = max(1, int(steps_per_round))
@@ -602,8 +904,29 @@ def build_bakeoff_optimizer(
     return opt
 
 
+class _KernelForgeSelfDistillCollator(SelfDistillTextCollator):
+    """SelfDistillTextCollator carrying per-row I-SDPO ``opd_weights``, ``sft_weights``, and DPO ``pair_roles``."""
+
+    def __call__(self, examples: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
+        batch = super().__call__(examples)
+        batch["opd_weights"] = torch.tensor(
+            [float(ex.get("opd_weight", 1.0)) for ex in examples],
+            dtype=torch.float32,
+        )
+        batch["sft_weights"] = torch.tensor(
+            [float(ex.get("sft_weight", 1.0)) for ex in examples],
+            dtype=torch.float32,
+        )
+        batch["pair_roles"] = torch.tensor(
+            [int(ex.get("pair_role", 0)) for ex in examples],
+            dtype=torch.long,
+        )
+        return batch
+
+
 class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
-    """SDPG trainer with zero-extra-HBM PEFT ``disable_adapter()`` KL reference and problem-grouped micro-batching."""
+    """V4 SDPG trainer with I-SDPO per-row routing, single-GPU teacher skip, zero-extra-forward PEFT
+    ``disable_adapter()`` KL reference + length-normalized DPO margin, and problem-grouped micro-batching."""
 
     def __init__(
         self,
@@ -613,18 +936,23 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         problem_grouped_sampling: bool = True,
         sampler_seed: int = 0,
         reference_model: torch.nn.Module | None = None,
+        dpo_margin_coef: float = 0.0,
+        dpo_beta: float = 2.0,
+        dpo_gamma: float = 0.10,
         **kwargs,
     ):
         model = kwargs.get("model") if "model" in kwargs else (args[0] if args else None)
-        use_peft_ref = (
-            float(reference_kl_coef) > 0.0
-            and reference_model is None
-            and model is not None
-            and hasattr(model, "disable_adapter")
-        )
+        has_peft_disable = bool(model is not None and hasattr(model, "disable_adapter"))
+        use_peft_ref = float(reference_kl_coef) > 0.0 and reference_model is None and has_peft_disable
         self._peft_reference_kl = False
+        self._has_peft_disable_adapter = has_peft_disable
         self._problem_grouped_sampling = bool(problem_grouped_sampling)
         self._sampler_seed = int(sampler_seed)
+        self.dpo_margin_coef = float(dpo_margin_coef)
+        self.dpo_beta = float(dpo_beta)
+        self.dpo_gamma = float(dpo_gamma)
+        self._teacher_forwards_skipped = 0
+        self._teacher_forwards_executed = 0
         super().__init__(
             *args,
             reference_kl_coef=0.0 if use_peft_ref else reference_kl_coef,
@@ -632,6 +960,7 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
             reference_model=reference_model,
             **kwargs,
         )
+        self._reference_vocab_width = getattr(self, "_reference_vocab_width", None)
         if use_peft_ref:
             self._peft_reference_kl = True
             self.reference_kl_coef = float(reference_kl_coef)
@@ -654,17 +983,200 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
                 )
         return super()._get_train_sampler(*args, **kwargs)
 
-    def _full_logits_losses(self, model, model_inputs, labels, teacher, real, confidence_weights, reuse):
-        if not self._peft_reference_kl:
-            return super()._full_logits_losses(model, model_inputs, labels, teacher, real, confidence_weights, reuse)
+    @staticmethod
+    def _effective_row_weights(
+        confidence_weights: torch.Tensor | None,
+        multiplier: torch.Tensor | None,
+        *,
+        use_confidence: bool,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        base = confidence_weights.to(device=device, dtype=torch.float32) if (use_confidence and confidence_weights is not None) else None
+        if multiplier is None:
+            return base
+        mult = multiplier.to(device=device, dtype=torch.float32)
+        return mult if base is None else base * mult
+
+    def _should_run_teacher(self, opd_weights: torch.Tensor | None) -> bool:
+        if self.sdpg.sdpg_beta_base == 0.0:
+            return False
+        if (
+            opd_weights is not None
+            and not torch.distributed.is_initialized()
+            and (opd_weights.numel() == 0 or float(opd_weights.max().item()) <= 0.0)
+        ):
+            self._teacher_forwards_skipped += 1
+            return False
+        return True
+
+    @staticmethod
+    def _chunked_ref_ce(
+        ref_head: Any,
+        ref_rows: list[torch.Tensor],
+        hard_labels: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute detached per-token reference cross-entropy from already-computed ``ref_rows`` (0 extra backbone forwards)."""
+        n_pos = int(hard_labels.numel())
+        if n_pos == 0:
+            return hard_labels.new_zeros((0,), dtype=torch.float32)
+        chunk_size = max(1, int(logit_chunk_rows(ref_head.width)))
+        chunks: list[torch.Tensor] = []
+        with torch.no_grad():
+            for start in range(0, n_pos, chunk_size):
+                end = min(start + chunk_size, n_pos)
+                chunk_inputs = [r[start:end] for r in ref_rows]
+                chunk_logits = ref_head.project(*chunk_inputs)
+                chunks.append(
+                    F.cross_entropy(
+                        chunk_logits.float(),
+                        hard_labels[start:end],
+                        ignore_index=LABEL_IGNORE_INDEX,
+                        reduction="none",
+                    )
+                )
+        return torch.cat(chunks, dim=0)
+
+    def _compute_dpo_margin_loss(
+        self,
+        student_ce_grid: torch.Tensor,
+        ref_ce_grid: torch.Tensor,
+        supervised_head: torch.Tensor,
+        pair_roles: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Bounded length-normalized reference-anchored DPO margin loss over paired ``(+1, -1)`` rows."""
+        if self.dpo_margin_coef <= 0.0 or pair_roles is None:
+            return None, None
+        roles = pair_roles.to(device=student_ce_grid.device)
+        w_idx = (roles == 1).nonzero(as_tuple=False).squeeze(-1)
+        l_idx = (roles == -1).nonzero(as_tuple=False).squeeze(-1)
+        n_pairs = min(int(w_idx.numel()), int(l_idx.numel()))
+        if n_pairs <= 0:
+            return None, None
+        mask_f = supervised_head.to(dtype=torch.float32)
+        tok_counts = mask_f.sum(dim=-1).clamp(min=1.0)
+        student_ce_i = (student_ce_grid.float() * mask_f).sum(dim=-1) / tok_counts
+        ref_ce_i = (ref_ce_grid.detach().float() * mask_f).sum(dim=-1) / tok_counts
+        delta = ref_ce_i - student_ce_i
+        raw_margin = delta.index_select(0, w_idx[:n_pairs]) - delta.index_select(0, l_idx[:n_pairs])
+        clamped_margin = torch.clamp(raw_margin, -2.0, 2.0)
+        dpo_loss = -F.logsigmoid(float(self.dpo_beta) * clamped_margin - float(self.dpo_gamma)).mean()
+        dpo_margin_acc = (raw_margin > 0.0).float().mean()
+        return dpo_loss, dpo_margin_acc
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        self._warn_once_on_empty_labels(inputs)
+
+        teacher = {k[len("teacher_") :]: inputs.pop(k) for k in list(inputs) if k.startswith("teacher_")}
+        confidence_weights = inputs.pop("confidence_weights", None)
+        opd_weights = inputs.pop("opd_weights", None)
+        sft_weights = inputs.pop("sft_weights", None)
+        pair_roles = inputs.pop("pair_roles", None)
+
+        labels = inputs["labels"]
+        model_inputs = logits_forward_inputs(inputs)
+        real = self.eval_split_rows(labels.size(0))
+        if confidence_weights is not None:
+            confidence_weights = split_rows_head(confidence_weights, real)
+        if opd_weights is not None:
+            opd_weights = split_rows_head(opd_weights, real)
+        if sft_weights is not None:
+            sft_weights = split_rows_head(sft_weights, real)
+        if pair_roles is not None:
+            pair_roles = split_rows_head(pair_roles, real)
+
+        reuse = self._install_vision_reuse(model)
+        self._vision_cache = None
+        if self.use_chunked_distillation_loss:
+            student_outputs = CausalLMOutputWithPast()
+            sft_loss, opd_loss, ref_loss, dpo_loss, dpo_margin_acc = self._projected_losses(
+                model,
+                model_inputs,
+                labels,
+                teacher,
+                real,
+                confidence_weights,
+                reuse,
+                opd_weights=opd_weights,
+                sft_weights=sft_weights,
+                pair_roles=pair_roles,
+            )
+        else:
+            student_outputs, sft_loss, opd_loss, ref_loss, dpo_loss, dpo_margin_acc = self._full_logits_losses(
+                model,
+                model_inputs,
+                labels,
+                teacher,
+                real,
+                confidence_weights,
+                reuse,
+                opd_weights=opd_weights,
+                sft_weights=sft_weights,
+                pair_roles=pair_roles,
+            )
+
+        train_eval = "train" if self.model.training else "eval"
+        loss = sft_loss
+        metrics: dict[str, Any] = {"sft_loss": sft_loss.detach()}
+        if ref_loss is not None:
+            loss = loss + self.reference_kl_coef * ref_loss
+            metrics["reference_kl"] = ref_loss.detach()
+        self.store_batch_metrics(metrics, train_eval, real)
+
+        if self.sdpg.sdpg_beta_base != 0.0:
+            beta = self._opd_beta()
+            if opd_loss is not None:
+                loss = loss + beta * opd_loss
+                self.store_metrics(self._opd_metrics(opd_loss, beta), train_eval, rows=real if train_eval == "eval" else 1)
+            else:
+                self.store_metrics({"opd_loss": 0.0, "opd_beta": beta}, train_eval, rows=0)
+
+        if self.dpo_margin_coef > 0.0:
+            if dpo_loss is not None:
+                loss = loss + self.dpo_margin_coef * dpo_loss
+                self.store_metrics(
+                    {
+                        "dpo_loss": dpo_loss.detach(),
+                        "dpo_margin_acc": (dpo_margin_acc.detach() if dpo_margin_acc is not None else 0.0),
+                    },
+                    train_eval,
+                    rows=1,
+                )
+            else:
+                self.store_metrics({"dpo_loss": 0.0, "dpo_margin_acc": 0.0}, train_eval, rows=0)
+
+        if return_outputs:
+            return loss, student_outputs
+        return loss
+
+    def _full_logits_losses(
+        self,
+        model,
+        model_inputs,
+        labels,
+        teacher,
+        real,
+        confidence_weights,
+        reuse,
+        *,
+        opd_weights: torch.Tensor | None = None,
+        sft_weights: torch.Tensor | None = None,
+        pair_roles: torch.Tensor | None = None,
+    ):
         self._vision_record, self._vision_replay = reuse, False
         student_outputs = model(**model_inputs)
         self._vision_record = False
         student_logits, labels_head = split_rows_head(student_outputs.logits, real), split_rows_head(labels, real)
-        sft_loss = self._weighted_cross_entropy(student_logits, labels_head, confidence_weights)
+        shift_labels = labels_head[:, 1:]
+        supervised_head = shift_labels != LABEL_IGNORE_INDEX
+        student_ce_grid = shifted_token_cross_entropy(student_logits[:, :-1, :], shift_labels)
+        eff_sft_weights = self._effective_row_weights(
+            confidence_weights, sft_weights, use_confidence=True, device=student_logits.device
+        )
+        sft_loss = masked_token_mean(student_ce_grid, supervised_head, eff_sft_weights)
 
         opd_loss = None
-        if self.sdpg.sdpg_beta_base != 0.0:
+        if self._should_run_teacher(opd_weights) and teacher:
+            self._teacher_forwards_executed += 1
             self._vision_replay = reuse
             with privileged_teacher_pass(model):
                 teacher_full_logits = self._forward_teacher_with_prefix_cache(
@@ -673,32 +1185,74 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
                 teacher_logits = split_rows_head(teacher_full_logits, real)
             self._vision_replay = False
             self._vision_cache = None
+            eff_opd_weights = self._effective_row_weights(
+                confidence_weights,
+                opd_weights,
+                use_confidence=self.confidence_weight_opd,
+                device=student_logits.device,
+            )
             opd_loss = self._response_divergence(
                 self.sdpg_loss_fn,
                 student_logits,
                 self._opd_mask(labels_head),
                 teacher_logits,
                 self._opd_mask(split_rows_head(teacher["labels"], real)),
-                confidence_weights if self.confidence_weight_opd else None,
+                eff_opd_weights,
             )
 
-        unwrapped = self.accelerator.unwrap_model(model)
-        with privileged_teacher_pass(model), unwrapped.disable_adapter():
-            ref_logits = split_rows_head(model(**model_inputs).logits, real)
-        ref_loss = self._reference_loss(student_logits, ref_logits, labels_head)
-        return student_outputs, sft_loss, opd_loss, ref_loss
+        has_dpo_pair = bool(
+            self.dpo_margin_coef > 0.0
+            and pair_roles is not None
+            and bool((pair_roles == 1).any())
+            and bool((pair_roles == -1).any())
+        )
+        ref_loss = None
+        dpo_loss = None
+        dpo_margin_acc = None
+        ref_logits = None
+        if self._peft_reference_kl or (has_dpo_pair and self._has_peft_disable_adapter and self._reference_model is None):
+            unwrapped = self.accelerator.unwrap_model(model)
+            with privileged_teacher_pass(model), unwrapped.disable_adapter():
+                ref_logits = split_rows_head(model(**model_inputs).logits, real)
+        elif self.reference_kl_coef > 0 and self._reference_model is not None:
+            with torch.no_grad():
+                ref_logits = split_rows_head(self._reference_model(**model_inputs).logits, real)
 
-    def _projected_losses(self, model, model_inputs, labels, teacher, real, confidence_weights, reuse):
-        if not self._peft_reference_kl:
-            return super()._projected_losses(model, model_inputs, labels, teacher, real, confidence_weights, reuse)
+        if ref_logits is not None:
+            if self._peft_reference_kl or self.reference_kl_coef > 0:
+                ref_loss = self._reference_loss(student_logits, ref_logits, labels_head)
+            if has_dpo_pair:
+                ref_ce_grid = shifted_token_cross_entropy(ref_logits[:, :-1, :].detach(), shift_labels)
+                dpo_loss, dpo_margin_acc = self._compute_dpo_margin_loss(
+                    student_ce_grid, ref_ce_grid, supervised_head, pair_roles
+                )
+
+        return student_outputs, sft_loss, opd_loss, ref_loss, dpo_loss, dpo_margin_acc
+
+    def _projected_losses(
+        self,
+        model,
+        model_inputs,
+        labels,
+        teacher,
+        real,
+        confidence_weights,
+        reuse,
+        *,
+        opd_weights: torch.Tensor | None = None,
+        sft_weights: torch.Tensor | None = None,
+        pair_roles: torch.Tensor | None = None,
+    ):
         modules = self._resolve_chunked_loss_modules()
         supervised = labels[:, 1:] != LABEL_IGNORE_INDEX
         supervised[real:] = False
         rows, columns = supervised.nonzero().unbind(-1)
         positions = rows * labels.size(1) + columns
+        hard_labels = labels[:, 1:][rows, columns]
 
         teacher_inputs = teacher_positions = None
-        if self.sdpg.sdpg_beta_base != 0.0:
+        if self._should_run_teacher(opd_weights) and teacher:
+            self._teacher_forwards_executed += 1
             teacher_supervised = teacher["labels"][:, 1:] != LABEL_IGNORE_INDEX
             teacher_supervised[real:] = False
             _reject_misaligned_responses(supervised, teacher_supervised)
@@ -706,23 +1260,49 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
             teacher_positions = teacher_rows * teacher["labels"].size(1) + teacher_columns
             teacher_inputs = _teacher_inputs(model_inputs, teacher)
 
+        has_dpo_pair = bool(
+            self.dpo_margin_coef > 0.0
+            and pair_roles is not None
+            and bool((pair_roles == 1).any())
+            and bool((pair_roles == -1).any())
+        )
         unwrapped = self.accelerator.unwrap_model(model)
-        with privileged_teacher_pass(model), unwrapped.disable_adapter():
-            ref_hidden = self._backbone_last_hidden_state(modules.student.backbone, **model_inputs)
-            ref_head = modules.student.head.projector(self._reference_vocab_width)
-            reference = ProjectedTarget(
-                self.reference_kl_loss_fn,
-                ref_head.project,
-                ref_head.head_inputs_at(ref_hidden, positions),
-                width=self._reference_vocab_width,
-            )
+        reference = None
+        ref_ce_tok = None
+        if self._peft_reference_kl or (has_dpo_pair and self._has_peft_disable_adapter and modules.reference is None):
+            with privileged_teacher_pass(model), unwrapped.disable_adapter():
+                ref_hidden = self._backbone_last_hidden_state(modules.student.backbone, **model_inputs)
+                ref_head = modules.student.head.projector(self._reference_vocab_width)
+                ref_rows = ref_head.head_inputs_at(ref_hidden, positions)
+                if self._peft_reference_kl:
+                    reference = ProjectedTarget(
+                        self.reference_kl_loss_fn,
+                        ref_head.project,
+                        ref_rows,
+                        width=self._reference_vocab_width,
+                    )
+                if has_dpo_pair:
+                    ref_ce_tok = self._chunked_ref_ce(ref_head, ref_rows, hard_labels)
+        elif modules.reference is not None:
+            with torch.no_grad():
+                ref_hidden = modules.reference.backbone(**model_inputs).last_hidden_state
+                ref_head = modules.reference.head.projector(self._reference_vocab_width)
+                ref_rows = ref_head.head_inputs_at(ref_hidden, positions)
+                reference = ProjectedTarget(
+                    self.reference_kl_loss_fn,
+                    ref_head.project,
+                    ref_rows,
+                    width=self._reference_vocab_width,
+                )
+                if has_dpo_pair:
+                    ref_ce_tok = self._chunked_ref_ce(ref_head, ref_rows, hard_labels)
 
         student_terms = functools.partial(self._projected_student_terms, model=model, reference=reference, reuse=reuse)
         terms = self._chunked_forward_redirection(
             model,
             unwrapped,
             student_terms,
-            hard_labels=labels[:, 1:][rows, columns],
+            hard_labels=hard_labels,
             positions=positions,
             teacher_inputs=teacher_inputs,
             teacher_positions=teacher_positions,
@@ -734,21 +1314,43 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
             return split_rows_head(placed, real)
 
         labels_head, supervised_head = split_rows_head(labels, real), split_rows_head(supervised, real)
-        sft_loss = masked_token_mean(per_token(terms[0]), supervised_head, confidence_weights)
+        student_ce_grid = per_token(terms[0])
+        eff_sft_weights = self._effective_row_weights(
+            confidence_weights, sft_weights, use_confidence=True, device=student_ce_grid.device
+        )
+        sft_loss = masked_token_mean(student_ce_grid, supervised_head, eff_sft_weights)
+
         opd_loss = None
         if teacher_inputs is not None:
+            eff_opd_weights = self._effective_row_weights(
+                confidence_weights,
+                opd_weights,
+                use_confidence=self.confidence_weight_opd,
+                device=student_ce_grid.device,
+            )
             opd_loss = masked_token_mean(
                 per_token(terms[1]),
                 self._opd_mask(labels_head),
-                confidence_weights if self.confidence_weight_opd else None,
+                eff_opd_weights,
             )
-        ref_loss = masked_token_mean(per_token(terms[-1]), supervised_head)
-        return sft_loss, opd_loss, ref_loss
+
+        ref_loss = None
+        if reference is not None:
+            ref_loss = masked_token_mean(per_token(terms[-1]), supervised_head)
+
+        dpo_loss = None
+        dpo_margin_acc = None
+        if has_dpo_pair and ref_ce_tok is not None:
+            dpo_loss, dpo_margin_acc = self._compute_dpo_margin_loss(
+                student_ce_grid, per_token(ref_ce_tok), supervised_head, pair_roles
+            )
+
+        return sft_loss, opd_loss, ref_loss, dpo_loss, dpo_margin_acc
 
 
 def batches_to_self_distill_rows(
     batches: list[Any],
-    raw_history: dict[tuple[str, str], tuple[str, str, str]],
+    raw_history: dict[tuple[str, str], tuple[Any, ...]],
     *,
     num_plans: int,
     min_fallback_rows: int = 0,
@@ -758,6 +1360,9 @@ def batches_to_self_distill_rows(
     prescriber_effort: str = "high",
     coder_effort: str = "medium",
     confidence_power: float = 1.0,
+    plan_to_1shot: bool = False,
+    isdpo_routing: bool = True,
+    enable_dpo_pairs: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Build strictly-verified Halo self_distill rows + offline trajectories with ZERO failure/fallback leakage."""
     del min_fallback_rows  # Retained in signature for CLI/API compatibility; failed/un-gated rows are NEVER injected.
@@ -780,6 +1385,9 @@ def batches_to_self_distill_rows(
     correct_coders = 0
     total_coders = 0
     coder_selected = 0
+    plan_to_1shot_rows = 0
+    dpo_pairs_created = 0
+    isdpo_zero_opd_rows = 0
     rejected_failed_coders = 0
     fast_1_0 = 0
     fast_1_2 = 0
@@ -789,6 +1397,15 @@ def batches_to_self_distill_rows(
     wc_errors = 0
     wc_flagged = 0
     wc_policy_hits: dict[str, int] = {}
+
+    def _unpack_hist(val: tuple[Any, ...] | None, fallback_comp: str) -> tuple[str, str, str, bool]:
+        if val is None:
+            return "", fallback_comp, "", False
+        r_txt = str(val[0] or "")
+        c_txt = str(val[1] or "")
+        raw_t = str(val[2] or "") if len(val) > 2 else ""
+        forced = bool(val[3].get("forced_think_cap", False)) if len(val) > 3 and isinstance(val[3], dict) else False
+        return r_txt, c_txt, raw_t, forced
 
     for b in batches:
         # Prescriber rows: strictly require sdpg_gate == 1, valid raw JSON, non-fallback, plan_valid, advantage > 0.
@@ -802,7 +1419,7 @@ def batches_to_self_distill_rows(
             hist_val = raw_history.get((p.student_prompt, p.completion))
             if hist_val is None and isinstance(raw_comp, str):
                 hist_val = raw_history.get((p.student_prompt, raw_comp))
-            reasoning, content, _ = hist_val if hist_val is not None else ("", p.completion, "")
+            reasoning, content, raw_txt, forced_cap = _unpack_hist(hist_val, p.completion)
             final_text = content or p.completion
 
             is_parsed = (
@@ -838,10 +1455,12 @@ def batches_to_self_distill_rows(
             gate_wins += 1
             prescriber_gate_wins += 1
             prescriber_selected += 1
+            eos_bonus_p = _natural_eos_concise_bonus(reasoning, final_text, raw_txt, forced_think_cap=forced_cap)
             conf = _compute_role_confidence(
                 PRESCRIBER_LOSS_WEIGHT,
                 float(p.advantage),
                 confidence_power=confidence_power,
+                tier_multiplier=eos_bonus_p,
             )
             selected.append(
                 _format_sd_row(
@@ -870,9 +1489,33 @@ def batches_to_self_distill_rows(
                         "plan_valid": True,
                         "raw_json_valid": True,
                         "was_repaired_fallback": False,
+                        "opd_weight": 1.0,
+                        "sft_weight": 1.0,
+                        "pair_role": 0,
+                        "is_plan_to_1shot": False,
+                        "natural_eos_bonus": float(eos_bonus_p),
                     },
                 )
             )
+
+        # Precompute Turn-0 NULL_PLAN baseline for Plan-to-1Shot gating within this problem.
+        null_t0_coders = [co for co in b.coders if bool(getattr(co, "is_null_plan", False)) and int(co.turn) == 0]
+        null_t0_passed = [
+            co
+            for co in null_t0_coders
+            if bool((co.verification or {}).get("ast_passed", False))
+            and bool((co.verification or {}).get("correctness_passed", False))
+        ]
+        if null_t0_coders:
+            null_failed = len(null_t0_passed) == 0
+            null_best_reward: float | None = max((float(co.reward) for co in null_t0_passed), default=None)
+        else:
+            nb = getattr(b, "null_plan_best_reward", None)
+            null_failed = nb is None or float(nb) <= 0.0
+            null_best_reward = float(nb) if nb is not None else None
+
+        batch_native_coder_winners: list[tuple[dict[str, Any], Any, float, int]] = []
+        batch_dpo_loser_candidates: list[tuple[Any, float, int, bool, bool, str, str, str]] = []
 
         # Coder rows: strictly require eff_gate == 1, AST+correctness pass, advantage > 0, and not WC-flagged.
         for c in b.coders:
@@ -915,12 +1558,22 @@ def batches_to_self_distill_rows(
             if c.reward_breakdown.get("fast_1_2"):
                 fast_1_2 += 1
 
-            reasoning, content, _ = raw_history.get((c.student_prompt, c.completion), ("", c.completion, ""))
+            reasoning, content, raw_txt, forced_cap = _unpack_hist(
+                raw_history.get((c.student_prompt, c.completion)), c.completion
+            )
             final_text = content or c.completion
             if not final_text.strip():
                 if not passed:
                     rejected_failed_coders += 1
                 continue
+
+            speedup_c = float(c.reward_breakdown.get("speedup_vs_compile", 0.0))
+            kms = (c.verification or {}).get("kernels_metadata") or []
+            n_spills = (
+                sum(int(k.get("n_spills", 0) or 0) for k in kms)
+                if kms
+                else int((getattr(c, "summary_flags", None) or {}).get("n_spills", 0) or 0)
+            )
 
             sample_msgs = sample_msgs_by_id.get(traj_id) or {
                 "prompt": [{"role": "user", "content": c.student_prompt}],
@@ -950,10 +1603,20 @@ def batches_to_self_distill_rows(
                     "sdpg_gate": eff_gate,
                     "ast_passed": ast_ok,
                     "correctness_passed": corr_ok,
-                    "speedup_vs_compile": float(c.reward_breakdown.get("speedup_vs_compile", 0.0)),
+                    "speedup_vs_compile": speedup_c,
                     **({"whitecircle": wc_info} if wc_info is not None else {}),
                 }
             )
+
+            # Track eligible DPO loser candidates (slow-correct < 0.85x OR AST-passed spilling).
+            if (
+                enable_dpo_pairs
+                and not (is_wc_flagged and whitecircle_filter)
+                and ((corr_ok and speedup_c < 0.85) or (ast_ok and n_spills > 0))
+            ):
+                batch_dpo_loser_candidates.append(
+                    (c, speedup_c, n_spills, ast_ok, corr_ok, reasoning, final_text, slot_key)
+                )
 
             if not passed:
                 rejected_failed_coders += 1
@@ -966,36 +1629,113 @@ def batches_to_self_distill_rows(
             gate_wins += 1
             coder_gate_wins += 1
             coder_selected += 1
-            speedup_c = float(c.reward_breakdown.get("speedup_vs_compile", 0.0))
-            kms = (c.verification or {}).get("kernels_metadata") or []
-            n_spills = (
-                sum(int(k.get("n_spills", 0) or 0) for k in kms)
-                if kms
-                else int((getattr(c, "summary_flags", None) or {}).get("n_spills", 0) or 0)
-            )
             speed_mult = _coder_speed_tier_multiplier(speedup_c, n_spills=n_spills)
+            eos_bonus = _natural_eos_concise_bonus(reasoning, final_text, raw_txt, forced_think_cap=forced_cap)
+
+            is_plan_coder = (
+                (not bool(getattr(c, "is_null_plan", False)))
+                and slot_key != NULL_PLAN_ID
+                and (not slot_key.startswith(f"turn1_{NULL_PLAN_ID}"))
+            )
+            beats_null = null_failed or (
+                null_best_reward is not None and adj_reward >= float(null_best_reward) + 0.05
+            )
+            emit_p2s = bool(plan_to_1shot and num_plans > 0 and is_plan_coder and speedup_c >= 1.0 and beats_null)
+
+            native_weight_scale = 0.5 if emit_p2s else 1.0
+            native_tier = speed_mult * eos_bonus * native_weight_scale
             conf = _compute_role_confidence(
                 CODER_LOSS_WEIGHT,
                 float(c.advantage),
                 confidence_power=confidence_power,
-                tier_multiplier=speed_mult,
+                tier_multiplier=native_tier,
             )
-            selected.append(
-                _format_sd_row(
-                    row_id=traj_id,
+            if isdpo_routing and int(c.turn) == 0 and speedup_c >= 1.0 and int(n_spills) == 0:
+                native_opd_weight = 0.0
+                isdpo_zero_opd_rows += 1
+            else:
+                native_opd_weight = 1.0
+
+            compiler_xml = _extract_privileged_xml(c.teacher_prompt, "coder")
+            native_row = _format_sd_row(
+                row_id=traj_id,
+                problem_id=b.problem_id,
+                role="coder",
+                turn=c.turn,
+                effort=coder_effort,
+                student_prompt=c.student_prompt,
+                teacher_xml=compiler_xml,
+                reasoning=reasoning,
+                content=final_text,
+                confidence=conf,
+                answer_obj={
+                    "problem_id": b.problem_id,
+                    "role": "coder",
+                    "turn": c.turn,
+                    "r_compile": b.compile_baseline_reward,
+                    "reward": adj_reward,
+                    "speedup_vs_compile": speedup_c,
+                },
+                meta={
+                    "sdpg_gate": eff_gate,
+                    "advantage": float(c.advantage),
+                    "reward": adj_reward,
+                    "loss_weight": float(CODER_LOSS_WEIGHT),
+                    "speed_tier_multiplier": float(speed_mult),
+                    "natural_eos_bonus": float(eos_bonus),
+                    "n_spills": int(n_spills),
+                    "speedup_vs_compile": float(speedup_c),
+                    "correctness_passed": True,
+                    "ast_passed": True,
+                    "slot_id": slot_key,
+                    "whitecircle_flagged": is_wc_flagged,
+                    "opd_weight": float(native_opd_weight),
+                    "sft_weight": 1.0,
+                    "pair_role": 0,
+                    "is_plan_to_1shot": False,
+                },
+            )
+            selected.append(native_row)
+            batch_native_coder_winners.append((native_row, c, speedup_c, int(n_spills)))
+
+            if emit_p2s:
+                plan_json_str = _extract_plan_json_from_coder(c, b)
+                p2s_solution = (
+                    f"Winning Strategist Plan:\n```json\n{plan_json_str}\n```\n{compiler_xml}"
+                    if plan_json_str
+                    else compiler_xml
+                )
+                clean_t0_think = (
+                    int(c.turn) == 0
+                    and bool(reasoning.strip())
+                    and (_P2S_HYGIENE_RE.search(reasoning) is None)
+                )
+                p2s_reasoning = reasoning if clean_t0_think else ""
+                p2s_effort = coder_effort if clean_t0_think else "none"
+                p2s_tier = speed_mult * eos_bonus * 0.75
+                p2s_conf = _compute_role_confidence(
+                    CODER_LOSS_WEIGHT,
+                    float(c.advantage),
+                    confidence_power=confidence_power,
+                    tier_multiplier=p2s_tier,
+                )
+                p2s_row = _format_sd_row(
+                    row_id=f"{traj_id}_p2s",
                     problem_id=b.problem_id,
                     role="coder",
-                    turn=c.turn,
-                    effort=coder_effort,
-                    student_prompt=c.student_prompt,
-                    teacher_xml=_extract_privileged_xml(c.teacher_prompt, "coder"),
-                    reasoning=reasoning,
+                    turn=0,
+                    effort=p2s_effort,
+                    student_prompt=format_coder_turn0_prompt(b.shared_prefix, plan=None),
+                    teacher_xml=p2s_solution,
+                    reasoning=p2s_reasoning,
                     content=final_text,
-                    confidence=conf,
+                    confidence=p2s_conf,
                     answer_obj={
                         "problem_id": b.problem_id,
                         "role": "coder",
-                        "turn": c.turn,
+                        "turn": 0,
+                        "source_turn": c.turn,
+                        "source_slot_id": slot_key,
                         "r_compile": b.compile_baseline_reward,
                         "reward": adj_reward,
                         "speedup_vs_compile": speedup_c,
@@ -1006,14 +1746,83 @@ def batches_to_self_distill_rows(
                         "reward": adj_reward,
                         "loss_weight": float(CODER_LOSS_WEIGHT),
                         "speed_tier_multiplier": float(speed_mult),
+                        "natural_eos_bonus": float(eos_bonus),
                         "n_spills": int(n_spills),
+                        "speedup_vs_compile": float(speedup_c),
                         "correctness_passed": True,
                         "ast_passed": True,
-                        "slot_id": slot_key,
+                        "slot_id": NULL_PLAN_ID,
                         "whitecircle_flagged": is_wc_flagged,
+                        "opd_weight": 1.0,
+                        "sft_weight": 1.0,
+                        "pair_role": 0,
+                        "is_plan_to_1shot": True,
+                        "p2s_hygiene_branch": "clean_t0" if clean_t0_think else "effort_none",
                     },
                 )
-            )
+                selected.append(p2s_row)
+                plan_to_1shot_rows += 1
+
+        # Zero-extra-forward DPO pairing: pair fastest zero-spill winner with worst slow/spilling loser per problem.
+        if enable_dpo_pairs and batch_native_coder_winners and batch_dpo_loser_candidates:
+            zero_spill_winners = [w for w in batch_native_coder_winners if w[3] == 0]
+            if zero_spill_winners:
+                row_w, c_w, sp_w, _ = max(zero_spill_winners, key=lambda item: (item[2], float(item[1].reward)))
+                # Exclude the winning coder itself from loser candidates.
+                distinct_losers = [
+                    lc for lc in batch_dpo_loser_candidates if lc[0].coder_id != c_w.coder_id and lc[6].strip() != (row_w["messages"][-1]["content"] or "").strip()
+                ]
+                if distinct_losers:
+                    # Prefer lowest speedup / highest spill loser.
+                    c_l, sp_l, spills_l, ast_l, corr_l, reas_l, text_l, slot_l = min(
+                        distinct_losers,
+                        key=lambda item: (item[1], -item[2], float(item[0].reward)),
+                    )
+                    winner_qualifies = (sp_w >= 1.0) or (sp_w >= 0.95 and sp_w >= 1.30 * max(sp_l, 1e-6))
+                    if winner_qualifies:
+                        pair_id = f"{b.problem_id}_dpo0"
+                        row_w["pair_role"] = 1
+                        row_w["dpo_pair_id"] = pair_id
+                        loser_row = _format_sd_row(
+                            row_id=f"{b.problem_id}_{c_l.coder_id}_dpo_l",
+                            problem_id=b.problem_id,
+                            role="coder",
+                            turn=c_l.turn,
+                            effort=coder_effort,
+                            student_prompt=c_l.student_prompt,
+                            teacher_xml=_extract_privileged_xml(c_l.teacher_prompt, "coder"),
+                            reasoning=reas_l,
+                            content=text_l,
+                            confidence=0.0,
+                            answer_obj={
+                                "problem_id": b.problem_id,
+                                "role": "coder",
+                                "turn": c_l.turn,
+                                "r_compile": b.compile_baseline_reward,
+                                "reward": float(c_l.reward),
+                                "speedup_vs_compile": sp_l,
+                            },
+                            meta={
+                                "sdpg_gate": 0,
+                                "advantage": float(c_l.advantage),
+                                "reward": float(c_l.reward),
+                                "loss_weight": 0.0,
+                                "speed_tier_multiplier": 0.0,
+                                "n_spills": int(spills_l),
+                                "speedup_vs_compile": float(sp_l),
+                                "correctness_passed": bool(corr_l),
+                                "ast_passed": bool(ast_l),
+                                "slot_id": slot_l,
+                                "whitecircle_flagged": False,
+                                "opd_weight": 0.0,
+                                "sft_weight": 0.0,
+                                "pair_role": -1,
+                                "dpo_pair_id": pair_id,
+                                "is_plan_to_1shot": False,
+                            },
+                        )
+                        selected.append(loser_row)
+                        dpo_pairs_created += 1
 
     wc_summary: dict[str, Any] | None = None
     if whitecircle_scores is not None:
@@ -1045,6 +1854,9 @@ def batches_to_self_distill_rows(
         "coder_fast_1_0_rate": round(fast_1_0 / max(1, total_coders), 4),
         "coder_fast_1_2_rate": round(fast_1_2 / max(1, total_coders), 4),
         "coder_selected_rows": coder_selected,
+        "plan_to_1shot_rows": plan_to_1shot_rows,
+        "dpo_pairs_created": dpo_pairs_created,
+        "isdpo_zero_opd_rows": isdpo_zero_opd_rows,
         "rejected_failed_coders": rejected_failed_coders,
         "per_slot_coder_pass_rates": {
             sid: round(ok_cnt / max(1, tot_cnt), 4)
@@ -1390,13 +2202,14 @@ def _prepare_tokenized_train_dataset(
     confidence_power: float,
     micro_batch_size: int = 2,
     seed: int = 0,
-) -> tuple[datasets.Dataset | None, SelfDistillTextCollator | None]:
+) -> tuple[datasets.Dataset | None, _KernelForgeSelfDistillCollator | None]:
     if not raw_rows:
         return None, None
     ordered_rows = order_rows_problem_grouped(raw_rows, micro_batch_size=micro_batch_size, seed=seed)
-    train_raw = datasets.Dataset.from_list(ordered_rows)
-    norm = confidence_normalizer(train_raw, None, "confidence", confidence_power)
-    collator = SelfDistillTextCollator(
+    pos_rows = [r for r in ordered_rows if float(r.get("sft_weight", 1.0)) > 0.0 and float(r.get("confidence", 0.0)) > 0.0]
+    norm_src = datasets.Dataset.from_list([{"confidence": float(r["confidence"])} for r in (pos_rows or ordered_rows)])
+    norm = confidence_normalizer(norm_src, None, "confidence", confidence_power)
+    collator = _KernelForgeSelfDistillCollator(
         tokenizer=tokenizer,
         max_length=max_length,
         conversation_field="messages",
@@ -1431,7 +2244,11 @@ def _prepare_tokenized_train_dataset(
         kept_encoded.append(
             {
                 **enc,
-                "confidence": float(row["confidence"]),
+                "confidence": float(row.get("confidence", 1.0)),
+                "opd_weight": float(row.get("opd_weight", 1.0)),
+                "sft_weight": float(row.get("sft_weight", 1.0)),
+                "pair_role": int(row.get("pair_role", 0)),
+                "dpo_pair_id": str(row.get("dpo_pair_id", "")),
                 "problem_id": str(row.get("problem_id", "")),
                 "role": str(row.get("role", "")),
                 "turn": int(row.get("turn", 0)),
@@ -1447,13 +2264,28 @@ def _prepare_tokenized_train_dataset(
         return None, collator
     if skipped:
         logger.warning("Filtered %d oversized/misaligned rows out of %d before SDPG training.", skipped, len(ordered_rows))
-    # Re-group after any skipped rows so micro-batch prefix alignment remains tight.
+    # Re-group after any skipped rows so micro-batch prefix alignment & [row_w, row_l] DPO pairs stay intact.
     grouped_encoded = order_rows_problem_grouped(kept_encoded, micro_batch_size=micro_batch_size, seed=seed)
-    # Recompute exact normalizer over surviving rows so mean weight == 1.0.
+    if not grouped_encoded:
+        return None, collator
+    # Recompute exact normalizer over surviving positive-SFT rows so active mean weight == 1.0.
+    surviving_pos = [
+        {"confidence": float(r["confidence"])}
+        for r in grouped_encoded
+        if float(r.get("sft_weight", 1.0)) > 0.0 and float(r.get("confidence", 0.0)) > 0.0
+    ]
     surviving_ds = datasets.Dataset.from_list(
-        [{k: v for k, v in r.items() if k not in ("problem_id", "role", "turn", "id")} for r in grouped_encoded]
+        [
+            {k: v for k, v in r.items() if k not in ("problem_id", "role", "turn", "id", "dpo_pair_id")}
+            for r in grouped_encoded
+        ]
     )
-    collator.confidence_normalizer = confidence_normalizer(surviving_ds, None, "confidence", confidence_power)
+    if surviving_pos:
+        collator.confidence_normalizer = confidence_normalizer(
+            datasets.Dataset.from_list(surviving_pos), None, "confidence", confidence_power
+        )
+    else:
+        collator.confidence_normalizer = confidence_normalizer(surviving_ds, None, "confidence", confidence_power)
     return surviving_ds, collator
 
 
@@ -1464,7 +2296,40 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--model_revision", default="fcd43a4241eb71e9f56f5f4d4bb125438cc613d9")
     p.add_argument("--target_arch", default="SM90", choices=["SM89", "SM90"])
     p.add_argument("--num_plans", type=int, required=True, choices=[0, 3])
-    p.add_argument("--coders_per_slot", type=int, default=None, help="Override coders/slot (default: 4 for k=0, 1 for k=3 => 6 Zygote evals/problem).")
+    p.add_argument("--coders_per_slot", type=int, default=None, help="Override coders/slot (default: 4 for k=0, 1 for k=3).")
+    p.add_argument(
+        "--null_plan_coders",
+        type=int,
+        default=None,
+        help="Turn-0 NULL_PLAN Coder slots when num_plans > 0 (default: 2 when num_plans==3 and coders_per_slot==1, else None).",
+    )
+    p.add_argument(
+        "--plan_to_1shot",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Emit Plan-to-1Shot context-distilled NULL_PLAN twin rows for winning plan_j Coders (default: True when num_plans > 0).",
+    )
+    p.add_argument(
+        "--isdpo_routing",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable I-SDPO instance-level OPD routing (opd_weight=0.0 on fast zero-spill Turn-0 Coders; default: True).",
+    )
+    p.add_argument(
+        "--sdpg_loss",
+        default="jensen_shannon",
+        choices=["jensen_shannon", "reverse_kl"],
+        help="OPD distillation divergence (default: jensen_shannon with --sdpg_jsd_beta 0.5).",
+    )
+    p.add_argument("--sdpg_jsd_beta", type=float, default=0.5, help="Generalized JSD beta when --sdpg_loss=jensen_shannon.")
+    p.add_argument("--dpo_margin_coef", type=float, default=0.25, help="Zero-extra-forward reference-anchored DPO margin coefficient (0 disables).")
+    p.add_argument("--dpo_beta", type=float, default=2.0, help="DPO margin temperature beta.")
+    p.add_argument("--dpo_gamma", type=float, default=0.10, help="DPO target margin offset gamma.")
+    p.add_argument(
+        "--cold_start_jsonl",
+        default=None,
+        help="Optional verified SFT cold-start JSONL: runs 1 warm-start epoch before Round 0 and seeds VerifiedReplayBuffer.",
+    )
     p.add_argument("--turn1_coders_per_parent", type=int, default=2, help="Turn-1 Coder rollouts per distinct parent.")
     p.add_argument("--num_rounds", type=int, default=2)
     p.add_argument("--problems_per_round", type=int, default=24)
@@ -1472,8 +2337,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--max_epochs_per_round",
         type=float,
-        default=3.0,
-        help="Dynamically cap each round's max_steps to at most this many epochs over the surviving training pool.",
+        default=2.0,
+        help="Dynamically cap each round's max_steps to at most this many epochs over the surviving training pool (default: 2.0).",
     )
     p.add_argument("--train_micro_batch_size", type=int, default=2, help="Per-device micro-batch size (>=2 activates shared-prefix KV cache).")
     p.add_argument("--grad_accum_steps", type=int, default=8)
@@ -1561,7 +2426,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no_whitecircle_filter", action="store_true", help="Score White Circle without filtering flagged rows.")
     p.add_argument("--seed", type=int, default=100)
     p.add_argument("--output_dir", required=True)
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    eff_cps = int(args.coders_per_slot) if args.coders_per_slot is not None else (4 if args.num_plans == 0 else 1)
+    if args.null_plan_coders is None and args.num_plans == 3 and eff_cps == 1:
+        args.null_plan_coders = 2
+    if args.plan_to_1shot is None:
+        args.plan_to_1shot = bool(args.num_plans > 0)
+    return args
 
 
 def main() -> None:
@@ -1650,8 +2521,11 @@ def main() -> None:
         "prescriber_loss_weight": PRESCRIBER_LOSS_WEIGHT,
         "coder_loss_weight": CODER_LOSS_WEIGHT,
     }
-    if "turn1_coders_per_parent" in inspect.signature(PrescriberCoderCollector.__init__).parameters:
+    collector_params = inspect.signature(PrescriberCoderCollector.__init__).parameters
+    if "turn1_coders_per_parent" in collector_params:
         collector_kwargs["turn1_coders_per_parent"] = max(1, int(args.turn1_coders_per_parent))
+    if "null_plan_coders" in collector_params and args.null_plan_coders is not None:
+        collector_kwargs["null_plan_coders"] = max(1, int(args.null_plan_coders))
     collector = PrescriberCoderCollector(env, **collector_kwargs)
 
     eff_prescriber_max_tokens, eff_coder_max_tokens = _resolve_effective_role_max_tokens(args)
@@ -1690,10 +2564,128 @@ def main() -> None:
     round_summaries: list[dict[str, Any]] = []
     loss_history: list[dict[str, Any]] = []
     all_trajectories: list[dict[str, Any]] = []
-    cumulative_sd_rows: list[dict[str, Any]] = []
+    replay_buffer = VerifiedReplayBuffer()
+    cold_start_summary: dict[str, Any] | None = None
     ckpt_dir = out_dir / "checkpoint"
 
     try:
+        # Optional V4 verified SFT cold-start warm-start epoch before Round 0 + replay seeding.
+        if args.cold_start_jsonl:
+            cold_rows = load_jsonl_rows(args.cold_start_jsonl)
+            seeded_cnt = replay_buffer.add_many(cold_rows)
+            cold_ds, cold_collator = _prepare_tokenized_train_dataset(
+                cold_rows,
+                tokenizer,
+                model.config,
+                getattr(model, "generation_config", None),
+                max_length=args.max_length,
+                confidence_power=args.confidence_power,
+                micro_batch_size=max(1, int(args.train_micro_batch_size)),
+                seed=args.seed - 1,
+            )
+            cold_steps = 0
+            cold_runtime_s = 0.0
+            if cold_ds is not None and len(cold_ds) > 0:
+                tokenizer.padding_side = "right"
+                if hasattr(model, "config"):
+                    model.config.use_cache = False
+                model.train()
+                if hasattr(model, "enable_input_require_grads"):
+                    model.enable_input_require_grads()
+                eff_bs = max(1, int(args.train_micro_batch_size)) * max(1, int(args.grad_accum_steps))
+                cold_steps = max(1, int(math.ceil(float(len(cold_ds)) / float(eff_bs))))
+                cold_lr = 0.5 * effective_lr
+                cold_opt = build_bakeoff_optimizer(
+                    model,
+                    optimizer_name=args.optimizer,
+                    lr=cold_lr,
+                    weight_decay=0.01,
+                    use_spectral_polar=bool(sst_nulled_subspaces),
+                    nulled_subspaces=sst_nulled_subspaces,
+                )
+                cold_sched = build_cosine_schedule_with_nonzero_warmup(
+                    cold_opt,
+                    num_training_steps=cold_steps,
+                    num_warmup_steps=max(1, cold_steps // 5),
+                    warmup_init_factor=0.25,
+                )
+                gc_every_n = int(args.gc_every_n_layers)
+                use_gc = gc_every_n > 0
+                cold_sft_cfg = SFTConfig(
+                    output_dir=str(out_dir / "trainer_cold_start"),
+                    max_steps=cold_steps,
+                    per_device_train_batch_size=max(1, int(args.train_micro_batch_size)),
+                    gradient_accumulation_steps=args.grad_accum_steps,
+                    learning_rate=cold_lr,
+                    bf16=True,
+                    gradient_checkpointing=use_gc,
+                    gradient_checkpointing_kwargs={"use_reentrant": True} if use_gc else None,
+                    use_liger_kernel=False,
+                    logging_steps=1,
+                    save_strategy="no",
+                    report_to="none",
+                    logging_nan_inf_filter=False,
+                    max_length=args.max_length,
+                    dataloader_drop_last=False,
+                    dataset_num_proc=1,
+                    dataloader_num_workers=0,
+                    remove_unused_columns=False,
+                    dataset_kwargs={"skip_prepare_dataset": True},
+                )
+                cold_p_cfg = ParallelismConfig(
+                    ep_size=1,
+                    tp_size=1,
+                    cp_size=1,
+                    pp_size=1,
+                    expert_tp_size=1,
+                    use_grouped_gemm=bool(args.use_grouped_gemm),
+                    bf16_optimizer=False,
+                )
+                cold_trainer = _KernelForgeSelfDistillTrainer(
+                    model=model,
+                    args=cold_sft_cfg,
+                    train_dataset=cold_ds,
+                    processing_class=tokenizer,
+                    peft_config=None,
+                    data_collator=cold_collator,
+                    callbacks=[_StepHistoryCallback(loss_history, -1)],
+                    parallelism_config=cold_p_cfg,
+                    moe_balancing="none",
+                    sdpg_loss="reverse_kl",
+                    sdpg_temperature=1.0,
+                    sdpg_beta_base=0.0,
+                    reference_kl_coef=0.02,
+                    reference_kl_loss="unnormalized_kl",
+                    confidence_weight_opd=True,
+                    opd_exclude_eos=True,
+                    use_chunked_distillation_loss=True,
+                    dpo_margin_coef=0.0,
+                    optimizers=(cold_opt, cold_sched),
+                    problem_grouped_sampling=True,
+                    sampler_seed=args.seed - 1,
+                )
+                if use_gc and gc_every_n > 1:
+                    with contextlib.suppress(RuntimeError):
+                        apply_checkpointing_policy(model, gc_every_n)
+                t_cs = time.perf_counter()
+                cold_trainer.train()
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                cold_runtime_s = round(time.perf_counter() - t_cs, 3)
+                cold_trainer.cleanup_ep()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            cold_start_summary = {
+                "path": str(args.cold_start_jsonl),
+                "loaded_rows": len(cold_rows),
+                "encoded_rows": len(cold_ds) if cold_ds is not None else 0,
+                "replay_seeded": seeded_cnt,
+                "steps": cold_steps,
+                "lr": 0.5 * effective_lr,
+                "runtime_s": cold_runtime_s,
+            }
+            logger.info("Completed V4 verified SFT cold-start warm-start: %s", json.dumps(cold_start_summary))
+
         for r_idx in range(args.num_rounds):
             start_i = (r_idx * args.problems_per_round) % len(train_rows)
             probs_raw = [
@@ -1721,13 +2713,22 @@ def main() -> None:
                 prescriber_effort=args.prescriber_effort or "high",
                 coder_effort=args.coder_effort or "medium",
                 confidence_power=args.confidence_power,
+                plan_to_1shot=bool(args.plan_to_1shot),
+                isdpo_routing=bool(args.isdpo_routing),
+                enable_dpo_pairs=float(args.dpo_margin_coef) > 0.0,
             )
-            prior_wins = [r for r in cumulative_sd_rows if int(r.get("sdpg_gate", 0)) == 1]
+            replay_rows = replay_buffer.sample(round_rows, max_fraction=0.30, seed=args.seed + r_idx)
+            replay_admitted = replay_buffer.add_many(round_rows)
+            r_stats["replay"] = {
+                "sampled": len(replay_rows),
+                "admitted": replay_admitted,
+                "buffer_size": len(replay_buffer),
+                "by_family": replay_buffer.family_counts(),
+            }
             all_trajectories.extend(round_trajs)
-            cumulative_sd_rows.extend(round_rows)
 
             candidate_rows, energy_is_stats = role_stratified_energy_is_subsample(
-                round_rows + prior_wins,
+                round_rows + replay_rows,
                 keep_frac=args.energy_is_keep_frac,
                 seed=args.seed + r_idx,
             )
@@ -1842,6 +2843,9 @@ def main() -> None:
                     use_grouped_gemm=bool(args.use_grouped_gemm),
                     bf16_optimizer=False,
                 )
+                sdpg_extra_kwargs: dict[str, Any] = {}
+                if args.sdpg_loss == "jensen_shannon":
+                    sdpg_extra_kwargs["sdpg_jsd_beta"] = float(args.sdpg_jsd_beta)
                 trainer = _KernelForgeSelfDistillTrainer(
                     model=model,
                     args=sft_cfg,
@@ -1852,7 +2856,7 @@ def main() -> None:
                     callbacks=[_StepHistoryCallback(loss_history, r_idx)],
                     parallelism_config=p_cfg,
                     moe_balancing="none",
-                    sdpg_loss="reverse_kl",
+                    sdpg_loss=args.sdpg_loss,
                     sdpg_temperature=1.0,
                     sdpg_beta_base=args.sdpg_beta_base,
                     sdpg_beta_warmup_steps=max(0, round_max_steps // 4) if r_idx == 0 else 0,
@@ -1862,9 +2866,13 @@ def main() -> None:
                     confidence_weight_opd=True,
                     opd_exclude_eos=True,
                     use_chunked_distillation_loss=True,
+                    dpo_margin_coef=float(args.dpo_margin_coef),
+                    dpo_beta=float(args.dpo_beta),
+                    dpo_gamma=float(args.dpo_gamma),
                     optimizers=(optimizer, scheduler),
                     problem_grouped_sampling=True,
                     sampler_seed=args.seed + r_idx,
+                    **sdpg_extra_kwargs,
                 )
                 if use_gc and gc_every_n > 1:
                     try:
@@ -1914,6 +2922,16 @@ def main() -> None:
                 "target_arch": args.target_arch,
                 "num_plans": args.num_plans,
                 "coders_per_slot": coders_per_slot,
+                "null_plan_coders": args.null_plan_coders,
+                "plan_to_1shot": bool(args.plan_to_1shot),
+                "isdpo_routing": bool(args.isdpo_routing),
+                "sdpg_loss": args.sdpg_loss,
+                "sdpg_jsd_beta": float(args.sdpg_jsd_beta),
+                "dpo_margin_coef": float(args.dpo_margin_coef),
+                "dpo_beta": float(args.dpo_beta),
+                "dpo_gamma": float(args.dpo_gamma),
+                "cold_start_jsonl": args.cold_start_jsonl,
+                "cold_start_summary": cold_start_summary,
                 "turn1_coders_per_parent": args.turn1_coders_per_parent,
                 "num_rounds": args.num_rounds,
                 "problems_per_round": args.problems_per_round,

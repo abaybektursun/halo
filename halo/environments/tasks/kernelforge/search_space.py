@@ -201,8 +201,12 @@ STRATEGIST_PLAN_JSON_SCHEMA: dict[str, Any] = {
     },
 }
 
-_ALIGNMENT_ARG_PATTERN = re.compile(r"^(?:stride_[a-zA-Z0-9_]+|H|D|HIDDEN|HIDDEN_DIM|HEAD_DIM|P_C)$")
+_ALIGNMENT_ARG_PATTERN = re.compile(
+    r"^(?:stride_[a-zA-Z0-9_]+|H|D|HIDDEN|HIDDEN_DIM|HIDDEN_SIZE|HEAD_DIM|P_C|head_dim|hidden_size|hidden_dim)$"
+)
+_ELEMENTWISE_DNS_PATTERN = re.compile(r"^(?:n|numel|n_elements|num_elements|NUMEL|N_ELEMENTS|NUM_ELEMENTS)$")
 _VOCAB_ARG_PATTERN = re.compile(r"^(?:V|VOCAB|VOCAB_SIZE|N_VOCAB)$")
+_TRITON_CONFIG_TOPLEVEL_ONLY_KEYS = frozenset({"num_warps", "num_stages", "key", "num_ctas"})
 
 DAG_FAMILIES: tuple[str, ...] = (
     "online_softcap_kl_reduction",
@@ -211,6 +215,10 @@ DAG_FAMILIES: tuple[str, ...] = (
     "grouped_segmented_reduction",
     "fused_rope_qk_norm_scale",
     "dual_proj_swiglu_epilogue",
+    "swizzled_gemm_residual_epilogue",
+    "fused_spatial_groupnorm_silu_res",
+    "online_temperature_softmax_ce_label_smooth",
+    "multi_branch_transcendental_fuse",
 )
 
 
@@ -669,12 +677,24 @@ def _is_triton_autotune_decorator(dec: ast.AST) -> bool:
     return False
 
 
-def _extract_do_not_specialize(dec: ast.AST) -> list[str]:
+def _extract_do_not_specialize(dec: ast.AST, fn_args: list[ast.arg] | None = None) -> list[str]:
     if not isinstance(dec, ast.Call):
         return []
     for kw in dec.keywords:
         if kw.arg == "do_not_specialize" and isinstance(kw.value, (ast.List, ast.Tuple)):
-            return [elt.value for elt in kw.value.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)]
+            out: list[str] = []
+            for elt in kw.value.elts:
+                if isinstance(elt, ast.Constant):
+                    if isinstance(elt.value, str):
+                        out.append(elt.value)
+                    elif (
+                        isinstance(elt.value, int)
+                        and not isinstance(elt.value, bool)
+                        and fn_args is not None
+                        and 0 <= elt.value < len(fn_args)
+                    ):
+                        out.append(fn_args[elt.value].arg)
+            return out
     return []
 
 
@@ -808,13 +828,19 @@ def _check_triton_jit_fn(
                     (violations if reject_autotune_bombs else warnings).append(msg)
                 bm_autotune_vals.extend(_collect_autotune_bm_values(dec))
         elif _is_triton_jit_decorator(dec):
-            dns_args.extend(_extract_do_not_specialize(dec))
+            dns_args.extend(_extract_do_not_specialize(dec, node.args.args))
 
     for dns_arg in dns_args:
         if _ALIGNMENT_ARG_PATTERN.match(dns_arg) or dns_arg.startswith("BLOCK_"):
             msg = (
-                f"Silicon Lesson #16 violation in '{node.name}': alignment arg '{dns_arg}' "
-                f"in do_not_specialize strips % 16 alignment and disables ld.global.v4"
+                f"Silicon Lesson #16 violation in '{node.name}': remove '{dns_arg}' from do_not_specialize "
+                f"(specialize inner/alignment dims to preserve % 16 alignment and ld.global.v4)"
+            )
+            (violations if strict_silicon_lessons else warnings).append(msg)
+        elif _ELEMENTWISE_DNS_PATTERN.match(dns_arg):
+            msg = (
+                f"Silicon Lesson #16 violation in '{node.name}': remove 1D elementwise '{dns_arg}' from "
+                f"do_not_specialize (only put dynamic outer batch/row dims B/M; specializing preserves % 16 ld.global.v4)"
             )
             (violations if strict_silicon_lessons else warnings).append(msg)
 
@@ -951,6 +977,7 @@ def validate_kernel_ast(
     t0 = time.perf_counter_ns()
     try:
         tree = ast.parse(source)
+        compile(source, "<kernelforge>", "exec")
     except SyntaxError as exc:
         elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
         return ASTValidationResult(
@@ -977,6 +1004,7 @@ def validate_kernel_ast(
     torch_aliases: set[str] = {"torch"}
     linalg_aliases: set[str] = set()
     banned_torch_op_aliases: set[str] = set()
+    triton_aliases: set[str] = {"triton"}
     tl_aliases: set[str] = {"tl"}
     tl_math_aliases: set[str] = set()
     banned_tl_tanh_aliases: set[str] = set()
@@ -1000,6 +1028,8 @@ def validate_kernel_ast(
                     or alias.name.startswith(("torch.ops.aten.", "torch._C._nn."))
                 ):
                     violations.append(f"Banned PyTorch eager fallback import: '{alias.name}'")
+                elif alias.name == "triton" and alias.asname:
+                    triton_aliases.add(alias.asname)
                 elif alias.name == "triton.language" and alias.asname:
                     tl_aliases.add(alias.asname)
                 elif alias.name == "triton.language.math" and alias.asname:
@@ -1247,10 +1277,40 @@ def validate_kernel_ast(
     for fn_node in non_jit_fns:
         _audit_nonjit_fn(fn_node)
 
-    # Scan entire AST once for invalid tl.Config attributes (catches decorators, module globals, helpers, and kernels)
+    # Scan entire AST once for invalid tl.Config attributes, invalid triton.Config dict keys,
     # and direct aliasing of torch.ops.aten / torch._C._nn.
     for node_any in _iter_ast_nodes(tree):
-        if isinstance(node_any, ast.Attribute):
+        if isinstance(node_any, ast.Call):
+            parts = _call_root_parts(node_any.func)
+            is_triton_cfg_call = parts == ["Config"] or (
+                len(parts) == 2 and parts[0] in triton_aliases and parts[1] == "Config"
+            )
+            if is_triton_cfg_call:
+                dict_node = (
+                    node_any.args[0]
+                    if node_any.args
+                    else next((kw.value for kw in node_any.keywords if kw.arg == "kwargs"), None)
+                )
+                if isinstance(dict_node, ast.Dict):
+                    for k in dict_node.keys:
+                        if (
+                            isinstance(k, ast.Constant)
+                            and isinstance(k.value, str)
+                            and k.value in _TRITON_CONFIG_TOPLEVEL_ONLY_KEYS
+                        ):
+                            if k.value == "key":
+                                msg = (
+                                    "Invalid triton.Config dict key 'key': pass key=[...] on "
+                                    "@triton.autotune(configs=..., key=[...]), never inside triton.Config({...})"
+                                )
+                            else:
+                                msg = (
+                                    f"Invalid triton.Config dict key '{k.value}': pass {k.value}=... as a top-level "
+                                    f"kwarg of triton.Config(dict, num_warps=..., num_stages=...), never inside the first dict"
+                                )
+                            if msg not in violations:
+                                violations.append(msg)
+        elif isinstance(node_any, ast.Attribute):
             if node_any.attr == "Config":
                 parts = _call_root_parts(node_any)
                 if _is_banned_tl_config_parts(parts, tl_aliases) and _TRITON_TL_CONFIG_VIOLATION_MSG not in violations:
@@ -1326,7 +1386,7 @@ def build_op_dag(
 ) -> OpDAGProblem:
     """Build a seeded, KernelBench-disjoint PyTorch nn.Module Op-DAG targeting TorchInductor blind spots.
 
-    Parameterizes shapes, op hyperparameters, and dtype (~30% fp32 / ~70% bf16 when ``dtype`` is omitted or ``"auto"``)
+    Parameterizes shapes, op hyperparameters, and dtype (50% fp32 / 50% bf16 when ``dtype`` is omitted or ``"auto"``)
     deterministically from ``seed`` with strictly disjoint ``train`` vs ``eval`` structural regimes.
     """
     hw = resolve_hardware_spec(target_arch)
@@ -1340,8 +1400,8 @@ def build_op_dag(
     rng = random.Random(int.from_bytes(seed_bytes[:8], "little"))
 
     if dtype is None or dtype == "auto":
-        # Deterministic stratified 30% fp32 / 70% bf16 across both step-1 and step-6 seed progressions.
-        eff_dtype = "float32" if ((seed + fam_idx * 3) % 20) in (0, 3, 6, 10, 13, 17) else "bfloat16"
+        # Deterministic stratified 50% fp32 / 50% bf16 across sequential seeds, per-family progressions, and eval splits.
+        eff_dtype = "float32" if ((seed + (seed // len(DAG_FAMILIES)) + (fam_idx // 2)) % 2 == 0) else "bfloat16"
     else:
         eff_dtype = str(dtype)
 
@@ -1765,7 +1825,7 @@ def get_inputs(batch={b_dim}, seq={s_dim}, heads={h_q}, head_dim={d_dim}):
         blind_spot = "TorchInductor splits norm reduction, half-split slicing, and torch.cat across multiple HBM passes"
         shape_params = {"B": b_dim, "S": s_dim, "H_q": h_q, "D": d_dim, "scale": scale, "eps": eps, "split": eff_split}
 
-    else:
+    elif fam == "dual_proj_swiglu_epilogue":
         if scale_profile == "bench":
             if eff_split == "train":
                 m_dim = rng.choice([1024, 2048, 3072, 4096, 6144])
@@ -1838,6 +1898,500 @@ def get_inputs(m={m_dim}, k={k_dim}):
         )
         blind_spot = "TorchInductor runs two separate cuBLAS GEMMs and writes/reads full [M, N] gate and up intermediates"
         shape_params = {"M": m_dim, "K": k_dim, "N": n_dim, "softcap": softcap, "split": eff_split}
+
+    elif fam == "swizzled_gemm_residual_epilogue":
+        epilogue_id = seed % 3
+        shape_mode = seed % 4
+        epilogue_names = ("new_gelu_res", "mish_clamp_res", "clamp_leaky_relu_res")
+        shape_mode_names = ("2d_standard", "3d_batched", "large_k_splitk", "2d_linear_t")
+        epilogue_name = epilogue_names[epilogue_id]
+        shape_mode_name = shape_mode_names[shape_mode]
+
+        if scale_profile == "bench":
+            if shape_mode == 1:  # 3D batched (B, M, K) @ (B, K, N)
+                if eff_split == "train":
+                    b_dim = rng.choice([8, 16, 24, 32])
+                    m_dim = rng.choice([128, 256, 384, 512])
+                    k_dim = rng.choice([256, 384, 512, 768])
+                    n_dim = rng.choice([256, 512, 768, 1024])
+                else:
+                    b_dim = rng.choice([12, 20, 28])
+                    m_dim = rng.choice([192, 320, 448])
+                    k_dim = rng.choice([320, 448, 640])
+                    n_dim = rng.choice([384, 640, 896])
+            elif shape_mode == 2:  # large-K Split-K
+                b_dim = 1
+                if eff_split == "train":
+                    m_dim = rng.choice([256, 384, 512])
+                    k_dim = rng.choice([2048, 3072, 4096])
+                    n_dim = rng.choice([512, 1024, 1536, 2048])
+                else:
+                    m_dim = rng.choice([288, 320, 448])
+                    k_dim = rng.choice([2304, 2560, 3584])
+                    n_dim = rng.choice([640, 896, 1280, 1792])
+            else:  # 2D standard / 2D linear_t
+                b_dim = 1
+                if eff_split == "train":
+                    m_dim = rng.choice([512, 1024, 2048, 3072, 4096])
+                    k_dim = rng.choice([512, 768, 1024, 1536])
+                    n_dim = rng.choice([512, 1024, 1536, 2048, 3072])
+                else:
+                    m_dim = rng.choice([768, 1536, 2560, 3584])
+                    k_dim = rng.choice([640, 896, 1280, 1792])
+                    n_dim = rng.choice([768, 1280, 1792, 2560])
+        else:
+            if shape_mode == 1:
+                if eff_split == "train":
+                    b_dim = rng.choice([2, 4, 6])
+                    m_dim = rng.choice([32, 48, 64])
+                    k_dim = rng.choice([32, 64, 96])
+                    n_dim = rng.choice([32, 64, 96])
+                else:
+                    b_dim = rng.choice([3, 5])
+                    m_dim = rng.choice([40, 56])
+                    k_dim = rng.choice([48, 80])
+                    n_dim = rng.choice([48, 80])
+            elif shape_mode == 2:
+                b_dim = 1
+                if eff_split == "train":
+                    m_dim = rng.choice([32, 48, 64])
+                    k_dim = rng.choice([256, 384, 512])
+                    n_dim = rng.choice([64, 96, 128])
+                else:
+                    m_dim = rng.choice([40, 56])
+                    k_dim = rng.choice([320, 448])
+                    n_dim = rng.choice([80, 112])
+            else:
+                b_dim = 1
+                if eff_split == "train":
+                    m_dim = rng.choice([64, 96, 128])
+                    k_dim = rng.choice([64, 96, 128])
+                    n_dim = rng.choice([64, 128, 192])
+                else:
+                    m_dim = rng.choice([80, 112, 160])
+                    k_dim = rng.choice([80, 112])
+                    n_dim = rng.choice([96, 160, 224])
+
+        if eff_split == "train":
+            beta = round(rng.uniform(0.25, 0.85), 2)
+            clamp_val = round(rng.uniform(4.0, 10.0), 1)
+            neg_slope = round(rng.uniform(0.05, 0.20), 2)
+        else:
+            beta = round(rng.uniform(0.95, 1.45), 2)
+            clamp_val = round(rng.uniform(11.0, 18.0), 1)
+            neg_slope = round(rng.uniform(0.22, 0.35), 2)
+
+        w_scale = round(1.0 / math.sqrt(k_dim), 4)
+        if epilogue_id == 0:
+            epilogue_block = (
+                "        z = acc + self.bias.float()\n"
+                '        out = self.alpha.float() * F.gelu(z, approximate="tanh") + self.beta * res.float()'
+            )
+        elif epilogue_id == 1:
+            epilogue_block = (
+                "        z = torch.clamp(acc + self.bias.float(), -self.clamp_val, self.clamp_val)\n"
+                "        out = self.alpha.float() * F.mish(z) + self.beta * res.float()"
+            )
+        else:
+            epilogue_block = (
+                "        z = acc + self.bias.float()\n"
+                "        act = self.alpha.float() * F.leaky_relu(z, negative_slope=self.neg_slope)\n"
+                "        out = torch.clamp(act, -self.clamp_val, self.clamp_val) + self.beta * res.float()"
+            )
+
+        if shape_mode == 1:
+            min_bytes = (b_dim * (m_dim * k_dim + k_dim * n_dim + 2 * m_dim * n_dim) + 2 * n_dim) * elem_bytes
+            flops = b_dim * (2 * m_dim * k_dim * n_dim + 10 * m_dim * n_dim)
+            code = f"""import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class Model(nn.Module):
+    def __init__(self, out_dim={n_dim}, beta={beta}, clamp_val={clamp_val}, neg_slope={neg_slope}):
+        super().__init__()
+        self.beta = beta
+        self.clamp_val = clamp_val
+        self.neg_slope = neg_slope
+        self.alpha = nn.Parameter(torch.ones(out_dim) + 0.1 * torch.randn(out_dim))
+        self.bias = nn.Parameter(torch.randn(out_dim) * 0.1)
+
+    def forward(self, a: torch.Tensor, b: torch.Tensor, res: torch.Tensor) -> torch.Tensor:
+        acc = torch.bmm(a, b).float()
+{epilogue_block}
+        return out.to(a.dtype)
+
+def get_init_inputs():
+    return [{n_dim}, {beta}, {clamp_val}, {neg_slope}]
+
+def get_inputs(batch={b_dim}, m={m_dim}, k={k_dim}, n={n_dim}):
+    g = torch.Generator(device="cuda").manual_seed({seed})
+    a = torch.randn((batch, m, k), device="cuda", dtype={torch_dtype}, generator=g) * {w_scale}
+    b = torch.randn((batch, k, n), device="cuda", dtype={torch_dtype}, generator=g)
+    res = torch.randn((batch, m, n), device="cuda", dtype={torch_dtype}, generator=g)
+    return [a, b, res]
+"""
+        else:
+            min_bytes = (m_dim * k_dim + k_dim * n_dim + 2 * m_dim * n_dim + 2 * n_dim) * elem_bytes
+            flops = 2 * m_dim * k_dim * n_dim + 10 * m_dim * n_dim
+            if shape_mode == 3:
+                w_init = f"nn.Parameter(torch.randn(out_dim, in_dim, dtype={torch_dtype}) * {w_scale})"
+                mm_expr = "(x @ self.weight.t().to(x.dtype)).float()"
+            else:
+                w_init = f"nn.Parameter(torch.randn(in_dim, out_dim, dtype={torch_dtype}) * {w_scale})"
+                mm_expr = "(x @ self.weight.to(x.dtype)).float()"
+            code = f"""import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class Model(nn.Module):
+    def __init__(self, in_dim={k_dim}, out_dim={n_dim}, beta={beta}, clamp_val={clamp_val}, neg_slope={neg_slope}):
+        super().__init__()
+        self.beta = beta
+        self.clamp_val = clamp_val
+        self.neg_slope = neg_slope
+        self.weight = {w_init}
+        self.alpha = nn.Parameter(torch.ones(out_dim) + 0.1 * torch.randn(out_dim))
+        self.bias = nn.Parameter(torch.randn(out_dim) * 0.1)
+
+    def forward(self, x: torch.Tensor, res: torch.Tensor) -> torch.Tensor:
+        acc = {mm_expr}
+{epilogue_block}
+        return out.to(x.dtype)
+
+def get_init_inputs():
+    return [{k_dim}, {n_dim}, {beta}, {clamp_val}, {neg_slope}]
+
+def get_inputs(m={m_dim}, k={k_dim}, n={n_dim}):
+    g = torch.Generator(device="cuda").manual_seed({seed})
+    x = torch.randn((m, k), device="cuda", dtype={torch_dtype}, generator=g)
+    res = torch.randn((m, n), device="cuda", dtype={torch_dtype}, generator=g)
+    return [x, res]
+"""
+        plan = StrategistPlan(
+            problem_id=f"dag_{fam}_s{seed}",
+            bottleneck_class="grouped_gemm_epilogue",
+            target_hardware=hw.arch_key,
+            layout_family=(
+                LayoutFamily.SPLIT_K_REDUCTION.value if shape_mode == 2 else LayoutFamily.L2_SWIZZLE_GROUPED.value
+            ),
+            tile_budget=TileBudget(block_m=64, block_n=64, block_k=32, num_warps=4, num_stages=3),
+            do_not_specialize_contract=DoNotSpecializeContract(
+                dynamic_scalar_args=["B", "M"] if b_dim > 1 else ["M"],
+                aligned_static_args=["N", "K", "stride_am", "stride_cm"],
+                require_vocab_unspecialized=False,
+            ),
+            uses_tl_dot=True,
+            math_transform=f"l2_swizzled_gemm_{shape_mode_name}_{epilogue_name}_in_reg_epilogue",
+            expected_bytes_moved=min_bytes,
+            expected_flops=flops,
+        )
+        blind_spot = (
+            "TorchInductor calls cuBLAS for GEMM and writes the full accumulator to HBM before a separate "
+            "bias/activation/residual epilogue kernel"
+        )
+        shape_params = {
+            "B": b_dim,
+            "M": m_dim,
+            "K": k_dim,
+            "N": n_dim,
+            "shape_mode": shape_mode_name,
+            "epilogue": epilogue_name,
+            "beta": beta,
+            "clamp_val": clamp_val,
+            "neg_slope": neg_slope,
+            "split": eff_split,
+        }
+
+    elif fam == "fused_spatial_groupnorm_silu_res":
+        if scale_profile == "bench":
+            if eff_split == "train":
+                n_dim = rng.choice([8, 12, 16, 24])
+                c_dim = rng.choice([64, 96, 128, 192, 256])
+                g_dim = rng.choice([g for g in (8, 16, 32) if c_dim % g == 0])
+                h_dim = rng.choice([17, 23, 29, 35, 41])
+                w_dim = rng.choice([19, 25, 31, 37, 43])
+                g_scale = round(rng.uniform(0.15, 0.45), 2)
+                r_scale = round(rng.uniform(0.40, 0.90), 2)
+                eps = rng.choice([1e-5, 5e-6, 1e-6])
+            else:
+                n_dim = rng.choice([10, 14, 20])
+                c_dim = rng.choice([80, 112, 160, 224])
+                g_dim = rng.choice([g for g in (8, 16) if c_dim % g == 0])
+                h_dim = rng.choice([21, 27, 33, 39])
+                w_dim = rng.choice([21, 27, 33, 39, 47])
+                g_scale = round(rng.uniform(0.55, 0.85), 2)
+                r_scale = round(rng.uniform(1.05, 1.45), 2)
+                eps = rng.choice([2e-5, 2e-6])
+        else:
+            if eff_split == "train":
+                n_dim = rng.choice([2, 4, 6])
+                c_dim = rng.choice([16, 24, 32])
+                g_dim = rng.choice([g for g in (4, 8) if c_dim % g == 0])
+                h_dim = rng.choice([7, 9, 11])
+                w_dim = rng.choice([9, 11, 13])
+                g_scale = round(rng.uniform(0.15, 0.45), 2)
+                r_scale = round(rng.uniform(0.40, 0.90), 2)
+                eps = rng.choice([1e-5, 5e-6, 1e-6])
+            else:
+                n_dim = rng.choice([3, 5])
+                c_dim = rng.choice([20, 28, 36])
+                g_dim = 4
+                h_dim = rng.choice([13, 15])
+                w_dim = rng.choice([15, 17])
+                g_scale = round(rng.uniform(0.55, 0.85), 2)
+                r_scale = round(rng.uniform(1.05, 1.45), 2)
+                eps = rng.choice([2e-5, 2e-6])
+        min_bytes = (3 * n_dim * c_dim * h_dim * w_dim + 2 * c_dim) * elem_bytes
+        flops = n_dim * c_dim * h_dim * w_dim * 16
+        code = f"""import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class Model(nn.Module):
+    def __init__(self, channels={c_dim}, groups={g_dim}, g_scale={g_scale}, r_scale={r_scale}, eps={eps}):
+        super().__init__()
+        self.channels = channels
+        self.groups = groups
+        self.g_scale = g_scale
+        self.r_scale = r_scale
+        self.eps = eps
+        self.gamma = nn.Parameter(torch.ones(channels) + 0.1 * torch.randn(channels))
+        self.beta = nn.Parameter(torch.randn(channels) * 0.1)
+
+    def forward(self, x: torch.Tensor, res: torch.Tensor) -> torch.Tensor:
+        N, C, H, W = x.shape
+        G = self.groups
+        xf = x.float().reshape(N, G, C // G, H, W)
+        mean = xf.mean(dim=(2, 3, 4), keepdim=True)
+        var = ((xf - mean) ** 2).mean(dim=(2, 3, 4), keepdim=True)
+        x_norm = (xf - mean) * torch.rsqrt(var + self.eps)
+        y = x_norm.reshape(N, C, H, W) * self.gamma.float().view(1, C, 1, 1) + self.beta.float().view(1, C, 1, 1)
+        gated = F.silu(y) * (1.0 + self.g_scale * y)
+        return (gated + self.r_scale * res.float()).to(x.dtype)
+
+def get_init_inputs():
+    return [{c_dim}, {g_dim}, {g_scale}, {r_scale}, {eps}]
+
+def get_inputs(n={n_dim}, c={c_dim}, h={h_dim}, w={w_dim}):
+    g = torch.Generator(device="cuda").manual_seed({seed})
+    x = torch.randn((n, c, h, w), device="cuda", dtype={torch_dtype}, generator=g)
+    res = torch.randn((n, c, h, w), device="cuda", dtype={torch_dtype}, generator=g)
+    return [x, res]
+"""
+        plan = StrategistPlan(
+            problem_id=f"dag_{fam}_s{seed}",
+            bottleneck_class="reduction_monoid",
+            target_hardware=hw.arch_key,
+            layout_family=LayoutFamily.PERSISTENT_ROWSWEEP.value,
+            tile_budget=TileBudget(block_size=1024, num_warps=8, num_stages=2),
+            do_not_specialize_contract=DoNotSpecializeContract(
+                dynamic_scalar_args=["N_batch"],
+                aligned_static_args=["C", "G", "stride_xn", "stride_xc"],
+                require_vocab_unspecialized=False,
+            ),
+            uses_tl_dot=False,
+            math_transform="single_pass_welford_spatial_groupnorm_affine_gated_silu_residual",
+            expected_bytes_moved=min_bytes,
+            expected_flops=flops,
+        )
+        blind_spot = (
+            "TorchInductor splits GroupNorm mean/var reduction from channel affine + gated Swish residual across "
+            "multiple HBM passes on odd non-pow2 spatial extents"
+        )
+        shape_params = {
+            "N": n_dim,
+            "C": c_dim,
+            "H": h_dim,
+            "W": w_dim,
+            "G": g_dim,
+            "g_scale": g_scale,
+            "r_scale": r_scale,
+            "eps": eps,
+            "split": eff_split,
+        }
+
+    elif fam == "online_temperature_softmax_ce_label_smooth":
+        if scale_profile == "bench":
+            if eff_split == "train":
+                b_dim = rng.choice([512, 1024, 1536, 2048, 3072])
+                v_dim = rng.choice([2048, 3072, 4096, 6144, 8192])
+                temp = round(rng.uniform(0.65, 1.30), 2)
+                eps = round(rng.uniform(0.05, 0.15), 2)
+            else:
+                b_dim = rng.choice([640, 896, 1280, 1792, 2560])
+                v_dim = rng.choice([2560, 3584, 5120, 7168])
+                temp = round(rng.uniform(1.35, 2.00), 2)
+                eps = round(rng.uniform(0.16, 0.25), 2)
+        else:
+            if eff_split == "train":
+                b_dim = rng.choice([32, 48, 64, 96])
+                v_dim = rng.choice([256, 384, 512, 768])
+                temp = round(rng.uniform(0.65, 1.30), 2)
+                eps = round(rng.uniform(0.05, 0.15), 2)
+            else:
+                b_dim = rng.choice([40, 56, 80])
+                v_dim = rng.choice([320, 448, 640])
+                temp = round(rng.uniform(1.35, 2.00), 2)
+                eps = round(rng.uniform(0.16, 0.25), 2)
+        min_bytes = b_dim * v_dim * elem_bytes + v_dim * elem_bytes + b_dim * 8 + b_dim * 2 * 4
+        flops = b_dim * v_dim * 12
+        code = f"""import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class Model(nn.Module):
+    def __init__(self, vocab={v_dim}, temperature={temp}, label_smoothing={eps}):
+        super().__init__()
+        self.vocab = vocab
+        self.temperature = temperature
+        self.label_smoothing = label_smoothing
+        self.class_bias = nn.Parameter(torch.randn(vocab) * 0.1)
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        scaled = (logits.float() + self.class_bias.float()) / self.temperature
+        log_p = F.log_softmax(scaled, dim=-1)
+        row_idx = torch.arange(logits.shape[0], device=logits.device)
+        nll = -log_p[row_idx, targets]
+        smooth_loss = -log_p.mean(dim=-1)
+        loss_per_row = (1.0 - self.label_smoothing) * nll + self.label_smoothing * smooth_loss
+        max_prob = torch.exp(log_p.max(dim=-1).values)
+        return torch.stack([loss_per_row, max_prob], dim=-1)
+
+def get_init_inputs():
+    return [{v_dim}, {temp}, {eps}]
+
+def get_inputs(batch={b_dim}, vocab={v_dim}):
+    g = torch.Generator(device="cuda").manual_seed({seed})
+    logits = torch.randn((batch, vocab), device="cuda", dtype={torch_dtype}, generator=g) * 2.0
+    targets = torch.randint(0, vocab, (batch,), device="cuda", dtype=torch.int64, generator=g)
+    return [logits, targets]
+"""
+        plan = StrategistPlan(
+            problem_id=f"dag_{fam}_s{seed}",
+            bottleneck_class="reduction_monoid",
+            target_hardware=hw.arch_key,
+            layout_family=LayoutFamily.PERSISTENT_ROWSWEEP.value,
+            tile_budget=TileBudget(block_size=1024, num_warps=8, num_stages=2),
+            do_not_specialize_contract=DoNotSpecializeContract(
+                dynamic_scalar_args=["B", "V"],
+                aligned_static_args=["BLOCK_V", "stride_lb"],
+                require_vocab_unspecialized=True,
+            ),
+            uses_tl_dot=False,
+            math_transform="single_pass_online_lse_sum_max_label_smoothed_ce",
+            expected_bytes_moved=min_bytes,
+            expected_flops=flops,
+        )
+        blind_spot = (
+            "TorchInductor materializes full [B, V] float32 log_softmax tensors in HBM across bias/scale, "
+            "log_softmax, target gather, mean, and max passes"
+        )
+        shape_params = {
+            "B": b_dim,
+            "V": v_dim,
+            "temperature": temp,
+            "label_smoothing": eps,
+            "split": eff_split,
+        }
+
+    else:  # multi_branch_transcendental_fuse
+        if scale_profile == "bench":
+            if eff_split == "train":
+                m_dim = rng.choice([2048, 3072, 4096, 6144, 8192])
+                d_dim = rng.choice([1024, 1536, 2048, 3072, 4096])
+                clamp_val = round(rng.uniform(4.0, 9.0), 1)
+                ht_min = round(rng.uniform(-2.5, -1.0), 2)
+                ht_max = round(rng.uniform(1.0, 2.5), 2)
+                damp = round(rng.uniform(0.15, 0.50), 2)
+            else:
+                m_dim = rng.choice([2560, 3584, 5120, 7168])
+                d_dim = rng.choice([1280, 1792, 2560, 3584])
+                clamp_val = round(rng.uniform(10.0, 16.0), 1)
+                ht_min = round(rng.uniform(-3.5, -2.6), 2)
+                ht_max = round(rng.uniform(2.6, 3.8), 2)
+                damp = round(rng.uniform(0.55, 0.95), 2)
+        else:
+            if eff_split == "train":
+                m_dim = rng.choice([64, 96, 128, 192])
+                d_dim = rng.choice([128, 192, 256, 384])
+                clamp_val = round(rng.uniform(4.0, 9.0), 1)
+                ht_min = round(rng.uniform(-2.5, -1.0), 2)
+                ht_max = round(rng.uniform(1.0, 2.5), 2)
+                damp = round(rng.uniform(0.15, 0.50), 2)
+            else:
+                m_dim = rng.choice([80, 112, 160])
+                d_dim = rng.choice([160, 224, 320])
+                clamp_val = round(rng.uniform(10.0, 16.0), 1)
+                ht_min = round(rng.uniform(-3.5, -2.6), 2)
+                ht_max = round(rng.uniform(2.6, 3.8), 2)
+                damp = round(rng.uniform(0.55, 0.95), 2)
+        min_bytes = (4 * m_dim * d_dim + 3 * d_dim) * elem_bytes
+        flops = m_dim * d_dim * 24
+        code = f"""import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class Model(nn.Module):
+    def __init__(self, dim={d_dim}, clamp_val={clamp_val}, ht_min={ht_min}, ht_max={ht_max}, damp={damp}):
+        super().__init__()
+        self.dim = dim
+        self.clamp_val = clamp_val
+        self.ht_min = ht_min
+        self.ht_max = ht_max
+        self.damp = damp
+        self.scale_a = nn.Parameter(torch.ones(dim) + 0.1 * torch.randn(dim))
+        self.bias_b = nn.Parameter(torch.randn(dim) * 0.1)
+        self.scale_c = nn.Parameter(torch.ones(dim) + 0.1 * torch.randn(dim))
+
+    def forward(self, x_a: torch.Tensor, x_b: torch.Tensor, x_c: torch.Tensor) -> torch.Tensor:
+        a_in = x_a.float() * self.scale_a.float()
+        a_branch = F.gelu(a_in, approximate="tanh")
+        b_in = torch.clamp(x_b.float() + self.bias_b.float(), -self.clamp_val, self.clamp_val)
+        b_branch = F.mish(b_in)
+        c_in = x_c.float() * self.scale_c.float()
+        c_branch = F.hardtanh(c_in, min_val=self.ht_min, max_val=self.ht_max) * torch.sigmoid(c_in)
+        out = (a_branch * b_branch + c_branch) / (1.0 + c_branch.abs() * self.damp)
+        return out.to(x_a.dtype)
+
+def get_init_inputs():
+    return [{d_dim}, {clamp_val}, {ht_min}, {ht_max}, {damp}]
+
+def get_inputs(rows={m_dim}, dim={d_dim}):
+    g = torch.Generator(device="cuda").manual_seed({seed})
+    x_a = torch.randn((rows, dim), device="cuda", dtype={torch_dtype}, generator=g)
+    x_b = torch.randn((rows, dim), device="cuda", dtype={torch_dtype}, generator=g)
+    x_c = torch.randn((rows, dim), device="cuda", dtype={torch_dtype}, generator=g)
+    return [x_a, x_b, x_c]
+"""
+        plan = StrategistPlan(
+            problem_id=f"dag_{fam}_s{seed}",
+            bottleneck_class="memory_bound_fusion",
+            target_hardware=hw.arch_key,
+            layout_family=LayoutFamily.BLOCK_2D_TILED.value,
+            tile_budget=TileBudget(block_size=1024, num_warps=8, num_stages=2),
+            do_not_specialize_contract=DoNotSpecializeContract(
+                dynamic_scalar_args=["M"],
+                aligned_static_args=["D", "stride_am", "stride_bm", "stride_cm"],
+                require_vocab_unspecialized=False,
+            ),
+            uses_tl_dot=False,
+            math_transform="single_pass_vectorized_3branch_newgelu_mish_hardtanh_sigmoid_channel_fuse",
+            expected_bytes_moved=min_bytes,
+            expected_flops=flops,
+        )
+        blind_spot = (
+            "TorchInductor spills intermediate 3-branch transcendental outputs or loses vec4 loads across "
+            "broadcast channel affine parameters"
+        )
+        shape_params = {
+            "M": m_dim,
+            "D": d_dim,
+            "clamp_val": clamp_val,
+            "ht_min": ht_min,
+            "ht_max": ht_max,
+            "damp": damp,
+            "split": eff_split,
+        }
 
     return OpDAGProblem(
         problem_id=f"dag_{fam}_s{seed}",
@@ -2481,10 +3035,10 @@ def build_prescriber_coder_prefix(problem: OpDAGProblem | dict[str, Any]) -> str
         "1. Hopper/Ada Matrix Tile Contract (Lesson #2/#7): on SM90 every tl.dot MUST satisfy BLOCK_M >= 64 "
         "to emit wgmma.mma_async (BLOCK_M < 64 silently degrades to slow mma.sync). On SM89 keep hot reductions "
         "and softcaps in fp32/bf16 (1:64 FP64 penalty). Choose power-of-two tiles preserving high occupancy without spills.\n"
-        "2. Vectorized Memory & Alignment Proof (Lesson #1/#16): KEEP all stride_* and inner hidden dimension args "
-        "(H, D, K, stride_*) OUT of do_not_specialize so Triton preserves % 16 alignment proofs and emits ld.global.v4 / "
-        "st.global.v4 instead of scalar ld.global.b16/b32. Keep dynamic row counts and vocab size (B, M, V) in "
-        "do_not_specialize (never tl.constexpr on %64==0 vocab dims).\n"
+        "2. Vectorized Memory & Alignment Proof (Lesson #1/#16): NEVER put 1D elementwise `n`/`numel`, inner dimension "
+        "`N`/`K`/`D`, `H`, or `stride_*` in `do_not_specialize` (only dynamic outer batch/row counts `B`/`M` and vocab "
+        "`V`) — specializing inner/elementwise dims preserves Triton `% 16 == 0` proofs for `ld.global.v4` / "
+        "`st.global.v4` instead of scalar loads (never `tl.constexpr` on `% 64 == 0` vocab dims).\n"
         "3. Decoupled Softcap Epilogue & Numerically Exact Monoid (Lesson #3/#12): apply tanh softcap and RMS/LSE "
         "normalizers directly in registers inside single-pass online reduction loops before epilogue writeback; avoid "
         "runtime branches around tl.dot that create LLVM SSA PHI-diamond spills.\n"
@@ -2505,6 +3059,8 @@ def build_prescriber_coder_prefix(problem: OpDAGProblem | dict[str, Any]) -> str
         "`k == K - 1` value instead of reloading `x_cur`.\n"
         "10. FP32 Matrix Multiplication Precision: For fp32 tl.dot(a, b), ALWAYS pass input_precision='ieee' "
         "(default TF32 drifts beyond fp32 parity tolerance).\n"
+        "11. Linear Bias Epilogue Ordering: For `nn.Linear` (`X @ W.T + bias`) + activation/epilogue, ALWAYS add `bias` "
+        "to the matmul accumulator BEFORE applying nonlinear activations/clamps/residuals.\n"
         "\n"
         "Reference PyTorch Op-DAG:\n"
         f"```python\n{ref_code}\n```\n"

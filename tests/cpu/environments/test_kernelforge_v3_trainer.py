@@ -560,11 +560,11 @@ def test_over_epoching_cap_and_cli_flags_and_brpo_think_cap_jitter() -> None:
         == 24
     )
 
-    # CLI flags: --max_epochs_per_round, --sst_calib_jsonl, --sst_general_jsonl alias, --think_cap_jitter
+    # CLI flags: --max_epochs_per_round (V4 default 2.0), --sst_calib_jsonl, --sst_general_jsonl alias, --think_cap_jitter
     args_def = bakeoff_parse_args(
         ["--train_dataset", "train.jsonl", "--num_plans", "3", "--training_think_cap", "--output_dir", "/tmp/o"]
     )
-    assert args_def.max_epochs_per_round == pytest.approx(3.0)
+    assert args_def.max_epochs_per_round == pytest.approx(2.0)
     assert args_def.sst_calib_jsonl is None
     assert args_def.think_cap_jitter is None  # resolves to True when --training_think_cap is set
 
