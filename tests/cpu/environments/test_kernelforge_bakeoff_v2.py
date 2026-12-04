@@ -284,13 +284,13 @@ def test_zero_fallback_leakage_and_strict_prescriber_coder_gating():
 
 @pytest.mark.parametrize("confidence_power", [1.0, 2.0])
 def test_exact_4_to_1_coder_to_prescriber_weighting(confidence_power: float):
-    """Effective Coder:Prescriber base weight ratio is linear 4:1 (tier_multiplier=1.0), with V4 speed-tier & spill scaling."""
-    assert _coder_speed_tier_multiplier(1.40, n_spills=0) == pytest.approx(2.25)
-    assert _coder_speed_tier_multiplier(1.25, n_spills=0) == pytest.approx(1.75)
-    assert _coder_speed_tier_multiplier(1.05, n_spills=0) == pytest.approx(1.25)
+    """Effective Coder:Prescriber base weight ratio is linear 4:1 (tier_multiplier=1.0), with V5 speed-tier & spill scaling."""
+    assert _coder_speed_tier_multiplier(1.55, n_spills=0) == pytest.approx(2.50)
+    assert _coder_speed_tier_multiplier(1.25, n_spills=0) == pytest.approx(1.85)
+    assert _coder_speed_tier_multiplier(1.05, n_spills=0) == pytest.approx(1.35)
     assert _coder_speed_tier_multiplier(0.90, n_spills=0) == pytest.approx(0.45)
     assert _coder_speed_tier_multiplier(0.72, n_spills=0) == pytest.approx(0.15)
-    assert _coder_speed_tier_multiplier(1.40, n_spills=2) == pytest.approx(2.25 * 0.40)
+    assert _coder_speed_tier_multiplier(1.55, n_spills=2) == pytest.approx(2.50 * 0.40)
 
     # Verify exact 4:1 linear base Coder:Prescriber ratio when tier_multiplier=1.0 across confidence_power values.
     base_c_conf = _compute_role_confidence(CODER_LOSS_WEIGHT, 0.5, confidence_power=confidence_power, tier_multiplier=1.0)
@@ -301,12 +301,12 @@ def test_exact_4_to_1_coder_to_prescriber_weighting(confidence_power: float):
         "prob_w",
         [_make_prescriber(prescriber_id="p0", slot_id="plan_0", sdpg_gate=1, advantage=0.5)],
         [
-            _make_coder(coder_id="c_fast135", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.40, n_spills=0),
-            _make_coder(coder_id="c_fast115", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.25, n_spills=0),
+            _make_coder(coder_id="c_fast150", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.55, n_spills=0),
+            _make_coder(coder_id="c_fast120", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.25, n_spills=0),
             _make_coder(coder_id="c_fast10", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.05, n_spills=0),
             _make_coder(coder_id="c_sub10", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=0.90, n_spills=0),
             _make_coder(coder_id="c_slow", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=0.72, n_spills=0),
-            _make_coder(coder_id="c_spill", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.40, n_spills=3),
+            _make_coder(coder_id="c_spill", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.55, n_spills=3),
         ],
     )
     rows, _, _ = batches_to_self_distill_rows(
@@ -323,22 +323,22 @@ def test_exact_4_to_1_coder_to_prescriber_weighting(confidence_power: float):
     by_id = {r["id"]: float(w) for r, w in zip(rows, weights.tolist(), strict=True)}
 
     w_p = by_id["prob_w_p0"]
-    w_135 = by_id["prob_w_c_fast135"]
-    w_115 = by_id["prob_w_c_fast115"]
+    w_150 = by_id["prob_w_c_fast150"]
+    w_120 = by_id["prob_w_c_fast120"]
     w_10 = by_id["prob_w_c_fast10"]
     w_09 = by_id["prob_w_c_sub10"]
     w_07 = by_id["prob_w_c_slow"]
     w_sp = by_id["prob_w_c_spill"]
 
-    # Exact linear 4:1 Coder:Prescriber base ratio scaled by the 1.25x (>=1.0x) tier -> 5.0x
-    assert (w_10 / w_p) == pytest.approx((CODER_LOSS_WEIGHT / PRESCRIBER_LOSS_WEIGHT) * 1.25, rel=1e-4)
-    # Exact V4 sharpened speed-tier ordering: 2.25 > 1.75 > 1.25 > 0.45 > 0.15, and 0.40x spill penalty
-    assert w_135 > w_115 > w_10 > w_09 > w_07
-    assert (w_135 / w_10) == pytest.approx(2.25 / 1.25, rel=1e-4)
-    assert (w_115 / w_10) == pytest.approx(1.75 / 1.25, rel=1e-4)
-    assert (w_09 / w_10) == pytest.approx(0.45 / 1.25, rel=1e-4)
-    assert (w_07 / w_10) == pytest.approx(0.15 / 1.25, rel=1e-4)
-    assert (w_sp / w_135) == pytest.approx(0.40, rel=1e-4)
+    # Exact linear 4:1 Coder:Prescriber base ratio scaled by the 1.35x (>=1.0x) tier -> 5.4x
+    assert (w_10 / w_p) == pytest.approx((CODER_LOSS_WEIGHT / PRESCRIBER_LOSS_WEIGHT) * 1.35, rel=1e-4)
+    # Exact V5 sharpened speed-tier ordering: 2.50 > 1.85 > 1.35 > 0.45 > 0.15, and 0.40x spill penalty
+    assert w_150 > w_120 > w_10 > w_09 > w_07
+    assert (w_150 / w_10) == pytest.approx(2.50 / 1.35, rel=1e-4)
+    assert (w_120 / w_10) == pytest.approx(1.85 / 1.35, rel=1e-4)
+    assert (w_09 / w_10) == pytest.approx(0.45 / 1.35, rel=1e-4)
+    assert (w_07 / w_10) == pytest.approx(0.15 / 1.35, rel=1e-4)
+    assert (w_sp / w_150) == pytest.approx(0.40, rel=1e-4)
 
 
 def test_role_stratified_energy_is_subsampling():

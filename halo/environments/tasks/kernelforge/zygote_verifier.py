@@ -1644,7 +1644,7 @@ class CUDAZygotePool:
         num_workers: int = 1,
         standby_workers: int = 1,
         l2_flush_mb: int = 160,
-        eval_timeout_s: float = 25.0,
+        eval_timeout_s: float = 40.0,
     ) -> None:
         self.num_workers = max(1, int(num_workers))
         self.standby_workers = max(0, int(standby_workers))

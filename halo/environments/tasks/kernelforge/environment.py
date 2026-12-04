@@ -446,7 +446,7 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
         max_autotune_configs: int = 4,
         max_submissions: int = 2,
         l2_flush_mb: int = 160,
-        eval_timeout_s: float = 25.0,
+        eval_timeout_s: float = 40.0,
         warmup_iters: int = 4,
         bench_iters: int = 15,
         num_workers: int = 1,

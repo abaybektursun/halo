@@ -296,7 +296,7 @@ def score_batches_with_whitecircle(
     return scores
 
 
-_MAX_CODER_SPEED_MULT = 2.25
+_MAX_CODER_SPEED_MULT = 2.50
 _NATURAL_EOS_BONUS = 1.15
 _CONFIDENCE_WEIGHT_CEILING = _MAX_CODER_SPEED_MULT * _NATURAL_EOS_BONUS
 _NATURAL_EOS_MARKERS = ("<|content_model_end_sampling|>", "<|endoftext|>", "<eos>", "</s>")
@@ -348,14 +348,14 @@ def build_cosine_schedule_with_nonzero_warmup(
 
 
 def _coder_speed_tier_multiplier(speedup_vs_compile: float, *, n_spills: int = 0) -> float:
-    """V4 sharpened speed-tiered Coder confidence multiplier with register-spill penalty."""
+    """V5 sharpened speed-tiered Coder confidence multiplier with strong 1.0x crossing margin & spill penalty."""
     s = float(speedup_vs_compile)
-    if s >= 1.35:
-        mult = 2.25
-    elif s >= 1.15:
-        mult = 1.75
-    elif s >= 1.0:
-        mult = 1.25
+    if s >= 1.50:
+        mult = 2.50
+    elif s >= 1.20:
+        mult = 1.85
+    elif s >= 1.00:
+        mult = 1.35
     elif s >= 0.85:
         mult = 0.45
     else:
@@ -383,17 +383,284 @@ def _natural_eos_concise_bonus(
     return 1.0
 
 
+def _extract_row_problem_id(row: dict[str, Any], idx: int = 0) -> str:
+    for key in ("problem_id", "id"):
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    ans = row.get(ANSWER_KEY)
+    if isinstance(ans, str) and ans.strip().startswith("{"):
+        with contextlib.suppress(json.JSONDecodeError):
+            ans = json.loads(ans)
+    if isinstance(ans, dict):
+        for key in ("problem_id", "id"):
+            val = ans.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return f"train_{idx}"
+
+
 def _extract_problem_family(row: dict[str, Any]) -> str:
     fam = row.get("family")
     if isinstance(fam, str) and fam.strip():
         return fam.strip()
-    pid = str(row.get("problem_id", "") or "")
+    ans = row.get(ANSWER_KEY)
+    if isinstance(ans, str) and ans.strip().startswith("{"):
+        with contextlib.suppress(json.JSONDecodeError):
+            ans = json.loads(ans)
+    if isinstance(ans, dict):
+        ans_fam = ans.get("family")
+        if isinstance(ans_fam, str) and ans_fam.strip():
+            return ans_fam.strip()
+    pid = ""
+    for candidate in (
+        row.get("problem_id"),
+        row.get("id"),
+        ans.get("problem_id") if isinstance(ans, dict) else None,
+        ans.get("id") if isinstance(ans, dict) else None,
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            pid = candidate.strip()
+            break
     m = _DAG_FAMILY_RE.match(pid)
     if m:
         return m.group(1)
     if pid.startswith("kb_"):
         return "kernelbench"
     return "unknown"
+
+
+def parse_initial_family_stats(raw_json: str | None) -> dict[str, dict[str, float]]:
+    """Parse ``--initial_family_pass_rates`` JSON string into initial per-family EMA stats."""
+    if raw_json is None or not str(raw_json).strip():
+        return {}
+    try:
+        parsed = json.loads(str(raw_json))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid --initial_family_pass_rates JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("--initial_family_pass_rates must be a JSON object mapping family -> pass_rate.")
+    out: dict[str, dict[str, float]] = {}
+    for fam_raw, val in parsed.items():
+        fam = str(fam_raw).strip()
+        if not fam:
+            continue
+        if isinstance(val, dict):
+            has_pr = "pass_rate" in val and val["pass_rate"] is not None
+            pr = min(1.0, max(0.0, float(val["pass_rate"]))) if has_pr else 0.5
+            if "fast12_rate" in val and val["fast12_rate"] is not None:
+                f12 = min(1.0, max(0.0, float(val["fast12_rate"])))
+            else:
+                f12 = 0.5 * pr if has_pr else 0.25
+        elif isinstance(val, (int, float)) and not isinstance(val, bool):
+            pr = min(1.0, max(0.0, float(val)))
+            f12 = 0.5 * pr
+        else:
+            raise ValueError(f"Invalid initial pass rate for family {fam!r}: {val!r}")
+        out[fam] = {"pass_rate": pr, "fast12_rate": f12}
+    return out
+
+
+def compute_family_sampling_weights(
+    families: list[str] | set[str],
+    family_stats: dict[str, Any] | None = None,
+    *,
+    min_weight: float = 0.35,
+    max_weight: float = 2.5,
+) -> dict[str, float]:
+    """Compute difficulty-adaptive family weights ``clip(1.5 - 0.8 * pass_rate - 0.4 * fast12_rate, min_w, max_w)``.
+
+    Unseen families default to ``pass_rate=0.5, fast12_rate=0.25`` (weight ``1.0``).
+    """
+    stats = family_stats or {}
+    lo = float(min_weight)
+    hi = float(max_weight)
+    weights: dict[str, float] = {}
+    for fam in sorted(set(families)):
+        entry = stats.get(fam)
+        if isinstance(entry, dict):
+            has_pr = "pass_rate" in entry and entry["pass_rate"] is not None
+            pass_rate = float(entry["pass_rate"]) if has_pr else 0.5
+            if "fast12_rate" in entry and entry["fast12_rate"] is not None:
+                fast12_rate = float(entry["fast12_rate"])
+            else:
+                fast12_rate = 0.5 * pass_rate if has_pr else 0.25
+        elif isinstance(entry, (int, float)) and not isinstance(entry, bool):
+            pass_rate = float(entry)
+            fast12_rate = 0.5 * pass_rate
+        else:
+            pass_rate = 0.5
+            fast12_rate = 0.25
+        raw_w = 1.5 - 0.8 * pass_rate - 0.4 * fast12_rate
+        weights[fam] = round(min(hi, max(lo, raw_w)), 6)
+    return weights
+
+
+def update_family_stats_ema(
+    family_stats: dict[str, dict[str, float]],
+    batches: list[Any],
+    *,
+    ema_alpha: float = 0.5,
+) -> dict[str, dict[str, float]]:
+    """Update per-family EMA ``pass_rate`` and ``fast12_rate`` from collected rollout ``batches``."""
+    alpha = min(1.0, max(0.0, float(ema_alpha)))
+    totals: dict[str, int] = {}
+    passes: dict[str, int] = {}
+    fast12s: dict[str, int] = {}
+    for b in batches:
+        fam = _extract_problem_family(
+            {"problem_id": getattr(b, "problem_id", ""), "family": getattr(b, "family", None)}
+        )
+        for c in getattr(b, "coders", None) or []:
+            ver = getattr(c, "verification", None) or {}
+            rb = getattr(c, "reward_breakdown", None) or {}
+            passed = bool(ver.get("ast_passed", False)) and bool(ver.get("correctness_passed", False))
+            sp = float(rb.get("speedup_vs_compile", 0.0) or 0.0)
+            is_f12 = bool(rb.get("fast_1_2", False)) or (passed and sp >= 1.2)
+            totals[fam] = totals.get(fam, 0) + 1
+            if passed:
+                passes[fam] = passes.get(fam, 0) + 1
+            if is_f12:
+                fast12s[fam] = fast12s.get(fam, 0) + 1
+
+    for fam, tot in totals.items():
+        if tot <= 0:
+            continue
+        obs_pass = float(passes.get(fam, 0)) / float(tot)
+        obs_f12 = float(fast12s.get(fam, 0)) / float(tot)
+        prev = family_stats.get(fam)
+        if isinstance(prev, dict) and "pass_rate" in prev:
+            prev_pass = float(prev["pass_rate"])
+            prev_f12 = float(prev.get("fast12_rate", 0.5 * prev_pass))
+            new_pass = (1.0 - alpha) * prev_pass + alpha * obs_pass
+            new_f12 = (1.0 - alpha) * prev_f12 + alpha * obs_f12
+        elif isinstance(prev, (int, float)) and not isinstance(prev, bool):
+            prev_pass = float(prev)
+            prev_f12 = 0.5 * prev_pass
+            new_pass = (1.0 - alpha) * prev_pass + alpha * obs_pass
+            new_f12 = (1.0 - alpha) * prev_f12 + alpha * obs_f12
+        else:
+            new_pass = obs_pass
+            new_f12 = obs_f12
+        family_stats[fam] = {
+            "pass_rate": round(min(1.0, max(0.0, new_pass)), 6),
+            "fast12_rate": round(min(1.0, max(0.0, new_f12)), 6),
+        }
+    return family_stats
+
+
+def sample_adaptive_round_problems(
+    train_rows: list[dict[str, Any]],
+    *,
+    count: int,
+    used_ids: set[str],
+    family_stats: dict[str, Any] | None,
+    seed: int,
+    min_weight: float = 0.35,
+    max_weight: float = 2.5,
+) -> tuple[list[dict[str, Any]], dict[str, float], dict[str, int]]:
+    """Sample ``count`` problems proportionally to difficulty-adaptive family weights.
+
+    Deterministic given ``seed``, skips already-``used_ids`` per family until a family's pool exhausts
+    (then recycles cleanly), mutates ``used_ids`` in-place, and returns
+    ``(selected_rows, family_sampling_weights, sampled_family_counts)``.
+    """
+    target = max(0, int(count))
+    if target == 0 or not train_rows:
+        return [], {}, {}
+
+    by_family: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for idx, row in enumerate(train_rows):
+        pid = _extract_row_problem_id(row, idx)
+        fam = _extract_problem_family(row)
+        by_family.setdefault(fam, []).append((pid, row))
+
+    families = sorted(by_family)
+    weights = compute_family_sampling_weights(
+        families,
+        family_stats,
+        min_weight=min_weight,
+        max_weight=max_weight,
+    )
+    rng = random.Random(int(seed))
+
+    enforce_pool_cap = target <= len(train_rows)
+    cap_by_fam = {f: len(by_family[f]) for f in families}
+    alloc: dict[str, int] = {f: 0 for f in families}
+    active = list(families)
+    remaining = target
+
+    while remaining > 0 and active:
+        w_sum = sum(max(1e-9, weights[f]) for f in active)
+        exact = {f: remaining * (max(1e-9, weights[f]) / w_sum) for f in active}
+        step_added = 0
+        capped_now: list[str] = []
+        for f in active:
+            add_f = int(math.floor(exact[f]))
+            if enforce_pool_cap:
+                room = cap_by_fam[f] - alloc[f]
+                if add_f >= room:
+                    add_f = room
+                    capped_now.append(f)
+            alloc[f] += add_f
+            step_added += add_f
+        remaining -= step_added
+        if capped_now:
+            active = [f for f in active if f not in capped_now]
+            continue
+
+        if remaining > 0:
+            rem_candidates = [f for f in active if (not enforce_pool_cap) or alloc[f] < cap_by_fam[f]]
+            if not rem_candidates:
+                break
+            tie_break = {f: rng.random() for f in rem_candidates}
+            rem_order = sorted(
+                rem_candidates,
+                key=lambda f: (exact[f] - math.floor(exact[f]), weights[f], tie_break[f]),
+                reverse=True,
+            )
+            for f in rem_order:
+                if remaining <= 0:
+                    break
+                alloc[f] += 1
+                remaining -= 1
+            break
+
+    selected: list[dict[str, Any]] = []
+    sampled_counts: dict[str, int] = {}
+    for fam in families:
+        quota = alloc[fam]
+        sampled_counts[fam] = 0
+        if quota <= 0:
+            continue
+        pool = list(by_family[fam])
+        unused = [item for item in pool if item[0] not in used_ids]
+        used = [item for item in pool if item[0] in used_ids]
+        rng.shuffle(unused)
+        rng.shuffle(used)
+
+        picked: list[tuple[str, dict[str, Any]]] = []
+        take_unused = min(quota, len(unused))
+        picked.extend(unused[:take_unused])
+
+        if len(picked) < quota:
+            fam_all_pids = {pid for pid, _ in pool}
+            used_ids.difference_update(fam_all_pids)
+            need = quota - len(picked)
+            picked.extend(used[: min(need, len(used))])
+            while len(picked) < quota:
+                cycle = list(pool)
+                rng.shuffle(cycle)
+                need = quota - len(picked)
+                picked.extend(cycle[: min(need, len(cycle))])
+
+        for pid, row in picked:
+            used_ids.add(pid)
+            selected.append(row)
+        sampled_counts[fam] = len(picked)
+
+    rng.shuffle(selected)
+    return selected, weights, sampled_counts
 
 
 def _extract_row_speedup(row: dict[str, Any]) -> float:
@@ -550,10 +817,12 @@ class VerifiedReplayBuffer:
         current_round_rows: list[dict[str, Any]],
         *,
         max_fraction: float = 0.30,
+        max_family_fraction: float = 0.25,
         seed: int = 0,
     ) -> list[dict[str, Any]]:
         """Sample up to ``floor(max_fraction * len(current_round_rows))`` replay rows prioritized by
-        ``max(1.0, speedup)^2 / (1 + count_curr(family))``, with ``opd_weight = 0.0`` (``1.0`` for Plan-to-1Shot)."""
+        ``max(1.0, speedup)^2 / (1 + count_curr(family))`` with a per-family diversity cap
+        ``max(2, ceil(max_family_fraction * n_sample))``, and ``opd_weight = 0.0`` (``1.0`` for Plan-to-1Shot)."""
         n_curr = len(current_round_rows)
         cap = int(math.floor(float(max_fraction) * float(n_curr) + 1e-9))
         if cap <= 0 or not self._entries:
@@ -585,8 +854,28 @@ class VerifiedReplayBuffer:
             scored.append((math.log(u) / max(1e-9, w), entry))
         scored.sort(key=lambda item: item[0], reverse=True)
 
+        n_sample = min(cap, len(scored))
+        per_family_cap = max(2, int(math.ceil(float(max_family_fraction) * float(n_sample))))
+        chosen: list[dict[str, Any]] = []
+        overflow: list[dict[str, Any]] = []
+        picked_per_family: dict[str, int] = {}
+        for _, entry in scored:
+            fam = _extract_problem_family(entry)
+            if picked_per_family.get(fam, 0) < per_family_cap:
+                chosen.append(entry)
+                picked_per_family[fam] = picked_per_family.get(fam, 0) + 1
+                if len(chosen) >= n_sample:
+                    break
+            else:
+                overflow.append(entry)
+        if len(chosen) < n_sample:
+            for entry in overflow:
+                chosen.append(entry)
+                if len(chosen) >= n_sample:
+                    break
+
         out: list[dict[str, Any]] = []
-        for _, entry in scored[:cap]:
+        for entry in chosen:
             clone = dict(entry)
             is_p2s = bool(clone.get("is_plan_to_1shot", False))
             clone["opd_weight"] = 1.0 if is_p2s else 0.0
@@ -1608,11 +1897,11 @@ def batches_to_self_distill_rows(
                 }
             )
 
-            # Track eligible DPO loser candidates (slow-correct < 0.85x OR AST-passed spilling).
+            # Track eligible DPO loser candidates (slow-correct < 0.95x OR AST-passed spilling).
             if (
                 enable_dpo_pairs
                 and not (is_wc_flagged and whitecircle_filter)
-                and ((corr_ok and speedup_c < 0.85) or (ast_ok and n_spills > 0))
+                and ((corr_ok and speedup_c < 0.95) or (ast_ok and n_spills > 0))
             ):
                 batch_dpo_loser_candidates.append(
                     (c, speedup_c, n_spills, ast_ok, corr_ok, reasoning, final_text, slot_key)
@@ -1763,66 +2052,79 @@ def batches_to_self_distill_rows(
                 selected.append(p2s_row)
                 plan_to_1shot_rows += 1
 
-        # Zero-extra-forward DPO pairing: pair fastest zero-spill winner with worst slow/spilling loser per problem.
+        # Zero-extra-forward DPO pairing: pair fastest zero-spill winner with worst qualifying slow/spilling loser.
         if enable_dpo_pairs and batch_native_coder_winners and batch_dpo_loser_candidates:
             zero_spill_winners = [w for w in batch_native_coder_winners if w[3] == 0]
             if zero_spill_winners:
                 row_w, c_w, sp_w, _ = max(zero_spill_winners, key=lambda item: (item[2], float(item[1].reward)))
-                # Exclude the winning coder itself from loser candidates.
-                distinct_losers = [
-                    lc for lc in batch_dpo_loser_candidates if lc[0].coder_id != c_w.coder_id and lc[6].strip() != (row_w["messages"][-1]["content"] or "").strip()
-                ]
-                if distinct_losers:
+                # Exclude the winning coder itself and filter to losers qualifying under severe or V5 1.0x-crossing rules.
+                w_text = (row_w["messages"][-1]["content"] or "").strip()
+                qualified_losers = []
+                for lc in batch_dpo_loser_candidates:
+                    c_cand, sp_cand, spills_cand, ast_cand, corr_cand, _, text_cand, _ = lc
+                    if c_cand.coder_id == c_w.coder_id or text_cand.strip() == w_text:
+                        continue
+                    is_severe_loser = (corr_cand and sp_cand < 0.85) or (ast_cand and spills_cand > 0)
+                    severe_pair_ok = is_severe_loser and (
+                        (sp_w >= 1.0) or (sp_w >= 0.95 and sp_w >= 1.30 * max(sp_cand, 1e-6))
+                    )
+                    crossing_pair_ok = (
+                        corr_cand
+                        and sp_cand < 0.95 - 1e-9
+                        and sp_w >= 1.05 - 1e-9
+                        and (sp_w - sp_cand) >= 0.12 - 1e-9
+                    )
+                    if severe_pair_ok or crossing_pair_ok:
+                        qualified_losers.append(lc)
+                if qualified_losers:
                     # Prefer lowest speedup / highest spill loser.
                     c_l, sp_l, spills_l, ast_l, corr_l, reas_l, text_l, slot_l = min(
-                        distinct_losers,
+                        qualified_losers,
                         key=lambda item: (item[1], -item[2], float(item[0].reward)),
                     )
-                    winner_qualifies = (sp_w >= 1.0) or (sp_w >= 0.95 and sp_w >= 1.30 * max(sp_l, 1e-6))
-                    if winner_qualifies:
-                        pair_id = f"{b.problem_id}_dpo0"
-                        row_w["pair_role"] = 1
-                        row_w["dpo_pair_id"] = pair_id
-                        loser_row = _format_sd_row(
-                            row_id=f"{b.problem_id}_{c_l.coder_id}_dpo_l",
-                            problem_id=b.problem_id,
-                            role="coder",
-                            turn=c_l.turn,
-                            effort=coder_effort,
-                            student_prompt=c_l.student_prompt,
-                            teacher_xml=_extract_privileged_xml(c_l.teacher_prompt, "coder"),
-                            reasoning=reas_l,
-                            content=text_l,
-                            confidence=0.0,
-                            answer_obj={
-                                "problem_id": b.problem_id,
-                                "role": "coder",
-                                "turn": c_l.turn,
-                                "r_compile": b.compile_baseline_reward,
-                                "reward": float(c_l.reward),
-                                "speedup_vs_compile": sp_l,
-                            },
-                            meta={
-                                "sdpg_gate": 0,
-                                "advantage": float(c_l.advantage),
-                                "reward": float(c_l.reward),
-                                "loss_weight": 0.0,
-                                "speed_tier_multiplier": 0.0,
-                                "n_spills": int(spills_l),
-                                "speedup_vs_compile": float(sp_l),
-                                "correctness_passed": bool(corr_l),
-                                "ast_passed": bool(ast_l),
-                                "slot_id": slot_l,
-                                "whitecircle_flagged": False,
-                                "opd_weight": 0.0,
-                                "sft_weight": 0.0,
-                                "pair_role": -1,
-                                "dpo_pair_id": pair_id,
-                                "is_plan_to_1shot": False,
-                            },
-                        )
-                        selected.append(loser_row)
-                        dpo_pairs_created += 1
+                    pair_id = f"{b.problem_id}_dpo0"
+                    row_w["pair_role"] = 1
+                    row_w["dpo_pair_id"] = pair_id
+                    loser_row = _format_sd_row(
+                        row_id=f"{b.problem_id}_{c_l.coder_id}_dpo_l",
+                        problem_id=b.problem_id,
+                        role="coder",
+                        turn=c_l.turn,
+                        effort=coder_effort,
+                        student_prompt=c_l.student_prompt,
+                        teacher_xml=_extract_privileged_xml(c_l.teacher_prompt, "coder"),
+                        reasoning=reas_l,
+                        content=text_l,
+                        confidence=0.0,
+                        answer_obj={
+                            "problem_id": b.problem_id,
+                            "role": "coder",
+                            "turn": c_l.turn,
+                            "r_compile": b.compile_baseline_reward,
+                            "reward": float(c_l.reward),
+                            "speedup_vs_compile": sp_l,
+                        },
+                        meta={
+                            "sdpg_gate": 0,
+                            "advantage": float(c_l.advantage),
+                            "reward": float(c_l.reward),
+                            "loss_weight": 0.0,
+                            "speed_tier_multiplier": 0.0,
+                            "n_spills": int(spills_l),
+                            "speedup_vs_compile": float(sp_l),
+                            "correctness_passed": bool(corr_l),
+                            "ast_passed": bool(ast_l),
+                            "slot_id": slot_l,
+                            "whitecircle_flagged": False,
+                            "opd_weight": 0.0,
+                            "sft_weight": 0.0,
+                            "pair_role": -1,
+                            "dpo_pair_id": pair_id,
+                            "is_plan_to_1shot": False,
+                        },
+                    )
+                    selected.append(loser_row)
+                    dpo_pairs_created += 1
 
     wc_summary: dict[str, Any] | None = None
     if whitecircle_scores is not None:
@@ -2448,6 +2750,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0,
         help="Starting problem offset into --train_dataset when resuming (e.g. 24 after Round 0).",
     )
+    p.add_argument(
+        "--adaptive_family_sampling",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Sample each round's problems proportionally to difficulty-adaptive per-family weights (default: True).",
+    )
+    p.add_argument(
+        "--initial_family_pass_rates",
+        default=None,
+        help="Optional JSON string mapping family -> initial pass_rate (or {pass_rate, fast12_rate}) for curriculum seeding on resume.",
+    )
     p.add_argument("--seed", type=int, default=100)
     p.add_argument("--output_dir", required=True)
     args = p.parse_args(argv)
@@ -2593,6 +2906,11 @@ def main() -> None:
     loss_history: list[dict[str, Any]] = []
     all_trajectories: list[dict[str, Any]] = []
     replay_buffer = VerifiedReplayBuffer()
+    used_problem_ids: set[str] = set()
+    if args.adaptive_family_sampling and int(args.problem_offset) > 0:
+        for pre_idx in range(min(int(args.problem_offset), len(train_rows))):
+            used_problem_ids.add(_extract_row_problem_id(train_rows[pre_idx], pre_idx))
+    family_stats: dict[str, dict[str, float]] = parse_initial_family_stats(args.initial_family_pass_rates)
     if args.resume_replay_jsonl:
         resumed_replay = 0
         for p_raw in str(args.resume_replay_jsonl).split(","):
@@ -2759,15 +3077,34 @@ def main() -> None:
 
         for local_r_idx in range(args.num_rounds):
             r_idx = int(args.round_offset) + local_r_idx
-            start_i = (int(args.problem_offset) + local_r_idx * args.problems_per_round) % len(train_rows)
-            probs_raw = [
-                _row_to_problem_dict(train_rows[(start_i + j) % len(train_rows)], args.target_arch, start_i + j)
-                for j in range(args.problems_per_round)
-            ]
+            if args.adaptive_family_sampling:
+                round_train_rows, family_sampling_weights, sampled_family_counts = sample_adaptive_round_problems(
+                    train_rows,
+                    count=args.problems_per_round,
+                    used_ids=used_problem_ids,
+                    family_stats=family_stats,
+                    seed=args.seed + r_idx * 997,
+                )
+                probs_raw = [
+                    _row_to_problem_dict(row, args.target_arch, r_idx * args.problems_per_round + j)
+                    for j, row in enumerate(round_train_rows)
+                ]
+            else:
+                start_i = (int(args.problem_offset) + local_r_idx * args.problems_per_round) % len(train_rows)
+                probs_raw = [
+                    _row_to_problem_dict(train_rows[(start_i + j) % len(train_rows)], args.target_arch, start_i + j)
+                    for j in range(args.problems_per_round)
+                ]
+                family_sampling_weights = {}
+                sampled_family_counts = {}
+                for pr_row in probs_raw:
+                    fam_k = _extract_problem_family(pr_row)
+                    sampled_family_counts[fam_k] = sampled_family_counts.get(fam_k, 0) + 1
             gen.set_seed(args.seed + r_idx * 1000)
             gen.raw_history.clear()
             gen.reset_stats()
             batches = collect_round_batches(collector, probs_raw, gen, chunk_size=len(probs_raw))
+            update_family_stats_ema(family_stats, batches)
             round_tok_eff = gen.get_generation_summary()
             wc_scores: dict[str, dict[str, Any]] | None = None
             wc_cfg = str(args.whitecircle_config or "").strip()
@@ -2805,6 +3142,12 @@ def main() -> None:
                 seed=args.seed + r_idx,
             )
             r_stats["energy_is"] = energy_is_stats
+            r_stats["family_sampling_weights"] = family_sampling_weights
+            r_stats["sampled_family_counts"] = sampled_family_counts
+            r_stats["family_ema_stats"] = {
+                fam: {"pass_rate": round(st["pass_rate"], 4), "fast12_rate": round(st["fast12_rate"], 4)}
+                for fam, st in sorted(family_stats.items())
+            }
 
             # Flush rollout telemetry & trajectories immediately BEFORE dataset encoding / trainer.train().
             rollout_summary_path = flush_pretrain_rollout_telemetry(
@@ -3038,6 +3381,8 @@ def main() -> None:
                 "coder_code_cap": args.coder_code_cap,
                 "sst_protect_rank": args.sst_protect_rank,
                 "sst_num_prompts": args.sst_num_prompts,
+                "adaptive_family_sampling": bool(args.adaptive_family_sampling),
+                "initial_family_pass_rates": args.initial_family_pass_rates,
                 "round_summaries": round_summaries,
                 "loss_history": loss_history,
             }

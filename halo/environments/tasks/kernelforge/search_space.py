@@ -772,6 +772,10 @@ _TRITON_TL_CONFIG_VIOLATION_MSG = "Triton has no tl.Config; use triton.Config(..
 _LAUNCH_DNS_VIOLATION_MSG = (
     "Invalid launch kwarg 'do_not_specialize': pass it only on @triton.jit(do_not_specialize=...), never at kernel[grid](...)"
 )
+_MODELNEW_LINEAR_BIAS_VIOLATION_MSG = (
+    "ModelNew instantiates nn.Linear(bias=True) without reading .bias in forward(); "
+    "pass linear.bias to your Triton kernel and add it to acc before any epilogue."
+)
 
 
 def _is_banned_tl_config_parts(parts: list[str], tl_aliases: set[str]) -> bool:
@@ -851,12 +855,18 @@ def _check_triton_jit_fn(
         + list(node.args.kw_defaults)
     )
     constexpr_args: dict[str, int | None] = {}
+    all_param_names = {arg.arg for arg in args}
     for arg, dflt in zip(args, defaults_padded, strict=False):
         ann = _call_root_parts(arg.annotation) if arg.annotation else []
-        if ann in (["tl", "constexpr"], ["constexpr"]):
+        is_constexpr = (
+            (len(ann) == 2 and ann[0] in tl_aliases and ann[1] == "constexpr")
+            or ann in (["constexpr"], ["triton", "language", "constexpr"])
+        )
+        if is_constexpr:
             constexpr_args[arg.arg] = (
-                dflt.value if isinstance(dflt, ast.Constant) and isinstance(dflt.value, int) else None
+                dflt.value if isinstance(dflt, ast.Constant) and type(dflt.value) is int else None
             )
+    non_constexpr_params = all_param_names - set(constexpr_args)
 
     uses_dot = False
     uses_exp = False
@@ -872,7 +882,14 @@ def _check_triton_jit_fn(
     while stack:
         cur, ldepth, id_depth = pop()
         tp = type(cur)
-        if tp is ast.For:
+        if tp in (ast.FunctionDef, ast.AsyncFunctionDef):
+            msg = (
+                f"Nested def '{cur.name}' inside @triton.jit '{node.name}' is unsupported by Triton; "
+                f"inline the helper or hoist it to a top-level @triton.jit function"
+            )
+            if msg not in violations:
+                violations.append(msg)
+        elif tp is ast.For:
             ldepth += 1
         elif tp is ast.If and ldepth > 0:
             id_depth += 1
@@ -899,8 +916,48 @@ def _check_triton_jit_fn(
                     uses_exp = True
                 elif parts == ["tl", "sum"]:
                     uses_sum = True
-                elif parts == ["tl", "static_range"]:
+                elif (
+                    (len(parts) == 2 and parts[0] in tl_aliases and parts[1] == "static_range")
+                    or parts in (["triton", "language", "static_range"], ["static_range"])
+                ):
                     has_static_range = True
+                    for sr_arg in list(cur.args) + [kw.value for kw in cur.keywords]:
+                        for sr_sub in _iter_ast_nodes(sr_arg):
+                            if isinstance(sr_sub, ast.Name) and sr_sub.id in non_constexpr_params:
+                                msg = (
+                                    f"tl.static_range() in '{node.name}' uses non-constexpr parameter '{sr_sub.id}'; "
+                                    f"annotate '{sr_sub.id}: tl.constexpr' or use runtime range(...)"
+                                )
+                                if msg not in violations:
+                                    violations.append(msg)
+                elif (
+                    (len(parts) == 2 and parts[0] in tl_aliases and parts[1] == "arange")
+                    or parts in (["triton", "language", "arange"], ["arange"])
+                ):
+                    start_node = (
+                        cur.args[0]
+                        if len(cur.args) >= 1
+                        else next((kw.value for kw in cur.keywords if kw.arg == "start"), None)
+                    )
+                    end_node = (
+                        cur.args[1]
+                        if len(cur.args) >= 2
+                        else next((kw.value for kw in cur.keywords if kw.arg == "end"), None)
+                    )
+                    if (
+                        isinstance(start_node, ast.Constant)
+                        and type(start_node.value) is int
+                        and isinstance(end_node, ast.Constant)
+                        and type(end_node.value) is int
+                    ):
+                        span = end_node.value - start_node.value
+                        if span > 0 and not _is_pow2(span):
+                            msg = (
+                                f"tl.arange({start_node.value}, {end_node.value}) in '{node.name}' has non-power-of-2 "
+                                f"size {span}; use BLOCK = triton.next_power_of_2(dim) + mask = offs < dim"
+                            )
+                            if msg not in violations:
+                                violations.append(msg)
                 if (
                     _is_banned_triton_tanh_call(parts, tl_aliases, tl_math_aliases, banned_tl_tanh_aliases)
                     and _TRITON_TANH_VIOLATION_MSG not in violations
@@ -1001,6 +1058,7 @@ def validate_kernel_ast(
 
     f_aliases: set[str] = {"F"}
     nn_aliases: set[str] = {"nn"}
+    nn_linear_aliases: set[str] = set()
     torch_aliases: set[str] = {"torch"}
     linalg_aliases: set[str] = set()
     banned_torch_op_aliases: set[str] = set()
@@ -1063,6 +1121,8 @@ def validate_kernel_ast(
                 if alias.name == "functional":
                     f_aliases.add(alias.asname or "functional")
                 elif alias.name in _BANNED_NN_FALLBACK_MODULES:
+                    if alias.name == "Linear":
+                        nn_linear_aliases.add(alias.asname or "Linear")
                     warnings.append(f"Imported nn module '{alias.name}' (must not be called in forward)")
         elif mod == "torch":
             for alias in node.names:
@@ -1223,12 +1283,15 @@ def validate_kernel_ast(
                                     violations.append("Banned host-CPU transfer '.to(\"cpu\")' inside forward")
 
     fn_queue: list[tuple[ast.FunctionDef, bool]] = []
+    model_new_classes: list[ast.ClassDef] = []
     for stmt in tree.body:
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
             _audit_import(stmt)
         elif isinstance(stmt, ast.FunctionDef):
             fn_queue.append((stmt, False))
         elif isinstance(stmt, ast.ClassDef):
+            if stmt.name == "ModelNew":
+                model_new_classes.append(stmt)
             for item in stmt.body:
                 if isinstance(item, ast.FunctionDef):
                     fn_queue.append((item, True))
@@ -1276,6 +1339,52 @@ def validate_kernel_ast(
 
     for fn_node in non_jit_fns:
         _audit_nonjit_fn(fn_node)
+
+    for cls_node in model_new_classes:
+        init_fn = next((item for item in cls_node.body if isinstance(item, ast.FunctionDef) and item.name == "__init__"), None)
+        fwd_fn = next((item for item in cls_node.body if isinstance(item, ast.FunctionDef) and item.name == "forward"), None)
+        if init_fn is None:
+            continue
+        has_linear_with_bias = False
+        for sub in _iter_ast_nodes(init_fn):
+            if not isinstance(sub, ast.Call):
+                continue
+            parts = _call_root_parts(sub.func)
+            is_linear_call = (
+                (len(parts) == 2 and parts[0] in nn_aliases and parts[1] == "Linear")
+                or (len(parts) == 3 and parts[0] in torch_aliases and parts[1:3] == ["nn", "Linear"])
+                or (len(parts) == 1 and parts[0] in nn_linear_aliases)
+            )
+            if not is_linear_call:
+                continue
+            bias_kw = next((kw.value for kw in sub.keywords if kw.arg == "bias"), None)
+            is_bias_false = (isinstance(bias_kw, ast.Constant) and bias_kw.value is False) or (
+                bias_kw is None
+                and len(sub.args) >= 3
+                and isinstance(sub.args[2], ast.Constant)
+                and sub.args[2].value is False
+            )
+            if not is_bias_false:
+                has_linear_with_bias = True
+                break
+        if has_linear_with_bias:
+            reads_bias = False
+            if fwd_fn is not None:
+                for sub in _iter_ast_nodes(fwd_fn):
+                    if isinstance(sub, ast.Attribute) and sub.attr == "bias":
+                        reads_bias = True
+                        break
+                    if (
+                        isinstance(sub, ast.Call)
+                        and _call_root_parts(sub.func) == ["getattr"]
+                        and len(sub.args) >= 2
+                        and isinstance(sub.args[1], ast.Constant)
+                        and sub.args[1].value == "bias"
+                    ):
+                        reads_bias = True
+                        break
+            if not reads_bias and _MODELNEW_LINEAR_BIAS_VIOLATION_MSG not in violations:
+                violations.append(_MODELNEW_LINEAR_BIAS_VIOLATION_MSG)
 
     # Scan entire AST once for invalid tl.Config attributes, invalid triton.Config dict keys,
     # and direct aliasing of torch.ops.aten / torch._C._nn.
@@ -1363,13 +1472,16 @@ class OpDAGProblem:
         return data
 
 
-def _resolve_op_dag_split(seed: int, split: Literal["auto", "train", "eval"] | None) -> Literal["train", "eval"]:
+def _resolve_op_dag_split(seed: int, split: Literal["auto", "train", "eval", "test"] | None) -> Literal["train", "eval"]:
     if split == "train":
         return "train"
-    if split == "eval":
+    if split in ("eval", "test"):
         return "eval"
-    # Partition Ring-2 / held-out eval seeds (>= 20000 or < 100) cleanly from train seeds [100, 19999].
-    return "eval" if (seed >= 20000 or seed < 100) else "train"
+    # Partition train seeds ([100, 19999] and V4/V5 [200000, 299999]) cleanly from
+    # Ring-2 / held-out eval seeds (< 100, [20000, 199999], and >= 300000).
+    if 100 <= seed < 20000 or 200000 <= seed < 300000:
+        return "train"
+    return "eval"
 
 
 def _next_pow2(val: int) -> int:
@@ -1382,7 +1494,7 @@ def build_op_dag(
     family: str | None = None,
     dtype: str | None = None,
     scale_profile: Literal["bench", "small"] = "bench",
-    split: Literal["auto", "train", "eval"] | None = "auto",
+    split: Literal["auto", "train", "eval", "test"] | None = "auto",
 ) -> OpDAGProblem:
     """Build a seeded, KernelBench-disjoint PyTorch nn.Module Op-DAG targeting TorchInductor blind spots.
 
@@ -1489,7 +1601,7 @@ def get_inputs(batch={b_dim}, width={v_dim}):
                 if b_dim * s_dim * d_dim > 33_554_432:
                     b_dim = rng.choice([4, 8])
                 head_dim_c = rng.choice([32, 64])
-                k_tap = rng.choice([3, 5, 7])
+                k_tap = rng.choice([3, 5, 7, 9])
                 res_scale = round(rng.uniform(0.35, 0.95), 2)
             else:
                 b_dim = rng.choice([6, 10, 14])
@@ -1506,7 +1618,7 @@ def get_inputs(batch={b_dim}, width={v_dim}):
                 s_dim = rng.choice([64, 96, 128])
                 d_dim = rng.choice([128, 192, 256])
                 head_dim_c = rng.choice([32, 64])
-                k_tap = rng.choice([3, 5, 7])
+                k_tap = rng.choice([3, 5, 7, 9])
                 res_scale = round(rng.uniform(0.35, 0.95), 2)
             else:
                 b_dim = rng.choice([3, 5])
@@ -1573,10 +1685,16 @@ def get_inputs(batch={b_dim}, seq={s_dim}, dim={d_dim}):
         shape_params = {"B": b_dim, "S": s_dim, "D": d_dim, "K": k_tap, "H_c": h_c, "res_scale": res_scale, "split": eff_split}
 
     elif fam == "l2_tile_reuse_dual_norm":
+        wide_row = False
         if scale_profile == "bench":
             if eff_split == "train":
-                m_dim = rng.choice([1024, 2048, 3072, 4096, 6144])
-                h_dim = rng.choice([1536, 2048, 3072, 4096, 5120])
+                wide_row = rng.random() < 0.25
+                if wide_row:
+                    m_dim = rng.choice([12, 24, 36])
+                    h_dim = rng.choice([16384, 32768, 49152])
+                else:
+                    m_dim = rng.choice([1024, 2048, 3072, 4096, 6144])
+                    h_dim = rng.choice([1536, 2048, 3072, 4096, 5120])
                 gate_cap = round(rng.uniform(2.5, 5.5), 1)
                 up_cap = round(rng.uniform(15.0, 28.0), 1)
                 eps = rng.choice([1e-6, 5e-6, 1e-5])
@@ -1588,8 +1706,13 @@ def get_inputs(batch={b_dim}, seq={s_dim}, dim={d_dim}):
                 eps = rng.choice([2e-6, 1e-4])
         else:
             if eff_split == "train":
-                m_dim = rng.choice([64, 96, 128, 192])
-                h_dim = rng.choice([128, 192, 256, 384])
+                wide_row = rng.random() < 0.25
+                if wide_row:
+                    m_dim = rng.choice([8, 12, 16])
+                    h_dim = rng.choice([1024, 1536, 2048])
+                else:
+                    m_dim = rng.choice([64, 96, 128, 192])
+                    h_dim = rng.choice([128, 192, 256, 384])
                 gate_cap = round(rng.uniform(2.5, 5.5), 1)
                 up_cap = round(rng.uniform(15.0, 28.0), 1)
                 eps = rng.choice([1e-6, 5e-6, 1e-5])
@@ -1641,7 +1764,10 @@ def get_inputs(rows={m_dim}, hidden={h_dim}):
             problem_id=f"dag_{fam}_s{seed}",
             bottleneck_class="l2_tile_reuse",
             target_hardware=hw.arch_key,
-            tile_budget=TileBudget(block_size=1024, num_warps=8, num_stages=2),
+            layout_family=(
+                LayoutFamily.SPLIT_K_REDUCTION.value if wide_row else LayoutFamily.PERSISTENT_ROWSWEEP.value
+            ),
+            tile_budget=TileBudget(block_size=4096 if wide_row else 1024, num_warps=8, num_stages=2),
             do_not_specialize_contract=DoNotSpecializeContract(
                 dynamic_scalar_args=["M"],
                 aligned_static_args=["H", "stride_xm", "stride_rm", "stride_gm", "stride_um"],
@@ -1656,11 +1782,18 @@ def get_inputs(rows={m_dim}, hidden={h_dim}):
         shape_params = {"M": m_dim, "H": h_dim, "gate_cap": gate_cap, "up_cap": up_cap, "eps": eps, "split": eff_split}
 
     elif fam == "grouped_segmented_reduction":
+        wide_row = False
         if scale_profile == "bench":
             if eff_split == "train":
-                n_tok = rng.choice([2048, 4096, 6144, 8192, 12288])
-                d_dim = rng.choice([1024, 1536, 2048, 3072, 4096])
-                n_segs = rng.choice([4, 8, 16, 32])
+                wide_row = rng.random() < 0.25
+                if wide_row:
+                    n_tok = rng.choice([12, 24, 36])
+                    d_dim = rng.choice([16384, 32768, 49152])
+                    n_segs = rng.choice([4, 8, 16])
+                else:
+                    n_tok = rng.choice([2048, 4096, 6144, 8192, 12288])
+                    d_dim = rng.choice([1024, 1536, 2048, 3072, 4096])
+                    n_segs = rng.choice([4, 8, 16, 32])
                 eps = rng.choice([1e-6, 5e-6, 1e-5])
             else:
                 n_tok = rng.choice([3072, 5120, 7168, 10240])
@@ -1669,9 +1802,15 @@ def get_inputs(rows={m_dim}, hidden={h_dim}):
                 eps = rng.choice([2e-6, 1e-4])
         else:
             if eff_split == "train":
-                n_tok = rng.choice([64, 96, 128, 192])
-                d_dim = rng.choice([128, 192, 256, 384])
-                n_segs = rng.choice([4, 8, 12])
+                wide_row = rng.random() < 0.25
+                if wide_row:
+                    n_tok = rng.choice([8, 12, 16])
+                    d_dim = rng.choice([1024, 1536, 2048])
+                    n_segs = rng.choice([4, 8])
+                else:
+                    n_tok = rng.choice([64, 96, 128, 192])
+                    d_dim = rng.choice([128, 192, 256, 384])
+                    n_segs = rng.choice([4, 8, 12])
                 eps = rng.choice([1e-6, 5e-6, 1e-5])
             else:
                 n_tok = rng.choice([80, 112, 160])
@@ -1717,7 +1856,10 @@ def get_inputs(n_tok={n_tok}, dim={d_dim}, n_segs={n_segs}):
             problem_id=f"dag_{fam}_s{seed}",
             bottleneck_class="reduction_monoid",
             target_hardware=hw.arch_key,
-            tile_budget=TileBudget(block_size=1024, num_warps=8, num_stages=2),
+            layout_family=(
+                LayoutFamily.SPLIT_K_REDUCTION.value if wide_row else LayoutFamily.PERSISTENT_ROWSWEEP.value
+            ),
+            tile_budget=TileBudget(block_size=4096 if wide_row else 1024, num_warps=8, num_stages=2),
             do_not_specialize_contract=DoNotSpecializeContract(
                 dynamic_scalar_args=["N_tok"],
                 aligned_static_args=["D", "stride_xn", "stride_gn"],
@@ -1737,7 +1879,7 @@ def get_inputs(n_tok={n_tok}, dim={d_dim}, n_segs={n_segs}):
                 b_dim = rng.choice([4, 8, 12, 16])
                 s_dim = rng.choice([512, 768, 1024, 1536])
                 h_q = rng.choice([16, 24, 32, 48])
-                d_dim = rng.choice([64, 128, 256])
+                d_dim = rng.choice([64, 80, 128, 160, 224, 256])
                 if b_dim * s_dim * h_q * d_dim > 67_108_864:
                     b_dim = 4
                 eps = rng.choice([1e-6, 5e-6, 1e-5])
@@ -1756,7 +1898,7 @@ def get_inputs(n_tok={n_tok}, dim={d_dim}, n_segs={n_segs}):
                 b_dim = rng.choice([2, 4, 6])
                 s_dim = rng.choice([32, 48, 64])
                 h_q = rng.choice([4, 6, 8])
-                d_dim = rng.choice([32, 64, 128])
+                d_dim = rng.choice([32, 40, 64, 80, 128])
                 eps = rng.choice([1e-6, 5e-6, 1e-5])
                 scale_mult = rng.choice([0.75, 1.0, 1.25])
             else:
@@ -1901,11 +2043,12 @@ def get_inputs(m={m_dim}, k={k_dim}):
 
     elif fam == "swizzled_gemm_residual_epilogue":
         epilogue_id = seed % 3
-        shape_mode = seed % 4
+        shape_mode = (seed + seed // len(DAG_FAMILIES)) % 4
         epilogue_names = ("new_gelu_res", "mish_clamp_res", "clamp_leaky_relu_res")
         shape_mode_names = ("2d_standard", "3d_batched", "large_k_splitk", "2d_linear_t")
         epilogue_name = epilogue_names[epilogue_id]
         shape_mode_name = shape_mode_names[shape_mode]
+        use_nn_linear = (eff_split == "train") and (shape_mode == 3) and (((seed // 4) + (seed // 40)) % 2 == 0)
 
         if scale_profile == "bench":
             if shape_mode == 1:  # 3D batched (B, M, K) @ (B, K, N)
@@ -1982,7 +2125,22 @@ def get_inputs(m={m_dim}, k={k_dim}):
             neg_slope = round(rng.uniform(0.22, 0.35), 2)
 
         w_scale = round(1.0 / math.sqrt(k_dim), 4)
-        if epilogue_id == 0:
+        if use_nn_linear:
+            if epilogue_id == 0:
+                epilogue_block = (
+                    '        out = self.alpha.float() * F.gelu(acc, approximate="tanh") + self.beta * res.float()'
+                )
+            elif epilogue_id == 1:
+                epilogue_block = (
+                    "        z = torch.clamp(acc, -self.clamp_val, self.clamp_val)\n"
+                    "        out = self.alpha.float() * F.mish(z) + self.beta * res.float()"
+                )
+            else:
+                epilogue_block = (
+                    "        act = self.alpha.float() * F.leaky_relu(acc, negative_slope=self.neg_slope)\n"
+                    "        out = torch.clamp(act, -self.clamp_val, self.clamp_val) + self.beta * res.float()"
+                )
+        elif epilogue_id == 0:
             epilogue_block = (
                 "        z = acc + self.bias.float()\n"
                 '        out = self.alpha.float() * F.gelu(z, approximate="tanh") + self.beta * res.float()'
@@ -2033,13 +2191,47 @@ def get_inputs(batch={b_dim}, m={m_dim}, k={k_dim}, n={n_dim}):
         else:
             min_bytes = (m_dim * k_dim + k_dim * n_dim + 2 * m_dim * n_dim + 2 * n_dim) * elem_bytes
             flops = 2 * m_dim * k_dim * n_dim + 10 * m_dim * n_dim
-            if shape_mode == 3:
-                w_init = f"nn.Parameter(torch.randn(out_dim, in_dim, dtype={torch_dtype}) * {w_scale})"
-                mm_expr = "(x @ self.weight.t().to(x.dtype)).float()"
+            if use_nn_linear:
+                linear_ctor = (
+                    "nn.Linear(in_dim, out_dim, bias=True)"
+                    if eff_dtype == "float32"
+                    else f"nn.Linear(in_dim, out_dim, bias=True, dtype={torch_dtype})"
+                )
+                code = f"""import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class Model(nn.Module):
+    def __init__(self, in_dim={k_dim}, out_dim={n_dim}, beta={beta}, clamp_val={clamp_val}, neg_slope={neg_slope}):
+        super().__init__()
+        self.beta = beta
+        self.clamp_val = clamp_val
+        self.neg_slope = neg_slope
+        self.linear = {linear_ctor}
+        self.alpha = nn.Parameter(torch.ones(out_dim) + 0.1 * torch.randn(out_dim))
+
+    def forward(self, x: torch.Tensor, res: torch.Tensor) -> torch.Tensor:
+        acc = self.linear(x).float()
+{epilogue_block}
+        return out.to(x.dtype)
+
+def get_init_inputs():
+    return [{k_dim}, {n_dim}, {beta}, {clamp_val}, {neg_slope}]
+
+def get_inputs(m={m_dim}, k={k_dim}, n={n_dim}):
+    g = torch.Generator(device="cuda").manual_seed({seed})
+    x = torch.randn((m, k), device="cuda", dtype={torch_dtype}, generator=g)
+    res = torch.randn((m, n), device="cuda", dtype={torch_dtype}, generator=g)
+    return [x, res]
+"""
             else:
-                w_init = f"nn.Parameter(torch.randn(in_dim, out_dim, dtype={torch_dtype}) * {w_scale})"
-                mm_expr = "(x @ self.weight.to(x.dtype)).float()"
-            code = f"""import torch
+                if shape_mode == 3:
+                    w_init = f"nn.Parameter(torch.randn(out_dim, in_dim, dtype={torch_dtype}) * {w_scale})"
+                    mm_expr = "(x @ self.weight.t().to(x.dtype)).float()"
+                else:
+                    w_init = f"nn.Parameter(torch.randn(in_dim, out_dim, dtype={torch_dtype}) * {w_scale})"
+                    mm_expr = "(x @ self.weight.to(x.dtype)).float()"
+                code = f"""import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -2095,6 +2287,7 @@ def get_inputs(m={m_dim}, k={k_dim}, n={n_dim}):
             "K": k_dim,
             "N": n_dim,
             "shape_mode": shape_mode_name,
+            "use_nn_linear": use_nn_linear,
             "epilogue": epilogue_name,
             "beta": beta,
             "clamp_val": clamp_val,
@@ -3052,8 +3245,9 @@ def build_prescriber_coder_prefix(problem: OpDAGProblem | dict[str, Any]) -> str
         "inline as `2.0 * tl.sigmoid(2.0 * z) - 1.0` (or `from triton.language.extra.cuda import libdevice; libdevice.tanh(z)`).\n"
         "7. `do_not_specialize` Placement: `do_not_specialize` is ONLY a `@triton.jit(do_not_specialize=...)` decorator kwarg — "
         "NEVER pass it at kernel launch.\n"
-        "8. Paired-Half RoPE Loads: for RoPE/paired-half ops, load `[BLOCK_M, HALF]` directly at `offs_h` and `offs_h + HALF` "
-        "in one pass (compute RMS via `q1*q1 + q2*q2`; never slice a `[D]` vector in Triton registers).\n"
+        "8. Paired-Half RoPE & Non-Pow2 Dims: for RoPE/paired-half ops, load `[BLOCK_M, BLOCK_HALF]` directly at `offs_h` "
+        "and `offs_h + HALF` in one pass (compute RMS via `q1*q1 + q2*q2`; never slice a `[D]` vector in Triton registers). "
+        "For ANY non-power-of-2 dimension (`HALF`, `K`, `D`), ALWAYS use `BLOCK = triton.next_power_of_2(dim)` + `mask = offs < dim`.\n"
         "9. Unit-Stride & Causal-Tap Reuse: call `.contiguous()` in `ModelNew.forward` and omit runtime inner `stride_d` "
         "(use implicit stride `1`) for `ld.global.v4` vectorization; in causal short-conv + residual ops, reuse the tap "
         "`k == K - 1` value instead of reloading `x_cur`.\n"
@@ -3061,6 +3255,12 @@ def build_prescriber_coder_prefix(problem: OpDAGProblem | dict[str, Any]) -> str
         "(default TF32 drifts beyond fp32 parity tolerance).\n"
         "11. Linear Bias Epilogue Ordering: For `nn.Linear` (`X @ W.T + bias`) + activation/epilogue, ALWAYS add `bias` "
         "to the matmul accumulator BEFORE applying nonlinear activations/clamps/residuals.\n"
+        "12. Masked Reduction IEEE-754 Safety & Exact Transcendentals: mask EVERY reduction/log-prob/KL/entropy term "
+        "with `tl.where(mask, term, 0.0)` (prevents `0.0 * (-inf) = NaN` and OOB tail pollution); exact "
+        "`softplus(x) = tl.maximum(x, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(x)))`, `mish(x) = x * tanh(softplus(x))`, "
+        "`gelu_tanh(x) = 0.5 * x * (1.0 + tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))`.\n"
+        "13. CTA Occupancy & Wide Rows / Large-K: saturate SM count (`grid >= 2 * SMs`); use split-reduction / `SPLIT_K` "
+        "(`32..64`) for few-row huge-N reductions or large-K matmuls, and `BLOCK=4096, num_warps=8..16` for wide 1D row streaming.\n"
         "\n"
         "Reference PyTorch Op-DAG:\n"
         f"```python\n{ref_code}\n```\n"
