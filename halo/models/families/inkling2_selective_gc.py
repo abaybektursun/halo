@@ -215,6 +215,8 @@ class SelectiveCheckpointingController:
         self._probe_expected_calls = 0
         self._probe_start_alloc = 0
         self._probe_head_phase_peak = 0
+        self._probe_max_alloc = 0
+        self._probe_max_reserved = 0
         self._probe_saved: dict[int, int] = {}
         self._trainable_bytes = 0
 
@@ -282,17 +284,25 @@ class SelectiveCheckpointingController:
         self._probe_expected_calls = expected_calls
         self._probe_saved.clear()
         self._probe_head_phase_peak = 0
+        self._probe_max_alloc = 0
+        self._probe_max_reserved = 0
         self._probe_start_alloc = self._reader.allocated(device)
         self._trainable_bytes = sum(p.numel() * p.element_size() for p in model.parameters() if p.requires_grad)
         self._reader.reset_peak(device)
+
+    def _sample_probe_peaks(self, device: torch.device) -> None:
+        self._probe_max_alloc = max(self._probe_max_alloc, self._reader.max_allocated(device))
+        self._probe_max_reserved = max(self._probe_max_reserved, self._reader.max_reserved(device))
 
     def _finalize_probe(self, device: torch.device) -> None:
         step2_start_alloc = self._reader.allocated(device)
         opt_state_growth = max(0, step2_start_alloc - self._probe_start_alloc)
         # If grad accumulation delayed optimizer.step(), reserve conservative 4x trainable bytes for AdamW moments.
         opt_reserve = opt_state_growth if opt_state_growth > 0 else 4 * self._trainable_bytes
-        step1_peak = self._reader.max_allocated(device)
-        step1_reserved = self._reader.max_reserved(device)
+        # Combine peaks sampled during Step 1 with current counters so an on_step_begin() peak reset before Step 2
+        # cannot zero out Step 1's true peak allocation or inflate reserved/allocated fragmentation.
+        step1_peak = max(self._probe_max_alloc, self._reader.max_allocated(device))
+        step1_reserved = max(self._probe_max_reserved, self._reader.max_reserved(device))
         current_reserved = self._reader.reserved(device)
         free_bytes, total_bytes = self._reader.mem_get_info(device)
         mem_frac = self._reader.memory_fraction(device)
@@ -333,12 +343,16 @@ class SelectiveCheckpointingController:
 
         def measured(*call_args, **call_kwargs):
             if not in_backward_pass():
-                return function(*call_args, **call_kwargs)
+                output = function(*call_args, **call_kwargs)
+                self._sample_probe_peaks(device)
+                return output
+            self._sample_probe_peaks(device)
             if self._probe_head_phase_peak == 0:
-                self._probe_head_phase_peak = reader.max_allocated(device)
+                self._probe_head_phase_peak = self._probe_max_alloc
             before = reader.allocated(device)
             output = function(*call_args, **call_kwargs)
             after = reader.allocated(device)
+            self._sample_probe_peaks(device)
             self._probe_saved[call_idx] = max(0, after - before)
             return output
 

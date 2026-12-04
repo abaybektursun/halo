@@ -399,5 +399,60 @@ def test_inkling2_loop_selective_gc_guards_explicit_policy_and_distributed(monke
     assert ctrl.is_probing is False and ctrl.plan is None
 
 
+def test_inkling2_loop_selective_gc_survives_on_step_begin_peak_reset(monkeypatch):
+    """Simulates EfficiencyCallback.on_step_begin() calling reset_peak_memory_stats() right before Step 2:
+    max_allocated drops to idle weights+opt (49.29 GiB) while max_reserved stays at 98.27 GiB; _finalize_probe()
+    must still use the true Step-1 peak (97.32 GiB) and uninflated frag ratio (~1.04, not 1.25)."""
+    monkeypatch.setattr(selective_gc_mod, "_SELECTIVE_GC_ENABLED", True)
+    model = _prep_tiny_lora_like_model(seed=31)
+
+    state = {
+        "alloc": int(49.29 * GIB),
+        "max_alloc": int(97.32 * GIB),
+        "reserved": int(98.27 * GIB),
+        "max_reserved": int(98.27 * GIB),
+        "delta": int(1.5 * GIB),
+        "alloc_calls": 0,
+    }
+
+    def allocated(_dev):
+        val = state["alloc"]
+        if state["alloc_calls"] > 0 and state["alloc_calls"] % 2 == 0:
+            val += state["delta"]
+        state["alloc_calls"] += 1
+        return val
+
+    reader = MemorySnapshotReader(
+        allocated=allocated,
+        max_allocated=lambda _dev: state["max_alloc"],
+        reserved=lambda _dev: state["reserved"],
+        max_reserved=lambda _dev: state["max_reserved"],
+        reset_peak=lambda _dev: None,
+        mem_get_info=lambda _dev: (int(41.0 * GIB), int(141.0 * GIB)),
+        memory_fraction=lambda _dev: 1.0,
+    )
+    ctrl = SelectiveCheckpointingController(reader=reader)
+    setattr(model.model, _CONTROLLER_ATTR, ctrl)
+
+    ids = torch.randint(0, model.config.vocab_size, (1, 10))
+    # Step 1: probes under full checkpointing with true peaks (97.32 / 98.27 GiB).
+    model.zero_grad(set_to_none=True)
+    model(input_ids=ids, use_cache=False).logits.float().square().mean().backward()
+    assert ctrl.is_probing is True
+
+    # Simulate EfficiencyCallback.on_step_begin() resetting max_allocated down to idle weights+opt right before Step 2.
+    state["max_alloc"] = int(49.29 * GIB)
+
+    # Step 2: _finalize_probe() runs; must retain true 97.32 GiB step1_peak and ~1.04 frag ratio (~117 GiB budget).
+    model.zero_grad(set_to_none=True)
+    model(input_ids=ids, use_cache=False).logits.float().square().mean().backward()
+    assert ctrl.plan is not None
+    assert ctrl.plan.step1_peak_bytes >= int(97.32 * GIB)
+    # Without the fix, raw_frag = 98.27 / 49.29 = 1.99 -> clamped 1.25 -> alloc_budget ~= 97.9 GiB (< 100 GiB).
+    # With the fix, raw_frag = 98.27 / 97.32 = 1.01 -> clamped 1.04 -> alloc_budget ~= 117.7 GiB (> 115 GiB).
+    assert ctrl.plan.alloc_budget_bytes > int(115.0 * GIB)
+    assert ctrl.plan.uncheckpointed_calls > 0
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
