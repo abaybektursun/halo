@@ -18,6 +18,7 @@ except ImportError:  # CPU-only hosts without Triton still import this module an
     triton = None
     tl = None
 
+_SUPPORTED_DTYPES = frozenset({torch.bfloat16, torch.float16, torch.float32})
 _SUPPORTED_CHUNK_SIZES = frozenset({64, 128})
 _SUPPORTED_HEAD_DIMS = frozenset({16, 32, 64, 128})
 _SUPPORTED_STATE_SIZES = frozenset({16, 32, 64, 128})
@@ -56,7 +57,13 @@ def mamba2_ssd_supported(
     """True when tensors sit on CUDA with geometry handled by the Triton SSD kernels."""
     if triton is None or not hidden_states.is_cuda or hidden_states.ndim != 4:
         return False
-    if hidden_states.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+    device = hidden_states.device
+    if hidden_states.dtype not in _SUPPORTED_DTYPES:
+        return False
+    for tensor in (dt, A, B, C, D, dt_bias, initial_states):
+        if tensor is not None and (tensor.device != device or tensor.dtype not in _SUPPORTED_DTYPES):
+            return False
+    if seq_idx is not None and seq_idx.device != device:
         return False
     batch, seq_len, heads, head_dim = hidden_states.shape
     if batch <= 0 or seq_len <= 0 or B.ndim != 4 or C.ndim != 4 or dt.ndim != 3:
@@ -145,7 +152,9 @@ if triton is not None:
         dot = tl.dot(Ah, Bl)
         dot = tl.dot(Al, Bh, acc=dot)
         dot = tl.dot(Ah, Bh, acc=dot)
-        return (((dot * sa2[:, None]) * sa1[:, None]) * sb2[None, :]) * sb1[None, :]
+        s_lo = tl.minimum(sa2[:, None], sb2[None, :])
+        s_hi = tl.maximum(sa2[:, None], sb2[None, :])
+        return (((dot * s_lo) * s_hi) * sa1[:, None]) * sb1[None, :]
 
     @triton.jit
     def _mm_acc(A, B, acc, SPLIT_A: tl.constexpr, SPLIT_B: tl.constexpr, SLICE_MODE: tl.constexpr):
@@ -226,11 +235,11 @@ if triton is not None:
         ],
         key=["C", "P", "N", "SLICE_MODE", "XBC_2SLICE"],
     )
-    @triton.jit
+    @triton.jit(do_not_specialize=["S", "Q", "stride_dtb", "stride_sb", "stride_db"])
     def _k1_chunk_state(
         x_ptr, dt_ptr, dt_bias_ptr, A_ptr, B_ptr, seq_idx_ptr,
         hb_ptr, ws_ptr, deltas_ptr,
-        B_batch, S, Q, H, Hg: tl.constexpr,
+        S, Q, Hg: tl.constexpr,
         stride_xb, stride_xt, stride_xh, stride_xp,
         stride_dtb, stride_dtt, stride_dth,
         stride_bb, stride_bt, stride_bg, stride_bn,
@@ -251,8 +260,8 @@ if triton is not None:
         N: tl.constexpr,
         BK: tl.constexpr,
     ):
-        pid_bq = tl.program_id(0)
-        h = tl.program_id(1)
+        pid_bq = tl.program_id(0).to(tl.int64)
+        h = tl.program_id(1).to(tl.int64)
         b = pid_bq // Q
         q = pid_bq % Q
         g = h // Hg
@@ -296,9 +305,9 @@ if triton is not None:
         for j0 in range(0, C, BK):
             live_j = (s + j0) < S
             if HAS_SEQ_IDX and SEG_GUARD and live_j and (not single_seg):
-                    j_end = tl.minimum(s + j0 + BK - 1, S - 1)
-                    seg_j_max = tl.load(seq_idx_ptr + b * stride_sb + j_end * stride_st).to(tl.int32)
-                    live_j = seg_j_max == seg_end
+                j_end = tl.minimum(s + j0 + BK - 1, S - 1)
+                seg_j_max = tl.load(seq_idx_ptr + b * stride_sb + j_end * stride_st).to(tl.int32)
+                live_j = seg_j_max == seg_end
 
             if live_j:
                 offs_j = j0 + tl.arange(0, BK)
@@ -323,7 +332,7 @@ if triton is not None:
             acc,
         )
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["Q", "stride_db"])
     def _k2_state_passing(
         hb_ptr, deltas_ptr, h0_ptr, hfin_ptr,
         Q, H, PN,
@@ -335,7 +344,7 @@ if triton is not None:
         WRITE_HFIN: tl.constexpr,
         BLOCK_PN: tl.constexpr,
     ):
-        pid_bh = tl.program_id(0)
+        pid_bh = tl.program_id(0).to(tl.int64)
         pid_pn = tl.program_id(1)
         b = pid_bh // H
         h = pid_bh % H
@@ -370,7 +379,7 @@ if triton is not None:
         configs=[triton.Config({}, num_warps=4, num_stages=2)],
         key=["C", "P", "N", "Hg", "SLICE_MODE", "XBC_2SLICE"],
     )
-    @triton.jit
+    @triton.jit(do_not_specialize=["S", "Q", "stride_sb"])
     def _k3_chunk_scan(
         x_ptr, B_ptr, C_ptr, D_ptr, seq_idx_ptr, hb_ptr, ws_ptr, y_ptr,
         S, Q, Hg: tl.constexpr,
@@ -393,9 +402,9 @@ if triton is not None:
         N: tl.constexpr,
     ):
         pid_0 = tl.program_id(0)
-        g = tl.program_id(1)
+        g = tl.program_id(1).to(tl.int64)
         i_half = pid_0 % 2
-        pid_bq = pid_0 // 2
+        pid_bq = (pid_0 // 2).to(tl.int64)
         b = pid_bq // Q
         q = pid_bq % Q
         s = q * C
@@ -542,7 +551,7 @@ if triton is not None:
         ],
         key=["C", "P", "N", "SLICE_MODE", "XBC_2SLICE"],
     )
-    @triton.jit
+    @triton.jit(do_not_specialize=["S", "Q", "stride_dtb", "stride_sb", "stride_db"])
     def _k4_bwd_local(
         ybar_ptr, dt_ptr, dt_bias_ptr, A_ptr, C_ptr, seq_idx_ptr,
         lin_ptr, ws_ptr, deltas_ptr,
@@ -567,8 +576,8 @@ if triton is not None:
         N: tl.constexpr,
         BK: tl.constexpr,
     ):
-        pid_bq = tl.program_id(0)
-        h = tl.program_id(1)
+        pid_bq = tl.program_id(0).to(tl.int64)
+        h = tl.program_id(1).to(tl.int64)
         b = pid_bq // Q
         q = pid_bq % Q
         g = h // Hg
@@ -628,7 +637,7 @@ if triton is not None:
             acc,
         )
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["Q", "stride_db"])
     def _k5_costate_passing(
         lin_ptr, deltas_ptr, hfin_bar_ptr, dh0_ptr,
         Q, H, PN,
@@ -640,7 +649,7 @@ if triton is not None:
         WRITE_DH0: tl.constexpr,
         BLOCK_PN: tl.constexpr,
     ):
-        pid_bh = tl.program_id(0)
+        pid_bh = tl.program_id(0).to(tl.int64)
         pid_pn = tl.program_id(1)
         b = pid_bh // H
         h = pid_bh % H
@@ -700,7 +709,7 @@ if triton is not None:
         key=["C", "P", "N", "SLICE_MODE", "YBAR_2SLICE", "XBC_2SLICE"],
         prune_configs_by={"early_config_prune": _prune_bwd_configs},
     )
-    @triton.jit
+    @triton.jit(do_not_specialize=["S", "Q", "stride_dtb", "stride_sb", "stride_delb", "stride_ddtb", "stride_pb"])
     def _k6a_chunk_bwd_dx_da(
         x_ptr, dt_ptr, dt_bias_ptr, A_ptr, B_ptr, C_ptr, D_ptr, seq_idx_ptr,
         ybar_ptr, hb_ptr, lin_ptr, ws_ptr, deltas_ptr,
@@ -736,8 +745,8 @@ if triton is not None:
         BN_BWD: tl.constexpr,
     ):
         """Per-head backward kernel for ``dx``, ``ddt``, ``dA``, ``dD``, and ``ddt_bias`` with 1-D per-head accumulators."""
-        pid_bq = tl.program_id(0)
-        h = tl.program_id(1)
+        pid_bq = tl.program_id(0).to(tl.int64)
+        h = tl.program_id(1).to(tl.int64)
         b = pid_bq // Q
         q = pid_bq % Q
         g = h // Hg
@@ -924,7 +933,7 @@ if triton is not None:
         ).to(tl.float32)
         u = (dt_vals + tl.load(dt_bias_ptr + h).to(tl.float32)) if HAS_DT_BIAS else dt_vals
         sp, sig = _softplus_and_sig(u) if DT_SOFTPLUS else (u, tl.full((C,), 1.0, dtype=tl.float32))
-        gdt = tl.where((sp > dt_min) & (sp < dt_max) & valid_t, gDelta * sig, 0.0)
+        gdt = tl.where((sp >= dt_min) & (sp <= dt_max) & valid_t, gDelta * sig, 0.0)
         tl.store(
             ddt_ptr + b * stride_ddtb + offs_t * stride_ddtt + h * stride_ddth,
             gdt.to(ddt_ptr.dtype.element_ty), mask=valid_t,
@@ -948,7 +957,7 @@ if triton is not None:
         key=["C", "P", "N", "Hg", "SLICE_MODE", "YBAR_2SLICE", "XBC_2SLICE"],
         prune_configs_by={"early_config_prune": _prune_bwd_configs},
     )
-    @triton.jit
+    @triton.jit(do_not_specialize=["S", "Q", "stride_sb"])
     def _k6c_chunk_bwd_db(
         x_ptr, C_ptr, seq_idx_ptr, ybar_ptr, lin_ptr, ws_ptr, dB_ptr,
         S, Q, Hg: tl.constexpr,
@@ -973,9 +982,9 @@ if triton is not None:
         """Per-(chunk-slice, group) backward kernel for ``dB`` summed across each group's heads."""
         n_slices: tl.constexpr = C // BN_BWD
         pid_0 = tl.program_id(0)
-        g = tl.program_id(1)
+        g = tl.program_id(1).to(tl.int64)
         j_idx = pid_0 % n_slices
-        pid_bq = pid_0 // n_slices
+        pid_bq = (pid_0 // n_slices).to(tl.int64)
         b = pid_bq // Q
         q = pid_bq % Q
         s = q * C
@@ -1077,7 +1086,7 @@ if triton is not None:
         key=["C", "P", "N", "Hg", "SLICE_MODE", "HAS_SEQ_IDX", "YBAR_2SLICE", "XBC_2SLICE"],
         prune_configs_by={"early_config_prune": _prune_bwd_configs},
     )
-    @triton.jit
+    @triton.jit(do_not_specialize=["S", "Q", "stride_sb"])
     def _k6b_chunk_bwd_dc(
         x_ptr, B_ptr, seq_idx_ptr, ybar_ptr, hb_ptr, ws_ptr, dC_ptr,
         S, Q, Hg: tl.constexpr,
@@ -1102,9 +1111,9 @@ if triton is not None:
         TWO_HALVES: tl.constexpr,
     ):
         pid_0 = tl.program_id(0)
-        g = tl.program_id(1)
+        g = tl.program_id(1).to(tl.int64)
         i_half = pid_0 % 2
-        pid_bq = pid_0 // 2
+        pid_bq = (pid_0 // 2).to(tl.int64)
         b = pid_bq // Q
         q = pid_bq % Q
         s = q * C
@@ -1270,7 +1279,7 @@ def _run_ssd_forward(
     _k1_chunk_state[(batch * chunks, heads)](
         x, dt, dt_bias if dt_bias is not None else dummy_1d, A, B, dummy_2d,
         hb, ws, deltas,
-        batch, seq_len, chunks, heads, hg,
+        seq_len, chunks, hg,
         x.stride(0), x.stride(1), x.stride(2), x.stride(3),
         dt.stride(0), dt.stride(1), dt.stride(2),
         B.stride(0), B.stride(1), B.stride(2), B.stride(3),
@@ -1581,9 +1590,11 @@ class _TritonSegSSDFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_outputs):
-        ybar = grad_outputs[0]
-        hfin_bar = grad_outputs[1] if ctx.return_final_states else None
         hidden_states, dt, A_c, B, C, D_c, dt_bias_c, initial_states, seq_idx, hb = ctx.saved_tensors
+        ybar = grad_outputs[0]
+        if ybar is None:
+            ybar = torch.zeros(hidden_states.shape, device=hidden_states.device, dtype=torch.float32)
+        hfin_bar = grad_outputs[1] if ctx.return_final_states else None
         dx, ddt, dA, dB, dC, dD, ddt_bias, dh0 = _run_ssd_backward(
             ybar, hfin_bar, hidden_states, dt, A_c, B, C, D_c, dt_bias_c, initial_states, seq_idx, hb,
             ctx.chunk_size, ctx.dt_softplus, ctx.dt_limit, ctx.slice_mode_int, ctx.segment_guard,
@@ -1639,24 +1650,38 @@ def warm_mamba2_ssd_kernels(
     *,
     has_d: bool = True,
     has_dt_bias: bool = True,
+    d_dtype: torch.dtype | None = None,
+    dt_bias_dtype: torch.dtype | None = None,
 ) -> None:
     """Compile forward and backward SSD kernels (dense and segmented) for one Mamba-2 geometry. Rank-local."""
     if triton is None or device.type != "cuda" or not mamba2_ssd_enabled():
         return
-    seq_len = chunk_size
+    # Two chunks exercise inter-chunk state/costate passing and keep autotuning off a single-chunk degenerate grid;
+    # runtime ``S`` / ``Q`` are unspecialized (``do_not_specialize``), so one compiled binary serves every length.
+    seq_len = 2 * chunk_size
     options = {"device": device, "dtype": dtype, "requires_grad": True}
     x = torch.zeros(1, seq_len, heads, head_dim, **options)
     dt = torch.zeros(1, seq_len, heads, **options)
     A = -torch.ones(heads, device=device, dtype=torch.float32, requires_grad=True)
     B = torch.zeros(1, seq_len, groups, state_size, **options)
     C = torch.zeros(1, seq_len, groups, state_size, **options)
-    D = torch.ones(heads, device=device, dtype=dtype, requires_grad=True) if has_d else None
-    dt_bias = torch.zeros(heads, device=device, dtype=dtype, requires_grad=True) if has_dt_bias else None
+    D = torch.ones(heads, device=device, dtype=(d_dtype or dtype), requires_grad=True) if has_d else None
+    dt_bias = (
+        torch.zeros(heads, device=device, dtype=(dt_bias_dtype or dtype), requires_grad=True) if has_dt_bias else None
+    )
     if not mamba2_ssd_supported(x, dt, A, B, C, chunk_size, D, dt_bias):
         return
     grads_for = tuple(t for t in (x, dt, A, B, C, D, dt_bias) if t is not None)
-    for seq_idx in (None, torch.zeros(1, seq_len, device=device, dtype=torch.int32)):
+    seg_split = torch.cat(
+        [
+            torch.zeros(1, chunk_size // 2, device=device, dtype=torch.int32),
+            torch.ones(1, seq_len - chunk_size // 2, device=device, dtype=torch.int32),
+        ],
+        dim=1,
+    )
+    for seq_idx in (None, seg_split):
         out = triton_mamba2_ssd(
             x, dt, A, B, C, chunk_size=chunk_size, D=D, dt_bias=dt_bias, seq_idx=seq_idx
         )
         torch.autograd.grad(out, grads_for, torch.ones_like(out))
+    torch.cuda.synchronize(device)

@@ -323,41 +323,58 @@ def set_composite_head_accessors(module: ModuleType) -> None:
 set_composite_head_accessors(omni_modeling)
 
 
+def nemotron_ssd_layouts(
+    model: nn.Module,
+) -> set[tuple[torch.device, torch.dtype, torch.dtype | None, torch.dtype | None, int, int, int, int, int]]:
+    """``(device, act_dtype, d_dtype, dt_bias_dtype, heads, groups, head_dim, state_size, chunk_size)`` of each Mamba-2
+    mixer in ``model``. Reads ``conv1d.weight.dtype`` (not ``D.dtype``) for activations, since ``D`` or ``dt_bias`` may
+    stay in fp32 while projections run in bf16."""
+    layouts: set[tuple[torch.device, torch.dtype, torch.dtype | None, torch.dtype | None, int, int, int, int, int]] = (
+        set()
+    )
+    for module in model.modules():
+        if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
+            device = module.conv1d.weight.device
+            if module.A_log.device != device:
+                continue
+            layouts.add(
+                (
+                    device,
+                    module.conv1d.weight.dtype,
+                    module.D.dtype if module.D is not None else None,
+                    module.dt_bias.dtype if module.dt_bias is not None else None,
+                    module.num_heads,
+                    module.n_groups,
+                    module.head_dim,
+                    module.ssm_state_size,
+                    module.chunk_size,
+                )
+            )
+    return layouts
+
+
 def warm_nemotron_ssd(model: nn.Module) -> None:
     """Compile Triton Mamba-2 SSD kernels for each CUDA mixer geometry at load time. Rank-local."""
     if not torch.cuda.is_available() or not mamba2_ssd_enabled():
         return
-    seen: set[tuple[torch.device, torch.dtype, int, int, int, int, int, bool, bool]] = set()
-    for module in model.modules():
-        if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
-            device = module.A_log.device
-            if device.type != "cuda":
-                continue
-            dtype = module.D.dtype if module.D is not None else next(module.in_proj.parameters()).dtype
-            key = (
-                device,
-                dtype,
-                module.num_heads,
-                module.n_groups,
-                module.head_dim,
-                module.ssm_state_size,
-                module.chunk_size,
-                module.D is not None,
-                module.dt_bias is not None,
-            )
-            if key not in seen:
-                seen.add(key)
-                warm_mamba2_ssd_kernels(
-                    device,
-                    key[1],
-                    key[2],
-                    key[3],
-                    key[4],
-                    key[5],
-                    key[6],
-                    has_d=key[7],
-                    has_dt_bias=key[8],
-                )
+    for device, dtype, d_dtype, dt_bias_dtype, heads, groups, head_dim, state_size, chunk_size in sorted(
+        nemotron_ssd_layouts(model), key=str
+    ):
+        if device.type != "cuda":
+            continue
+        warm_mamba2_ssd_kernels(
+            device,
+            dtype,
+            heads,
+            groups,
+            head_dim,
+            state_size,
+            chunk_size,
+            has_d=d_dtype is not None,
+            has_dt_bias=dt_bias_dtype is not None,
+            d_dtype=d_dtype,
+            dt_bias_dtype=dt_bias_dtype,
+        )
 
 
 def apply_nemotron_h_patches() -> None:
