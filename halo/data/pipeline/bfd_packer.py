@@ -1,4 +1,4 @@
-"""Zero-copy PyArrow + C++17 IS-BFD-FIFO sequence packer with automatic TRL Python fallback."""
+"""Zero-copy PyArrow + pure-C99 BFD-FIFO sequence packer with lazy compile and TRL Python fallback."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ os.environ.setdefault("OMP_WAIT_POLICY", "passive")
 
 logger = logging.getLogger(__name__)
 
-_CPP_SOURCE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "is_bfd_fifo.cpp")
+_C_SOURCE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "is_bfd_fifo.c")
 _OVERFLOW_MODES = {"truncate": 0, "split": 1}
 _STRATEGY_OVERFLOW = {"bfd": ("truncate", 0), "bfd_split": ("split", 1)}
 
@@ -114,18 +114,20 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
 
 
 def _compile_and_load(cxx: str | None = None) -> ctypes.CDLL | None:
-    """Compile the native IS-BFD-FIFO shared library once into system temp cache; return None if unavailable."""
-    compiler = shutil.which(cxx) if cxx is not None else shutil.which("g++")
+    """Compile the native BFD-FIFO shared library once into system temp cache; return None if unavailable."""
+    compiler = (
+        shutil.which(cxx) if cxx is not None else (shutil.which("gcc") or shutil.which("cc") or shutil.which("g++"))
+    )
     if compiler is None:
         warn_once(
             logger,
             _warned,
             "missing_compiler",
-            "C++ compiler g++ not found; native IS-BFD-FIFO sequence packer disabled, using TRL Python fallback.",
+            "C compiler gcc not found; native BFD-FIFO sequence packer disabled, using TRL Python fallback.",
         )
         return None
     try:
-        with open(_CPP_SOURCE_PATH, "rb") as handle:
+        with open(_C_SOURCE_PATH, "rb") as handle:
             src_hash = hashlib.sha256(handle.read()).hexdigest()[:16]
         cache_dir = os.path.join(tempfile.gettempdir(), f"halo_is_bfd_{os.getuid()}_{src_hash}")
         so_path = os.path.join(cache_dir, "libis_bfd_fifo.so")
@@ -134,8 +136,23 @@ def _compile_and_load(cxx: str | None = None) -> ctypes.CDLL | None:
             fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".so", dir=cache_dir)
             os.close(fd)
             try:
+                cmd = [compiler, "-O2", "-shared", "-fPIC", "-pthread", _C_SOURCE_PATH, "-o", tmp_path]
+                if os.path.basename(compiler) in ("g++", "clang++"):
+                    cmd = [
+                        compiler,
+                        "-O2",
+                        "-x",
+                        "c",
+                        "-std=c99",
+                        "-shared",
+                        "-fPIC",
+                        "-pthread",
+                        _C_SOURCE_PATH,
+                        "-o",
+                        tmp_path,
+                    ]
                 subprocess.run(
-                    [compiler, "-O3", "-shared", "-fPIC", "-std=c++17", "-pthread", _CPP_SOURCE_PATH, "-o", tmp_path],
+                    cmd,
                     check=True,
                     capture_output=True,
                     text=True,
@@ -152,18 +169,24 @@ def _compile_and_load(cxx: str | None = None) -> ctypes.CDLL | None:
             logger,
             _warned,
             "compile_failed",
-            "Failed to build native IS-BFD-FIFO packer (%s: %s); falling back to TRL Python implementation.",
+            "Failed to build native BFD-FIFO packer (%s: %s); falling back to TRL Python implementation.",
             type(exc).__name__,
             exc,
         )
         return None
 
 
-_native_state: dict[str, ctypes.CDLL | None] = {"lib": _compile_and_load()}
+_compile_lock = threading.Lock()
+_native_state: dict[str, object] = {"loaded": False, "lib": None}
 
 
 def _native_lib() -> ctypes.CDLL | None:
-    return _native_state["lib"]
+    if not _native_state["loaded"]:
+        with _compile_lock:
+            if not _native_state["loaded"]:
+                _native_state["lib"] = _compile_and_load()
+                _native_state["loaded"] = True
+    return _native_state["lib"]  # type: ignore[return-value]
 
 
 def is_native_packer_available() -> bool:

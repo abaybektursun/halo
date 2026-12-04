@@ -3,6 +3,7 @@ deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` 
 
 import contextlib
 import functools
+import hashlib
 import inspect
 import logging
 import os
@@ -40,7 +41,13 @@ from halo.hardware import available_cpu_count
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
-from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
+from halo.runtime.ranks import (
+    get_global_rank,
+    get_global_world_size,
+    get_local_world_size,
+    is_local_main_process,
+    launcher_global_world_size,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -561,37 +568,58 @@ def coordinated_pack(
     num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
     use_native_batch = strategy in ("bfd", "bfd_split") and is_native_packer_available()
     threads = min(num_proc, available_cpu_count()) if use_native_batch else 1
-    map_workers = 1 if use_native_batch else num_proc
-    map_batch_size = max(1, len(batch_starts)) if use_native_batch else 1
-    pack = functools.partial(
-        _pack_batches,
-        rows=documents.with_format("arrow"),
-        seq_length=seq_length,
-        strategy=strategy,
-        num_threads=threads,
-    )
-    if _maps_in_workers(map_workers):
-        pack = _PickledOnceCallable(pack, None, cache_file_name)
-
-    def pack_rows(**operation_kwargs) -> Dataset:
-        if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
+    if (
+        use_native_batch
+        and not datasets.is_caching_enabled()
+        and get_global_world_size() == 1
+        and launcher_global_world_size() == 1
+    ):
+        if not len(dataset):
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
-        return batch_starts.with_format("arrow").map(
-            pack,
-            batched=True,
-            batch_size=map_batch_size,
-            remove_columns=["batch_start"],
-            desc=operation_name,
-            **operation_kwargs,
+        op_label = f"[{operation_name}] Main (rank {get_global_rank()})"
+        logger.info(f"{op_label}...")
+        packed_table = pack_bfd_batches(
+            arrow_table_from_dataset(documents),
+            seq_length,
+            strategy=strategy,
+            batch_size=_PACK_BATCH_ROWS,
+            num_threads=threads,
         )
+        packed = Dataset(packed_table, fingerprint=hashlib.md5(cache_file_name.encode()).hexdigest()[:16])
+        stamp_cache_key(packed, cache_file_name)
+        logger.info(f"{op_label} completed")
+    else:
+        map_workers = 1 if use_native_batch else num_proc
+        map_batch_size = max(1, len(batch_starts)) if use_native_batch else 1
+        pack = functools.partial(
+            _pack_batches,
+            rows=documents.with_format("arrow"),
+            seq_length=seq_length,
+            strategy=strategy,
+            num_threads=threads,
+        )
+        if _maps_in_workers(map_workers):
+            pack = _PickledOnceCallable(pack, None, cache_file_name)
 
-    packed = coordinated_dataset_operation(
-        pack_rows,
-        dataset=dataset,
-        operation_name=operation_name,
-        num_proc=map_workers,
-        cache_file_name=cache_file_name,
-    )
+        def pack_rows(**operation_kwargs) -> Dataset:
+            if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
+                raise ValueError(f"Cannot pack the {split} split: it has no rows.")
+            return batch_starts.with_format("arrow").map(
+                pack,
+                batched=True,
+                batch_size=map_batch_size,
+                remove_columns=["batch_start"],
+                desc=operation_name,
+                **operation_kwargs,
+            )
+
+        packed = coordinated_dataset_operation(
+            pack_rows,
+            dataset=dataset,
+            operation_name=operation_name,
+            num_proc=map_workers,
+            cache_file_name=cache_file_name,
+        )
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
     source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]

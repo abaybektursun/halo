@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from accelerate import PartialState
@@ -19,7 +20,14 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
-from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.pipeline.bfd_packer import is_native_packer_available
+from halo.data.pipeline.bpe_encoder import warmup_native_bpe
+from halo.data.pipeline.coordinated_map import (
+    dataset_num_proc_override,
+    ensure_cache_dir,
+    resolve_map_num_proc,
+    scratch_dataset_maps,
+)
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -344,8 +352,25 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        if (
+            not config.is_vlm
+            and getattr(config, "mode", None) == "text"
+            and getattr(config, "tokenizer_backend", None) == "hf"
+            and resolve_map_num_proc(getattr(config, "num_proc", None)) > 1
+        ):
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                tok_fut = pool.submit(load_tokenizer, config)
+                ds_fut = pool.submit(load_input_dataset, args)
+                warm_futs = [pool.submit(warmup_native_bpe)]
+                if config.pack_sequences and getattr(config, "packing_strategy", None) in ("bfd", "bfd_split"):
+                    warm_futs.append(pool.submit(is_native_packer_available))
+                tokenizer_or_processor = tok_fut.result()
+                dataset = ds_fut.result()
+                for fut in warm_futs:
+                    fut.result()
+        else:
+            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            dataset = load_input_dataset(args)
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)
