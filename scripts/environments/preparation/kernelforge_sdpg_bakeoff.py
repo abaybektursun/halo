@@ -2328,8 +2328,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--cold_start_jsonl",
         default=None,
-        help="Optional verified SFT cold-start JSONL: runs 1 warm-start epoch before Round 0 and seeds VerifiedReplayBuffer.",
+        help="Optional verified SFT cold-start JSONL: runs warm-start epoch(s) before Round 0 and seeds VerifiedReplayBuffer.",
     )
+    p.add_argument("--cold_start_epochs", type=float, default=2.0, help="Warm-start epochs over --cold_start_jsonl (default: 2.0).")
+    p.add_argument("--cold_start_lr_scale", type=float, default=1.0, help="LR multiplier on effective_lr for cold-start (default: 1.0).")
     p.add_argument("--turn1_coders_per_parent", type=int, default=2, help="Turn-1 Coder rollouts per distinct parent.")
     p.add_argument("--num_rounds", type=int, default=2)
     p.add_argument("--problems_per_round", type=int, default=24)
@@ -2630,8 +2632,9 @@ def main() -> None:
                 if hasattr(model, "enable_input_require_grads"):
                     model.enable_input_require_grads()
                 eff_bs = max(1, int(args.train_micro_batch_size)) * max(1, int(args.grad_accum_steps))
-                cold_steps = max(1, int(math.ceil(float(len(cold_ds)) / float(eff_bs))))
-                cold_lr = 0.5 * effective_lr
+                cs_epochs = max(0.25, float(args.cold_start_epochs))
+                cold_steps = max(1, int(math.ceil(cs_epochs * float(len(cold_ds)) / float(eff_bs))))
+                cold_lr = float(args.cold_start_lr_scale) * effective_lr
                 cold_opt = build_bakeoff_optimizer(
                     model,
                     optimizer_name=args.optimizer,
@@ -2722,6 +2725,9 @@ def main() -> None:
                 cs_ckpt_dir.mkdir(parents=True, exist_ok=True)
                 model.save_pretrained(str(cs_ckpt_dir))
                 tokenizer.save_pretrained(str(cs_ckpt_dir))
+                ckpt_dir.mkdir(parents=True, exist_ok=True)
+                model.save_pretrained(str(ckpt_dir))
+                tokenizer.save_pretrained(str(ckpt_dir))
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
             cold_start_summary = {
@@ -2729,11 +2735,27 @@ def main() -> None:
                 "loaded_rows": len(cold_rows),
                 "encoded_rows": len(cold_ds) if cold_ds is not None else 0,
                 "replay_seeded": seeded_cnt,
+                "epochs": float(args.cold_start_epochs),
                 "steps": cold_steps,
-                "lr": 0.5 * effective_lr,
+                "lr": float(args.cold_start_lr_scale) * effective_lr,
                 "runtime_s": cold_runtime_s,
             }
             logger.info("Completed V4 verified SFT cold-start warm-start: %s", json.dumps(cold_start_summary))
+            if args.num_rounds == 0:
+                (out_dir / "train_summary.json").write_text(
+                    json.dumps(
+                        {
+                            "model_id": args.model_id,
+                            "cold_start_jsonl": args.cold_start_jsonl,
+                            "cold_start_summary": cold_start_summary,
+                            "num_rounds": 0,
+                            "loss_history": loss_history,
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
 
         for local_r_idx in range(args.num_rounds):
             r_idx = int(args.round_offset) + local_r_idx

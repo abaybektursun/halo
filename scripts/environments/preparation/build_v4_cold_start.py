@@ -41,10 +41,12 @@ DEFAULT_INPUT_GLOBS: tuple[str, ...] = (
     "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/v23_bakeoff/k3/round_*_train.jsonl",
     "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/v3_bakeoff/k0/round_*_train.jsonl",
     "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/v3_bakeoff/k3/round_*_train.jsonl",
+    "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/v4_outputs/v4_sdpg_k3_round_*_train.jsonl",
 )
 DEFAULT_EVAL_FILES: tuple[str, ...] = (
     "/home/ubuntu/halo-scratch/kf_suites_v3/ring1_kernelbench_eval.jsonl",
     "/home/ubuntu/halo-scratch/kf_suites_v3/ring2_op_dag_eval.jsonl",
+    "/home/ubuntu/halo-scratch/kf_suites_v4/ring2_op_dag_eval.jsonl",
 )
 DEFAULT_OUTPUT_JSONL = "/home/ubuntu/halo-scratch/kf_suites_v4/v4_cold_start_verified.jsonl"
 
@@ -58,6 +60,10 @@ _FAMILY_PHYSICS_HINTS: dict[str, str] = {
     "dual_proj_swiglu_epilogue": "Fused dual-projection tl.dot tile with in-register SiLU-gated epilogue and bf16 store",
     "fused_rope_qk_norm_scale": "Fused half-split RoPE rotation, RMS norm, and scaling in one register-resident pass",
     "dynamic_shortconv_gated_fuse": "Fused register-window short-conv tap loop and gated activation in one kernel launch",
+    "swizzled_gemm_residual_epilogue": "L2-swizzled tl.dot matmul with bias added to fp32 accumulator before fused activation/residual epilogue",
+    "fused_spatial_groupnorm_silu_res": "Single-pass spatial GroupNorm variance reduction with fused SiLU and residual add in fp32 registers",
+    "online_temperature_softmax_ce_label_smooth": "Online single-pass temperature log-softmax and label-smoothed cross-entropy in fp32 accumulators",
+    "multi_branch_transcendental_fuse": "Vectorized 1D fused multi-branch GELU/Mish/Hardtanh kernel without do_not_specialize on element count",
 }
 
 
@@ -207,6 +213,8 @@ def build_cold_start_rows(
     eval_paths: list[str | Path] | None = None,
     max_per_family: int = 12,
     default_arch: str = "SM90",
+    reasoning_effort: str = "minimal",
+    min_speedup: float = 1.0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Mine, verify, deduplicate, clean, and family-balance V4 cold-start rows."""
     eff_eval_paths: list[str | Path] = list(DEFAULT_EVAL_FILES) if eval_paths is None else list(eval_paths)
@@ -241,8 +249,8 @@ def build_cold_start_rows(
                 rejected_counts["spills_nonzero"] += 1
                 continue
             speedup = _extract_row_speedup(row)
-            if speedup < 1.0:
-                rejected_counts["below_fast_1_0"] += 1
+            if speedup < float(min_speedup):
+                rejected_counts["below_min_speedup"] += 1
                 continue
 
             pid = str(row.get("problem_id", "") or "").strip()
@@ -347,7 +355,7 @@ def build_cold_start_rows(
                 "role": "coder",
                 "turn": 0,
                 "slot_id": NULL_PLAN_ID,
-                "reasoning_effort": "medium",
+                "reasoning_effort": str(reasoning_effort),
                 "messages": [
                     {"role": "system", "content": KERNELFORGE_SYSTEM_PROMPT},
                     {"role": "user", "content": canonical_prompt},
@@ -417,6 +425,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--inputs", nargs="*", default=None, help="Input round_*_train.jsonl paths or globs.")
     p.add_argument("--eval_files", nargs="*", default=list(DEFAULT_EVAL_FILES), help="Eval JSONLs to exclude (0% overlap).")
     p.add_argument("--max_per_family", type=int, default=12, help="Balanced cap of verified kernels per Op-DAG family.")
+    p.add_argument("--reasoning_effort", default="minimal", help="Reasoning effort header matching rollout/eval (default: minimal).")
+    p.add_argument("--min_speedup", type=float, default=1.0, help="Minimum speedup vs torch.compile to include (default: 1.0).")
     p.add_argument("--output", default=DEFAULT_OUTPUT_JSONL, help="Output balanced cold-start JSONL path.")
     return p.parse_args(argv)
 
@@ -436,6 +446,8 @@ def main(argv: list[str] | None = None) -> None:
         resolved,
         eval_paths=list(args.eval_files),
         max_per_family=int(args.max_per_family),
+        reasoning_effort=str(args.reasoning_effort),
+        min_speedup=float(args.min_speedup),
     )
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)

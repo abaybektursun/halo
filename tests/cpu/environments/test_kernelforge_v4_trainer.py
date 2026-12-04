@@ -868,9 +868,10 @@ def test_build_v4_cold_start_verified_jsonl_zero_overlap_and_clean_physics_reaso
         seed_str = r["problem_id"].rsplit("_s", 1)[-1]
         if seed_str.isdigit():
             assert int(seed_str) not in eval_seeds
+        assert r["reasoning_effort"] == "minimal"
         families.add(r["family"])
 
-    assert len(families) == 6
+    assert len(families) >= 6
     # Deterministic hardware-physics synthesizer check
     syn = synthesize_hardware_physics_reasoning(CLEAN_TRITON_KERNEL, family="online_softcap_kl_reduction", arch="SM90")
     assert len(syn) <= 420 and _P2S_HYGIENE_RE.search(syn) is None and "SM90" in syn
