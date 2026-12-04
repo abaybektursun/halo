@@ -364,3 +364,7 @@ def test_op_dag_seed_diversity_fp32_mix_and_zero_train_eval_overlap():
             out = model(*ns["get_inputs"]())
             out_tensors = list(out) if isinstance(out, tuple) else [out]
             assert all(isinstance(t, torch.Tensor) and torch.isfinite(t).all() for t in out_tensors)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

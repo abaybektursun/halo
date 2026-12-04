@@ -236,6 +236,14 @@ def build_cold_start_rows(
             if str(row.get("role", "")) != "coder":
                 rejected_counts["non_coder"] += 1
                 continue
+            raw_pair_role = row.get("pair_role", 0)
+            raw_sft_weight = row.get("sft_weight", 1.0)
+            if (
+                int(0 if raw_pair_role is None else raw_pair_role) < 0
+                or float(1.0 if raw_sft_weight is None else raw_sft_weight) <= 0.0
+            ):
+                rejected_counts["dpo_loser_or_zero_sft"] += 1
+                continue
             if not bool(row.get("correctness_passed", False)):
                 rejected_counts["not_correct"] += 1
                 continue

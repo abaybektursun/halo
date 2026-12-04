@@ -521,3 +521,7 @@ def test_torch_compile_prompt_len_37_pointwise_cat_sympy_regression() -> None:
 
     assert hasattr(model, "_compiled_call"), "Expected TorchInductor to compile the decode graph"
     assert torch.equal(out_eager, out_compiled), "Compiled StaticCache output must match eager bit-for-bit"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

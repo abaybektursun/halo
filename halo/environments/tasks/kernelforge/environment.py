@@ -49,6 +49,7 @@ from halo.environments.tasks.kernelforge.search_space import (
 )
 from halo.environments.tasks.kernelforge.zygote_verifier import (
     CUDAZygotePool,
+    _infer_elem_bytes,
     cap_autotune_configs,
     format_privileged_swarm_table,
     format_zygote_repair_diag,
@@ -417,7 +418,17 @@ def _parse_problem_spec(ctx: dict[str, Any], default_arch: TargetHardware) -> di
         if "reference_code" not in spec:
             spec["reference_code"] = ans
 
-    for key in ("reference_code", "seed", "min_bytes_moved", "flops", "family", "bottleneck_class", "target_arch"):
+    for key in (
+        "reference_code",
+        "seed",
+        "min_bytes_moved",
+        "flops",
+        "family",
+        "bottleneck_class",
+        "target_arch",
+        "dtype",
+        "elem_bytes",
+    ):
         if key in ctx and ctx[key] is not None and (key not in spec or spec[key] is None):
             spec[key] = ctx[key]
 
@@ -636,10 +647,16 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
                 ),
             }
         if self._verifier_fn is not None:
+            elem_bytes = _infer_elem_bytes(
+                ref_code,
+                req_elem_bytes=spec.get("elem_bytes"),
+                req_dtype=spec.get("dtype"),
+            )
             capped_code, at_report = cap_autotune_configs(
                 code,
                 target_arch=arch,
                 max_configs=self.max_autotune_configs,
+                elem_bytes=elem_bytes,
             )
             res = dict(
                 self._verifier_fn(
@@ -746,7 +763,13 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
     def _tool_check_ast(self, code: str) -> str:
         trajectory = self.active_trajectory()
         ctx = (trajectory.info.get(CONTEXT_KEY) or {}) if trajectory is not None else {}
-        arch = _parse_problem_spec(ctx, self.target_arch)["target_arch"]
+        spec = _parse_problem_spec(ctx, self.target_arch)
+        arch = spec["target_arch"]
+        elem_bytes = _infer_elem_bytes(
+            str(spec.get("reference_code") or ""),
+            req_elem_bytes=spec.get("elem_bytes"),
+            req_dtype=spec.get("dtype"),
+        )
         ast_res = validate_kernel_ast(
             code,
             target_arch=arch,
@@ -754,7 +777,12 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
             reject_autotune_bombs=False,
             strict_silicon_lessons=self.strict_silicon_lessons,
         )
-        capped_src, at_rep = cap_autotune_configs(code, target_arch=arch, max_configs=self.max_autotune_configs)
+        capped_src, at_rep = cap_autotune_configs(
+            code,
+            target_arch=arch,
+            max_configs=self.max_autotune_configs,
+            elem_bytes=elem_bytes,
+        )
         return json.dumps(
             {
                 **ast_res.to_dict(),

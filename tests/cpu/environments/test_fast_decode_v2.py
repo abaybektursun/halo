@@ -333,6 +333,14 @@ def test_local_generator_single_pass_preserves_compile_and_reports_telemetry() -
     assert overall["num_chunks"] == 1
     assert overall["total_gen_tokens"] == coder["total_gen_tokens"]
 
+    # Per-item 4-tuple raw_history propagates exact forced_think_cap flag (False for natural, True for forced).
+    h_nat = gen.raw_history[(prompts[0], outs[0])]
+    h_f1 = gen.raw_history[(prompts[1], outs[1])]
+    h_f2 = gen.raw_history[(prompts[2], outs[2])]
+    assert len(h_nat) == 4 and h_nat[3] == {"forced_think_cap": False}
+    assert len(h_f1) == 4 and h_f1[3] == {"forced_think_cap": True}
+    assert len(h_f2) == 4 and h_f2[3] == {"forced_think_cap": True}
+
 
 def test_smart_batching_tail_absorption_and_compile_buckets() -> None:
     """Verify tiny tail-chunk elimination (49 @ bs=40 -> [49], 60 -> [30, 30], 89 -> [45, 44]) and compile bucketing."""
@@ -685,3 +693,85 @@ def test_compacting_decode_bit_for_bit_parity_on_real_tiny_inkling2_with_conv_st
         assert cmp_forced == proc_ref.forced_count(valid_rows=6)
         assert timer_cmp.t_first_token is not None
         assert n_compactions >= 1, "Expected at least one finished-row compaction during decode"
+
+
+def test_raw_history_4tuple_forced_think_cap_across_compacting_and_fallback_paths() -> None:
+    """Regression: LocalInklingGenerator.raw_history stores 4-tuples with exact per-item forced_think_cap."""
+    tok = _MockSinglePassTok()
+
+    # 1. Row-compacting decode path (compact_finished=True, compile_decode_mode=None, real_bs=2)
+    class _CompactSpyModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(1))
+            self.config = types.SimpleNamespace(use_cache=True)
+
+        def prepare_inputs_for_generation(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {}
+
+        def forward(
+            self,
+            input_ids: torch.LongTensor,
+            attention_mask: torch.LongTensor | None = None,
+            position_ids: torch.LongTensor | None = None,
+            past_key_values: Any = None,
+            use_cache: bool = True,
+            **kwargs: Any,
+        ) -> Any:
+            bsz = input_ids.size(0)
+            if past_key_values is None:
+                # Prefill: store prompt marker (20=NATURAL, 21=FORCED) and step=0 in tuple cache.
+                markers = input_ids[:, 0:1].clone()
+                step_t = torch.zeros((bsz, 1), dtype=torch.long)
+                cache = ((markers, step_t),)
+            else:
+                markers, step_t = past_key_values[0]
+                step_t = step_t + 1
+                cache = ((markers, step_t),)
+            logits = torch.full((bsz, 1, 128), -1.0, dtype=torch.float32)
+            for r in range(bsz):
+                s = int(step_t[r, 0].item())
+                if int(markers[r, 0].item()) == 20:
+                    # Natural prompt transitions before think_cap=4 and hits EOS early!
+                    plan = [THINK_ID, END_MSG_ID, MSG_MODEL_ID, CT_ID, CODE_TOK, EOS_ID]
+                else:
+                    # Forced prompt keeps emitting THINK_TOK past think_cap=4, then CODE_TOK + EOS.
+                    plan = [THINK_ID, THINK_TOK, THINK_TOK, THINK_TOK, THINK_TOK, THINK_TOK, THINK_TOK, CODE_TOK, CODE_TOK, EOS_ID]
+                tok_id = plan[s] if s < len(plan) else EOS_ID
+                logits[r, 0, tok_id] = 5.0
+            return types.SimpleNamespace(logits=logits, past_key_values=cache)
+
+    gen_cmp = LocalInklingGenerator(
+        _CompactSpyModel(),
+        tok,
+        batch_size=4,
+        temperature=0.0,
+        training_think_cap=True,
+        coder_think_cap=4,
+        coder_code_cap=6,
+        compact_finished=True,
+    )
+    p_nat = "NATURAL compact prompt"
+    p_frc = "FORCED compact prompt"
+    outs_cmp = gen_cmp([p_nat, p_frc])
+    assert outs_cmp == ["code", "codecode"]
+    assert gen_cmp.raw_history[(p_nat, outs_cmp[0])][3] == {"forced_think_cap": False}
+    assert gen_cmp.raw_history[(p_frc, outs_cmp[1])][3] == {"forced_think_cap": True}
+
+    # 2. Natural EOS without training_think_cap records forced_think_cap=False
+    gen_nocap = LocalInklingGenerator(
+        _CompactSpyModel(),
+        tok,
+        batch_size=4,
+        temperature=0.0,
+        training_think_cap=False,
+        max_tokens_override=12,
+        compact_finished=True,
+    )
+    outs_nocap = gen_nocap([p_nat, p_frc])
+    assert gen_nocap.raw_history[(p_nat, outs_nocap[0])][3] == {"forced_think_cap": False}
+    assert gen_nocap.raw_history[(p_frc, outs_nocap[1])][3] == {"forced_think_cap": False}
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

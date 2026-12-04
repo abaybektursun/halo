@@ -158,6 +158,7 @@ def test_merge_and_unload_helper_and_loader_and_eval_cli(monkeypatch: pytest.Mon
     # Exercise load_local_hf_model_and_tokenizer with both merge_adapter=False and merge_adapter=True.
     from halo.checkpoint.tools import bf16_conversion  # noqa: PLC0415
     from halo.model_loading import finalization, model_preparation  # noqa: PLC0415
+    from halo.models.attention import backend_setup  # noqa: PLC0415
 
     def _fake_load_model(*args: Any, **kwargs: Any) -> Any:
         m = get_peft_model(_TinyDummyNet(), LoraConfig(r=2, lora_alpha=4, target_modules=["proj"], bias="none"))
@@ -173,7 +174,7 @@ def test_merge_and_unload_helper_and_loader_and_eval_cli(monkeypatch: pytest.Mon
     monkeypatch.setattr(bf16_conversion, "load_model", _fake_load_model)
     monkeypatch.setattr(finalization, "finalize_loaded_model", lambda model: None)
     monkeypatch.setattr(model_preparation, "apply_family_patches", lambda cfg, attn: attn)
-    monkeypatch.setattr(model_preparation, "ensure_cudnn_sdpa_off_on_affected_hopper", lambda: None)
+    monkeypatch.setattr(backend_setup, "ensure_cudnn_sdpa_off_on_affected_hopper", lambda: None)
     monkeypatch.setattr(local_hf_generator.AutoTokenizer, "from_pretrained", lambda *a, **kw: _FakeTok())
 
     adapter_dir = tmp_path / "adapter"
@@ -719,3 +720,7 @@ def test_compacting_prefill_logits_copy_does_not_pin_full_sequence_storage(monke
     assert int(nl.untyped_storage().data_ptr()) != pf_storage_ptrs[0]
     assert int(nl.untyped_storage().nbytes()) == 4 * vocab_size * 4
     assert int(nl.untyped_storage().nbytes()) < pf_storage_nbytes[0]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

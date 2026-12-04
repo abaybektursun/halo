@@ -683,9 +683,10 @@ def test_local_hf_generator_checks_max_cache_len_before_compile_padding_and_pres
     assert call_over["compile_config"] is None
 
     # raw_history preserved the rich non-empty reasoning from row 0 instead of clobbering with row 1's empty reasoning!
-    hist_reasoning, hist_content, _ = gen.raw_history[("OVERSIZED prompt", "same_code")]
+    hist_reasoning, hist_content, _, hist_meta = gen.raw_history[("OVERSIZED prompt", "same_code")]
     assert "deep_plan" in hist_reasoning
     assert hist_content == "same_code"
+    assert hist_meta == {"forced_think_cap": False}
 
     # 2. Normal prompt (width 10 + 20 = 30 <= max_cache_len=60): pads cleanly to prompt bucket 32 and batch bucket 4!
     gen(["normal prompt", "normal prompt"])
@@ -694,3 +695,7 @@ def test_local_hf_generator_checks_max_cache_len_before_compile_padding_and_pres
     assert call_fit["prompt_len"] == 32
     assert call_fit["cache_implementation"] == "static"
     assert call_fit["compile_config"] is not None
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -537,6 +537,8 @@ _BANNED_TORCH_FUNCTIONAL = frozenset({
     "mish",
     "elu",
     "relu",
+    "leaky_relu",
+    "hardtanh",
     "tanh",
     "sigmoid",
     "normalize",
@@ -559,6 +561,7 @@ _BANNED_TORCH_TOP_OPS = frozenset({
     "logsumexp",
     "layer_norm",
     "rms_norm",
+    "group_norm",
     "conv1d",
     "conv2d",
     "linear",
@@ -633,6 +636,8 @@ _BANNED_NN_FALLBACK_MODULES = frozenset({
     "SiLU",
     "GELU",
     "ReLU",
+    "LeakyReLU",
+    "Hardtanh",
     "CrossEntropyLoss",
 })
 
@@ -857,7 +862,10 @@ def _check_triton_jit_fn(
     constexpr_args: dict[str, int | None] = {}
     all_param_names = {arg.arg for arg in args}
     for arg, dflt in zip(args, defaults_padded, strict=False):
-        ann = _call_root_parts(arg.annotation) if arg.annotation else []
+        if isinstance(arg.annotation, ast.Constant) and isinstance(arg.annotation.value, str):
+            ann = [part.strip() for part in arg.annotation.value.strip().split(".") if part.strip()]
+        else:
+            ann = _call_root_parts(arg.annotation) if arg.annotation else []
         is_constexpr = (
             (len(ann) == 2 and ann[0] in tl_aliases and ann[1] == "constexpr")
             or ann in (["constexpr"], ["triton", "language", "constexpr"])
@@ -1059,6 +1067,7 @@ def validate_kernel_ast(
     f_aliases: set[str] = {"F"}
     nn_aliases: set[str] = {"nn"}
     nn_linear_aliases: set[str] = set()
+    banned_nn_module_aliases: set[str] = set()
     torch_aliases: set[str] = {"torch"}
     linalg_aliases: set[str] = set()
     banned_torch_op_aliases: set[str] = set()
@@ -1082,8 +1091,8 @@ def validate_kernel_ast(
                 elif alias.name == "torch.linalg":
                     linalg_aliases.add(alias.asname or "linalg")
                 elif (
-                    alias.name in ("torch.ops.aten", "torch._C._nn")
-                    or alias.name.startswith(("torch.ops.aten.", "torch._C._nn."))
+                    alias.name in ("torch.ops.aten", "torch.ops.prims", "torch._C._nn")
+                    or alias.name.startswith(("torch.ops.aten.", "torch.ops.prims.", "torch._C._nn."))
                 ):
                     violations.append(f"Banned PyTorch eager fallback import: '{alias.name}'")
                 elif alias.name == "triton" and alias.asname:
@@ -1097,7 +1106,7 @@ def validate_kernel_ast(
         if mod.split(".")[0] in _BANNED_MODULES:
             violations.append(f"Sandbox violation: banned import from '{mod}'")
             return
-        if mod == "torch.ops.aten" or mod.startswith("torch.ops.aten."):
+        if mod in ("torch.ops.aten", "torch.ops.prims") or mod.startswith(("torch.ops.aten.", "torch.ops.prims.")):
             violations.append(f"Banned PyTorch eager fallback import from '{mod}'")
             return
         if mod == "torch._C._nn" or mod.startswith("torch._C._nn."):
@@ -1105,8 +1114,8 @@ def validate_kernel_ast(
             return
         if mod == "torch.ops":
             for alias in node.names:
-                if alias.name == "aten":
-                    violations.append("Banned PyTorch eager fallback import: 'torch.ops.aten'")
+                if alias.name in ("aten", "prims"):
+                    violations.append(f"Banned PyTorch eager fallback import: 'torch.ops.{alias.name}'")
         elif mod == "torch._C":
             for alias in node.names:
                 if alias.name == "_nn":
@@ -1116,13 +1125,15 @@ def validate_kernel_ast(
                 if alias.name == "matmul":
                     banned_torch_op_aliases.add(alias.asname or "matmul")
                     violations.append("Banned PyTorch eager fallback import: 'torch.linalg.matmul'")
-        elif mod == "torch.nn":
+        elif mod in ("torch.nn", "torch.nn.modules", "torch.nn.modules.linear", "torch.nn.modules.activation"):
             for alias in node.names:
-                if alias.name == "functional":
+                if alias.name == "functional" and mod == "torch.nn":
                     f_aliases.add(alias.asname or "functional")
                 elif alias.name in _BANNED_NN_FALLBACK_MODULES:
+                    bound_name = alias.asname or alias.name
+                    banned_nn_module_aliases.add(bound_name)
                     if alias.name == "Linear":
-                        nn_linear_aliases.add(alias.asname or "Linear")
+                        nn_linear_aliases.add(bound_name)
                     warnings.append(f"Imported nn module '{alias.name}' (must not be called in forward)")
         elif mod == "torch":
             for alias in node.names:
@@ -1180,11 +1191,97 @@ def validate_kernel_ast(
             or (parts[0] in linalg_aliases and len(parts) == 2 and parts[1] == "matmul")
         ):
             return f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'"
-        if parts[0] in torch_aliases and len(parts) >= 3 and parts[1:3] == ["ops", "aten"]:
+        if parts[0] in torch_aliases and len(parts) >= 3 and parts[1:3] in (["ops", "aten"], ["ops", "prims"]):
             return f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'"
         if parts[0] in torch_aliases and len(parts) >= 3 and parts[1:3] == ["_C", "_nn"]:
             return f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'"
         return None
+
+    def _is_banned_nn_module_ctor(parts: list[str]) -> bool:
+        if not parts:
+            return False
+        if len(parts) == 2 and parts[0] in nn_aliases and parts[1] in _BANNED_NN_FALLBACK_MODULES:
+            return True
+        if len(parts) == 3 and parts[0] in torch_aliases and parts[1] == "nn" and parts[2] in _BANNED_NN_FALLBACK_MODULES:
+            return True
+        return len(parts) == 1 and parts[0] in banned_nn_module_aliases
+
+    def _is_buffer_alloc_call(call_node: ast.Call) -> bool:
+        parts = _call_root_parts(call_node.func)
+        if len(parts) == 2 and parts[0] in torch_aliases and parts[1] in ("empty", "zeros", "empty_like", "zeros_like"):
+            return True
+        return isinstance(call_node.func, ast.Attribute) and call_node.func.attr in ("new_empty", "new_zeros")
+
+    def _collect_triton_partial_buffers(fn_node: ast.FunctionDef) -> dict[str, int]:
+        """Map local Split-K workspace variable name -> earliest verified Triton kernel launch lineno."""
+        param_names = {
+            a.arg
+            for a in (
+                list(fn_node.args.posonlyargs)
+                + list(fn_node.args.args)
+                + list(fn_node.args.kwonlyargs)
+                + ([fn_node.args.vararg] if fn_node.args.vararg else [])
+                + ([fn_node.args.kwarg] if fn_node.args.kwarg else [])
+            )
+        }
+        alloc_vars: set[str] = set()
+        non_alloc_assigned: set[str] = set()
+        for sub in _iter_ast_nodes(fn_node):
+            if isinstance(sub, ast.Assign):
+                is_alloc = isinstance(sub.value, ast.Call) and _is_buffer_alloc_call(sub.value)
+                for tgt in sub.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id not in param_names:
+                        if is_alloc:
+                            alloc_vars.add(tgt.id)
+                        else:
+                            non_alloc_assigned.add(tgt.id)
+            elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.target.id not in param_names:
+                if isinstance(sub.value, ast.Call) and _is_buffer_alloc_call(sub.value):
+                    alloc_vars.add(sub.target.id)
+                elif sub.value is not None:
+                    non_alloc_assigned.add(sub.target.id)
+        pure_alloc_vars = alloc_vars - non_alloc_assigned
+        if not pure_alloc_vars:
+            return {}
+        written_at: dict[str, int] = {}
+        for sub in _iter_ast_nodes(fn_node):
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Subscript) and _is_verified_kernel_launch(sub.func):
+                lineno = getattr(sub, "lineno", 0)
+                for arg_expr in list(sub.args) + [kw.value for kw in sub.keywords]:
+                    if isinstance(arg_expr, ast.Name) and arg_expr.id in pure_alloc_vars:
+                        prev = written_at.get(arg_expr.id)
+                        if prev is None or lineno < prev:
+                            written_at[arg_expr.id] = lineno
+        return written_at
+
+    def _is_dim0_const(node: ast.AST | None) -> bool:
+        return isinstance(node, ast.Constant) and type(node.value) is int and node.value == 0
+
+    def _is_exempt_splitk_sum_call(call_node: ast.Call, partial_buffers: dict[str, int]) -> bool:
+        """Allow dim=0 reduction ONLY on a locally-allocated buffer written by a verified Triton kernel launch."""
+        if not partial_buffers:
+            return False
+        lineno = getattr(call_node, "lineno", 0)
+        if isinstance(call_node.func, ast.Attribute) and call_node.func.attr == "sum":
+            recv = call_node.func.value
+            if isinstance(recv, ast.Name) and recv.id in partial_buffers and lineno >= partial_buffers[recv.id]:
+                dim_node = next((kw.value for kw in call_node.keywords if kw.arg == "dim"), None)
+                if dim_node is None and len(call_node.args) >= 1:
+                    dim_node = call_node.args[0]
+                return _is_dim0_const(dim_node)
+        parts = _call_root_parts(call_node.func)
+        if parts and parts[0] in torch_aliases and len(parts) == 2 and parts[1] == "sum":
+            tgt = (
+                call_node.args[0]
+                if call_node.args
+                else next((kw.value for kw in call_node.keywords if kw.arg == "input"), None)
+            )
+            if isinstance(tgt, ast.Name) and tgt.id in partial_buffers and lineno >= partial_buffers[tgt.id]:
+                dim_node = next((kw.value for kw in call_node.keywords if kw.arg == "dim"), None)
+                if dim_node is None and len(call_node.args) >= 2:
+                    dim_node = call_node.args[1]
+                return _is_dim0_const(dim_node)
+        return False
 
     launchable_kernel_names: set[str] = set()
     class_kernel_names: set[str] = set()
@@ -1203,12 +1300,13 @@ def validate_kernel_ast(
     def _audit_nonjit_fn(fn_node: ast.FunctionDef) -> None:
         nonlocal has_kernel_launch
         is_init = fn_node.name == "__init__"
+        partial_buffers = {} if is_init else _collect_triton_partial_buffers(fn_node)
         for sub in _iter_ast_nodes(fn_node):
             if isinstance(sub, (ast.Import, ast.ImportFrom)):
                 _audit_import(sub)
             elif is_init and isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Call):
                 parts = _call_root_parts(sub.value.func)
-                if len(parts) == 2 and parts[0] in nn_aliases and parts[1] in _BANNED_NN_FALLBACK_MODULES:
+                if _is_banned_nn_module_ctor(parts):
                     for tgt in sub.targets:
                         if isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self":
                             banned_self_attrs.add(tgt.attr)
@@ -1220,7 +1318,11 @@ def validate_kernel_ast(
                     elif parts[0] in _BANNED_MODULES:
                         violations.append(f"Sandbox violation: banned module call '{'.'.join(parts)}()'")
                     elif (
-                        (parts[0] in torch_aliases and len(parts) >= 3 and parts[1:3] in (["ops", "aten"], ["_C", "_nn"]))
+                        (
+                            parts[0] in torch_aliases
+                            and len(parts) >= 3
+                            and parts[1:3] in (["ops", "aten"], ["ops", "prims"], ["_C", "_nn"])
+                        )
                         or (parts[0] in torch_aliases and len(parts) == 3 and parts[1:3] == ["linalg", "matmul"])
                         or (parts[0] in linalg_aliases and len(parts) == 2 and parts[1] == "matmul")
                     ):
@@ -1250,9 +1352,11 @@ def validate_kernel_ast(
                             violations.append(f"Sandbox violation: banned builtin call '{parts[0]}()'")
                         elif parts[0] in _BANNED_MODULES:
                             violations.append(f"Sandbox violation: banned module call '{'.'.join(parts)}()'")
+                        elif _is_banned_nn_module_ctor(parts):
+                            violations.append(f"Banned PyTorch eager module call inside forward: '{'.'.join(parts)}()'")
                         else:
                             torch_viol = _check_banned_torch_call(parts)
-                            if torch_viol is not None:
+                            if torch_viol is not None and not _is_exempt_splitk_sum_call(sub, partial_buffers):
                                 violations.append(torch_viol)
                             elif parts[:2] == ["torch", "cuda"] and "synchronize" in parts:
                                 violations.append(f"Banned host-CPU sync: '{'.'.join(parts)}()'")
@@ -1273,7 +1377,11 @@ def validate_kernel_ast(
                                 or parts[0] in linalg_aliases
                             )
                         )
-                        if method in _BANNED_TENSOR_FALLBACK_METHODS and not is_non_tensor_ns:
+                        if (
+                            method in _BANNED_TENSOR_FALLBACK_METHODS
+                            and not is_non_tensor_ns
+                            and not _is_exempt_splitk_sum_call(sub, partial_buffers)
+                        ):
                             violations.append(f"Banned PyTorch tensor fallback method: '.{method}()'")
                         elif method in _BANNED_HOST_SYNCS:
                             violations.append(f"Banned host-CPU sync method: '.{method}()'")
@@ -1340,11 +1448,74 @@ def validate_kernel_ast(
     for fn_node in non_jit_fns:
         _audit_nonjit_fn(fn_node)
 
+    top_level_nonjit_fns: dict[str, ast.FunctionDef] = {
+        stmt.name: stmt
+        for stmt in tree.body
+        if isinstance(stmt, ast.FunctionDef) and stmt.name not in launchable_kernel_names
+    }
+
+    def _expr_references_bias(expr: ast.AST) -> bool:
+        for node in _iter_ast_nodes(expr):
+            if isinstance(node, ast.Attribute) and node.attr == "bias":
+                return True
+            if (
+                isinstance(node, ast.Call)
+                and _call_root_parts(node.func) == ["getattr"]
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == "bias"
+            ):
+                return True
+        return False
+
     for cls_node in model_new_classes:
-        init_fn = next((item for item in cls_node.body if isinstance(item, ast.FunctionDef) and item.name == "__init__"), None)
-        fwd_fn = next((item for item in cls_node.body if isinstance(item, ast.FunctionDef) and item.name == "forward"), None)
+        cls_methods: dict[str, ast.FunctionDef] = {
+            item.name: item for item in cls_node.body if isinstance(item, ast.FunctionDef)
+        }
+        init_fn = cls_methods.get("__init__")
+        fwd_fn = cls_methods.get("forward")
         if init_fn is None:
             continue
+
+        # Track __init__ params/locals statically bound to False so nn.Linear(..., bias=use_bias) with False doesn't FP.
+        init_false_names: set[str] = set()
+        init_args = init_fn.args.args + init_fn.args.kwonlyargs
+        init_defaults: list[ast.expr | None] = (
+            [None] * (len(init_fn.args.args) - len(init_fn.args.defaults))
+            + list(init_fn.args.defaults)
+            + list(init_fn.args.kw_defaults)
+        )
+        for arg, dflt in zip(init_args, init_defaults, strict=False):
+            if isinstance(dflt, ast.Constant) and dflt.value is False:
+                init_false_names.add(arg.arg)
+        for sub in _iter_ast_nodes(init_fn):
+            if isinstance(sub, ast.Assign):
+                for tgt in sub.targets:
+                    if isinstance(tgt, ast.Name):
+                        if isinstance(sub.value, ast.Constant) and sub.value.value is False:
+                            init_false_names.add(tgt.id)
+                        else:
+                            init_false_names.discard(tgt.id)
+
+        # Track self.<attr> aliases initialized from a .bias attribute (e.g. self.b = self.linear.bias).
+        bias_local_aliases: set[str] = set()
+        linear_bias_self_aliases: set[str] = set()
+        for sub in _iter_ast_nodes(init_fn):
+            if isinstance(sub, ast.Assign):
+                refs_bias = _expr_references_bias(sub.value) or (
+                    isinstance(sub.value, ast.Name) and sub.value.id in bias_local_aliases
+                )
+                if refs_bias:
+                    for tgt in sub.targets:
+                        if isinstance(tgt, ast.Name):
+                            bias_local_aliases.add(tgt.id)
+                        elif (
+                            isinstance(tgt, ast.Attribute)
+                            and isinstance(tgt.value, ast.Name)
+                            and tgt.value.id == "self"
+                        ):
+                            linear_bias_self_aliases.add(tgt.attr)
+
         has_linear_with_bias = False
         for sub in _iter_ast_nodes(init_fn):
             if not isinstance(sub, ast.Call):
@@ -1358,31 +1529,52 @@ def validate_kernel_ast(
             if not is_linear_call:
                 continue
             bias_kw = next((kw.value for kw in sub.keywords if kw.arg == "bias"), None)
-            is_bias_false = (isinstance(bias_kw, ast.Constant) and bias_kw.value is False) or (
-                bias_kw is None
-                and len(sub.args) >= 3
-                and isinstance(sub.args[2], ast.Constant)
-                and sub.args[2].value is False
+            bias_arg = bias_kw if bias_kw is not None else (sub.args[2] if len(sub.args) >= 3 else None)
+            is_bias_false = (isinstance(bias_arg, ast.Constant) and bias_arg.value is False) or (
+                isinstance(bias_arg, ast.Name) and bias_arg.id in init_false_names
             )
             if not is_bias_false:
                 has_linear_with_bias = True
                 break
+
         if has_linear_with_bias:
             reads_bias = False
             if fwd_fn is not None:
-                for sub in _iter_ast_nodes(fwd_fn):
-                    if isinstance(sub, ast.Attribute) and sub.attr == "bias":
-                        reads_bias = True
-                        break
-                    if (
-                        isinstance(sub, ast.Call)
-                        and _call_root_parts(sub.func) == ["getattr"]
-                        and len(sub.args) >= 2
-                        and isinstance(sub.args[1], ast.Constant)
-                        and sub.args[1].value == "bias"
-                    ):
-                        reads_bias = True
-                        break
+                # Traverse forward() plus any helper methods on self / module-level helper functions it calls.
+                visited_fns: set[int] = set()
+                fn_worklist: list[ast.FunctionDef] = [fwd_fn]
+                while fn_worklist and not reads_bias:
+                    cur_fn = fn_worklist.pop()
+                    if id(cur_fn) in visited_fns:
+                        continue
+                    visited_fns.add(id(cur_fn))
+                    for sub in _iter_ast_nodes(cur_fn):
+                        if isinstance(sub, ast.Attribute) and sub.attr == "bias":
+                            reads_bias = True
+                            break
+                        if (
+                            isinstance(sub, ast.Attribute)
+                            and isinstance(sub.value, ast.Name)
+                            and sub.value.id == "self"
+                            and sub.attr in linear_bias_self_aliases
+                        ):
+                            reads_bias = True
+                            break
+                        if (
+                            isinstance(sub, ast.Call)
+                            and _call_root_parts(sub.func) == ["getattr"]
+                            and len(sub.args) >= 2
+                            and isinstance(sub.args[1], ast.Constant)
+                            and sub.args[1].value == "bias"
+                        ):
+                            reads_bias = True
+                            break
+                        if isinstance(sub, ast.Call):
+                            c_parts = _call_root_parts(sub.func)
+                            if len(c_parts) == 2 and c_parts[0] == "self" and c_parts[1] in cls_methods:
+                                fn_worklist.append(cls_methods[c_parts[1]])
+                            elif len(c_parts) == 1 and c_parts[0] in top_level_nonjit_fns:
+                                fn_worklist.append(top_level_nonjit_fns[c_parts[0]])
             if not reads_bias and _MODELNEW_LINEAR_BIAS_VIOLATION_MSG not in violations:
                 violations.append(_MODELNEW_LINEAR_BIAS_VIOLATION_MSG)
 
@@ -1424,9 +1616,9 @@ def validate_kernel_ast(
                 parts = _call_root_parts(node_any)
                 if _is_banned_tl_config_parts(parts, tl_aliases) and _TRITON_TL_CONFIG_VIOLATION_MSG not in violations:
                     violations.append(_TRITON_TL_CONFIG_VIOLATION_MSG)
-            elif node_any.attr in ("aten", "_nn"):
+            elif node_any.attr in ("aten", "prims", "_nn"):
                 parts = _call_root_parts(node_any)
-                if len(parts) == 3 and parts[0] in torch_aliases and parts[1:3] in (["ops", "aten"], ["_C", "_nn"]):
+                if len(parts) == 3 and parts[0] in torch_aliases and parts[1:3] in (["ops", "aten"], ["ops", "prims"], ["_C", "_nn"]):
                     msg = f"Banned PyTorch eager fallback: '{'.'.join(parts)}'"
                     if not any(v.startswith(msg) for v in violations):
                         violations.append(msg)
@@ -2043,7 +2235,8 @@ def get_inputs(m={m_dim}, k={k_dim}):
 
     elif fam == "swizzled_gemm_residual_epilogue":
         epilogue_id = seed % 3
-        shape_mode = (seed + seed // len(DAG_FAMILIES)) % 4
+        fam_cycle = seed // len(DAG_FAMILIES)
+        shape_mode = (seed + fam_cycle + (fam_cycle // 4)) % 4
         epilogue_names = ("new_gelu_res", "mish_clamp_res", "clamp_leaky_relu_res")
         shape_mode_names = ("2d_standard", "3d_batched", "large_k_splitk", "2d_linear_t")
         epilogue_name = epilogue_names[epilogue_id]
@@ -3255,13 +3448,12 @@ def build_prescriber_coder_prefix(problem: OpDAGProblem | dict[str, Any]) -> str
         "(default TF32 drifts beyond fp32 parity tolerance).\n"
         "11. Linear Bias Epilogue Ordering: For `nn.Linear` (`X @ W.T + bias`) + activation/epilogue, ALWAYS add `bias` "
         "to the matmul accumulator BEFORE applying nonlinear activations/clamps/residuals.\n"
-        "12. Masked Reduction IEEE-754 Safety & Exact Transcendentals: mask EVERY reduction/log-prob/KL/entropy term "
-        "with `tl.where(mask, term, 0.0)` (prevents `0.0 * (-inf) = NaN` and OOB tail pollution); exact "
-        "`softplus(x) = tl.maximum(x, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(x)))`, `mish(x) = x * tanh(softplus(x))`, "
-        "`gelu_tanh(x) = 0.5 * x * (1.0 + tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))`.\n"
-        "13. Row Reductions & Occupancy (`grid >= 2 * SMs`): for row reductions with `num_rows >= 64`, ALWAYS use a single "
-        "1D kernel `grid=(num_rows,)` streaming over `N` with `BLOCK=4096, num_warps=8..16` (NEVER split columns); ONLY use "
-        "2-stage split-reduction when `num_rows < 64` and `N >= 16384`, or `SPLIT_K` for matmuls when `M*N` tiles `< 128`.\n"
+        "12. Masked Reduction & Numerical Stability: mask EVERY reduction/log-prob/KL/entropy term with "
+        "`tl.where(mask, term, 0.0)` (prevents `0.0 * (-inf) = NaN` and OOB tail pollution); use overflow-safe "
+        "`log1p`/`exp(-|x|)` forms and match exact PyTorch reference activation formulas.\n"
+        "13. SM Occupancy & Reduction Strategy: launch enough CTAs to saturate the target GPU's SMs "
+        "(`grid >= num_sms`); use single-CTA row streaming when outer dimensions already saturate SMs, and "
+        "split-reduction or `SPLIT_K` only when outer tiles severely under-fill the GPU.\n"
         "\n"
         "Reference PyTorch Op-DAG:\n"
         f"```python\n{ref_code}\n```\n"

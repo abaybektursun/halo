@@ -973,8 +973,9 @@ def test_inkling_raw_parser_and_kernelbench_roofline_estimator():
     )
     outs = lgen(["dummy coder prompt"])
     assert outs == ["codecodecode"]
-    r_txt, c_txt, raw_txt = lgen.raw_history[("dummy coder prompt", outs[0])]
+    r_txt, c_txt, raw_txt, meta = lgen.raw_history[("dummy coder prompt", outs[0])]
     assert "plan" in r_txt and "codecodecode" in c_txt and "<|content_text|>" in raw_txt
+    assert meta == {"forced_think_cap": True}
     assert lgen.get_generation_summary()["coder"]["forced_think_cap_rate"] == 1.0
 
 

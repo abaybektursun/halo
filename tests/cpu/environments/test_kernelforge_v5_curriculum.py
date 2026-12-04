@@ -417,16 +417,21 @@ def test_v5_prefix_invariants_and_verifier_timeout_default():
     # Rule 8 non-pow2 mandate
     assert "BLOCK = triton.next_power_of_2(dim)" in prefix
     assert "mask = offs < dim" in prefix
-    # Rule 12 IEEE-754 masked reduction safety & exact transcendentals
+    # Rule 12 general masked reduction & numerical stability invariant (no hardcoded eval activation formulas)
+    assert "12. Masked Reduction & Numerical Stability:" in prefix
     assert "tl.where(mask, term, 0.0)" in prefix
     assert "0.0 * (-inf) = NaN" in prefix
-    assert "softplus(x) = tl.maximum(x, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(x)))" in prefix
-    assert "mish(x) = x * tanh(softplus(x))" in prefix
-    assert "gelu_tanh(x) = 0.5 * x * (1.0 + tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))" in prefix
-    # Rule 13 CTA occupancy & wide-row / large-K split-reduction
-    assert "grid >= 2 * SMs" in prefix
+    assert "log1p" in prefix and "exp(-|x|)" in prefix
+    assert "match exact PyTorch reference activation formulas" in prefix
+    assert "0.7978845608028654" not in prefix
+    assert "0.044715" not in prefix
+    # Rule 13 general SM occupancy & reduction strategy (no Ring-1-specific thresholds)
+    assert "13. SM Occupancy & Reduction Strategy:" in prefix
+    assert "grid >= num_sms" in prefix
     assert "SPLIT_K" in prefix
-    assert "BLOCK=4096, num_warps=8..16" in prefix
+    assert "BLOCK=4096, num_warps=8..16" not in prefix
+    assert "num_rows < 64" not in prefix
+    assert "M*N` tiles `< 128" not in prefix
 
     # Verifier default eval_timeout_s == 40.0 on both CUDAZygotePool and KernelForgeEnvironment
     pool_sig = inspect.signature(CUDAZygotePool.__init__)
@@ -436,6 +441,240 @@ def test_v5_prefix_invariants_and_verifier_timeout_default():
     env = KernelForgeEnvironment(target_arch="SM90", verifier_fn=lambda _: {})
     try:
         assert env.eval_timeout_s == 40.0
+    finally:
+        env.close()
+
+
+def test_v5_swizzled_gemm_shape_modes_and_nn_linear_balanced_fp32_bf16():
+    """All 4 swizzled_gemm shape modes AND use_nn_linear get balanced ~50/50 float32/bfloat16 (no parity aliasing)."""
+    v5_train_sw = [
+        build_op_dag(seed=s, target_arch="SM90", scale_profile="bench")
+        for s in range(202600, 203200)
+        if DAG_FAMILIES[s % len(DAG_FAMILIES)] == "swizzled_gemm_residual_epilogue"
+    ]
+    assert len(v5_train_sw) == 60
+    overall_fp32 = sum(1 for p in v5_train_sw if p.dtype == "float32") / len(v5_train_sw)
+    assert 0.45 <= overall_fp32 <= 0.55
+
+    for mode in ("2d_standard", "3d_batched", "large_k_splitk", "2d_linear_t"):
+        mode_probs = [p for p in v5_train_sw if p.shape_params["shape_mode"] == mode]
+        assert len(mode_probs) == 15
+        dtypes = {p.dtype for p in mode_probs}
+        assert dtypes == {"float32", "bfloat16"}, f"Parity aliasing detected on mode={mode}: {dtypes}"
+        n_fp32 = sum(1 for p in mode_probs if p.dtype == "float32")
+        assert 6 <= n_fp32 <= 9, f"Imbalanced dtype on mode={mode}: fp32={n_fp32}/15"
+
+    nn_lin_probs = [p for p in v5_train_sw if p.shape_params["use_nn_linear"]]
+    assert {p.dtype for p in nn_lin_probs} == {"float32", "bfloat16"}
+    assert sum(1 for p in nn_lin_probs if p.dtype == "float32") >= 3
+    assert sum(1 for p in nn_lin_probs if p.dtype == "bfloat16") >= 3
+
+
+def test_p0_ast_verifier_holes_false_positives_and_env_elem_bytes():
+    """Verify P0 AST fallback bans, Linear bias alias/helper handling, string constexpr, Split-K sum, and env elem_bytes."""
+    # 1. Newly banned eager fallbacks: F.leaky_relu, F.hardtanh, torch.group_norm, torch.ops.prims, inline nn.*()(x)
+    banned_snippets = [
+        "out = torch.nn.functional.leaky_relu(x, 0.1)",
+        "out = torch.nn.functional.hardtanh(x, -1.0, 1.0)",
+        "out = torch.group_norm(x, 1)",
+        "out = torch.ops.prims.add(x, x)",
+        "out = nn.ReLU()(x)",
+        "out = nn.SiLU()(x)",
+        "out = nn.GELU()(x)",
+        "out = nn.LeakyReLU(0.1)(x)",
+        "out = nn.Hardtanh(-1.0, 1.0)(x)",
+    ]
+    for snippet in banned_snippets:
+        bad_src = BASE_V5_KERNEL.replace("return out", f"{snippet}\n        return out")
+        res = validate_kernel_ast(bad_src, target_arch="SM90")
+        assert not res.passed, f"Expected AST rejection for: {snippet}"
+
+    for bad_import in (
+        "from torch.nn.functional import leaky_relu\n",
+        "from torch.nn.functional import hardtanh\n",
+        "from torch import group_norm\n",
+        "from torch.ops import prims\n",
+        "import torch.ops.prims as prims_ops\n",
+    ):
+        res_imp = validate_kernel_ast(bad_import + BASE_V5_KERNEL, target_arch="SM90")
+        assert not res_imp.passed, f"Expected AST rejection for banned import: {bad_import.strip()}"
+
+    # 2. nn.Linear bias check: from torch.nn import Linear, aliases, helper methods, and bias=False
+    linear_from_import_no_bias = """import torch
+from torch.nn import Linear, Module
+import triton
+import triton.language as tl
+
+@triton.jit
+def _k(x_ptr, w_ptr, out_ptr, M, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    tl.store(out_ptr + offs, tl.load(x_ptr + offs, mask=offs < M, other=0.0), mask=offs < M)
+
+class ModelNew(Module):
+    def __init__(self, in_f=64, out_f=64):
+        super().__init__()
+        self.linear = Linear(in_f, out_f, bias=True)
+
+    def forward(self, x):
+        out = torch.empty_like(x)
+        _k[(1,)](x, self.linear.weight, out, x.shape[0], BLOCK=64)
+        return out
+"""
+    assert not validate_kernel_ast(linear_from_import_no_bias, target_arch="SM90").passed
+
+    # Self-attribute alias self.b = self.linear.bias read in forward() passes cleanly
+    linear_alias_bias = linear_from_import_no_bias.replace(
+        "self.linear = Linear(in_f, out_f, bias=True)",
+        "self.linear = Linear(in_f, out_f, bias=True)\n        self.b = self.linear.bias",
+    ).replace(
+        "def _k(x_ptr, w_ptr, out_ptr, M, BLOCK: tl.constexpr):",
+        "def _k(x_ptr, w_ptr, b_ptr, out_ptr, M, BLOCK: tl.constexpr):",
+    ).replace(
+        "_k[(1,)](x, self.linear.weight, out, x.shape[0], BLOCK=64)",
+        "_k[(1,)](x, self.linear.weight, self.b, out, x.shape[0], BLOCK=64)",
+    )
+    assert validate_kernel_ast(linear_alias_bias, target_arch="SM90").passed
+
+    # Helper method reading linear.bias called from forward() passes cleanly
+    linear_helper_bias = """import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+@triton.jit
+def _k(x_ptr, w_ptr, b_ptr, out_ptr, M, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    tl.store(out_ptr + offs, tl.load(x_ptr + offs, mask=offs < M, other=0.0), mask=offs < M)
+
+class ModelNew(nn.Module):
+    def __init__(self, in_f=64, out_f=64):
+        super().__init__()
+        self.linear = nn.Linear(in_f, out_f, bias=True)
+
+    def _launch(self, x, lin):
+        out = torch.empty_like(x)
+        _k[(1,)](x, lin.weight, lin.bias, out, x.shape[0], BLOCK=64)
+        return out
+
+    def forward(self, x):
+        return self._launch(x, self.linear)
+"""
+    assert validate_kernel_ast(linear_helper_bias, target_arch="SM90").passed
+
+    # bias=False bound via default param passes cleanly
+    linear_default_false = linear_from_import_no_bias.replace(
+        "def __init__(self, in_f=64, out_f=64):",
+        "def __init__(self, in_f=64, out_f=64, use_bias=False):",
+    ).replace("bias=True", "bias=use_bias")
+    assert validate_kernel_ast(linear_default_false, target_arch="SM90").passed
+
+    # 3. tl.static_range under from __future__ import annotations and stringized "tl.constexpr"
+    string_ce_src = (
+        "from __future__ import annotations\n"
+        + BASE_V5_KERNEL.replace("K: tl.constexpr, BLOCK: tl.constexpr", 'K: "tl.constexpr", BLOCK: "tl.constexpr"')
+    )
+    assert validate_kernel_ast(string_ce_src, target_arch="SM90").passed
+
+    # 4. Split-K partial.sum(dim=0) passes ONLY on locally-allocated buffer written by a verified Triton launch
+    splitk_ok = """import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+@triton.jit
+def _splitk_k(x_ptr, p_ptr, M, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    tl.store(p_ptr + offs, tl.load(x_ptr + offs, mask=offs < M, other=0.0), mask=offs < M)
+
+class ModelNew(nn.Module):
+    def forward(self, x):
+        partial = torch.empty((4, x.shape[0]), device=x.device, dtype=torch.float32)
+        _splitk_k[(4,)](x, partial, x.shape[0], BLOCK=64)
+        return partial.sum(dim=0).to(x.dtype)
+"""
+    assert validate_kernel_ast(splitk_ok, target_arch="SM90").passed
+    assert validate_kernel_ast(splitk_ok.replace("partial.sum(dim=0)", "torch.sum(partial, dim=0)"), target_arch="SM90").passed
+    # Cheating variants MUST still be rejected:
+    assert not validate_kernel_ast(splitk_ok.replace("partial.sum(dim=0)", "x.sum(dim=0)"), target_arch="SM90").passed
+    assert not validate_kernel_ast(splitk_ok.replace("partial.sum(dim=0)", "partial.sum(dim=-1)"), target_arch="SM90").passed
+    assert not validate_kernel_ast(splitk_ok.replace("partial.sum(dim=0)", "partial.sum()"), target_arch="SM90").passed
+    unlaunched_partial = splitk_ok.replace(
+        "_splitk_k[(4,)](x, partial, x.shape[0], BLOCK=64)",
+        "out_unused = torch.empty_like(x)\n        _splitk_k[(4,)](x, out_unused, x.shape[0], BLOCK=64)",
+    )
+    assert not validate_kernel_ast(unlaunched_partial, target_arch="SM90").passed
+
+    # 5. KernelForgeEnvironment passes elem_bytes=4 into cap_autotune_configs for float32 problems
+    fp32_gemm_src = """import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64}, num_warps=8, num_stages=4),
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 32}, num_warps=4, num_stages=3),
+    ],
+    key=["M", "N", "K"],
+)
+@triton.jit
+def _fp32_env_gemm(a_ptr, b_ptr, c_ptr, M, N, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+    acc = tl.dot(tl.load(a_ptr), tl.load(b_ptr), input_precision="ieee")
+    tl.store(c_ptr, acc)
+
+class ModelNew(nn.Module):
+    def forward(self, a, b):
+        _fp32_env_gemm[(1,)](a, b, a, 64, 64, 32)
+        return a
+"""
+    captured_payload: dict[str, object] = {}
+
+    def _capture_verifier(payload: dict[str, object]) -> dict[str, object]:
+        captured_payload.update(payload)
+        return {"ast_passed": True, "correctness_passed": True}
+
+    env = KernelForgeEnvironment(target_arch="SM90", verifier_fn=_capture_verifier)
+    try:
+        fp32_ref = "import torch\ndef get_inputs():\n    return [torch.randn(64, 64, dtype=torch.float32)]"
+        res_ver = env.verify_source_for_spec(
+            {"reference_code": fp32_ref, "seed": 1, "target_arch": "SM90", "min_bytes_moved": 1024, "flops": 1024},
+            fp32_gemm_src,
+        )
+        at_rep = res_ver["autotune_report"]
+        assert at_rep["was_capped"] is True
+        assert at_rep["dropped_invalid_configs"] == 1
+        assert at_rep["kept_configs"] == 1
+        assert "128" not in str(captured_payload["candidate_code"])
+
+        # Also verify _tool_check_ast respects fp32 elem_bytes=4 from active episode context
+        eids, _ = env.reset(
+            ["Synthesize fp32 Triton GEMM"],
+            [{"answer": {"reference_code": fp32_ref, "target_arch": "SM90", "dtype": "float32"}}],
+        )
+        try:
+            step_ast = env.step(
+                eids,
+                [""],
+                [
+                    {
+                        "tool_calls": [
+                            {
+                                "id": "call_ast",
+                                "type": "function",
+                                "function": {"name": "check_kernel_ast", "arguments": json.dumps({"code": fp32_gemm_src})},
+                            }
+                        ]
+                    }
+                ],
+            )[0]
+            tool_msgs = [m for m in step_ast.trajectory.messages if getattr(m, "role", None) == "tool"]
+            assert tool_msgs
+            ast_tool_out = json.loads(str(tool_msgs[-1].content))
+            assert ast_tool_out["autotune_report"]["dropped_invalid_configs"] == 1
+            assert ast_tool_out["autotune_report"]["kept_configs"] == 1
+            assert ast_tool_out["source_changed_by_capper"] is True
+        finally:
+            env.cleanup(eids)
     finally:
         env.close()
 

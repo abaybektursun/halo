@@ -850,7 +850,12 @@ class VerifiedReplayBuffer:
             return False
         if int(row.get("n_spills", 0) or 0) != 0:
             return False
-        if int(row.get("pair_role", 0)) == -1 or float(row.get("sft_weight", 1.0)) <= 0.0:
+        raw_pair_role = row.get("pair_role", 0)
+        raw_sft_weight = row.get("sft_weight", 1.0)
+        if (
+            int(0 if raw_pair_role is None else raw_pair_role) < 0
+            or float(1.0 if raw_sft_weight is None else raw_sft_weight) <= 0.0
+        ):
             return False
 
         eff_rc_cap = (
@@ -1086,6 +1091,60 @@ def role_stratified_energy_is_subsample(
     }
 
 
+def assemble_round_training_rows(
+    round_rows: list[dict[str, Any]],
+    replay_buffer: VerifiedReplayBuffer,
+    *,
+    energy_is_keep_frac: float = 0.5,
+    max_replay_fraction: float = 0.30,
+    seed: int = 0,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
+    """Run Energy-IS subsampling on on-policy ``round_rows`` FIRST, then sample replay against the
+    surviving ``kept_round_rows`` (before admitting ``round_rows``) so final replay fraction stays
+    strictly ``<= max_replay_fraction`` of the actual trained batch."""
+    kept_round_rows, energy_is_stats = role_stratified_energy_is_subsample(
+        round_rows,
+        keep_frac=energy_is_keep_frac,
+        seed=seed,
+    )
+    replay_rows = replay_buffer.sample(kept_round_rows, max_fraction=max_replay_fraction, seed=seed)
+    replay_admitted = replay_buffer.add_many(round_rows)
+    candidate_rows = kept_round_rows + replay_rows
+    replay_stats = {
+        "sampled": len(replay_rows),
+        "admitted": replay_admitted,
+        "buffer_size": len(replay_buffer),
+        "by_family": replay_buffer.family_counts(),
+        "fraction_of_trained": round(len(replay_rows) / max(1, len(candidate_rows)), 4),
+    }
+    return candidate_rows, replay_rows, energy_is_stats, replay_stats
+
+
+def seed_resume_replay_and_used_ids(
+    replay_buffer: VerifiedReplayBuffer,
+    resume_replay_jsonl: str | None,
+    *,
+    adaptive_family_sampling: bool,
+) -> tuple[int, set[str]]:
+    """Seed ``replay_buffer`` from comma-separated ``--resume_replay_jsonl`` files and, when
+    ``adaptive_family_sampling`` is active, populate ``used_ids`` from all problem IDs seen in those files."""
+    admitted = 0
+    used_ids: set[str] = set()
+    if not resume_replay_jsonl:
+        return admitted, used_ids
+    for p_raw in str(resume_replay_jsonl).split(","):
+        p_clean = p_raw.strip()
+        if p_clean and Path(p_clean).is_file():
+            loaded_rows = load_jsonl_rows(p_clean)
+            admitted += replay_buffer.add_many(loaded_rows)
+            if adaptive_family_sampling:
+                for row in loaded_rows:
+                    pid = _extract_row_problem_id(row, -1)
+                    if pid and pid != "train_-1":
+                        used_ids.add(pid)
+    return admitted, used_ids
+
+
 def order_rows_problem_grouped(
     rows: list[dict[str, Any]],
     *,
@@ -1135,25 +1194,6 @@ def order_rows_problem_grouped(
     full_blocks: list[list[dict[str, Any]]] = []
     remainders: list[dict[str, Any]] = []
 
-    # Pack DPO pairs into full blocks aligned to micro_batch_size (exact size-2 block when bs == 2).
-    if dpo_pairs:
-        rng.shuffle(dpo_pairs)
-        if bs <= 2:
-            for pair in dpo_pairs:
-                full_blocks.append(pair)
-        else:
-            cur_blk: list[dict[str, Any]] = []
-            for pair in dpo_pairs:
-                if len(cur_blk) + 2 > bs:
-                    remainders.extend(cur_blk)
-                    cur_blk = []
-                cur_blk.extend(pair)
-                if len(cur_blk) == bs:
-                    full_blocks.append(cur_blk)
-                    cur_blk = []
-            if cur_blk:
-                remainders.extend(cur_blk)
-
     for pid in problem_ids:
         # Keep identical (role, turn) rows adjacent within each problem so system/effort/prefix tokens match maximally.
         grp = sorted(
@@ -1165,6 +1205,38 @@ def order_rows_problem_grouped(
             full_blocks.append(grp[start : start + bs])
         if n_full < len(grp):
             remainders.extend(grp[n_full:])
+
+    # Pack DPO pairs into full blocks aligned to micro_batch_size (exact size-2 block when bs == 2;
+    # for odd bs >= 3, borrow unpaired remainders so [row_w, row_l] stays inside the same micro-batch).
+    if dpo_pairs:
+        rng.shuffle(dpo_pairs)
+        if bs <= 2:
+            for pair in dpo_pairs:
+                full_blocks.append(pair)
+        else:
+            dpo_remainders: list[dict[str, Any]] = []
+            cur_blk: list[dict[str, Any]] = []
+            for pair in dpo_pairs:
+                if len(cur_blk) + 2 > bs:
+                    while len(cur_blk) < bs and remainders:
+                        cur_blk.append(remainders.pop(0))
+                    if len(cur_blk) == bs:
+                        full_blocks.append(cur_blk)
+                    else:
+                        dpo_remainders.extend(cur_blk)
+                    cur_blk = []
+                cur_blk.extend(pair)
+                if len(cur_blk) == bs:
+                    full_blocks.append(cur_blk)
+                    cur_blk = []
+            if cur_blk:
+                while len(cur_blk) < bs and remainders:
+                    cur_blk.append(remainders.pop(0))
+                if len(cur_blk) == bs:
+                    full_blocks.append(cur_blk)
+                else:
+                    dpo_remainders.extend(cur_blk)
+            remainders = dpo_remainders + remainders
 
     rng.shuffle(full_blocks)
     ordered: list[dict[str, Any]] = []
@@ -1287,7 +1359,8 @@ def build_bakeoff_optimizer(
 
 
 class _KernelForgeSelfDistillCollator(SelfDistillTextCollator):
-    """SelfDistillTextCollator carrying per-row I-SDPO ``opd_weights``, ``sft_weights``, and DPO ``pair_roles``."""
+    """SelfDistillTextCollator carrying per-row I-SDPO ``opd_weights``, ``sft_weights``,
+    DPO ``pair_roles``, and integer ``dpo_pair_ids``."""
 
     def __call__(self, examples: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         batch = super().__call__(examples)
@@ -1303,6 +1376,25 @@ class _KernelForgeSelfDistillCollator(SelfDistillTextCollator):
             [int(ex.get("pair_role", 0)) for ex in examples],
             dtype=torch.long,
         )
+        pair_id_ints: list[int] = []
+        str_to_int: dict[str, int] = {}
+        next_str_id = 1_000_000
+        for ex in examples:
+            raw_pid = ex.get("dpo_pair_id", 0)
+            if raw_pid is None or raw_pid == "" or isinstance(raw_pid, bool):
+                pair_id_ints.append(0)
+            elif isinstance(raw_pid, int):
+                pair_id_ints.append(raw_pid)
+            else:
+                key = str(raw_pid).strip()
+                if not key:
+                    pair_id_ints.append(0)
+                else:
+                    if key not in str_to_int:
+                        str_to_int[key] = next_str_id
+                        next_str_id += 1
+                    pair_id_ints.append(str_to_int[key])
+        batch["dpo_pair_ids"] = torch.tensor(pair_id_ints, dtype=torch.long)
         return batch
 
 
@@ -1418,28 +1510,78 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
                 )
         return torch.cat(chunks, dim=0)
 
+    @staticmethod
+    def _match_dpo_pair_indices(
+        pair_roles: torch.Tensor | None,
+        dpo_pair_ids: torch.Tensor | None,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Match DPO winner (+1) and loser (-1) row indices by exact positive ``dpo_pair_id``.
+
+        Never cross-pairs rows belonging to different positive ``dpo_pair_id`` values (safe for odd
+        ``micro_batch_size >= 3``). Falls back to positional matching ONLY when ``dpo_pair_ids`` is
+        omitted or all-zero (legacy synthetic 2-row unit fixtures).
+        """
+        empty = torch.empty((0,), dtype=torch.long, device=device)
+        if pair_roles is None or pair_roles.numel() < 2:
+            return empty, empty
+        roles = pair_roles.to(device=device)
+        if dpo_pair_ids is not None:
+            pids = dpo_pair_ids.to(device=device)
+            if pids.numel() != roles.numel():
+                return empty, empty
+            if bool((pids > 0).any()):
+                w_list: list[int] = []
+                l_list: list[int] = []
+                roles_cpu = roles.detach().cpu().tolist()
+                pids_cpu = pids.detach().cpu().tolist()
+                by_pid: dict[int, tuple[list[int], list[int]]] = {}
+                for idx, (r_val, p_val) in enumerate(zip(roles_cpu, pids_cpu, strict=True)):
+                    if p_val <= 0:
+                        continue
+                    if r_val == 1:
+                        by_pid.setdefault(p_val, ([], []))[0].append(idx)
+                    elif r_val == -1:
+                        by_pid.setdefault(p_val, ([], []))[1].append(idx)
+                for p_val in sorted(by_pid):
+                    ws, ls = by_pid[p_val]
+                    n_p = min(len(ws), len(ls))
+                    w_list.extend(ws[:n_p])
+                    l_list.extend(ls[:n_p])
+                if not w_list:
+                    return empty, empty
+                return (
+                    torch.tensor(w_list, dtype=torch.long, device=device),
+                    torch.tensor(l_list, dtype=torch.long, device=device),
+                )
+        w_idx = (roles == 1).nonzero(as_tuple=False).squeeze(-1)
+        l_idx = (roles == -1).nonzero(as_tuple=False).squeeze(-1)
+        n_pairs = min(int(w_idx.numel()), int(l_idx.numel()))
+        if n_pairs <= 0:
+            return empty, empty
+        return w_idx[:n_pairs], l_idx[:n_pairs]
+
     def _compute_dpo_margin_loss(
         self,
         student_ce_grid: torch.Tensor,
         ref_ce_grid: torch.Tensor,
         supervised_head: torch.Tensor,
         pair_roles: torch.Tensor | None,
+        *,
+        dpo_pair_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        """Bounded length-normalized reference-anchored DPO margin loss over paired ``(+1, -1)`` rows."""
+        """Bounded length-normalized reference-anchored DPO margin loss over matched ``(+1, -1)`` pairs."""
         if self.dpo_margin_coef <= 0.0 or pair_roles is None:
             return None, None
-        roles = pair_roles.to(device=student_ce_grid.device)
-        w_idx = (roles == 1).nonzero(as_tuple=False).squeeze(-1)
-        l_idx = (roles == -1).nonzero(as_tuple=False).squeeze(-1)
-        n_pairs = min(int(w_idx.numel()), int(l_idx.numel()))
-        if n_pairs <= 0:
+        w_idx, l_idx = self._match_dpo_pair_indices(pair_roles, dpo_pair_ids, device=student_ce_grid.device)
+        if int(w_idx.numel()) <= 0:
             return None, None
         mask_f = supervised_head.to(dtype=torch.float32)
         tok_counts = mask_f.sum(dim=-1).clamp(min=1.0)
         student_ce_i = (student_ce_grid.float() * mask_f).sum(dim=-1) / tok_counts
         ref_ce_i = (ref_ce_grid.detach().float() * mask_f).sum(dim=-1) / tok_counts
         delta = ref_ce_i - student_ce_i
-        raw_margin = delta.index_select(0, w_idx[:n_pairs]) - delta.index_select(0, l_idx[:n_pairs])
+        raw_margin = delta.index_select(0, w_idx) - delta.index_select(0, l_idx)
         clamped_margin = torch.clamp(raw_margin, -2.0, 2.0)
         dpo_loss = -F.logsigmoid(float(self.dpo_beta) * clamped_margin - float(self.dpo_gamma)).mean()
         dpo_margin_acc = (raw_margin > 0.0).float().mean()
@@ -1453,6 +1595,7 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         opd_weights = inputs.pop("opd_weights", None)
         sft_weights = inputs.pop("sft_weights", None)
         pair_roles = inputs.pop("pair_roles", None)
+        dpo_pair_ids = inputs.pop("dpo_pair_ids", None)
 
         labels = inputs["labels"]
         model_inputs = logits_forward_inputs(inputs)
@@ -1465,6 +1608,8 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
             sft_weights = split_rows_head(sft_weights, real)
         if pair_roles is not None:
             pair_roles = split_rows_head(pair_roles, real)
+        if dpo_pair_ids is not None:
+            dpo_pair_ids = split_rows_head(dpo_pair_ids, real)
 
         reuse = self._install_vision_reuse(model)
         self._vision_cache = None
@@ -1481,6 +1626,7 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
                 opd_weights=opd_weights,
                 sft_weights=sft_weights,
                 pair_roles=pair_roles,
+                dpo_pair_ids=dpo_pair_ids,
             )
         else:
             student_outputs, sft_loss, opd_loss, ref_loss, dpo_loss, dpo_margin_acc = self._full_logits_losses(
@@ -1494,6 +1640,7 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
                 opd_weights=opd_weights,
                 sft_weights=sft_weights,
                 pair_roles=pair_roles,
+                dpo_pair_ids=dpo_pair_ids,
             )
 
         train_eval = "train" if self.model.training else "eval"
@@ -1543,6 +1690,7 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         opd_weights: torch.Tensor | None = None,
         sft_weights: torch.Tensor | None = None,
         pair_roles: torch.Tensor | None = None,
+        dpo_pair_ids: torch.Tensor | None = None,
     ):
         self._vision_record, self._vision_replay = reuse, False
         student_outputs = model(**model_inputs)
@@ -1582,12 +1730,8 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
                 eff_opd_weights,
             )
 
-        has_dpo_pair = bool(
-            self.dpo_margin_coef > 0.0
-            and pair_roles is not None
-            and bool((pair_roles == 1).any())
-            and bool((pair_roles == -1).any())
-        )
+        w_dpo_idx, _ = self._match_dpo_pair_indices(pair_roles, dpo_pair_ids, device=student_logits.device)
+        has_dpo_pair = bool(self.dpo_margin_coef > 0.0 and w_dpo_idx.numel() > 0)
         ref_loss = None
         dpo_loss = None
         dpo_margin_acc = None
@@ -1606,7 +1750,7 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
             if has_dpo_pair:
                 ref_ce_grid = shifted_token_cross_entropy(ref_logits[:, :-1, :].detach(), shift_labels)
                 dpo_loss, dpo_margin_acc = self._compute_dpo_margin_loss(
-                    student_ce_grid, ref_ce_grid, supervised_head, pair_roles
+                    student_ce_grid, ref_ce_grid, supervised_head, pair_roles, dpo_pair_ids=dpo_pair_ids
                 )
 
         return student_outputs, sft_loss, opd_loss, ref_loss, dpo_loss, dpo_margin_acc
@@ -1624,6 +1768,7 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         opd_weights: torch.Tensor | None = None,
         sft_weights: torch.Tensor | None = None,
         pair_roles: torch.Tensor | None = None,
+        dpo_pair_ids: torch.Tensor | None = None,
     ):
         modules = self._resolve_chunked_loss_modules()
         supervised = labels[:, 1:] != LABEL_IGNORE_INDEX
@@ -1642,12 +1787,8 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
             teacher_positions = teacher_rows * teacher["labels"].size(1) + teacher_columns
             teacher_inputs = _teacher_inputs(model_inputs, teacher)
 
-        has_dpo_pair = bool(
-            self.dpo_margin_coef > 0.0
-            and pair_roles is not None
-            and bool((pair_roles == 1).any())
-            and bool((pair_roles == -1).any())
-        )
+        w_dpo_idx, _ = self._match_dpo_pair_indices(pair_roles, dpo_pair_ids, device=labels.device)
+        has_dpo_pair = bool(self.dpo_margin_coef > 0.0 and w_dpo_idx.numel() > 0)
         unwrapped = self.accelerator.unwrap_model(model)
         reference = None
         ref_ce_tok = None
@@ -1724,7 +1865,11 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         dpo_margin_acc = None
         if has_dpo_pair and ref_ce_tok is not None:
             dpo_loss, dpo_margin_acc = self._compute_dpo_margin_loss(
-                student_ce_grid, per_token(ref_ce_tok), supervised_head, pair_roles
+                student_ce_grid,
+                per_token(ref_ce_tok),
+                supervised_head,
+                pair_roles,
+                dpo_pair_ids=dpo_pair_ids,
             )
 
         return sft_loss, opd_loss, ref_loss, dpo_loss, dpo_margin_acc
@@ -2184,21 +2329,52 @@ def batches_to_self_distill_rows(
                 selected.append(p2s_row)
                 plan_to_1shot_rows += 1
 
-        # Zero-extra-forward DPO pairing: pair fastest zero-spill winner with worst qualifying slow/spilling loser.
+        def _strip_loser_positive_rows_and_insert(
+            problem_id: str,
+            win_row: dict[str, Any],
+            loser_coder_id: str,
+            loser_row: dict[str, Any],
+        ) -> None:
+            nonlocal selected, coder_selected, plan_to_1shot_rows
+            loser_native_id = f"{problem_id}_{loser_coder_id}"
+            loser_p2s_id = f"{loser_native_id}_p2s"
+            cleaned: list[dict[str, Any]] = []
+            for s_row in selected:
+                sid = s_row.get("id")
+                if sid == loser_native_id and int(s_row.get("pair_role", 0)) == 0:
+                    coder_selected = max(0, coder_selected - 1)
+                    continue
+                if sid == loser_p2s_id and int(s_row.get("pair_role", 0)) == 0:
+                    plan_to_1shot_rows = max(0, plan_to_1shot_rows - 1)
+                    continue
+                cleaned.append(s_row)
+            selected = cleaned
+            w_idx_in_sel = next((idx for idx, s_row in enumerate(selected) if s_row is win_row), None)
+            if w_idx_in_sel is not None:
+                selected.insert(w_idx_in_sel + 1, loser_row)
+            else:
+                selected.append(loser_row)
+
+        # Zero-extra-forward DPO pairing: pair fastest zero-spill winner with worst qualifying slow/spilling loser
+        # sharing the EXACT same ``student_prompt`` (x_w == x_l so log Z(x) cancels identically).
         problem_has_dpo_pair = False
         paired_coder_ids: set[str] = set()
         if enable_dpo_pairs and batch_native_coder_winners and batch_dpo_loser_candidates:
-            zero_spill_winners = [w for w in batch_native_coder_winners if w[3] == 0]
-            if zero_spill_winners:
-                row_w, c_w, sp_w, _, _, _, _ = max(
-                    zero_spill_winners, key=lambda item: (item[2], float(item[1].reward))
-                )
-                # Exclude the winning coder itself and filter to losers qualifying under severe or V5 1.0x-crossing rules.
+            zero_spill_winners = sorted(
+                (w for w in batch_native_coder_winners if w[3] == 0),
+                key=lambda item: (item[2], float(item[1].reward)),
+                reverse=True,
+            )
+            chosen_speed_pair: tuple[dict[str, Any], Any, float, tuple[Any, ...]] | None = None
+            for w_item in zero_spill_winners:
+                row_w, c_w, sp_w, _, _, _, _ = w_item
                 w_text = (row_w["messages"][-1]["content"] or "").strip()
                 qualified_losers = []
                 for lc in batch_dpo_loser_candidates:
                     c_cand, sp_cand, spills_cand, ast_cand, corr_cand, _, text_cand, _ = lc
                     if c_cand.coder_id == c_w.coder_id or text_cand.strip() == w_text:
+                        continue
+                    if c_cand.student_prompt != c_w.student_prompt:
                         continue
                     is_severe_loser = (corr_cand and sp_cand < 0.85) or (ast_cand and spills_cand > 0)
                     severe_pair_ok = is_severe_loser and (
@@ -2213,62 +2389,66 @@ def batches_to_self_distill_rows(
                     if severe_pair_ok or crossing_pair_ok:
                         qualified_losers.append(lc)
                 if qualified_losers:
-                    # Prefer lowest speedup / highest spill loser.
-                    c_l, sp_l, spills_l, ast_l, corr_l, reas_l, text_l, slot_l = min(
+                    best_loser = min(
                         qualified_losers,
                         key=lambda item: (item[1], -item[2], float(item[0].reward)),
                     )
-                    pair_id = f"{b.problem_id}_dpo0"
-                    row_w["pair_role"] = 1
-                    row_w["dpo_pair_id"] = pair_id
-                    row_w["dpo_pair_type"] = "speedup_spill"
-                    loser_row = _format_sd_row(
-                        row_id=f"{b.problem_id}_{c_l.coder_id}_dpo_l",
-                        problem_id=b.problem_id,
-                        role="coder",
-                        turn=c_l.turn,
-                        effort=coder_effort,
-                        student_prompt=c_l.student_prompt,
-                        teacher_xml=_extract_privileged_xml(c_l.teacher_prompt, "coder"),
-                        reasoning=reas_l,
-                        content=text_l,
-                        confidence=0.0,
-                        answer_obj={
-                            "problem_id": b.problem_id,
-                            "role": "coder",
-                            "turn": c_l.turn,
-                            "r_compile": b.compile_baseline_reward,
-                            "reward": float(c_l.reward),
-                            "speedup_vs_compile": sp_l,
-                        },
-                        meta={
-                            "sdpg_gate": 0,
-                            "advantage": float(c_l.advantage),
-                            "reward": float(c_l.reward),
-                            "loss_weight": 0.0,
-                            "speed_tier_multiplier": 0.0,
-                            "n_spills": int(spills_l),
-                            "speedup_vs_compile": float(sp_l),
-                            "correctness_passed": bool(corr_l),
-                            "ast_passed": bool(ast_l),
-                            "slot_id": slot_l,
-                            "whitecircle_flagged": False,
-                            "opd_weight": 0.0,
-                            "sft_weight": 0.0,
-                            "pair_role": -1,
-                            "dpo_pair_id": pair_id,
-                            "dpo_pair_type": "speedup_spill",
-                            "is_plan_to_1shot": False,
-                        },
-                    )
-                    selected.append(loser_row)
-                    dpo_pairs_created += 1
-                    problem_has_dpo_pair = True
-                    paired_coder_ids.add(str(c_w.coder_id))
-                    paired_coder_ids.add(str(c_l.coder_id))
+                    chosen_speed_pair = (row_w, c_w, sp_w, best_loser)
+                    break
+            if chosen_speed_pair is not None:
+                row_w, c_w, _, best_loser = chosen_speed_pair
+                c_l, sp_l, spills_l, ast_l, corr_l, reas_l, text_l, slot_l = best_loser
+                pair_id = f"{b.problem_id}_dpo0"
+                row_w["pair_role"] = 1
+                row_w["dpo_pair_id"] = pair_id
+                row_w["dpo_pair_type"] = "speedup_spill"
+                loser_row = _format_sd_row(
+                    row_id=f"{b.problem_id}_{c_l.coder_id}_dpo_l",
+                    problem_id=b.problem_id,
+                    role="coder",
+                    turn=c_l.turn,
+                    effort=coder_effort,
+                    student_prompt=c_l.student_prompt,
+                    teacher_xml=_extract_privileged_xml(c_l.teacher_prompt, "coder"),
+                    reasoning=reas_l,
+                    content=text_l,
+                    confidence=0.0,
+                    answer_obj={
+                        "problem_id": b.problem_id,
+                        "role": "coder",
+                        "turn": c_l.turn,
+                        "r_compile": b.compile_baseline_reward,
+                        "reward": float(c_l.reward),
+                        "speedup_vs_compile": sp_l,
+                    },
+                    meta={
+                        "sdpg_gate": 0,
+                        "advantage": float(c_l.advantage),
+                        "reward": float(c_l.reward),
+                        "loss_weight": 0.0,
+                        "speed_tier_multiplier": 0.0,
+                        "n_spills": int(spills_l),
+                        "speedup_vs_compile": float(sp_l),
+                        "correctness_passed": bool(corr_l),
+                        "ast_passed": bool(ast_l),
+                        "slot_id": slot_l,
+                        "whitecircle_flagged": False,
+                        "opd_weight": 0.0,
+                        "sft_weight": 0.0,
+                        "pair_role": -1,
+                        "dpo_pair_id": pair_id,
+                        "dpo_pair_type": "speedup_spill",
+                        "is_plan_to_1shot": False,
+                    },
+                )
+                _strip_loser_positive_rows_and_insert(b.problem_id, row_w, str(c_l.coder_id), loser_row)
+                dpo_pairs_created += 1
+                problem_has_dpo_pair = True
+                paired_coder_ids.add(str(c_w.coder_id))
+                paired_coder_ids.add(str(c_l.coder_id))
 
         # V6 Concise-Kernel DPO pairing: for problems without a speedup/spill pair, pair a concise
-        # zero-spill passing winner against a Priority-1 truncated AST-fail or Priority-2 verbose loser.
+        # zero-spill passing winner against a same-prompt Priority-1 truncated AST-fail or Priority-2 verbose loser.
         if (
             enable_dpo_pairs
             and concise_dpo
@@ -2284,105 +2464,129 @@ def batches_to_self_distill_rows(
                 and int(w[0].get("pair_role", 0)) == 0
                 and str(w[1].coder_id) not in paired_coder_ids
             ]
-            natural_concise_winners = [
-                w
-                for w in base_winners
-                if (not w[6]) and (len(w[4]) <= 900 or (len(w[4]) + len(w[5])) < 4800)
-            ]
-            concise_winners = natural_concise_winners or [w for w in base_winners if len(w[4]) <= 850]
 
-            if concise_winners:
-                row_w, c_w, sp_w, _, reas_w, text_w, _ = min(
-                    concise_winners,
-                    key=lambda item: (
-                        0 if item[2] >= 1.0 - 1e-9 else 1,
-                        0 if len(item[4]) <= 900 else 1,
-                        len(item[4]),
-                        -item[2],
-                        -float(item[1].reward),
-                    ),
+            def _winner_sort_key(item: tuple[Any, ...]) -> tuple[Any, ...]:
+                return (
+                    0 if item[2] >= 1.0 - 1e-9 else 1,
+                    len(item[4]),
+                    -item[2],
+                    -float(item[1].reward),
                 )
-                p1_losers = []
-                p2_losers = []
-                w_content_stripped = text_w.strip()
-                w_reas_stripped = reas_w.strip()
-                for lc in batch_concise_dpo_candidates:
-                    c_cand, sp_cand, spills_cand, ast_cand, corr_cand, reas_cand, text_cand, slot_cand = lc
-                    if str(c_cand.coder_id) == str(c_w.coder_id) or str(c_cand.coder_id) in paired_coder_ids:
-                        continue
-                    if text_cand.strip() == w_content_stripped and reas_cand.strip() == w_reas_stripped:
-                        continue
-                    if _is_truncated_ast_loser(c_cand, ast_ok=ast_cand, reasoning=reas_cand, loser_content=text_cand):
-                        p1_losers.append(lc)
-                    elif (len(reas_cand) - len(reas_w)) >= 450 and sp_cand <= sp_w + 0.05 + 1e-9:
-                        p2_losers.append(lc)
 
-                chosen_loser = None
-                pair_type = ""
-                if p1_losers:
-                    chosen_loser = max(
-                        p1_losers,
-                        key=lambda item: (len(item[5]), len(item[6]), -float(item[0].reward)),
-                    )
-                    pair_type = "concise_truncated"
-                elif p2_losers:
-                    chosen_loser = max(
-                        p2_losers,
-                        key=lambda item: (len(item[5]) - len(reas_w), -item[1], -float(item[0].reward)),
-                    )
-                    pair_type = "concise_verbose"
+            natural_concise_winners = sorted(
+                (w for w in base_winners if (not w[6]) and len(w[4]) <= 900),
+                key=_winner_sort_key,
+            )
+            forced_concise_winners = sorted(
+                (w for w in base_winners if w[6] and len(w[4]) <= 850),
+                key=_winner_sort_key,
+            )
 
-                if chosen_loser is not None:
-                    c_l, sp_l, spills_l, ast_l, corr_l, reas_l, text_l, slot_l = chosen_loser
-                    pair_id = f"{b.problem_id}_cdpo0"
-                    row_w["pair_role"] = 1
-                    row_w["dpo_pair_id"] = pair_id
-                    row_w["dpo_pair_type"] = pair_type
-                    loser_row = _format_sd_row(
-                        row_id=f"{b.problem_id}_{c_l.coder_id}_cdpo_l",
-                        problem_id=b.problem_id,
-                        role="coder",
-                        turn=c_l.turn,
-                        effort=coder_effort,
-                        student_prompt=c_l.student_prompt,
-                        teacher_xml=_extract_privileged_xml(c_l.teacher_prompt, "coder"),
-                        reasoning=reas_l,
-                        content=text_l,
-                        confidence=0.0,
-                        answer_obj={
-                            "problem_id": b.problem_id,
-                            "role": "coder",
-                            "turn": c_l.turn,
-                            "r_compile": b.compile_baseline_reward,
-                            "reward": float(c_l.reward),
-                            "speedup_vs_compile": sp_l,
-                        },
-                        meta={
-                            "sdpg_gate": 0,
-                            "advantage": float(c_l.advantage),
-                            "reward": float(c_l.reward),
-                            "loss_weight": 0.0,
-                            "speed_tier_multiplier": 0.0,
-                            "reasoning_chars": len(reas_l),
-                            "n_spills": int(spills_l),
-                            "speedup_vs_compile": float(sp_l),
-                            "correctness_passed": bool(corr_l),
-                            "ast_passed": bool(ast_l),
-                            "slot_id": slot_l,
-                            "whitecircle_flagged": False,
-                            "opd_weight": 0.0,
-                            "sft_weight": 0.0,
-                            "pair_role": -1,
-                            "dpo_pair_id": pair_id,
-                            "dpo_pair_type": pair_type,
-                            "is_plan_to_1shot": False,
-                        },
-                    )
-                    selected.append(loser_row)
-                    dpo_pairs_created += 1
-                    concise_dpo_pairs_created += 1
-                    paired_coder_ids.add(str(c_w.coder_id))
-                    paired_coder_ids.add(str(c_l.coder_id))
+            chosen_concise_pair: tuple[dict[str, Any], Any, tuple[Any, ...], str] | None = None
+            for winner_pool in (natural_concise_winners, forced_concise_winners):
+                if not winner_pool:
+                    continue
+                best_p1: tuple[dict[str, Any], Any, tuple[Any, ...]] | None = None
+                best_p2: tuple[dict[str, Any], Any, tuple[Any, ...]] | None = None
+                for w_item in winner_pool:
+                    row_w, c_w, sp_w, _, reas_w, text_w, _ = w_item
+                    w_content_stripped = text_w.strip()
+                    w_reas_stripped = reas_w.strip()
+                    p1_losers = []
+                    p2_losers = []
+                    for lc in batch_concise_dpo_candidates:
+                        c_cand, sp_cand, spills_cand, ast_cand, corr_cand, reas_cand, text_cand, slot_cand = lc
+                        if str(c_cand.coder_id) == str(c_w.coder_id) or str(c_cand.coder_id) in paired_coder_ids:
+                            continue
+                        if c_cand.student_prompt != c_w.student_prompt:
+                            continue
+                        if text_cand.strip() == w_content_stripped and reas_cand.strip() == w_reas_stripped:
+                            continue
+                        if _is_truncated_ast_loser(
+                            c_cand, ast_ok=ast_cand, reasoning=reas_cand, loser_content=text_cand
+                        ):
+                            if sp_w >= 0.85 - 1e-9:
+                                p1_losers.append(lc)
+                        elif (
+                            ast_cand
+                            and corr_cand
+                            and sp_w >= 1.0 - 1e-9
+                            and sp_cand <= sp_w + 1e-9
+                            and (len(reas_cand) - len(reas_w)) >= 450
+                        ):
+                            p2_losers.append(lc)
+                    if best_p1 is None and p1_losers:
+                        best_p1 = (
+                            row_w,
+                            c_w,
+                            max(p1_losers, key=lambda item: (len(item[5]), len(item[6]), -float(item[0].reward))),
+                        )
+                        break
+                    if best_p2 is None and p2_losers:
+                        best_p2 = (
+                            row_w,
+                            c_w,
+                            max(p2_losers, key=lambda item: (len(item[5]) - len(reas_w), -item[1], -float(item[0].reward))),
+                        )
+                if best_p1 is not None:
+                    chosen_concise_pair = (best_p1[0], best_p1[1], best_p1[2], "concise_truncated")
+                    break
+                if best_p2 is not None:
+                    chosen_concise_pair = (best_p2[0], best_p2[1], best_p2[2], "concise_verbose")
+                    break
+
+            if chosen_concise_pair is not None:
+                row_w, c_w, chosen_loser, pair_type = chosen_concise_pair
+                c_l, sp_l, spills_l, ast_l, corr_l, reas_l, text_l, slot_l = chosen_loser
+                pair_id = f"{b.problem_id}_cdpo0"
+                row_w["pair_role"] = 1
+                row_w["dpo_pair_id"] = pair_id
+                row_w["dpo_pair_type"] = pair_type
+                loser_row = _format_sd_row(
+                    row_id=f"{b.problem_id}_{c_l.coder_id}_cdpo_l",
+                    problem_id=b.problem_id,
+                    role="coder",
+                    turn=c_l.turn,
+                    effort=coder_effort,
+                    student_prompt=c_l.student_prompt,
+                    teacher_xml=_extract_privileged_xml(c_l.teacher_prompt, "coder"),
+                    reasoning=reas_l,
+                    content=text_l,
+                    confidence=0.0,
+                    answer_obj={
+                        "problem_id": b.problem_id,
+                        "role": "coder",
+                        "turn": c_l.turn,
+                        "r_compile": b.compile_baseline_reward,
+                        "reward": float(c_l.reward),
+                        "speedup_vs_compile": sp_l,
+                    },
+                    meta={
+                        "sdpg_gate": 0,
+                        "advantage": float(c_l.advantage),
+                        "reward": float(c_l.reward),
+                        "loss_weight": 0.0,
+                        "speed_tier_multiplier": 0.0,
+                        "reasoning_chars": len(reas_l),
+                        "n_spills": int(spills_l),
+                        "speedup_vs_compile": float(sp_l),
+                        "correctness_passed": bool(corr_l),
+                        "ast_passed": bool(ast_l),
+                        "slot_id": slot_l,
+                        "whitecircle_flagged": False,
+                        "opd_weight": 0.0,
+                        "sft_weight": 0.0,
+                        "pair_role": -1,
+                        "dpo_pair_id": pair_id,
+                        "dpo_pair_type": pair_type,
+                        "is_plan_to_1shot": False,
+                    },
+                )
+                _strip_loser_positive_rows_and_insert(b.problem_id, row_w, str(c_l.coder_id), loser_row)
+                dpo_pairs_created += 1
+                concise_dpo_pairs_created += 1
+                paired_coder_ids.add(str(c_w.coder_id))
+                paired_coder_ids.add(str(c_l.coder_id))
 
     wc_summary: dict[str, Any] | None = None
     if whitecircle_scores is not None:
@@ -2512,15 +2716,34 @@ def flush_pretrain_rollout_telemetry(
 
 
 def _resolve_effective_role_max_tokens(args: argparse.Namespace) -> tuple[int | None, int | None]:
-    """Ensure ``prescriber_max_tokens`` / ``coder_max_tokens`` never silently clamp ``think_cap + code_cap``."""
+    """Ensure ``prescriber_max_tokens`` / ``coder_max_tokens`` never silently clamp ``think_cap + code_cap``.
+
+    Accounts for the ``1.25x`` BRPO think-cap jitter upper bound whenever think-cap jitter is active so
+    jittered thinking never steals tokens from ``prescriber_code_cap`` or ``coder_code_cap``.
+    """
     p_max = args.prescriber_max_tokens
     c_max = args.coder_max_tokens
     if args.training_think_cap and args.max_tokens_override is None:
+        jitter_enabled = (
+            bool(args.training_think_cap)
+            if getattr(args, "think_cap_jitter", None) is None
+            else bool(args.think_cap_jitter)
+        )
+        p_think_max = (
+            max(int(args.prescriber_think_cap), int(int(args.prescriber_think_cap) * 1.25))
+            if jitter_enabled
+            else int(args.prescriber_think_cap)
+        )
+        c_think_max = (
+            max(int(args.coder_think_cap), int(int(args.coder_think_cap) * 1.25))
+            if jitter_enabled
+            else int(args.coder_think_cap)
+        )
         # Reserve +8 tokens for the forced transition sequence (<|end_message|><|message_model|><|content_text|>).
-        needed_p = int(args.prescriber_think_cap) + int(args.prescriber_code_cap) + 8
+        needed_p = p_think_max + int(args.prescriber_code_cap) + 8
         if p_max is None and needed_p > int(PRESCRIBER_GENERATION_PARAMS["max_new_tokens"]):
             p_max = needed_p
-        needed_c = int(args.coder_think_cap) + int(args.coder_code_cap) + 8
+        needed_c = c_think_max + int(args.coder_code_cap) + 8
         if c_max is None and needed_c > int(CODER_GENERATION_PARAMS["max_new_tokens"]):
             c_max = needed_c
     return p_max, c_max
@@ -2835,12 +3058,23 @@ def _prepare_tokenized_train_dataset(
         for r in grouped_encoded
         if float(r.get("sft_weight", 1.0)) > 0.0 and float(r.get("confidence", 0.0)) > 0.0
     ]
-    surviving_ds = datasets.Dataset.from_list(
-        [
-            {k: v for k, v in r.items() if k not in ("problem_id", "role", "turn", "id", "dpo_pair_id")}
-            for r in grouped_encoded
-        ]
-    )
+    dpo_pair_int_map: dict[str, int] = {}
+    next_pair_int = 1
+    ds_rows: list[dict[str, Any]] = []
+    for r in grouped_encoded:
+        pr = int(r.get("pair_role", 0))
+        if pr in (1, -1):
+            pkey = str(r.get("dpo_pair_id") or r.get("problem_id", "")).strip()
+            if pkey not in dpo_pair_int_map:
+                dpo_pair_int_map[pkey] = next_pair_int
+                next_pair_int += 1
+            pid_int = dpo_pair_int_map[pkey]
+        else:
+            pid_int = 0
+        row_clean = {k: v for k, v in r.items() if k not in ("problem_id", "role", "turn", "id", "dpo_pair_id")}
+        row_clean["dpo_pair_id"] = pid_int
+        ds_rows.append(row_clean)
+    surviving_ds = datasets.Dataset.from_list(ds_rows)
     if surviving_pos:
         collator.confidence_normalizer = confidence_normalizer(
             datasets.Dataset.from_list(surviving_pos), None, "confidence", confidence_power
@@ -3188,21 +3422,23 @@ def main() -> None:
         else None
     )
     replay_buffer = VerifiedReplayBuffer(max_reasoning_chars=replay_max_rc)
-    used_problem_ids: set[str] = set()
-    if args.adaptive_family_sampling and int(args.problem_offset) > 0:
-        for pre_idx in range(min(int(args.problem_offset), len(train_rows))):
-            used_problem_ids.add(_extract_row_problem_id(train_rows[pre_idx], pre_idx))
     family_stats: dict[str, dict[str, float]] = parse_initial_family_stats(args.initial_family_pass_rates)
+    resumed_replay, used_problem_ids = seed_resume_replay_and_used_ids(
+        replay_buffer,
+        args.resume_replay_jsonl,
+        adaptive_family_sampling=bool(args.adaptive_family_sampling),
+    )
     if args.resume_replay_jsonl:
-        resumed_replay = 0
-        for p_raw in str(args.resume_replay_jsonl).split(","):
-            p_clean = p_raw.strip()
-            if p_clean and Path(p_clean).is_file():
-                resumed_replay += replay_buffer.add_many(load_jsonl_rows(p_clean))
         logger.info(
-            "Seeded VerifiedReplayBuffer from --resume_replay_jsonl: admitted=%d buffer_size=%d",
+            "Seeded VerifiedReplayBuffer from --resume_replay_jsonl: admitted=%d buffer_size=%d used_problem_ids=%d",
             resumed_replay,
             len(replay_buffer),
+            len(used_problem_ids),
+        )
+    elif args.adaptive_family_sampling and int(args.problem_offset) > 0:
+        logger.info(
+            "Ignoring sequential --problem_offset=%d under --adaptive_family_sampling without --resume_replay_jsonl.",
+            int(args.problem_offset),
         )
     cold_start_summary: dict[str, Any] | None = None
     ckpt_dir = out_dir / "checkpoint"
@@ -3410,21 +3646,15 @@ def main() -> None:
                 concise_dpo=bool(args.concise_dpo),
                 concise_rc_bonus=float(args.concise_rc_bonus),
             )
-            replay_rows = replay_buffer.sample(round_rows, max_fraction=0.30, seed=args.seed + r_idx)
-            replay_admitted = replay_buffer.add_many(round_rows)
-            r_stats["replay"] = {
-                "sampled": len(replay_rows),
-                "admitted": replay_admitted,
-                "buffer_size": len(replay_buffer),
-                "by_family": replay_buffer.family_counts(),
-            }
             all_trajectories.extend(round_trajs)
-
-            candidate_rows, energy_is_stats = role_stratified_energy_is_subsample(
-                round_rows + replay_rows,
-                keep_frac=args.energy_is_keep_frac,
+            candidate_rows, replay_rows, energy_is_stats, replay_stats = assemble_round_training_rows(
+                round_rows,
+                replay_buffer,
+                energy_is_keep_frac=args.energy_is_keep_frac,
+                max_replay_fraction=0.30,
                 seed=args.seed + r_idx,
             )
+            r_stats["replay"] = replay_stats
             r_stats["energy_is"] = energy_is_stats
             r_stats["family_sampling_weights"] = family_sampling_weights
             r_stats["sampled_family_counts"] = sampled_family_counts

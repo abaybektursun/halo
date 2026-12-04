@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import types
 from pathlib import Path
 from typing import Any
@@ -28,19 +29,21 @@ from halo.environments.tasks.kernelforge.environment import (
     CoderOutcome,
     PrescriberCoderRolloutBatch,
 )
+from scripts.environments.preparation.build_v4_cold_start import build_cold_start_rows
 from scripts.environments.preparation.kernelforge_sdpg_bakeoff import (
     _MAX_DPO_LOSER_COMPLETION_CHARS,
     VerifiedReplayBuffer,
     _coder_conciseness_multiplier,
     _KernelForgeSelfDistillCollator,
     _KernelForgeSelfDistillTrainer,
+    _resolve_effective_role_max_tokens,
+    assemble_round_training_rows,
     batches_to_self_distill_rows,
     order_rows_problem_grouped,
     role_stratified_energy_is_subsample,
+    seed_resume_replay_and_used_ids,
 )
 from scripts.environments.preparation.kernelforge_sdpg_bakeoff import parse_args as bakeoff_parse_args
-
-pytestmark = pytest.mark.cpu
 
 CLEAN_KERNEL = """import torch
 import torch.nn as nn
@@ -126,6 +129,7 @@ def _make_coder(
     n_spills: int = 0,
     code: str = CLEAN_KERNEL,
     completion: str | None = None,
+    student_prompt: str | None = None,
     verification_extra: dict[str, Any] | None = None,
 ) -> CoderOutcome:
     kms = [{"kernel_name": "_k", "n_spills": int(n_spills)}] if ast_passed else []
@@ -137,6 +141,7 @@ def _make_coder(
     if verification_extra:
         ver.update(verification_extra)
     comp = f"```python\n{code}\n```" if completion is None else completion
+    prompt = f"PREFIX\n[ROLE: CODER]\n[TURN: {turn}]\nslot={slot_id}" if student_prompt is None else student_prompt
     return CoderOutcome(
         coder_id=coder_id,
         slot_id=slot_id,
@@ -144,7 +149,7 @@ def _make_coder(
         layout_family="persistent_rowsweep",
         norm_group=("dag_dynamic_shortconv_gated_fuse_s1", "coder", turn),
         loss_weight=CODER_LOSS_WEIGHT,
-        student_prompt=f"PREFIX\n[ROLE: CODER]\n[TURN: {turn}]\nslot={slot_id}\ncid={coder_id}",
+        student_prompt=prompt,
         teacher_prompt="PREFIX\n<privileged_compiler_feedback>ok</privileged_compiler_feedback>\n[ROLE: CODER]",
         completion=comp,
         code=code if ast_passed else "",
@@ -221,13 +226,13 @@ def test_v6_cli_defaults_and_overrides() -> None:
 
 
 def test_concise_dpo_priority1_truncated_losers_and_precedence() -> None:
-    """Priority-1 pairs concise passing winner against truncated AST-fail loser (unclosed fence, NO_CODE_BLOCK,
-    or >=900 reasoning), takes precedence over Priority-2, and skips non-truncated short AST syntax errors."""
-    # (A) Unclosed code fence loser + Priority-2 verbose loser on same problem -> Priority-1 wins!
-    c_win = _make_coder(coder_id="w_concise", slot_id="plan_0", speedup_vs_compile=1.18, n_spills=0)
+    """Priority-1 pairs concise passing winner against same-prompt truncated AST-fail loser (unclosed fence,
+    NO_CODE_BLOCK, or >=900 reasoning), takes precedence over Priority-2, and skips non-truncated short AST bugs."""
+    # (A) Unclosed code fence loser + Priority-2 verbose loser on same prompt -> Priority-1 wins!
+    c_win = _make_coder(coder_id="w_concise", slot_id="NULL_PLAN", speedup_vs_compile=1.18, n_spills=0)
     c_trunc_fence = _make_coder(
         coder_id="l_trunc_fence",
-        slot_id="plan_1",
+        slot_id="NULL_PLAN",
         reward=-0.8,
         advantage=-0.9,
         sdpg_gate=0,
@@ -238,13 +243,14 @@ def test_concise_dpo_priority1_truncated_losers_and_precedence() -> None:
     )
     c_verbose_pass = _make_coder(
         coder_id="l_verbose",
-        slot_id="plan_2",
+        slot_id="NULL_PLAN",
         reward=1.3,
         advantage=-0.1,
         sdpg_gate=0,
         ast_passed=True,
         correctness_passed=True,
         speedup_vs_compile=1.12,
+        code=CLEAN_KERNEL.replace("BLOCK=1024", "BLOCK=512"),
     )
     raw_hist = {
         (c_win.student_prompt, c_win.completion): (
@@ -283,7 +289,7 @@ def test_concise_dpo_priority1_truncated_losers_and_precedence() -> None:
     long_think = "Analyze memory coalescing and bank conflicts repeatedly. " * 40  # ~2280 chars
     c_think_trunc = _make_coder(
         coder_id="l_think_trunc",
-        slot_id="plan_1",
+        slot_id="NULL_PLAN",
         reward=-1.0,
         advantage=-1.0,
         sdpg_gate=0,
@@ -320,7 +326,7 @@ def test_concise_dpo_priority1_truncated_losers_and_precedence() -> None:
     # (C) Short genuine AST syntax bug (closed fence, short reasoning, no NO_CODE_BLOCK) -> NOT paired!
     c_short_bug = _make_coder(
         coder_id="l_short_bug",
-        slot_id="plan_1",
+        slot_id="NULL_PLAN",
         reward=-0.5,
         advantage=-0.8,
         sdpg_gate=0,
@@ -354,7 +360,7 @@ def test_concise_dpo_priority1_truncated_losers_and_precedence() -> None:
     # (D) Oversized loser (> _MAX_DPO_LOSER_COMPLETION_CHARS) is skipped so max_length is respected.
     c_huge = _make_coder(
         coder_id="l_huge",
-        slot_id="plan_1",
+        slot_id="NULL_PLAN",
         reward=-1.0,
         advantage=-1.0,
         sdpg_gate=0,
@@ -387,19 +393,20 @@ def test_concise_dpo_priority1_truncated_losers_and_precedence() -> None:
 
 
 def test_concise_dpo_priority2_verbose_loser_boundaries_and_speedup_exclusivity() -> None:
-    """Priority-2 pairs concise winner against verbose loser (diff >= 450 & loser_sp <= winner_sp + 0.05),
+    """Priority-2 pairs concise >=1.0x winner against same-prompt verbose loser (diff >= 450 & sp_l <= sp_w),
     allows identical kernel code with longer reasoning, respects forced_think_cap fallback, and yields to speedup DPO."""
-    # (A) Priority-2 fires even when winner and loser emit IDENTICAL kernel code, differing only in reasoning length!
-    c_w = _make_coder(coder_id="w_short", slot_id="plan_0", speedup_vs_compile=1.10, n_spills=0)
+    # (A) Priority-2 fires even when winner and loser emit IDENTICAL kernel code, differing in reasoning length!
+    c_w = _make_coder(coder_id="w_short", slot_id="NULL_PLAN", speedup_vs_compile=1.10, n_spills=0)
     c_l_same_code = _make_coder(
         coder_id="l_bloated",
-        slot_id="plan_1",
+        slot_id="NULL_PLAN",
         reward=1.55,
         advantage=-0.1,
         sdpg_gate=0,
-        speedup_vs_compile=1.15,  # exact boundary: 1.10 + 0.05 = 1.15 -> ALLOWED!
+        speedup_vs_compile=1.10,  # exact equality boundary: sp_l <= sp_w -> ALLOWED!
         n_spills=0,
         code=CLEAN_KERNEL,
+        completion=f"Here is the kernel:\n```python\n{CLEAN_KERNEL}\n```",
     )
     hist_a = {
         (c_w.student_prompt, c_w.completion): (
@@ -442,15 +449,16 @@ def test_concise_dpo_priority2_verbose_loser_boundaries_and_speedup_exclusivity(
     )
     assert stats_b["concise_dpo_pairs_created"] == 0
 
-    # (C) Verbose trajectory is genuinely much faster (sp = 1.25 > 1.10 + 0.05) -> NOT penalized!
+    # (C) Verbose trajectory is faster (sp = 1.11 > 1.10) -> NOT penalized!
     c_l_faster = _make_coder(
         coder_id="l_faster",
-        slot_id="plan_1",
+        slot_id="NULL_PLAN",
         reward=1.9,
         advantage=-0.1,
         sdpg_gate=0,
-        speedup_vs_compile=1.25,
+        speedup_vs_compile=1.11,
         n_spills=0,
+        code=CLEAN_KERNEL.replace("BLOCK=1024", "BLOCK=512"),
     )
     hist_c = {
         (c_w.student_prompt, c_w.completion): hist_a[(c_w.student_prompt, c_w.completion)],
@@ -472,7 +480,7 @@ def test_concise_dpo_priority2_verbose_loser_boundaries_and_speedup_exclusivity(
     # (D) Problem already has a speedup/spill DPO pair -> concise DPO does NOT create a second pair!
     c_slow = _make_coder(
         coder_id="l_slow",
-        slot_id="plan_2",
+        slot_id="NULL_PLAN",
         reward=0.6,
         advantage=-0.7,
         sdpg_gate=0,
@@ -482,7 +490,7 @@ def test_concise_dpo_priority2_verbose_loser_boundaries_and_speedup_exclusivity(
     )
     c_trunc = _make_coder(
         coder_id="l_trunc",
-        slot_id="plan_3",
+        slot_id="NULL_PLAN",
         reward=-0.9,
         advantage=-1.0,
         sdpg_gate=0,
@@ -502,8 +510,8 @@ def test_concise_dpo_priority2_verbose_loser_boundaries_and_speedup_exclusivity(
     assert stats_d["concise_dpo_pairs_created"] == 0
     assert sum(1 for r in rows_d if r["pair_role"] == -1) == 1
 
-    # (E) All winners hit forced_think_cap: <=850 chars falls back cleanly; >850 chars rejected!
-    c_w_cap_ok = _make_coder(coder_id="w_cap_ok", slot_id="plan_0", speedup_vs_compile=0.92, n_spills=0)
+    # (E) All winners hit forced_think_cap: <=850 chars falls back cleanly against truncated loser; >850 chars rejected!
+    c_w_cap_ok = _make_coder(coder_id="w_cap_ok", slot_id="NULL_PLAN", speedup_vs_compile=0.92, n_spills=0)
     hist_cap_ok = {
         (c_w_cap_ok.student_prompt, c_w_cap_ok.completion): (
             "C" * 800,
@@ -541,10 +549,10 @@ def test_concise_dpo_priority2_verbose_loser_boundaries_and_speedup_exclusivity(
 
 def test_concise_dpo_atomic_preservation_through_energy_is_and_problem_grouped_ordering() -> None:
     """Concise-Kernel DPO [row_w, row_l] pairs stay atomic across Energy-IS subsampling & problem-grouped ordering."""
-    c_w1 = _make_coder(coder_id="w1", slot_id="plan_0", advantage=1.5, speedup_vs_compile=1.20, n_spills=0)
+    c_w1 = _make_coder(coder_id="w1", slot_id="NULL_PLAN", advantage=1.5, speedup_vs_compile=1.20, n_spills=0)
     c_l1 = _make_coder(
         coder_id="l1",
-        slot_id="plan_1",
+        slot_id="NULL_PLAN",
         reward=-0.9,
         advantage=-0.9,
         sdpg_gate=0,
@@ -553,15 +561,24 @@ def test_concise_dpo_atomic_preservation_through_energy_is_and_problem_grouped_o
         speedup_vs_compile=0.0,
         completion="```python\nimport triton\n# truncated mid-kernel",
     )
-    c_w2 = _make_coder(coder_id="w2", slot_id="plan_0", advantage=1.4, speedup_vs_compile=1.10, n_spills=0)
+    c_w2 = _make_coder(
+        coder_id="w2",
+        slot_id="NULL_PLAN",
+        advantage=1.4,
+        speedup_vs_compile=1.10,
+        n_spills=0,
+        student_prompt="PREFIX_P2\n[ROLE: CODER]\n[TURN: 0]\nslot=NULL_PLAN",
+    )
     c_l2 = _make_coder(
         coder_id="l2",
-        slot_id="plan_1",
+        slot_id="NULL_PLAN",
         reward=1.3,
         advantage=-0.1,
         sdpg_gate=0,
         speedup_vs_compile=1.08,
         n_spills=0,
+        code=CLEAN_KERNEL.replace("BLOCK=1024", "BLOCK=512"),
+        student_prompt="PREFIX_P2\n[ROLE: CODER]\n[TURN: 0]\nslot=NULL_PLAN",
     )
     raw_hist = {
         (c_w1.student_prompt, c_w1.completion): ("W" * 200, c_w1.completion, EOS_RAW_TMPL.format(r="W" * 200, c=c_w1.completion)),
@@ -885,6 +902,558 @@ def test_verified_replay_buffer_max_reasoning_chars_filter() -> None:
         "dag_dynamic_shortconv_gated_fuse_s3",
         "dag_dynamic_shortconv_gated_fuse_s6",
     }
+
+
+# ---------------------------------------------------------------------------
+# 6. P0/P1 Regression Tests (SFT+DPO Conflict, Same-Prompt, Odd-BS Pair IDs,
+#    Strict Concise Gate/Dominance, Post-Energy-IS Replay Cap, Cold-Start Filter)
+# ---------------------------------------------------------------------------
+
+
+def test_dpo_losers_stripped_from_selected_and_rejected_by_replay_buffer() -> None:
+    """(a) Passing gated DPO losers MUST be removed from selected (no duplicate sft_weight=1.0 row),
+    appear ONLY once immediately after their winner with pair_role=-1/sft_weight=0.0, and be rejected by replay."""
+    # Case 1: Speedup/spill DPO loser that ALSO passed sdpg_gate=1 with positive advantage!
+    c_win = _make_coder(
+        coder_id="w_fast",
+        slot_id="NULL_PLAN",
+        reward=2.1,
+        advantage=0.9,
+        sdpg_gate=1,
+        speedup_vs_compile=1.30,
+        n_spills=0,
+    )
+    c_loser_gated = _make_coder(
+        coder_id="l_slow_gated",
+        slot_id="NULL_PLAN",
+        reward=1.4,
+        advantage=0.3,  # positive advantage + sdpg_gate=1 -> would have been in selected with sft_weight=1.0!
+        sdpg_gate=1,
+        speedup_vs_compile=0.80,
+        n_spills=0,
+        code=CLEAN_KERNEL.replace("BLOCK=1024", "BLOCK=256"),
+    )
+    rows_sp, _, stats_sp = batches_to_self_distill_rows(
+        [_make_batch("dag_fused_rope_qk_norm_scale_s101", [c_win, c_loser_gated])],
+        {},
+        num_plans=3,
+        enable_dpo_pairs=True,
+        concise_dpo=True,
+    )
+    assert stats_sp["dpo_pairs_created"] == 1
+    assert len(rows_sp) == 2
+    assert rows_sp[0]["pair_role"] == 1 and rows_sp[0]["sft_weight"] == 1.0
+    assert rows_sp[1]["pair_role"] == -1
+    assert rows_sp[1]["sft_weight"] == 0.0 and rows_sp[1]["opd_weight"] == 0.0 and rows_sp[1]["confidence"] == 0.0
+    assert rows_sp[0]["dpo_pair_id"] == rows_sp[1]["dpo_pair_id"]
+    assert not any(r["id"] == "dag_fused_rope_qk_norm_scale_s101_l_slow_gated" for r in rows_sp)
+
+    # Case 2: Concise-DPO Priority-2 passing verbose loser that ALSO passed sdpg_gate=1 (with p2s twin)!
+    c_win2 = _make_coder(
+        coder_id="w_concise",
+        slot_id="plan_0",
+        reward=2.0,
+        advantage=0.8,
+        sdpg_gate=1,
+        speedup_vs_compile=1.20,
+        n_spills=0,
+    )
+    c_loser_verbose_gated = _make_coder(
+        coder_id="l_verbose_gated",
+        slot_id="plan_0",
+        reward=1.8,
+        advantage=0.5,  # positive advantage + sdpg_gate=1 + speedup>=1.0 -> would emit native + _p2s!
+        sdpg_gate=1,
+        speedup_vs_compile=1.15,
+        n_spills=0,
+        code=CLEAN_KERNEL.replace("BLOCK=1024", "BLOCK=512"),
+    )
+    hist_v = {
+        (c_win2.student_prompt, c_win2.completion): (
+            "W" * 300,
+            c_win2.completion,
+            EOS_RAW_TMPL.format(r="W" * 300, c=c_win2.completion),
+        ),
+        (c_loser_verbose_gated.student_prompt, c_loser_verbose_gated.completion): (
+            "V" * 1200,
+            c_loser_verbose_gated.completion,
+            EOS_RAW_TMPL.format(r="V" * 1200, c=c_loser_verbose_gated.completion),
+        ),
+    }
+    rows_c, _, stats_c = batches_to_self_distill_rows(
+        [_make_batch("dag_dynamic_shortconv_gated_fuse_s102", [c_win2, c_loser_verbose_gated])],
+        hist_v,
+        num_plans=3,
+        plan_to_1shot=True,
+        enable_dpo_pairs=True,
+        concise_dpo=True,
+    )
+    assert stats_c["concise_dpo_pairs_created"] == 1
+    # Winner sits immediately before its DPO loser; loser has ZERO positive SFT rows (neither native nor _p2s)!
+    w_idx = next(i for i, r in enumerate(rows_c) if r["pair_role"] == 1)
+    assert rows_c[w_idx + 1]["pair_role"] == -1
+    assert rows_c[w_idx + 1]["sft_weight"] == 0.0
+    assert not any(
+        r["id"].startswith("dag_dynamic_shortconv_gated_fuse_s102_l_verbose_gated") and r["sft_weight"] > 0.0
+        for r in rows_c
+    )
+
+    # VerifiedReplayBuffer MUST reject any pair_role < 0 or sft_weight <= 0.0 row (even with fast speedup & short rc!).
+    buf = VerifiedReplayBuffer(max_reasoning_chars=850)
+    assert buf.add_many(rows_sp) == 1  # only winner admitted, loser rejected!
+    loser_fake_pos = {**rows_sp[1], "sft_weight": 1.0, "speedup_vs_compile": 1.50, "pair_role": -2}
+    assert buf.add(loser_fake_pos) is False
+    zero_sft_row = {**rows_sp[0], "id": "zero_sft", "problem_id": "dag_fused_rope_qk_norm_scale_s109", "pair_role": 0, "sft_weight": 0.0}
+    assert buf.add(zero_sft_row) is False
+
+
+def test_dpo_exact_same_prompt_pairing_and_cross_prompt_rejection() -> None:
+    """(b) Both speedup/spill DPO and Concise-Kernel DPO strictly require x_w == x_l (exact same student_prompt)."""
+    code_alt = CLEAN_KERNEL.replace("BLOCK=1024", "BLOCK=256")
+
+    # Cross-prompt speedup/spill pair (plan_0 vs plan_1 -> different student_prompt) MUST be rejected!
+    c_w_p0 = _make_coder(coder_id="w_p0", slot_id="plan_0", speedup_vs_compile=1.40, n_spills=0)
+    c_l_p1 = _make_coder(
+        coder_id="l_p1",
+        slot_id="plan_1",
+        reward=0.5,
+        advantage=-0.8,
+        sdpg_gate=0,
+        speedup_vs_compile=0.70,
+        n_spills=0,
+        code=code_alt,
+    )
+    _, _, stats_cross_sp = batches_to_self_distill_rows(
+        [_make_batch("dag_fused_rope_qk_norm_scale_s110", [c_w_p0, c_l_p1])],
+        {},
+        num_plans=3,
+        enable_dpo_pairs=True,
+        concise_dpo=True,
+    )
+    assert stats_cross_sp["dpo_pairs_created"] == 0
+
+    # Cross-prompt Concise-DPO pair (plan_0 vs NULL_PLAN) MUST be rejected!
+    c_trunc_null = _make_coder(
+        coder_id="l_trunc_null",
+        slot_id="NULL_PLAN",
+        reward=-1.0,
+        advantage=-1.0,
+        sdpg_gate=0,
+        ast_passed=False,
+        correctness_passed=False,
+        speedup_vs_compile=0.0,
+        completion="```python\nimport triton\n# truncated",
+    )
+    hist_cross = {
+        (c_w_p0.student_prompt, c_w_p0.completion): ("W" * 200, c_w_p0.completion, EOS_RAW_TMPL.format(r="W" * 200, c=c_w_p0.completion)),
+    }
+    _, _, stats_cross_c = batches_to_self_distill_rows(
+        [_make_batch("dag_fused_rope_qk_norm_scale_s111", [c_w_p0, c_trunc_null])],
+        hist_cross,
+        num_plans=3,
+        enable_dpo_pairs=True,
+        concise_dpo=True,
+    )
+    assert stats_cross_c["concise_dpo_pairs_created"] == 0
+    assert stats_cross_c["dpo_pairs_created"] == 0
+
+    # Same-prompt pair on NULL_PLAN IS found even when a faster winner exists on a DIFFERENT prompt (plan_0)!
+    c_w_null = _make_coder(coder_id="w_null", slot_id="NULL_PLAN", speedup_vs_compile=1.15, n_spills=0)
+    c_l_null = _make_coder(
+        coder_id="l_null",
+        slot_id="NULL_PLAN",
+        reward=0.6,
+        advantage=-0.7,
+        sdpg_gate=0,
+        speedup_vs_compile=0.72,
+        n_spills=0,
+        code=code_alt,
+    )
+    rows_found, _, stats_found = batches_to_self_distill_rows(
+        [_make_batch("dag_fused_rope_qk_norm_scale_s112", [c_w_p0, c_w_null, c_l_null])],
+        {},
+        num_plans=3,
+        enable_dpo_pairs=True,
+        concise_dpo=True,
+    )
+    assert stats_found["dpo_pairs_created"] == 1
+    w_row = next(r for r in rows_found if r["pair_role"] == 1)
+    l_row = next(r for r in rows_found if r["pair_role"] == -1)
+    assert w_row["id"].endswith("_w_null")
+    assert w_row["messages"][1]["content"] == l_row["messages"][1]["content"]
+
+
+@pytest.mark.parametrize("use_chunked", [True, False])
+def test_dpo_pair_id_matching_odd_micro_batch_size_3(tmp_path: Path, use_chunked: bool) -> None:
+    """(c) Odd micro_batch_size=3 matches winners and losers strictly by integer dpo_pair_id
+    and NEVER cross-pairs rows from different problems."""
+    peft_model = _build_tiny_peft_llama(seed=73)
+    tok = _TinyTok()
+
+    collator_stub = _KernelForgeSelfDistillCollator.__new__(_KernelForgeSelfDistillCollator)
+    collator_stub.tokenizer = tok
+    collator_stub.hint_template = "{solution}"
+    collator_stub.confidence_field = "confidence"
+    collator_stub.confidence_power = 1.0
+    collator_stub.confidence_normalizer = 1.0
+
+    def _ex(resp_toks: list[int], pair_role: int, dpo_pair_id: int | str) -> dict[str, Any]:
+        return {
+            "input_ids": [3, 4, *resp_toks],
+            "labels": [-100, -100, *resp_toks],
+            "teacher_input_ids": [8, 9, 3, 4, *resp_toks],
+            "teacher_labels": [-100, -100, -100, -100, *resp_toks],
+            "confidence": 0.0 if pair_role == -1 else 1.0,
+            "opd_weight": 0.0,
+            "sft_weight": 0.0,  # isolate pure DPO loss
+            "pair_role": pair_role,
+            "dpo_pair_id": dpo_pair_id,
+        }
+
+    cfg = SFTConfig(
+        output_dir=str(tmp_path / f"odd_bs3_{int(use_chunked)}"),
+        per_device_train_batch_size=3,
+        max_steps=1,
+        report_to="none",
+        use_cpu=True,
+        bf16=False,
+        gradient_checkpointing=False,
+        remove_unused_columns=False,
+        dataset_kwargs={"skip_prepare_dataset": True},
+    )
+    p_cfg = ParallelismConfig(
+        ep_size=1, tp_size=1, cp_size=1, pp_size=1, expert_tp_size=1, use_grouped_gemm=False, bf16_optimizer=False
+    )
+    trainer = _KernelForgeSelfDistillTrainer(
+        model=peft_model,
+        args=cfg,
+        train_dataset=datasets.Dataset.from_list([{"input_ids": [3, 4, 5, 6]}]),
+        processing_class=tok,
+        peft_config=None,
+        data_collator=types.SimpleNamespace(builds_teacher_branch=True),
+        parallelism_config=p_cfg,
+        moe_balancing="none",
+        sdpg_loss="jensen_shannon",
+        sdpg_jsd_beta=0.5,
+        sdpg_temperature=1.0,
+        sdpg_beta_base=0.0,
+        reference_kl_coef=0.0,
+        reference_kl_loss="unnormalized_kl",
+        confidence_weight_opd=True,
+        opd_exclude_eos=True,
+        use_chunked_distillation_loss=use_chunked,
+        dpo_margin_coef=1.0,
+        dpo_beta=2.0,
+        dpo_gamma=0.10,
+    )
+    peft_model.train()
+
+    # Case 1: Mismatched pair IDs [w(pid=1), l(pid=2), unpaired(pid=0)] -> ZERO DPO loss (no cross-problem pairing)!
+    b_mismatch = collator_stub(
+        [
+            _ex([5, 6, 7, 2], pair_role=1, dpo_pair_id=1),
+            _ex([10, 11, 12, 13], pair_role=-1, dpo_pair_id=2),
+            _ex([14, 15, 16, 2], pair_role=0, dpo_pair_id=0),
+        ]
+    )
+    assert torch.equal(b_mismatch["dpo_pair_ids"], torch.tensor([1, 2, 0], dtype=torch.long))
+    loss_mismatch = trainer.compute_loss(peft_model, b_mismatch)
+    assert loss_mismatch.item() == pytest.approx(0.0, abs=1e-7)
+
+    # Case 2: Odd bs=3 with orphan loser FIRST: [l1(pid=1), w2(pid=2), l2(pid=2)]
+    # MUST match (w2, l2) identically to standalone [w2(pid=2), l2(pid=2)], NEVER cross-pairing w2 with l1!
+    ex_l1 = _ex([18, 19, 20, 21], pair_role=-1, dpo_pair_id=1)
+    ex_w2 = _ex([5, 6, 7, 2], pair_role=1, dpo_pair_id=2)
+    ex_l2 = _ex([10, 11, 12, 13], pair_role=-1, dpo_pair_id=2)
+    b_odd3 = collator_stub([ex_l1, ex_w2, ex_l2])
+    b_pair2_only = collator_stub([ex_w2, ex_l2])
+    loss_odd3 = trainer.compute_loss(peft_model, b_odd3)
+    loss_pair2 = trainer.compute_loss(peft_model, b_pair2_only)
+    assert loss_odd3.item() > 0.0
+    assert loss_odd3.item() == pytest.approx(loss_pair2.item(), rel=1e-5, abs=1e-6)
+
+
+def test_concise_dpo_strict_900_gate_and_speedup_dominance() -> None:
+    """(d) natural_concise_winners strictly requires len(rc) <= 900 (rejecting 2500-char verbose traces even when
+    total chars < 4800); Priority-2 requires sp_w >= 1.0 AND sp_l <= sp_w (0.96x NEVER beats 1.01x)."""
+    # 1. 2500-char reasoning with short kernel (<4800 total chars) MUST be rejected as concise winner!
+    c_verbose_w = _make_coder(coder_id="w_2500", slot_id="NULL_PLAN", speedup_vs_compile=1.25, n_spills=0)
+    c_trunc_l = _make_coder(
+        coder_id="l_trunc",
+        slot_id="NULL_PLAN",
+        reward=-1.0,
+        advantage=-1.0,
+        sdpg_gate=0,
+        ast_passed=False,
+        correctness_passed=False,
+        speedup_vs_compile=0.0,
+        completion="```python\nimport triton\n# truncated",
+    )
+    assert len("R" * 2500) + len(c_verbose_w.completion) < 4800
+    hist_2500 = {
+        (c_verbose_w.student_prompt, c_verbose_w.completion): (
+            "R" * 2500,
+            c_verbose_w.completion,
+            EOS_RAW_TMPL.format(r="R" * 2500, c=c_verbose_w.completion),
+        ),
+    }
+    _, _, stats_2500 = batches_to_self_distill_rows(
+        [_make_batch("dag_dynamic_shortconv_gated_fuse_s120", [c_verbose_w, c_trunc_l])],
+        hist_2500,
+        num_plans=3,
+        enable_dpo_pairs=True,
+        concise_dpo=True,
+    )
+    assert stats_2500["concise_dpo_pairs_created"] == 0
+
+    # 2. Priority-2 speedup dominance: 0.96x concise kernel MUST NOT beat 1.01x verbose kernel (nor 0.90x in P2)!
+    c_w_096 = _make_coder(coder_id="w_096", slot_id="NULL_PLAN", speedup_vs_compile=0.96, n_spills=0)
+    c_l_101 = _make_coder(
+        coder_id="l_101",
+        slot_id="NULL_PLAN",
+        reward=1.5,
+        advantage=-0.1,
+        sdpg_gate=0,
+        speedup_vs_compile=1.01,
+        n_spills=0,
+        code=CLEAN_KERNEL.replace("BLOCK=1024", "BLOCK=512"),
+    )
+    c_l_090 = _make_coder(
+        coder_id="l_090",
+        slot_id="NULL_PLAN",
+        reward=1.2,
+        advantage=-0.2,
+        sdpg_gate=0,
+        speedup_vs_compile=0.90,
+        n_spills=0,
+        code=CLEAN_KERNEL.replace("BLOCK=1024", "BLOCK=256"),
+    )
+    hist_dom = {
+        (c_w_096.student_prompt, c_w_096.completion): (
+            "W" * 200,
+            c_w_096.completion,
+            EOS_RAW_TMPL.format(r="W" * 200, c=c_w_096.completion),
+        ),
+        (c_l_101.student_prompt, c_l_101.completion): (
+            "V" * 1400,
+            c_l_101.completion,
+            EOS_RAW_TMPL.format(r="V" * 1400, c=c_l_101.completion),
+        ),
+        (c_l_090.student_prompt, c_l_090.completion): (
+            "V" * 1400,
+            c_l_090.completion,
+            EOS_RAW_TMPL.format(r="V" * 1400, c=c_l_090.completion),
+        ),
+    }
+    _, _, stats_096_vs_101 = batches_to_self_distill_rows(
+        [_make_batch("dag_dynamic_shortconv_gated_fuse_s121", [c_w_096, c_l_101])],
+        hist_dom,
+        num_plans=3,
+        enable_dpo_pairs=True,
+        concise_dpo=True,
+    )
+    assert stats_096_vs_101["concise_dpo_pairs_created"] == 0
+
+    _, _, stats_096_vs_090 = batches_to_self_distill_rows(
+        [_make_batch("dag_dynamic_shortconv_gated_fuse_s122", [c_w_096, c_l_090])],
+        hist_dom,
+        num_plans=3,
+        enable_dpo_pairs=True,
+        concise_dpo=True,
+    )
+    assert stats_096_vs_090["concise_dpo_pairs_created"] == 0  # P2 requires sp_w >= 1.0!
+
+    # Against Priority-1 truncated AST-fail loser, sp_w=0.88 (>=0.85) IS allowed!
+    c_w_088 = _make_coder(coder_id="w_088", slot_id="NULL_PLAN", speedup_vs_compile=0.88, n_spills=0)
+    hist_088 = {
+        (c_w_088.student_prompt, c_w_088.completion): (
+            "W" * 200,
+            c_w_088.completion,
+            EOS_RAW_TMPL.format(r="W" * 200, c=c_w_088.completion),
+        ),
+    }
+    _, _, stats_088_p1 = batches_to_self_distill_rows(
+        [_make_batch("dag_dynamic_shortconv_gated_fuse_s123", [c_w_088, c_trunc_l])],
+        hist_088,
+        num_plans=3,
+        enable_dpo_pairs=True,
+        concise_dpo=True,
+    )
+    assert stats_088_p1["concise_dpo_pairs_created"] == 1
+
+
+def test_replay_strict_30pct_cap_after_energy_is_and_adaptive_resume_used_ids(tmp_path: Path) -> None:
+    """(e) assemble_round_training_rows runs Energy-IS on round_rows FIRST so replay stays strictly <=30% of
+    the actual trained batch, and seed_resume_replay_and_used_ids seeds used_ids from --resume_replay_jsonl."""
+    buf = VerifiedReplayBuffer(max_reasoning_chars=850)
+    # Seed buffer with 30 ultra-high-advantage replay entries (previously Energy-IS kept all of them -> 46.2%!).
+    for i in range(30):
+        assert buf.add(
+            {
+                "id": f"rep_{i}",
+                "problem_id": f"dag_fused_rope_qk_norm_scale_s{500 + i}",
+                "role": "coder",
+                "turn": 0,
+                "is_plan_to_1shot": False,
+                "correctness_passed": True,
+                "ast_passed": True,
+                "whitecircle_flagged": False,
+                "n_spills": 0,
+                "speedup_vs_compile": 2.0,
+                "advantage": 10.0,
+                "confidence": 1.0,
+                "pair_role": 0,
+                "sft_weight": 1.0,
+                "opd_weight": 0.0,
+                "reasoning_chars": 200,
+            }
+        )
+
+    # Current round has 40 modest-advantage rows -> Energy-IS (0.5) keeps 20 rows -> replay <= floor(0.30 * 20) = 6!
+    round_rows = [
+        {
+            "id": f"curr_{i}",
+            "problem_id": f"dag_dynamic_shortconv_gated_fuse_s{700 + i}",
+            "role": "coder",
+            "turn": 0,
+            "is_plan_to_1shot": False,
+            "correctness_passed": True,
+            "ast_passed": True,
+            "whitecircle_flagged": False,
+            "n_spills": 0,
+            "speedup_vs_compile": 1.10,
+            "advantage": 0.1,
+            "confidence": 0.5,
+            "pair_role": 0,
+            "sft_weight": 1.0,
+            "opd_weight": 0.0,
+            "reasoning_chars": 200,
+        }
+        for i in range(40)
+    ]
+    candidate_rows, replay_rows, ei_stats, rep_stats = assemble_round_training_rows(
+        round_rows,
+        buf,
+        energy_is_keep_frac=0.5,
+        max_replay_fraction=0.30,
+        seed=42,
+    )
+    assert ei_stats["bypassed"] is False
+    assert ei_stats["kept_rows"] == 20
+    assert len(replay_rows) == 6
+    assert len(candidate_rows) == 26
+    assert len(replay_rows) / len(candidate_rows) <= 0.30
+    assert rep_stats["fraction_of_trained"] <= 0.30
+
+    # Verify seed_resume_replay_and_used_ids seeds used_ids under adaptive_family_sampling=True and leaves empty when False.
+    resume_file = tmp_path / "prev_round.jsonl"
+    resume_rows = [
+        {
+            "id": "dag_fused_rope_qk_norm_scale_s901_c0",
+            "problem_id": "dag_fused_rope_qk_norm_scale_s901",
+            "role": "coder",
+            "turn": 0,
+            "correctness_passed": True,
+            "ast_passed": True,
+            "n_spills": 0,
+            "speedup_vs_compile": 1.30,
+            "pair_role": 0,
+            "sft_weight": 1.0,
+            "reasoning_chars": 300,
+        },
+        {
+            "id": "dag_dynamic_shortconv_gated_fuse_s902_dpo_l",
+            "problem_id": "dag_dynamic_shortconv_gated_fuse_s902",
+            "role": "coder",
+            "turn": 0,
+            "correctness_passed": True,
+            "ast_passed": True,
+            "n_spills": 0,
+            "speedup_vs_compile": 0.80,
+            "pair_role": -1,
+            "sft_weight": 0.0,
+            "reasoning_chars": 300,
+        },
+    ]
+    resume_file.write_text("\n".join(json.dumps(r) for r in resume_rows) + "\n", encoding="utf-8")
+
+    buf_a = VerifiedReplayBuffer(max_reasoning_chars=850)
+    admitted_a, used_a = seed_resume_replay_and_used_ids(
+        buf_a, str(resume_file), adaptive_family_sampling=True
+    )
+    assert admitted_a == 1  # only non-loser >=1.0x admitted to replay buffer
+    assert used_a == {"dag_fused_rope_qk_norm_scale_s901", "dag_dynamic_shortconv_gated_fuse_s902"}
+
+    buf_b = VerifiedReplayBuffer(max_reasoning_chars=850)
+    admitted_b, used_b = seed_resume_replay_and_used_ids(
+        buf_b, str(resume_file), adaptive_family_sampling=False
+    )
+    assert admitted_b == 1
+    assert used_b == set()
+
+    # Verify 1.25x think-cap jitter auto-lifts coder_max_tokens to preserve full coder_code_cap=1728.
+    args_jitter = bakeoff_parse_args(
+        ["--train_dataset", "t.jsonl", "--num_plans", "3", "--training_think_cap", "--output_dir", "/tmp/o"]
+    )
+    _, eff_c_max = _resolve_effective_role_max_tokens(args_jitter)
+    assert eff_c_max is not None and eff_c_max >= int(args_jitter.coder_think_cap * 1.25) + args_jitter.coder_code_cap + 8
+
+
+def test_build_v4_cold_start_rejects_dpo_losers_and_zero_sft(tmp_path: Path) -> None:
+    """(f) build_v4_cold_start.py strictly rejects pair_role < 0 and sft_weight <= 0.0 rows."""
+    src_jsonl = tmp_path / "round_train.jsonl"
+    base_msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Write a Triton kernel for arch='SM90'."},
+        {"role": "assistant", "content": f"```python\n{CLEAN_KERNEL}\n```"},
+    ]
+    rows_in = [
+        {
+            "id": "dag_dynamic_shortconv_gated_fuse_s9901_w",
+            "problem_id": "dag_dynamic_shortconv_gated_fuse_s9901",
+            "role": "coder",
+            "correctness_passed": True,
+            "ast_passed": True,
+            "whitecircle_flagged": False,
+            "n_spills": 0,
+            "speedup_vs_compile": 1.35,
+            "pair_role": 1,
+            "sft_weight": 1.0,
+            "messages": base_msgs,
+        },
+        {
+            "id": "dag_dynamic_shortconv_gated_fuse_s9902_dpo_l",
+            "problem_id": "dag_dynamic_shortconv_gated_fuse_s9902",
+            "role": "coder",
+            "correctness_passed": True,
+            "ast_passed": True,
+            "whitecircle_flagged": False,
+            "n_spills": 0,
+            "speedup_vs_compile": 1.25,
+            "pair_role": -1,
+            "sft_weight": 0.0,
+            "messages": base_msgs,
+        },
+        {
+            "id": "dag_dynamic_shortconv_gated_fuse_s9903_zero_sft",
+            "problem_id": "dag_dynamic_shortconv_gated_fuse_s9903",
+            "role": "coder",
+            "correctness_passed": True,
+            "ast_passed": True,
+            "whitecircle_flagged": False,
+            "n_spills": 0,
+            "speedup_vs_compile": 1.40,
+            "pair_role": 0,
+            "sft_weight": 0.0,
+            "messages": base_msgs,
+        },
+    ]
+    src_jsonl.write_text("\n".join(json.dumps(r) for r in rows_in) + "\n", encoding="utf-8")
+
+    out_rows, summary = build_cold_start_rows([src_jsonl], eval_paths=[], min_speedup=1.0)
+    assert len(out_rows) == 1
+    assert out_rows[0]["problem_id"] == "dag_dynamic_shortconv_gated_fuse_s9901"
+    assert summary["rejected"]["dpo_loser_or_zero_sft"] == 2
 
 
 if __name__ == "__main__":

@@ -96,9 +96,9 @@ def load_local_hf_model_and_tokenizer(
     from halo.model_loading.finalization import finalize_loaded_model  # noqa: PLC0415
     from halo.model_loading.model_preparation import (  # noqa: PLC0415
         apply_family_patches,
-        ensure_cudnn_sdpa_off_on_affected_hopper,
         resolve_build_config,
     )
+    from halo.models.attention.backend_setup import ensure_cudnn_sdpa_off_on_affected_hopper  # noqa: PLC0415
     from halo.models.attention.gpt_oss_sinks import SinksPolicy  # noqa: PLC0415
     from halo.models.attention.selection import resolve_attn_implementation  # noqa: PLC0415
     from halo.models.families.inkling2 import apply_inkling2_patches  # noqa: PLC0415
@@ -662,7 +662,7 @@ class LocalInklingGenerator:
         self.prefill_token_budget = max(0, int(prefill_token_budget))
         self.prefill_batch_size = max(1, int(prefill_batch_size)) if prefill_batch_size is not None else None
         self.compact_finished = bool(compact_finished)
-        self.raw_history: dict[tuple[str, str], tuple[str, str, str]] = {}
+        self.raw_history: dict[tuple[str, str], tuple[str, str, str, dict[str, Any]]] = {}
         self._role_stats: dict[str, dict[str, Any]] = {}
         self._ct_id, self._end_msg_id, self._msg_model_id = self._resolve_special_ids()
         self.reset_stats()
@@ -756,10 +756,13 @@ class LocalInklingGenerator:
         think_proc: ThinkCapTransitionProcessor | None,
         eff_prefill_bs: int,
         trim_fn: Any,
+        forced_rows_out: list[bool] | None = None,
     ) -> tuple[list[tuple[list[int], bool]], int, int]:
         """Eager DynamicCache decode with batch-chunked prefill and mid-decode finished-row KV compaction."""
         real_bs = int(input_ids.size(0))
         if max_new_tokens <= 0:
+            if forced_rows_out is not None:
+                forced_rows_out[:] = [False] * real_bs
             return [([], False)] * real_bs, 0, 0
 
         device = input_ids.device
@@ -895,6 +898,8 @@ class LocalInklingGenerator:
             cache = _extract_cache_from_outputs(step_out)
 
         per_row = [trim_fn(generated_by_orig[i]) for i in range(real_bs)]
+        if forced_rows_out is not None:
+            forced_rows_out[:] = forced_by_orig
         return per_row, sum(1 for v in forced_by_orig if v), compactions
 
     def set_seed(self, seed: int) -> None:
@@ -1022,6 +1027,7 @@ class LocalInklingGenerator:
         device: torch.device,
         gen_step: int,
         trim_fn: Any,
+        forced_rows_out: list[bool] | None = None,
     ) -> tuple[list[tuple[list[int], bool]], int, int]:
         """Fallback 2-phase think-cap for stub models that ignore logits_processor or lack single special IDs."""
         if seq_1 is None:
@@ -1035,6 +1041,7 @@ class LocalInklingGenerator:
         prompt_w1 = input_ids.size(1)
 
         chunk_forced = 0
+        forced_by_row: list[bool] = [False] * real_bs
         p2_rows: list[int] = []
         p2_prefixes: list[list[int]] = []
         p1_gen_by_row: list[list[int]] = []
@@ -1051,6 +1058,7 @@ class LocalInklingGenerator:
             )
             if not has_ct_1:
                 chunk_forced += 1
+                forced_by_row[b_i] = True
                 if self._ct_id is not None and self._msg_model_id is not None:
                     if self._end_msg_id is not None and (not g1 or g1[-1] != self._end_msg_id):
                         g1 = [*g1, self._end_msg_id, self._msg_model_id, self._ct_id]
@@ -1105,6 +1113,8 @@ class LocalInklingGenerator:
                 per_row_gen_ids.append((p1_gen_by_row[b_i], True))
             else:
                 per_row_gen_ids.append(p2_tails[b_i])
+        if forced_rows_out is not None:
+            forced_rows_out[:] = forced_by_row
         return per_row_gen_ids, chunk_forced, gen_step
 
     def __call__(self, prompts: list[str]) -> list[str]:
@@ -1301,6 +1311,7 @@ class LocalInklingGenerator:
                             torch.cuda.synchronize()
                         t_gen = time.perf_counter()
                         chunk_forced = 0
+                        chunk_forced_rows: list[bool] = [False] * real_bs
                         chunk_compactions = 0
                         eff_prefill_bs = real_bs
                         per_row_gen_ids: list[tuple[list[int], bool]] = []
@@ -1330,6 +1341,7 @@ class LocalInklingGenerator:
                                 device=device,
                                 gen_step=gen_step,
                                 trim_fn=_trim_gen,
+                                forced_rows_out=chunk_forced_rows,
                             )
                         elif use_compacting_decode:
                             assert eos_id is not None
@@ -1345,6 +1357,7 @@ class LocalInklingGenerator:
                                 think_proc=think_proc,
                                 eff_prefill_bs=eff_prefill_bs,
                                 trim_fn=_trim_gen,
+                                forced_rows_out=chunk_forced_rows,
                             )
                         else:
                             prefill_ctx = (
@@ -1371,10 +1384,12 @@ class LocalInklingGenerator:
                                     device=device,
                                     gen_step=gen_step,
                                     trim_fn=_trim_gen,
+                                    forced_rows_out=chunk_forced_rows,
                                 )
                             else:
                                 if think_proc is not None:
                                     chunk_forced = think_proc.forced_count(valid_rows=real_bs)
+                                    chunk_forced_rows = think_proc.forced_rows(valid_rows=real_bs)
                                 for b_i in range(real_bs):
                                     per_row_gen_ids.append(_trim_gen(seq_out[b_i, prompt_w:].tolist()))
 
@@ -1415,12 +1430,18 @@ class LocalInklingGenerator:
 
                             reasoning, content = parse_inkling_raw_completion(raw_txt)
                             out_text = content or _INKLING_SPECIAL_RE.sub("", raw_txt).strip()
+                            was_forced_cap = bool(chunk_forced_rows[b_i]) if b_i < len(chunk_forced_rows) else False
                             hist_key = (orig_prompt, out_text)
                             prev_hist = self.raw_history.get(hist_key)
                             if prev_hist is None or (
                                 bool(reasoning) and (not prev_hist[0] or len(reasoning) >= len(prev_hist[0]))
                             ):
-                                self.raw_history[hist_key] = (reasoning, content, raw_txt)
+                                self.raw_history[hist_key] = (
+                                    reasoning,
+                                    content,
+                                    raw_txt,
+                                    {"forced_think_cap": was_forced_cap},
+                                )
                             outputs_out[orig_idx] = out_text
                         rs["forced_think_caps"] += chunk_forced
                         rs["wall_s"] += dt_gen

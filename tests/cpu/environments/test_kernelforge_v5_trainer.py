@@ -341,14 +341,14 @@ def test_v5_dpo_crossing_pair_rules() -> None:
     """Zero-spill >=1.05x winner pairs with slow-correct <0.95x loser iff gap >= 0.12; legacy <0.85x/spill rules preserved."""
     code_alt = CLEAN_KERNEL_A.replace("BLOCK=1024", "BLOCK=512")
 
-    # (A) V5 crossing pair: 1.08x zero-spill winner vs 0.90x zero-spill correct loser (gap=0.18 >= 0.12) -> PAIRED!
+    # (A) V5 crossing pair: 1.08x zero-spill winner vs 0.90x zero-spill correct loser (same prompt, gap=0.18 >= 0.12) -> PAIRED!
     b_cross = _make_batch(
         "dag_fused_rope_qk_norm_scale_s10",
         [
-            _make_coder(coder_id="w", reward=1.9, advantage=0.8, sdpg_gate=1, speedup_vs_compile=1.08, n_spills=0),
+            _make_coder(coder_id="w", slot_id="NULL_PLAN", reward=1.9, advantage=0.8, sdpg_gate=1, speedup_vs_compile=1.08, n_spills=0),
             _make_coder(
                 coder_id="l_sub",
-                slot_id="plan_1",
+                slot_id="NULL_PLAN",
                 reward=1.1,
                 advantage=-0.3,
                 sdpg_gate=0,
@@ -367,14 +367,14 @@ def test_v5_dpo_crossing_pair_rules() -> None:
     assert l_rows[0]["speedup_vs_compile"] == pytest.approx(0.90)
     assert l_rows[0]["sft_weight"] == 0.0 and l_rows[0]["opd_weight"] == 0.0 and l_rows[0]["confidence"] == 0.0
 
-    # (B) Exact boundary gap: 1.06x vs 0.94x (gap=0.12, tests IEEE-754 float boundary!) -> PAIRED!
+    # (B) Exact boundary gap: 1.06x vs 0.94x (same prompt, gap=0.12, tests IEEE-754 float boundary!) -> PAIRED!
     b_edge = _make_batch(
         "dag_fused_rope_qk_norm_scale_s11",
         [
-            _make_coder(coder_id="w", reward=1.8, advantage=0.6, sdpg_gate=1, speedup_vs_compile=1.06, n_spills=0),
+            _make_coder(coder_id="w", slot_id="NULL_PLAN", reward=1.8, advantage=0.6, sdpg_gate=1, speedup_vs_compile=1.06, n_spills=0),
             _make_coder(
                 coder_id="l_edge",
-                slot_id="plan_1",
+                slot_id="NULL_PLAN",
                 reward=1.1,
                 advantage=-0.2,
                 sdpg_gate=0,
@@ -387,14 +387,14 @@ def test_v5_dpo_crossing_pair_rules() -> None:
     _, _, stats_b = batches_to_self_distill_rows([b_edge], {}, num_plans=3, enable_dpo_pairs=True)
     assert stats_b["dpo_pairs_created"] == 1
 
-    # (C) Gap too small: 1.05x vs 0.94x (gap=0.11 < 0.12) -> NOT paired!
+    # (C) Gap too small: 1.05x vs 0.94x (same prompt, gap=0.11 < 0.12) -> NOT paired!
     b_narrow = _make_batch(
         "dag_fused_rope_qk_norm_scale_s12",
         [
-            _make_coder(coder_id="w", reward=1.8, advantage=0.6, sdpg_gate=1, speedup_vs_compile=1.05, n_spills=0),
+            _make_coder(coder_id="w", slot_id="NULL_PLAN", reward=1.8, advantage=0.6, sdpg_gate=1, speedup_vs_compile=1.05, n_spills=0),
             _make_coder(
                 coder_id="l_close",
-                slot_id="plan_1",
+                slot_id="NULL_PLAN",
                 reward=1.1,
                 advantage=-0.2,
                 sdpg_gate=0,
@@ -407,14 +407,14 @@ def test_v5_dpo_crossing_pair_rules() -> None:
     _, _, stats_c = batches_to_self_distill_rows([b_narrow], {}, num_plans=3, enable_dpo_pairs=True)
     assert stats_c["dpo_pairs_created"] == 0
 
-    # (D) Winner < 1.05x against 0.88x zero-spill loser (gap=0.15, but winner=1.03 < 1.05) -> NOT paired!
+    # (D) Winner < 1.05x against 0.88x zero-spill loser (same prompt, gap=0.15, but winner=1.03 < 1.05) -> NOT paired!
     b_low_w = _make_batch(
         "dag_fused_rope_qk_norm_scale_s13",
         [
-            _make_coder(coder_id="w", reward=1.6, advantage=0.5, sdpg_gate=1, speedup_vs_compile=1.03, n_spills=0),
+            _make_coder(coder_id="w", slot_id="NULL_PLAN", reward=1.6, advantage=0.5, sdpg_gate=1, speedup_vs_compile=1.03, n_spills=0),
             _make_coder(
                 coder_id="l_88",
-                slot_id="plan_1",
+                slot_id="NULL_PLAN",
                 reward=1.0,
                 advantage=-0.2,
                 sdpg_gate=0,
@@ -427,14 +427,14 @@ def test_v5_dpo_crossing_pair_rules() -> None:
     _, _, stats_d = batches_to_self_distill_rows([b_low_w], {}, num_plans=3, enable_dpo_pairs=True)
     assert stats_d["dpo_pairs_created"] == 0
 
-    # (E) Loser >= 0.95x (0.96x zero-spill) even with huge winner 1.30x -> NOT paired!
+    # (E) Loser >= 0.95x (0.96x zero-spill) even with huge winner 1.30x (same prompt) -> NOT paired!
     b_fast_l = _make_batch(
         "dag_fused_rope_qk_norm_scale_s14",
         [
-            _make_coder(coder_id="w", reward=2.1, advantage=0.9, sdpg_gate=1, speedup_vs_compile=1.30, n_spills=0),
+            _make_coder(coder_id="w", slot_id="NULL_PLAN", reward=2.1, advantage=0.9, sdpg_gate=1, speedup_vs_compile=1.30, n_spills=0),
             _make_coder(
                 coder_id="l_96",
-                slot_id="plan_1",
+                slot_id="NULL_PLAN",
                 reward=1.3,
                 advantage=-0.2,
                 sdpg_gate=0,
@@ -451,10 +451,10 @@ def test_v5_dpo_crossing_pair_rules() -> None:
     b_spill_w = _make_batch(
         "dag_fused_rope_qk_norm_scale_s15",
         [
-            _make_coder(coder_id="w", reward=1.9, advantage=0.8, sdpg_gate=1, speedup_vs_compile=1.25, n_spills=1),
+            _make_coder(coder_id="w", slot_id="NULL_PLAN", reward=1.9, advantage=0.8, sdpg_gate=1, speedup_vs_compile=1.25, n_spills=1),
             _make_coder(
                 coder_id="l_88",
-                slot_id="plan_1",
+                slot_id="NULL_PLAN",
                 reward=1.0,
                 advantage=-0.2,
                 sdpg_gate=0,
@@ -467,14 +467,14 @@ def test_v5_dpo_crossing_pair_rules() -> None:
     _, _, stats_f = batches_to_self_distill_rows([b_spill_w], {}, num_plans=3, enable_dpo_pairs=True)
     assert stats_f["dpo_pairs_created"] == 0
 
-    # (G) Legacy severe loser (<0.85x) still pairs with >=1.00x (even <1.05x) zero-spill winner!
+    # (G) Legacy severe loser (<0.85x) still pairs with >=1.00x (even <1.05x) zero-spill winner (same prompt)!
     b_legacy = _make_batch(
         "dag_fused_rope_qk_norm_scale_s16",
         [
-            _make_coder(coder_id="w", reward=1.5, advantage=0.6, sdpg_gate=1, speedup_vs_compile=1.01, n_spills=0),
+            _make_coder(coder_id="w", slot_id="NULL_PLAN", reward=1.5, advantage=0.6, sdpg_gate=1, speedup_vs_compile=1.01, n_spills=0),
             _make_coder(
                 coder_id="l_75",
-                slot_id="plan_1",
+                slot_id="NULL_PLAN",
                 reward=0.6,
                 advantage=-0.6,
                 sdpg_gate=0,
