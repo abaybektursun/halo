@@ -26,10 +26,6 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import (
 )
 
 from halo.distributed.expert_parallel.families.inkling2 import EPInkling2LoopMoELayer
-from halo.distributed.expert_parallel.moe_layer.expert_lora import (
-    expert_lora_layers,
-    gather_and_pack_expert_wire_adapters,
-)
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.kernels import block_attn_residual, fused_glu, message_gate, short_conv
 from halo.kernels.block_attn_residual import fused_block_attention_residual
@@ -43,9 +39,6 @@ from halo.models.attention.inkling2_relative_flex import (
     register_inkling2_relative_flex,
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
-from halo.models.moe.expert_lora_spec import ExpertLoraSpec
-from halo.trainers.grpo.rollout.adapter_sync import _build_hub_respeller, _engine_expert_adapters
-from halo.weight_sync.adapter_payload import wire_adapter_tensors
 from tests.common.composite_rows import composite_model_and_rows
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
@@ -898,38 +891,6 @@ def test_fused_grad_norm_parity() -> None:
     assert torch.isinf(n_inf) and torch.equal(inf_shards[0], torch.zeros_like(inf_shards[0]))
 
 
-def test_adapter_pack_gpu_parity() -> None:
-    """Coalesced GPU expert wire packing matches Halo's CPU reference bit for bit on EP1 Inkling2Loop adapters."""
-    torch.manual_seed(71)
-    cfg = Inkling2LoopTextConfig(**TINY_INKLING2_LOOP_TEXT)
-    base = Inkling2LoopForCausalLM(cfg).to(device=DEV, dtype=torch.bfloat16)
-    ep_cfg = single_process_ep_config(
-        cfg.n_routed_experts,
-        expert_lora=ExpertLoraSpec(r=8, alpha=16),
-    )
-    apply_ep_layers(base, ep_cfg)
-    for name, p in base.named_parameters():
-        if "lora_" in name:
-            with torch.no_grad():
-                p.normal_(std=0.2)
-
-    scaling = 2.0
-    respell = _build_hub_respeller(base)
-    got_wire = gather_and_pack_expert_wire_adapters(base, scaling=scaling, respell=respell)
-    assert got_wire is not None and len(got_wire) > 0
-
-    cpu_gathered = {}
-    for layer_name, layer in expert_lora_layers(base):
-        for attr_name, ckpt_key in layer._expert_lora_slots():
-            cpu_gathered[f"{layer_name}.{ckpt_key}"] = getattr(layer, attr_name).data.detach().cpu().clone()
-    ref_wire = wire_adapter_tensors(_engine_expert_adapters(base, cpu_gathered), scaling)
-
-    assert got_wire.keys() == ref_wire.keys()
-    for key in ref_wire:
-        assert got_wire[key].device.type == "cpu" and got_wire[key].dtype == torch.bfloat16
-        assert torch.equal(got_wire[key].view(torch.int16), ref_wire[key].view(torch.int16)), key
-
-
 def _measure_fwd_bwd(fn, clear_fn, warmup: int = 2, iters: int = 5) -> tuple[float, float] | None:
     """Returns ``(mean_ms, peak_gib)`` or ``None`` if CUDA OOMs."""
     try:
@@ -1053,7 +1014,6 @@ def run(ctx) -> dict:
     record_check(checks, "batched_inkling2_relative_flex_parity", test_batched_inkling2_relative_flex_parity)
     record_check(checks, "short_conv_parity", test_short_conv_parity)
     record_check(checks, "fused_grad_norm_parity", test_fused_grad_norm_parity)
-    record_check(checks, "adapter_pack_gpu_parity", test_adapter_pack_gpu_parity)
     record_check(checks, "inkling2_loop_10step_sft_lora_parity", test_inkling2_loop_10step_sft_lora_parity)
     record_check(checks, "inkling2_loop_vlm_lce_parity", test_inkling2_loop_vlm_lce_parity)
     if args.bench:

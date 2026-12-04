@@ -27,7 +27,6 @@ from halo.checkpoint.weights_source import weights_read_at, weights_read_from
 from halo.configs.grpo_environmental import AsyncRolloutConfig
 from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     expert_lora_layers,
-    gather_and_pack_expert_wire_adapters,
     gather_expert_lora_adapters,
     model_has_expert_lora,
 )
@@ -218,7 +217,7 @@ def _unservable_expert_lora(model: torch.nn.Module, config: Mapping, expert: Exp
     the model and the attention adapters' rank and scaling: one adapter config carries both."""
     reasons = []
     model_types = config_model_types(getattr(base_transformers_model(model), "config", None))
-    if not client_cls.serves_expert_adapters(model_types):
+    if not client_cls.ADAPTER_EXPERT_MODEL_TYPES.intersection(model_types):
         reasons.append(
             f"native expert LoRA: {_resolve_server_name(model_types, client_cls)} serves no routed-expert adapter on "
             f"this model"
@@ -602,37 +601,16 @@ class AdapterSync:
         forwarding = is_global_main_process()
         guard = DeferredRankFailure(f"Adapter load of {name} onto the rollout servers")
         state = gather_adapter_state(find_peft_model(model), retain=forwarding)
-        respell = _build_hub_respeller(model)
-        # GPU fast path transforms expert LoRAs directly into wire layout + 1 pinned DMA; fallback on CPU / mixed dtype.
-        expert_wire = guard.run(
-            partial(
-                gather_and_pack_expert_wire_adapters,
-                model,
-                scaling=self.serving.scaling,
-                respell=respell,
-                retain=forwarding,
-            )
-        )
-        experts = {} if expert_wire is not None else gather_expert_lora_adapters(model, retain=forwarding)
+        experts = gather_expert_lora_adapters(model, retain=forwarding)
         if forwarding:
-            guard.run(partial(self._send, model, name, state, experts, expert_wire=expert_wire))
-        del state, experts, expert_wire
+            guard.run(partial(self._send, model, name, state, experts))
+        del state, experts
         guard.reject()
 
     def _send(
-        self,
-        model: torch.nn.Module,
-        name: str,
-        state: dict[str, torch.Tensor],
-        experts: dict[str, torch.Tensor],
-        *,
-        expert_wire: dict[str, torch.Tensor] | None = None,
+        self, model: torch.nn.Module, name: str, state: dict[str, torch.Tensor], experts: dict[str, torch.Tensor]
     ) -> None:
-        if expert_wire is not None:
-            wire = {**wire_adapter_tensors(_hub_adapter_state(model, state), self.serving.scaling), **expert_wire}
-            config = build_adapter_config(rank=self.serving.rank, target_modules=self.serving.modules)
-        else:
-            wire, config = build_engine_adapter(model, self.serving, state, experts)
+        wire, config = build_engine_adapter(model, self.serving, state, experts)
         if self.adapter_dir is None:
             payload = serialize_adapter_tensors(wire)
         else:

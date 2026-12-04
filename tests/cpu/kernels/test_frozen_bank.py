@@ -189,7 +189,6 @@ def fused_launches(monkeypatch):
     ("on_cuda", "in_features", "expected"),
     [
         (True, FUSED_DEQUANT_BLOCK, True),
-        (True, 9 * FUSED_DEQUANT_BLOCK, True),
         (True, 18 * FUSED_DEQUANT_BLOCK, True),
         (True, FUSED_DEQUANT_BLOCK // 2, False),
         (True, FUSED_DEQUANT_BLOCK + 32, False),

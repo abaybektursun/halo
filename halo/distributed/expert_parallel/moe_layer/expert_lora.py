@@ -9,12 +9,10 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 
 from halo.checkpoint.adapters import adapter_layout_mismatch, expert_lora_checkpoint_keys
 from halo.distributed.expert_parallel.config import EPConfig
-from halo.kernels.adapter_pack import pack_expert_checkpoint_adapters_gpu, pack_expert_wire_adapters_gpu
 from halo.kernels.grouped_mm import GROUPED_MM_STRIDE_ALIGNMENT_BYTES
 from halo.models.moe.expert_lora_spec import EXPERT_LORA_SUFFIXES
 from halo.runtime.collectives import all_gather_cat
@@ -149,123 +147,15 @@ def model_has_expert_lora(model: nn.Module) -> bool:
     return bool(expert_lora_layers(model))
 
 
-def _coalesce_local_expert_loras(model: nn.Module):
-    """Collect materialized local expert LoRA tensors on every rank in layer/slot order for batched EP gather."""
-    collected: list[tuple[str, str, torch.Tensor, object, int]] = []
-    for layer_name, layer in expert_lora_layers(model):
-        ep_group, ep_size = layer.ep_config.dispatch_ep_group, layer.ep_config.ep_size
-        for attr_name, ckpt_key in layer._expert_lora_slots():
-            local = materialize_dtensor(getattr(layer, attr_name).data).detach()
-            collected.append((f"{layer_name}.{ckpt_key}", local, ep_group, ep_size))
-    return collected
-
-
-def _gather_coalesced_expert_ranks(
-    collected: list[tuple[str, torch.Tensor, object, int]],
-) -> tuple[list[tuple[str, tuple[int, ...], list[torch.Tensor]]], int, torch.dtype, torch.device] | None:
-    """Perform a single ``all_gather_into_tensor`` over contiguous CUDA expert LoRA buffers when uniform."""
-    if not collected:
-        return None
-    _, first, ep_group, ep_size = collected[0]
-    device, dtype = first.device, first.dtype
-    if device.type != "cuda" or dtype not in (torch.bfloat16, torch.float16, torch.float32):
-        return None
-    if any(
-        t.device != device or t.dtype != dtype or grp is not ep_group or sz != ep_size for _, t, grp, sz in collected
-    ):
-        return None
-    contiguous = [t if t.is_contiguous() else t.contiguous() for _, t, _, _ in collected]
-    if ep_size > 1:
-        if not dist.is_initialized():
-            return None
-        local_flat = (
-            torch.cat([t.reshape(-1) for t in contiguous]) if len(contiguous) > 1 else contiguous[0].reshape(-1)
-        )
-        gathered = torch.empty((ep_size, local_flat.numel()), dtype=dtype, device=device)
-        dist.all_gather_into_tensor(gathered, local_flat, group=ep_group)
-        per_tensor: list[tuple[str, tuple[int, ...], list[torch.Tensor]]] = []
-        off = 0
-        for (full_key, _, _, _), t in zip(collected, contiguous, strict=True):
-            n = t.numel()
-            shape = tuple(t.shape)
-            per_tensor.append((full_key, shape, [gathered[r, off : off + n].view(shape) for r in range(ep_size)]))
-            off += n
-        return per_tensor, ep_size, dtype, device
-    per_tensor = [(k, tuple(t.shape), [t]) for (k, _, _, _), t in zip(collected, contiguous, strict=True)]
-    return per_tensor, 1, dtype, device
-
-
 def gather_expert_lora_adapters(model: nn.Module, *, retain: bool = True) -> dict[str, torch.Tensor]:
-    """COLLECTIVE. Every EP layer's expert adapters on CPU via coalesced GPU gather + one pinned DMA on CUDA;
-    ``retain=False`` joins every gather and keeps nothing."""
-    collected = _coalesce_local_expert_loras(model)
-    if not collected:
-        return {}
-    # Note: _coalesce_local_expert_loras has already run materialize_dtensor collectives for every slot.
-    first_key, first_t, ep_group, ep_size = collected[0]
-    if (
-        first_t.device.type == "cuda"
-        and first_t.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        and all(
-            t.device == first_t.device and t.dtype == first_t.dtype and grp is ep_group and sz == ep_size
-            for _, t, grp, sz in collected
-        )
-        and (ep_size == 1 or dist.is_initialized())
-    ):
-        coalesced = _gather_coalesced_expert_ranks(collected)
-        if not retain or coalesced is None:
-            return {}
-        per_tensor, ep_sz, dt, dev = coalesced
-        return pack_expert_checkpoint_adapters_gpu(per_tensor, ep_size=ep_sz, dtype=dt, device=dev)
-
+    """COLLECTIVE. Every EP layer's expert adapters on CPU. ``retain=False`` joins every gather and keeps nothing;
+    otherwise every rank of a node builds the whole set on the host for one writer (~40 GB/node at ``lora_r: 16`` on a
+    397B-class MoE with 8 ranks/node)."""
     adapters: dict[str, torch.Tensor] = {}
-    for full_key, local, ep_group_i, ep_size_i in collected:
-        gathered = all_gather_cat(local, 0, ep_group_i, ep_size_i)
-        if retain:
-            adapters[full_key] = gathered.contiguous().cpu()
+    for layer_name, layer in expert_lora_layers(model):
+        for key, tensor in layer.gather_expert_lora_state_dict(retain=retain).items():
+            adapters[f"{layer_name}.{key}"] = tensor
     return adapters
-
-
-def gather_and_pack_expert_wire_adapters(
-    model: nn.Module,
-    *,
-    scaling: float,
-    respell,
-    retain: bool = True,
-) -> dict[str, torch.Tensor] | None:
-    """COLLECTIVE. Gather and directly transform CUDA expert LoRA adapters into wire layout on GPU + 1 pinned DMA.
-
-    Returns ``None`` on CPU or unsupported layouts so callers take the generic CPU wire fallback cleanly.
-    """
-    collected = _coalesce_local_expert_loras(model)
-    if not collected:
-        return {}
-    if collected[0][1].device.type != "cuda":
-        return None
-    # Check projection symmetry before collectives/retain so every rank takes or skips the fallback together.
-    if any(
-        k.partition(".experts.")[2].split(".lora_")[0] not in ("gate_up_proj", "down_proj") for k, _, _, _ in collected
-    ):
-        return None
-    coalesced = _gather_coalesced_expert_ranks(collected)
-    if coalesced is None:
-        return None
-    if not retain:
-        return {}
-    per_tensor, ep_sz, _, dev = coalesced
-    wire_specs: list[tuple[str, str, str, tuple[int, ...], list[torch.Tensor]]] = []
-    for full_key, local_shape, rank_tensors in per_tensor:
-        layer_path, _, rest = full_key.partition(".experts.")
-        attr, side = rest.split(".lora_")
-        hub_layer = respell(layer_path)
-        if hub_layer is None:
-            raise ValueError(
-                f"The expert layer {layer_path!r} has no hub spelling the engine could load its adapters under."
-            )
-        weight = "w13_weight" if attr == "gate_up_proj" else "w2_weight"
-        wire_key = f"base_model.model.{hub_layer}.experts.{weight}.lora_{side}.weight"
-        wire_specs.append((wire_key, attr, side, local_shape, rank_tensors))
-    return pack_expert_wire_adapters_gpu(wire_specs, scaling, ep_size=ep_sz, device=dev)
 
 
 def expert_lora_checkpoint_shapes(model: nn.Module) -> dict[str, tuple[int, ...]]:

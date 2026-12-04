@@ -10,8 +10,8 @@ from typing import NoReturn
 import requests
 import torch
 
-from halo.env import allow_inkling2_loop_adapter_sync, parse_flag
-from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS, INKLING2_LOOP, MUSE_SPARK
+from halo.env import parse_flag
+from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS, MUSE_SPARK
 from halo.weight_sync.chunking import describe_chunk
 from halo.weight_sync.clients.base import (
     CLEANUP_TIMEOUT_S,
@@ -166,18 +166,6 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         "vLLM node cannot reach that address, set {env} to an interface routable from the vLLM server (and "
         "NCCL_SOCKET_IFNAME for the data plane on multi-homed hosts)."
     )
-
-    @classmethod
-    def image_for(cls, model_types: Iterable[str]) -> EngineImage | None:
-        if allow_inkling2_loop_adapter_sync() and any(mt in INKLING2_LOOP.model_types for mt in model_types):
-            return cls.INKLING2_IMAGE
-        return super().image_for(model_types)
-
-    @classmethod
-    def serves_expert_adapters(cls, model_types: Iterable[str]) -> bool:
-        if allow_inkling2_loop_adapter_sync() and any(mt in INKLING2_LOOP.model_types for mt in model_types):
-            return True
-        return super().serves_expert_adapters(model_types)
 
     @classmethod
     def image_remedy(cls, model_types: Iterable[str]) -> str:

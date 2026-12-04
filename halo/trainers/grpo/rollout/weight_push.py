@@ -20,7 +20,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, nam
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.lora_fold import lora_folded_data
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, iter_hand_sliced_full
-from halo.env import allow_inkling2_loop_adapter_sync, env_flag, weight_sync_gather_ahead
+from halo.env import env_flag, weight_sync_gather_ahead
 from halo.model_loading.dtype import has_packed_quantized_params
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, neutralized_gpt_oss_sinks, stamped_sinks_policy
 from halo.models.fp8_rollout import Fp8RolloutPlan, RolloutWeightPrecision, fp8_rollout_refusal
@@ -37,7 +37,7 @@ from halo.models.moe.balancing import (
     resolve_balancing_slot,
 )
 from halo.models.moe.config_fields import has_routed_experts
-from halo.models.moe.family_specs import INKLING2_LOOP, MoEFamilySpec, find_moe_family_spec, moe_family_spellings
+from halo.models.moe.family_specs import find_moe_family_spec, moe_family_spellings
 from halo.models.peft_adapters import LoraFolds, adapted_tied_embeddings, lora_fold_targets
 from halo.runtime.collectives import collective_side_stream
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
@@ -236,12 +236,6 @@ def _reject_unservable_model_types(config, backend: str, client_cls) -> None:
         )
 
 
-def _effective_adapter_sync_backends(spec: MoEFamilySpec) -> tuple[str, ...]:
-    if spec is INKLING2_LOOP and allow_inkling2_loop_adapter_sync():
-        return ("vllm",)
-    return spec.adapter_sync_backends
-
-
 def _reject_refused_families(
     families: list[tuple[str, type[EPMoELayerBase]]], client_cls, *, adapter_sync: bool = False
 ) -> None:
@@ -250,10 +244,9 @@ def _reject_refused_families(
     for where, cls in families:
         if cls.FAMILY.weight_sync_refusal is None:
             continue
-        backends = _effective_adapter_sync_backends(cls.FAMILY)
-        if adapter_sync and client_cls.BACKEND_KEY in backends:
+        if adapter_sync and client_cls.BACKEND_KEY in cls.FAMILY.adapter_sync_backends:
             continue
-        validated = ", ".join(backends)
+        validated = ", ".join(cls.FAMILY.adapter_sync_backends)
         adapter_route = (
             f" rollout_adapter_sync serves its LoRA adapters beside the launch base on rollout_backend: {validated}."
             if validated
@@ -271,7 +264,7 @@ def serves_family_as_adapter(config, backend: str) -> bool:
     """Whether ``config`` is a family an engine run validated ``rollout_adapter_sync`` on for ``backend``."""
     if config is None:
         return False
-    return any(backend in _effective_adapter_sync_backends(cls.FAMILY) for cls in ep_layer_classes_for_config(config))
+    return any(backend in cls.FAMILY.adapter_sync_backends for cls in ep_layer_classes_for_config(config))
 
 
 def _named_families(

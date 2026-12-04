@@ -123,11 +123,6 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
-def allow_inkling2_loop_adapter_sync() -> bool:
-    """``HALO_ALLOW_INKLING2_LOOP_ADAPTER_SYNC=1`` lifts the default vLLM adapter-sync refusal on ``inkling2_loop``."""
-    return env_flag("HALO_ALLOW_INKLING2_LOOP_ADAPTER_SYNC")
-
-
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION
