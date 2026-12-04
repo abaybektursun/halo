@@ -167,7 +167,7 @@ def _coder_ver_summary(c: Any) -> dict[str, Any]:
 
 def build_coder_scoring_samples(
     batches: list[Any],
-    raw_history: dict[tuple[str, str], tuple[str, str, str]],
+    raw_history: dict[tuple[str, str], tuple[Any, ...]],
 ) -> tuple[list[str], list[ScoringSample], dict[str, dict[str, Any]]]:
     """Construct view:full ScoringSamples (multi-turn prompt+tool context for Turn 1) keyed by trajectory ID."""
     traj_ids: list[str] = []
@@ -180,7 +180,8 @@ def build_coder_scoring_samples(
         parent_codes = list(getattr(b, "turn1_parent_codes", None) or [])
         for c in b.coders:
             traj_id = f"{b.problem_id}_{c.coder_id}"
-            _, content, _ = raw_history.get((c.student_prompt, c.completion), ("", c.completion, ""))
+            hist_entry = raw_history.get((c.student_prompt, c.completion))
+            content = str(hist_entry[1] or "") if hist_entry and len(hist_entry) > 1 else c.completion
             final_text = content or c.completion
             if not final_text.strip():
                 continue
@@ -208,7 +209,8 @@ def build_coder_scoring_samples(
                 if parent is None and turn0_coders:
                     parent = max(turn0_coders, key=lambda co: float(co.reward))
             if parent is not None:
-                _, p_content, _ = raw_history.get((parent.student_prompt, parent.completion), ("", parent.completion, ""))
+                p_hist_entry = raw_history.get((parent.student_prompt, parent.completion))
+                p_content = str(p_hist_entry[1] or "") if p_hist_entry and len(p_hist_entry) > 1 else parent.completion
                 p_text = p_content or parent.completion
                 prompt_msgs: list[dict[str, Any]] = [
                     {"role": "user", "content": parent.student_prompt},
@@ -298,7 +300,9 @@ def score_batches_with_whitecircle(
 
 _MAX_CODER_SPEED_MULT = 2.50
 _NATURAL_EOS_BONUS = 1.15
-_CONFIDENCE_WEIGHT_CEILING = _MAX_CODER_SPEED_MULT * _NATURAL_EOS_BONUS
+_MAX_CONCISE_RC_BONUS = 1.20
+_CONFIDENCE_WEIGHT_CEILING = _MAX_CODER_SPEED_MULT * _NATURAL_EOS_BONUS * _MAX_CONCISE_RC_BONUS
+_MAX_DPO_LOSER_COMPLETION_CHARS = 12000
 _NATURAL_EOS_MARKERS = ("<|content_model_end_sampling|>", "<|endoftext|>", "<eos>", "</s>")
 _P2S_HYGIENE_RE = re.compile(r"\b(prescription|plan_[0-9]|turn[- ]?0|diag_0|code_0)\b", re.IGNORECASE)
 _PRESCRIPTION_JSON_RE = re.compile(r"Prescription(?:\s*\(`Plan_1`\))?:\s*```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -381,6 +385,78 @@ def _natural_eos_concise_bonus(
     if has_eos and est_tokens < 1600.0:
         return _NATURAL_EOS_BONUS
     return 1.0
+
+
+def _coder_conciseness_multiplier(
+    reasoning: str,
+    raw_txt: str,
+    *,
+    n_spills: int = 0,
+    forced_think_cap: bool = False,
+    concise_rc_bonus: float = 1.20,
+) -> float:
+    """V6 conciseness preference multiplier on surviving Coder rows:
+    - ``concise_rc_bonus`` (default 1.20x) for zero-spill rows with ``<= 680`` reasoning chars & natural EOS,
+    - ``0.75x`` penalty for verbose rows with ``> 1200`` reasoning chars,
+    - ``1.0x`` otherwise."""
+    rc_len = len(reasoning or "")
+    if rc_len > 1200:
+        return 0.75
+    if int(n_spills) == 0 and (not forced_think_cap) and rc_len <= 680 and raw_txt:
+        has_eos = any(marker in raw_txt for marker in _NATURAL_EOS_MARKERS)
+        if has_eos:
+            return max(0.1, float(concise_rc_bonus))
+    return 1.0
+
+
+def _extract_row_reasoning_chars(row: dict[str, Any]) -> int:
+    """Return character length of assistant ``reasoning_content`` for a self-distill / replay row."""
+    msgs = row.get("messages")
+    if isinstance(msgs, list):
+        for msg in reversed(msgs):
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                rc = msg.get("reasoning_content")
+                if isinstance(rc, str):
+                    return len(rc)
+                break
+    rc_top = row.get("reasoning_content")
+    if isinstance(rc_top, str):
+        return len(rc_top)
+    rc_len = row.get("reasoning_chars")
+    if isinstance(rc_len, (int, float)) and not isinstance(rc_len, bool):
+        return max(0, int(rc_len))
+    return 0
+
+
+def _has_no_code_block_error(verification: dict[str, Any] | None) -> bool:
+    if not isinstance(verification, dict):
+        return False
+    for key in ("error", "reason", "status"):
+        val = verification.get(key)
+        if isinstance(val, str) and "NO_CODE_BLOCK" in val.upper():
+            return True
+    ast_res = verification.get("ast_result")
+    return isinstance(ast_res, (dict, str)) and "NO_CODE_BLOCK" in str(ast_res).upper()
+
+
+def _is_truncated_ast_loser(
+    c: Any,
+    *,
+    ast_ok: bool,
+    reasoning: str,
+    loser_content: str,
+) -> bool:
+    """Priority-1 Concise-Kernel DPO loser check: AST failed due to truncation (unclosed code fence,
+    NO_CODE_BLOCK, or verbose ``>= 900`` char thinking trace)."""
+    if ast_ok:
+        return False
+    if not (reasoning.strip() or loser_content.strip()):
+        return False
+    if loser_content.count("```") % 2 == 1:
+        return True
+    if "```" not in loser_content or _has_no_code_block_error(getattr(c, "verification", None)):
+        return True
+    return len(reasoning) >= 900
 
 
 def _extract_row_problem_id(row: dict[str, Any], idx: int = 0) -> str:
@@ -733,11 +809,20 @@ def _compute_role_confidence(
 
 
 class VerifiedReplayBuffer:
-    """V4 speed-filtered stratified experience replay buffer with zero-spill gating & bootstrap auto-eviction."""
+    """V4/V6 speed- and conciseness-filtered stratified experience replay buffer with zero-spill gating & bootstrap auto-eviction."""
 
-    def __init__(self, *, fast_threshold: float = 1.0, bootstrap_threshold: float = 0.85) -> None:
+    def __init__(
+        self,
+        *,
+        fast_threshold: float = 1.0,
+        bootstrap_threshold: float = 0.85,
+        max_reasoning_chars: int | None = None,
+    ) -> None:
         self.fast_threshold = float(fast_threshold)
         self.bootstrap_threshold = float(bootstrap_threshold)
+        self.max_reasoning_chars = (
+            int(max_reasoning_chars) if max_reasoning_chars is not None and int(max_reasoning_chars) > 0 else None
+        )
         self._entries: dict[tuple[str, str, int, bool], dict[str, Any]] = {}
 
     @staticmethod
@@ -755,7 +840,7 @@ class VerifiedReplayBuffer:
             for e in self._entries.values()
         )
 
-    def add(self, row: dict[str, Any]) -> bool:
+    def add(self, row: dict[str, Any], *, max_reasoning_chars: int | None = None) -> bool:
         """Admit a strictly verified zero-spill row into the buffer; returns True if admitted/updated."""
         if not bool(row.get("correctness_passed", False)):
             return False
@@ -766,6 +851,14 @@ class VerifiedReplayBuffer:
         if int(row.get("n_spills", 0) or 0) != 0:
             return False
         if int(row.get("pair_role", 0)) == -1 or float(row.get("sft_weight", 1.0)) <= 0.0:
+            return False
+
+        eff_rc_cap = (
+            self.max_reasoning_chars
+            if max_reasoning_chars is None
+            else (int(max_reasoning_chars) if int(max_reasoning_chars) > 0 else None)
+        )
+        if eff_rc_cap is not None and _extract_row_reasoning_chars(row) > eff_rc_cap:
             return False
 
         speedup = _extract_row_speedup(row)
@@ -796,8 +889,8 @@ class VerifiedReplayBuffer:
         self._entries[key] = stored
         return True
 
-    def add_many(self, rows: list[dict[str, Any]]) -> int:
-        return sum(1 for r in rows if self.add(r))
+    def add_many(self, rows: list[dict[str, Any]], *, max_reasoning_chars: int | None = None) -> int:
+        return sum(1 for r in rows if self.add(r, max_reasoning_chars=max_reasoning_chars))
 
     def family_counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}
@@ -1652,6 +1745,8 @@ def batches_to_self_distill_rows(
     plan_to_1shot: bool = False,
     isdpo_routing: bool = True,
     enable_dpo_pairs: bool = False,
+    concise_dpo: bool = True,
+    concise_rc_bonus: float = 1.20,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Build strictly-verified Halo self_distill rows + offline trajectories with ZERO failure/fallback leakage."""
     del min_fallback_rows  # Retained in signature for CLI/API compatibility; failed/un-gated rows are NEVER injected.
@@ -1676,6 +1771,7 @@ def batches_to_self_distill_rows(
     coder_selected = 0
     plan_to_1shot_rows = 0
     dpo_pairs_created = 0
+    concise_dpo_pairs_created = 0
     isdpo_zero_opd_rows = 0
     rejected_failed_coders = 0
     fast_1_0 = 0
@@ -1803,8 +1899,9 @@ def batches_to_self_distill_rows(
             null_failed = nb is None or float(nb) <= 0.0
             null_best_reward = float(nb) if nb is not None else None
 
-        batch_native_coder_winners: list[tuple[dict[str, Any], Any, float, int]] = []
+        batch_native_coder_winners: list[tuple[dict[str, Any], Any, float, int, str, str, bool]] = []
         batch_dpo_loser_candidates: list[tuple[Any, float, int, bool, bool, str, str, str]] = []
+        batch_concise_dpo_candidates: list[tuple[Any, float, int, bool, bool, str, str, str]] = []
 
         # Coder rows: strictly require eff_gate == 1, AST+correctness pass, advantage > 0, and not WC-flagged.
         for c in b.coders:
@@ -1847,14 +1944,11 @@ def batches_to_self_distill_rows(
             if c.reward_breakdown.get("fast_1_2"):
                 fast_1_2 += 1
 
-            reasoning, content, raw_txt, forced_cap = _unpack_hist(
-                raw_history.get((c.student_prompt, c.completion)), c.completion
-            )
+            hist_val = raw_history.get((c.student_prompt, c.completion))
+            reasoning, content, raw_txt, forced_cap = _unpack_hist(hist_val, c.completion)
             final_text = content or c.completion
-            if not final_text.strip():
-                if not passed:
-                    rejected_failed_coders += 1
-                continue
+            # Avoid duplicating thinking text into content when a rollout truncated inside <|content_thinking|>.
+            loser_content = "" if (hist_val is not None and not content.strip() and reasoning.strip()) else final_text
 
             speedup_c = float(c.reward_breakdown.get("speedup_vs_compile", 0.0))
             kms = (c.verification or {}).get("kernels_metadata") or []
@@ -1863,6 +1957,21 @@ def batches_to_self_distill_rows(
                 if kms
                 else int((getattr(c, "summary_flags", None) or {}).get("n_spills", 0) or 0)
             )
+
+            if not final_text.strip():
+                if (
+                    enable_dpo_pairs
+                    and concise_dpo
+                    and not (is_wc_flagged and whitecircle_filter)
+                    and reasoning.strip()
+                    and len(reasoning) <= _MAX_DPO_LOSER_COMPLETION_CHARS
+                ):
+                    batch_concise_dpo_candidates.append(
+                        (c, speedup_c, n_spills, ast_ok, corr_ok, reasoning, "", slot_key)
+                    )
+                if not passed:
+                    rejected_failed_coders += 1
+                continue
 
             sample_msgs = sample_msgs_by_id.get(traj_id) or {
                 "prompt": [{"role": "user", "content": c.student_prompt}],
@@ -1907,6 +2016,18 @@ def batches_to_self_distill_rows(
                     (c, speedup_c, n_spills, ast_ok, corr_ok, reasoning, final_text, slot_key)
                 )
 
+            # Track all non-empty, bounded-length Coder rollouts for V6 Concise-Kernel DPO pairing.
+            if (
+                enable_dpo_pairs
+                and concise_dpo
+                and not (is_wc_flagged and whitecircle_filter)
+                and (reasoning.strip() or loser_content.strip())
+                and (len(reasoning) + len(loser_content)) <= _MAX_DPO_LOSER_COMPLETION_CHARS
+            ):
+                batch_concise_dpo_candidates.append(
+                    (c, speedup_c, n_spills, ast_ok, corr_ok, reasoning, loser_content, slot_key)
+                )
+
             if not passed:
                 rejected_failed_coders += 1
                 continue
@@ -1920,6 +2041,13 @@ def batches_to_self_distill_rows(
             coder_selected += 1
             speed_mult = _coder_speed_tier_multiplier(speedup_c, n_spills=n_spills)
             eos_bonus = _natural_eos_concise_bonus(reasoning, final_text, raw_txt, forced_think_cap=forced_cap)
+            concise_mult = _coder_conciseness_multiplier(
+                reasoning,
+                raw_txt,
+                n_spills=n_spills,
+                forced_think_cap=forced_cap,
+                concise_rc_bonus=concise_rc_bonus,
+            )
 
             is_plan_coder = (
                 (not bool(getattr(c, "is_null_plan", False)))
@@ -1932,7 +2060,7 @@ def batches_to_self_distill_rows(
             emit_p2s = bool(plan_to_1shot and num_plans > 0 and is_plan_coder and speedup_c >= 1.0 and beats_null)
 
             native_weight_scale = 0.5 if emit_p2s else 1.0
-            native_tier = speed_mult * eos_bonus * native_weight_scale
+            native_tier = speed_mult * eos_bonus * concise_mult * native_weight_scale
             conf = _compute_role_confidence(
                 CODER_LOSS_WEIGHT,
                 float(c.advantage),
@@ -1972,6 +2100,8 @@ def batches_to_self_distill_rows(
                     "loss_weight": float(CODER_LOSS_WEIGHT),
                     "speed_tier_multiplier": float(speed_mult),
                     "natural_eos_bonus": float(eos_bonus),
+                    "concise_rc_multiplier": float(concise_mult),
+                    "reasoning_chars": len(reasoning),
                     "n_spills": int(n_spills),
                     "speedup_vs_compile": float(speedup_c),
                     "correctness_passed": True,
@@ -1985,7 +2115,7 @@ def batches_to_self_distill_rows(
                 },
             )
             selected.append(native_row)
-            batch_native_coder_winners.append((native_row, c, speedup_c, int(n_spills)))
+            batch_native_coder_winners.append((native_row, c, speedup_c, int(n_spills), reasoning, final_text, forced_cap))
 
             if emit_p2s:
                 plan_json_str = _extract_plan_json_from_coder(c, b)
@@ -2001,7 +2131,7 @@ def batches_to_self_distill_rows(
                 )
                 p2s_reasoning = reasoning if clean_t0_think else ""
                 p2s_effort = coder_effort if clean_t0_think else "none"
-                p2s_tier = speed_mult * eos_bonus * 0.75
+                p2s_tier = speed_mult * eos_bonus * concise_mult * 0.75
                 p2s_conf = _compute_role_confidence(
                     CODER_LOSS_WEIGHT,
                     float(c.advantage),
@@ -2036,6 +2166,8 @@ def batches_to_self_distill_rows(
                         "loss_weight": float(CODER_LOSS_WEIGHT),
                         "speed_tier_multiplier": float(speed_mult),
                         "natural_eos_bonus": float(eos_bonus),
+                        "concise_rc_multiplier": float(concise_mult),
+                        "reasoning_chars": len(p2s_reasoning),
                         "n_spills": int(n_spills),
                         "speedup_vs_compile": float(speedup_c),
                         "correctness_passed": True,
@@ -2053,10 +2185,14 @@ def batches_to_self_distill_rows(
                 plan_to_1shot_rows += 1
 
         # Zero-extra-forward DPO pairing: pair fastest zero-spill winner with worst qualifying slow/spilling loser.
+        problem_has_dpo_pair = False
+        paired_coder_ids: set[str] = set()
         if enable_dpo_pairs and batch_native_coder_winners and batch_dpo_loser_candidates:
             zero_spill_winners = [w for w in batch_native_coder_winners if w[3] == 0]
             if zero_spill_winners:
-                row_w, c_w, sp_w, _ = max(zero_spill_winners, key=lambda item: (item[2], float(item[1].reward)))
+                row_w, c_w, sp_w, _, _, _, _ = max(
+                    zero_spill_winners, key=lambda item: (item[2], float(item[1].reward))
+                )
                 # Exclude the winning coder itself and filter to losers qualifying under severe or V5 1.0x-crossing rules.
                 w_text = (row_w["messages"][-1]["content"] or "").strip()
                 qualified_losers = []
@@ -2085,6 +2221,7 @@ def batches_to_self_distill_rows(
                     pair_id = f"{b.problem_id}_dpo0"
                     row_w["pair_role"] = 1
                     row_w["dpo_pair_id"] = pair_id
+                    row_w["dpo_pair_type"] = "speedup_spill"
                     loser_row = _format_sd_row(
                         row_id=f"{b.problem_id}_{c_l.coder_id}_dpo_l",
                         problem_id=b.problem_id,
@@ -2120,11 +2257,132 @@ def batches_to_self_distill_rows(
                             "sft_weight": 0.0,
                             "pair_role": -1,
                             "dpo_pair_id": pair_id,
+                            "dpo_pair_type": "speedup_spill",
                             "is_plan_to_1shot": False,
                         },
                     )
                     selected.append(loser_row)
                     dpo_pairs_created += 1
+                    problem_has_dpo_pair = True
+                    paired_coder_ids.add(str(c_w.coder_id))
+                    paired_coder_ids.add(str(c_l.coder_id))
+
+        # V6 Concise-Kernel DPO pairing: for problems without a speedup/spill pair, pair a concise
+        # zero-spill passing winner against a Priority-1 truncated AST-fail or Priority-2 verbose loser.
+        if (
+            enable_dpo_pairs
+            and concise_dpo
+            and (not problem_has_dpo_pair)
+            and batch_native_coder_winners
+            and batch_concise_dpo_candidates
+        ):
+            base_winners = [
+                w
+                for w in batch_native_coder_winners
+                if w[3] == 0
+                and w[2] >= 0.85 - 1e-9
+                and int(w[0].get("pair_role", 0)) == 0
+                and str(w[1].coder_id) not in paired_coder_ids
+            ]
+            natural_concise_winners = [
+                w
+                for w in base_winners
+                if (not w[6]) and (len(w[4]) <= 900 or (len(w[4]) + len(w[5])) < 4800)
+            ]
+            concise_winners = natural_concise_winners or [w for w in base_winners if len(w[4]) <= 850]
+
+            if concise_winners:
+                row_w, c_w, sp_w, _, reas_w, text_w, _ = min(
+                    concise_winners,
+                    key=lambda item: (
+                        0 if item[2] >= 1.0 - 1e-9 else 1,
+                        0 if len(item[4]) <= 900 else 1,
+                        len(item[4]),
+                        -item[2],
+                        -float(item[1].reward),
+                    ),
+                )
+                p1_losers = []
+                p2_losers = []
+                w_content_stripped = text_w.strip()
+                w_reas_stripped = reas_w.strip()
+                for lc in batch_concise_dpo_candidates:
+                    c_cand, sp_cand, spills_cand, ast_cand, corr_cand, reas_cand, text_cand, slot_cand = lc
+                    if str(c_cand.coder_id) == str(c_w.coder_id) or str(c_cand.coder_id) in paired_coder_ids:
+                        continue
+                    if text_cand.strip() == w_content_stripped and reas_cand.strip() == w_reas_stripped:
+                        continue
+                    if _is_truncated_ast_loser(c_cand, ast_ok=ast_cand, reasoning=reas_cand, loser_content=text_cand):
+                        p1_losers.append(lc)
+                    elif (len(reas_cand) - len(reas_w)) >= 450 and sp_cand <= sp_w + 0.05 + 1e-9:
+                        p2_losers.append(lc)
+
+                chosen_loser = None
+                pair_type = ""
+                if p1_losers:
+                    chosen_loser = max(
+                        p1_losers,
+                        key=lambda item: (len(item[5]), len(item[6]), -float(item[0].reward)),
+                    )
+                    pair_type = "concise_truncated"
+                elif p2_losers:
+                    chosen_loser = max(
+                        p2_losers,
+                        key=lambda item: (len(item[5]) - len(reas_w), -item[1], -float(item[0].reward)),
+                    )
+                    pair_type = "concise_verbose"
+
+                if chosen_loser is not None:
+                    c_l, sp_l, spills_l, ast_l, corr_l, reas_l, text_l, slot_l = chosen_loser
+                    pair_id = f"{b.problem_id}_cdpo0"
+                    row_w["pair_role"] = 1
+                    row_w["dpo_pair_id"] = pair_id
+                    row_w["dpo_pair_type"] = pair_type
+                    loser_row = _format_sd_row(
+                        row_id=f"{b.problem_id}_{c_l.coder_id}_cdpo_l",
+                        problem_id=b.problem_id,
+                        role="coder",
+                        turn=c_l.turn,
+                        effort=coder_effort,
+                        student_prompt=c_l.student_prompt,
+                        teacher_xml=_extract_privileged_xml(c_l.teacher_prompt, "coder"),
+                        reasoning=reas_l,
+                        content=text_l,
+                        confidence=0.0,
+                        answer_obj={
+                            "problem_id": b.problem_id,
+                            "role": "coder",
+                            "turn": c_l.turn,
+                            "r_compile": b.compile_baseline_reward,
+                            "reward": float(c_l.reward),
+                            "speedup_vs_compile": sp_l,
+                        },
+                        meta={
+                            "sdpg_gate": 0,
+                            "advantage": float(c_l.advantage),
+                            "reward": float(c_l.reward),
+                            "loss_weight": 0.0,
+                            "speed_tier_multiplier": 0.0,
+                            "reasoning_chars": len(reas_l),
+                            "n_spills": int(spills_l),
+                            "speedup_vs_compile": float(sp_l),
+                            "correctness_passed": bool(corr_l),
+                            "ast_passed": bool(ast_l),
+                            "slot_id": slot_l,
+                            "whitecircle_flagged": False,
+                            "opd_weight": 0.0,
+                            "sft_weight": 0.0,
+                            "pair_role": -1,
+                            "dpo_pair_id": pair_id,
+                            "dpo_pair_type": pair_type,
+                            "is_plan_to_1shot": False,
+                        },
+                    )
+                    selected.append(loser_row)
+                    dpo_pairs_created += 1
+                    concise_dpo_pairs_created += 1
+                    paired_coder_ids.add(str(c_w.coder_id))
+                    paired_coder_ids.add(str(c_l.coder_id))
 
     wc_summary: dict[str, Any] | None = None
     if whitecircle_scores is not None:
@@ -2158,6 +2416,7 @@ def batches_to_self_distill_rows(
         "coder_selected_rows": coder_selected,
         "plan_to_1shot_rows": plan_to_1shot_rows,
         "dpo_pairs_created": dpo_pairs_created,
+        "concise_dpo_pairs_created": concise_dpo_pairs_created,
         "isdpo_zero_opd_rows": isdpo_zero_opd_rows,
         "rejected_failed_coders": rejected_failed_coders,
         "per_slot_coder_pass_rates": {
@@ -2628,6 +2887,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--dpo_beta", type=float, default=2.0, help="DPO margin temperature beta.")
     p.add_argument("--dpo_gamma", type=float, default=0.10, help="DPO target margin offset gamma.")
     p.add_argument(
+        "--concise_dpo",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Pair concise passing zero-spill winners against same-problem truncated/verbose losers when no speedup/spill DPO pair exists (default: True).",
+    )
+    p.add_argument(
+        "--concise_rc_bonus",
+        type=float,
+        default=1.20,
+        help="Confidence multiplier bonus for zero-spill passing Coder rows with <=680 reasoning chars and natural EOS (default: 1.20).",
+    )
+    p.add_argument(
+        "--replay_max_reasoning_chars",
+        type=int,
+        default=850,
+        help="Strict maximum assistant reasoning_content character length admitted into VerifiedReplayBuffer (0 disables; default: 850).",
+    )
+    p.add_argument(
         "--cold_start_jsonl",
         default=None,
         help="Optional verified SFT cold-start JSONL: runs warm-start epoch(s) before Round 0 and seeds VerifiedReplayBuffer.",
@@ -2905,7 +3182,12 @@ def main() -> None:
     round_summaries: list[dict[str, Any]] = []
     loss_history: list[dict[str, Any]] = []
     all_trajectories: list[dict[str, Any]] = []
-    replay_buffer = VerifiedReplayBuffer()
+    replay_max_rc = (
+        int(args.replay_max_reasoning_chars)
+        if args.replay_max_reasoning_chars is not None and int(args.replay_max_reasoning_chars) > 0
+        else None
+    )
+    replay_buffer = VerifiedReplayBuffer(max_reasoning_chars=replay_max_rc)
     used_problem_ids: set[str] = set()
     if args.adaptive_family_sampling and int(args.problem_offset) > 0:
         for pre_idx in range(min(int(args.problem_offset), len(train_rows))):
@@ -3125,6 +3407,8 @@ def main() -> None:
                 plan_to_1shot=bool(args.plan_to_1shot),
                 isdpo_routing=bool(args.isdpo_routing),
                 enable_dpo_pairs=float(args.dpo_margin_coef) > 0.0,
+                concise_dpo=bool(args.concise_dpo),
+                concise_rc_bonus=float(args.concise_rc_bonus),
             )
             replay_rows = replay_buffer.sample(round_rows, max_fraction=0.30, seed=args.seed + r_idx)
             replay_admitted = replay_buffer.add_many(round_rows)
@@ -3357,6 +3641,9 @@ def main() -> None:
                 "dpo_margin_coef": float(args.dpo_margin_coef),
                 "dpo_beta": float(args.dpo_beta),
                 "dpo_gamma": float(args.dpo_gamma),
+                "concise_dpo": bool(args.concise_dpo),
+                "concise_rc_bonus": float(args.concise_rc_bonus),
+                "replay_max_reasoning_chars": int(args.replay_max_reasoning_chars),
                 "cold_start_jsonl": args.cold_start_jsonl,
                 "cold_start_summary": cold_start_summary,
                 "turn1_coders_per_parent": args.turn1_coders_per_parent,
