@@ -1485,54 +1485,77 @@ class PrescriberCoderCollector:
                         t0_p_correct_counts.append(
                             sum(1 for c in slot_children if bool(c.verification.get("correctness_passed", False)))
                         )
-                    t0_p_advs, _ = loo_group_advantages(t0_p_raw)
+                    best_idx = max(range(len(t0_p_raw)), key=lambda idx: t0_p_raw[idx])
+                    portfolio_best_r = round(float(t0_p_raw[best_idx]), 6)
+                    portfolio_lift = (
+                        round(portfolio_best_r - float(null_mean), 6) if null_mean is not None else portfolio_best_r
+                    )
+                    total_correct = sum(t0_p_correct_counts)
                     t0_raw_valid = bool(st["t0_raw_json_valid"])
-                    for j, (plan, raw_r, adv, n_corr, repaired_j) in enumerate(
-                        zip(t0_plans, t0_p_raw, t0_p_advs, t0_p_correct_counts, st["t0_plan_repaired"], strict=True)
-                    ):
-                        p_val = validate_strategist_plan(plan)
-                        plan_valid = bool(st["t0_port_valid"]) and p_val.valid
-                        was_repaired = bool(repaired_j) or (not t0_raw_valid) or (len(t0_plans) < self.num_plans)
-                        gate = (
-                            1
-                            if (
-                                adv > 0.0
-                                and (null_mean is None or raw_r > null_mean)
-                                and t0_raw_valid
-                                and (not was_repaired)
-                                and plan_valid
-                                and n_corr > 0
-                            )
-                            else 0
+                    any_repaired = (
+                        any(bool(rep) for rep in st["t0_plan_repaired"])
+                        or (not t0_raw_valid)
+                        or (len(t0_plans) < self.num_plans)
+                    )
+                    plan_vals = [validate_strategist_plan(plan) for plan in t0_plans]
+                    distinct_layouts = {
+                        str(plan.layout_family)
+                        for plan in t0_plans
+                        if str(plan.layout_family) and str(plan.layout_family) != "unparsed"
+                    }
+                    min_distinct = min(2, self.num_plans)
+                    portfolio_valid = (
+                        bool(st["t0_port_valid"])
+                        and all(pv.valid for pv in plan_vals)
+                        and len(distinct_layouts) >= min_distinct
+                    )
+                    adv = round(max(0.0, portfolio_lift), 6)
+                    gate = (
+                        1
+                        if (
+                            t0_raw_valid
+                            and (not any_repaired)
+                            and portfolio_valid
+                            and len(distinct_layouts) >= min_distinct
+                            and total_correct > 0
+                            and portfolio_lift > 0.0
                         )
-                        prescribers_out.append(
-                            PrescriberOutcome(
-                                prescriber_id=f"t0_plan_{j}",
-                                slot_id=f"plan_{j}",
-                                turn=0,
-                                layout_family=str(plan.layout_family),
-                                norm_group=(pid, "prescriber", 0),
-                                loss_weight=self.prescriber_loss_weight,
-                                student_prompt=st["t0_pr_prompt"],
-                                teacher_prompt=t0_p_teacher,
-                                completion=st["t0_pr_raw"],
-                                plan_valid=plan_valid,
-                                raw_reward=raw_r,
-                                advantage=adv,
-                                sdpg_gate=gate,
-                                validation_errors=st["t0_port_errs"] if not st["t0_port_valid"] else p_val.errors,
-                                plan_json=plan.to_json(indent=None),
-                                raw_json_valid=t0_raw_valid,
-                                was_repaired_fallback=was_repaired,
-                                children_correct_count=n_corr,
-                            )
+                        else 0
+                    )
+                    val_errs = (
+                        list(st["t0_port_errs"])
+                        if not st["t0_port_valid"]
+                        else [err for pv in plan_vals for err in pv.errors]
+                    )
+                    portfolio_json = json.dumps([plan.to_dict() for plan in t0_plans], separators=(",", ":"))
+                    prescribers_out.append(
+                        PrescriberOutcome(
+                            prescriber_id="t0_portfolio",
+                            slot_id="portfolio",
+                            turn=0,
+                            layout_family=str(t0_plans[best_idx].layout_family),
+                            norm_group=(pid, "prescriber", 0),
+                            loss_weight=self.prescriber_loss_weight,
+                            student_prompt=st["t0_pr_prompt"],
+                            teacher_prompt=t0_p_teacher,
+                            completion=st["t0_pr_raw"],
+                            plan_valid=portfolio_valid,
+                            raw_reward=portfolio_best_r,
+                            advantage=adv,
+                            sdpg_gate=gate,
+                            validation_errors=val_errs,
+                            plan_json=portfolio_json,
+                            raw_json_valid=t0_raw_valid,
+                            was_repaired_fallback=any_repaired,
+                            children_correct_count=total_correct,
                         )
+                    )
                 else:
                     # Preserve unparseable/truncated Turn-0 Prescriber completion with sdpg_gate=0.
                     prescribers_out.append(
                         PrescriberOutcome(
-                            prescriber_id="t0_plan_0",
-                            slot_id="plan_0",
+                            prescriber_id="t0_portfolio",
+                            slot_id="portfolio",
                             turn=0,
                             layout_family="unparsed",
                             norm_group=(pid, "prescriber", 0),
@@ -1725,12 +1748,29 @@ class PrescriberCoderCollector:
                     )
                     r_compile = compile_baseline_reward(spec, ref_compile_ver)
 
-                # Turn-1 Coder LOO over net parent uplift Delta R = R(Code_1) - R(Code_0).
+                # Turn-1 Coder LOO within each parent branch over net parent uplift Delta R = R(Code_1) - R(Code_0).
+                # Grouping siblings sharing the SAME parent Code_0^(b) prevents LOO inversion where improving a strong
+                # parent (+2.50 -> +2.65, Delta R=+0.15) is penalized by a weaker parent jumping (-1.00 -> -0.50).
                 t1_c_deltas = [
                     round(float(e["reward"]) - float(parent_r), 6)
                     for e, parent_r in zip(t1_entries, st["t1_parent_rewards"], strict=True)
                 ]
-                t1_c_advs, _ = loo_group_advantages(t1_c_deltas)
+                t1_c_advs = [0.0] * len(t1_entries)
+                branch_to_indices: dict[int, list[int]] = {}
+                for idx_e, b_idx in enumerate(st["t1_branch_indices"]):
+                    branch_to_indices.setdefault(int(b_idx), []).append(idx_e)
+                for idxs in branch_to_indices.values():
+                    b_deltas = [t1_c_deltas[i] for i in idxs]
+                    if len(idxs) == 1:
+                        t1_c_advs[idxs[0]] = round(b_deltas[0], 6)
+                    elif max(b_deltas) - min(b_deltas) <= 1e-8:
+                        # All siblings on this parent achieved identical Delta R: preserve positive uplift.
+                        for i, d_val in zip(idxs, b_deltas, strict=True):
+                            t1_c_advs[i] = round(d_val, 6) if d_val > 0.0 else 0.0
+                    else:
+                        b_advs, _ = loo_group_advantages(b_deltas)
+                        for i, a_val in zip(idxs, b_advs, strict=True):
+                            t1_c_advs[i] = a_val
                 t1_c_gates = [
                     1
                     if (

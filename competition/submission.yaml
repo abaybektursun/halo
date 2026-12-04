@@ -30,6 +30,7 @@ track: "ft-inkling"
 # They aren't separate projects. Each is judged on its own.
 partner_tracks:
   - "modal"
+  - "white-circle"
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
 title: "Prescriber-Coder SDPG (MPC-SDPG): Zero-ncu Counterfactual Self-Distillation, Loop Selective Checkpointing, Prefix KV Reuse, and Streaming Muon for Inkling-2-Mini"
@@ -46,7 +47,7 @@ base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
 # 2. How we run it                                                                              (every track)
 # ------------------------------------------------------------------------------------------------------------
 run:
-  command: "python scripts/environments/preparation/generate_kernelforge_dataset.py --train_seed_start 1000 --train_count 240 --eval_seed_start 50000 --eval_count 60 --target_arch SM90 --format self_distill --output_dir /tmp/kernelforge_ds && CUDA_VISIBLE_DEVICES=0 python scripts/training/distillation/self_distill.py examples/distillation/inkling2/self-distill-inkling2-mini-kernelforge.yaml --dataset /tmp/kernelforge_ds/train.jsonl --output_dir /tmp/kernelforge_ckpt --report_to=none"
+  command: "python scripts/environments/preparation/prepare_kernelforge_suites.py --target_arch SM90 --output_dir /tmp/kf_suites && python scripts/environments/preparation/build_disjoint_sst_calib.py --eval_jsonl /tmp/kf_suites/general_check_eval.jsonl --output_path /tmp/kf_suites/sst_calib_disjoint.jsonl && CUDA_VISIBLE_DEVICES=0 python scripts/environments/preparation/kernelforge_sdpg_bakeoff.py --train_dataset /tmp/kf_suites/train_op_dag_env.jsonl --model_id thinkingmachines/Inkling-2-Mini --target_arch SM90 --num_plans 3 --optimizer muon --sst_calib_jsonl /tmp/kf_suites/sst_calib_disjoint.jsonl --sst_protect_rank 64 --sst_num_prompts 512 --seed 100 --output_dir /tmp/kernelforge_ckpt"
   config: "examples/distillation/inkling2/self-distill-inkling2-mini-kernelforge.yaml"
   gpus: 1
   hardware: "H100"
@@ -81,11 +82,11 @@ optimization:
 finetune:
   checkpoint: ""
   recipe: "examples/distillation/inkling2/self-distill-inkling2-mini-kernelforge.yaml"
-  command: "CUDA_VISIBLE_DEVICES=0 python scripts/training/distillation/self_distill.py examples/distillation/inkling2/self-distill-inkling2-mini-kernelforge.yaml --dataset /tmp/kernelforge_ds/train.jsonl --output_dir /tmp/kernelforge_ckpt --report_to=none"
+  command: "CUDA_VISIBLE_DEVICES=0 python scripts/environments/preparation/kernelforge_sdpg_bakeoff.py --train_dataset /tmp/kf_suites/train_op_dag_env.jsonl --model_id thinkingmachines/Inkling-2-Mini --target_arch SM90 --num_plans 3 --optimizer muon --sst_calib_jsonl /tmp/kf_suites/sst_calib_disjoint.jsonl --sst_protect_rank 64 --sst_num_prompts 512 --seed 100 --output_dir /tmp/kernelforge_ckpt"
   dataset: ""
-  dataset_code: "scripts/environments/preparation/generate_kernelforge_dataset.py"
+  dataset_code: "scripts/environments/preparation/prepare_kernelforge_suites.py"
   generated_with: []
-  eval_command: "python scripts/environments/inference/eval_kernelforge.py --dataset /tmp/kernelforge_ds/test.jsonl --target_arch SM90 --seeds 42 43 44 --model thinkingmachines/Inkling-2-Mini --base_url http://localhost:8000/v1 --output_path /tmp/kernelforge_eval.json"
+  eval_command: "CUDA_VISIBLE_DEVICES=0 python scripts/environments/inference/eval_kernelforge.py --dataset /tmp/kf_suites/ring2_op_dag_eval.jsonl --local_hf_model thinkingmachines/Inkling-2-Mini --adapter_path /tmp/kernelforge_ckpt/checkpoint --mode swarm --portfolio_size 3 --target_arch SM90 --seeds 42 43 44 --general_check_jsonl /tmp/kf_suites/general_check_eval.jsonl --output_path /tmp/kernelforge_eval.json"
   eval_data: ""
   post: ""
 
@@ -93,7 +94,7 @@ finetune:
 # 6. Best-use tracks                                                               (anything in partner_tracks)
 # ------------------------------------------------------------------------------------------------------------
 partner:
-  used: "Modal L40S (Ada SM89) and H100! (Hopper SM90) isolated GPU sandboxes used for CUDAZygotePool throughput benchmarking, L2 flush calibration (160 MiB), sub-ms crash failover verification, autotune capper timing, and 6-kernel Triton vs torch.compile roofline evaluation."
+  used: "Modal L40S (Ada SM89) and H100! (Hopper SM90) isolated GPU sandboxes used for CUDAZygotePool throughput benchmarking, L2 flush calibration (160 MiB), sub-ms crash failover verification, autotune capper timing, and 6-kernel Triton vs torch.compile roofline evaluation. White Circle anti-reward-hacking policy scoring (WhiteCircleScorer, view=full, 5 KernelForge policies in examples/grpo/environmental/inkling2/inkling2-mini-kernelforge-whitecircle.yaml) integrated into kernelforge_sdpg_bakeoff.py to detect and penalize eager-PyTorch fallbacks, output-buffer tampering, timing-stream spoofing, autotune compile bombs, and false speedup claims."
   url: ""
   video: ""
 

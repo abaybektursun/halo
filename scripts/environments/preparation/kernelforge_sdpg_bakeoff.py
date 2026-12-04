@@ -519,6 +519,23 @@ class _ProblemGroupedBlockSampler(Sampler[int]):
         return self.num_samples
 
 
+def compute_round_max_steps(
+    *,
+    steps_per_round: int,
+    num_train_rows: int,
+    micro_batch_size: int,
+    grad_accum_steps: int,
+    max_epochs_per_round: float = 3.0,
+) -> int:
+    """Cap per-round optimizer steps to at most ``max_epochs_per_round`` epochs over ``num_train_rows``."""
+    base_steps = max(1, int(steps_per_round))
+    if int(num_train_rows) <= 0 or float(max_epochs_per_round) <= 0.0:
+        return base_steps
+    eff_batch = max(1, int(micro_batch_size)) * max(1, int(grad_accum_steps))
+    epoch_cap = max(2, int(math.ceil(float(max_epochs_per_round) * float(num_train_rows) / float(eff_batch))))
+    return min(base_steps, epoch_cap)
+
+
 def build_bakeoff_optimizer(
     model: torch.nn.Module,
     *,
@@ -526,11 +543,15 @@ def build_bakeoff_optimizer(
     lr: float = 5e-5,
     weight_decay: float = 0.01,
     ns_use_kernels: bool | None = None,
+    use_spectral_polar: bool = False,
+    nulled_subspaces: dict[torch.nn.Parameter, tuple[torch.Tensor, torch.Tensor]] | None = None,
 ) -> torch.optim.Optimizer:
     """Build Streaming Muon (``halo.optimizers.muon.build_muon_optimizer``) or AdamW over trainable LoRA params.
 
     PEFT initializes LoRA A/B weights in fp32 by default; Muon's fused stochastic-rounding step expects bf16 2D+
     matrices and routes any 1D / embedding / head trainable params through its internal ``AdamWBF16`` scalar leg.
+    When ``nulled_subspaces`` is provided for Muon, enables ``use_spectral_polar=True`` and attaches each group's
+    ``nulled_subspaces`` map directly so ``nulled_polar_subspace`` eliminates ambient NS repulsion (KILL-B3-K7).
     """
     choice = str(optimizer_name).strip().lower()
     if choice not in ("muon", "adamw"):
@@ -557,12 +578,28 @@ def build_bakeoff_optimizer(
         logger.info("Cast %d trainable 2D+ LoRA parameter(s) to bfloat16 for Streaming Muon.", cast_count)
 
     use_kernels = torch.cuda.is_available() if ns_use_kernels is None else bool(ns_use_kernels)
-    return build_muon_optimizer(
+    opt = build_muon_optimizer(
         model,
         lr=lr,
         weight_decay=weight_decay,
         ns_use_kernels=use_kernels,
     )
+    if use_spectral_polar or nulled_subspaces:
+        opt.use_spectral_polar = True
+        muon_groups = getattr(opt, "_muon_param_groups", None) or opt.param_groups
+        attached_count = 0
+        for group in muon_groups:
+            group["use_spectral_polar"] = True
+            if nulled_subspaces:
+                group_nulls = {p: nulled_subspaces[p] for p in group["params"] if p in nulled_subspaces}
+                if group_nulls:
+                    group["nulled_subspaces"] = group_nulls
+                    attached_count += len(group_nulls)
+        logger.info(
+            "Enabled Spectral-Polar Muon (use_spectral_polar=True, nulled_subspaces=%d matrices).",
+            attached_count,
+        )
+    return opt
 
 
 class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
@@ -1159,7 +1196,34 @@ def _project_perp_right(mat: torch.Tensor, y_mat: torch.Tensor, t_mat: torch.Ten
     return _wy_apply_q(y_mat, t_mat, qtm).T.contiguous()
 
 
-def _install_thm_b3_sst_lora_guard(
+def validate_sst_calib_path(path: str | Path, *, allow_eval_path_for_test: bool = False) -> Path:
+    """Hard leakage guard refusing any SST calibration file pointing at General Check or held-out eval splits."""
+    p = Path(path)
+    if not allow_eval_path_for_test:
+        full_lower = str(p).lower()
+        name_lower = p.name.lower()
+        if "general_check_eval" in full_lower or "eval" in name_lower:
+            raise ValueError(
+                f"Refusing SST calibration on held-out eval path {str(p)!r}: "
+                "use a disjoint public/train calibration JSONL (--sst_calib_jsonl) with input prompts only."
+            )
+    return p
+
+
+def _extract_sst_calib_text(row: dict[str, Any]) -> str | None:
+    """Extract input prompt/context text only for SST calibration (NEVER read gold answers or labels)."""
+    if row.get("task") in ("arc_challenge", "hellaswag") and row.get("context"):
+        return str(row["context"])
+    if row.get("task") == "gsm8k" and row.get("question"):
+        return f"Question: {row['question']}\n"
+    for key in ("prompt", "context", "question", "text"):
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    return None
+
+
+def compute_thm_b3_sst_subspaces(
     model: PeftModel,
     tokenizer: Any,
     gc_rows: list[dict[str, Any]],
@@ -1167,18 +1231,36 @@ def _install_thm_b3_sst_lora_guard(
     *,
     max_prompts: int = 512,
     batch_size: int = 8,
-) -> list[Any]:
-    """Project LoRA-A updates orthogonal to top-k General Check activation subspaces via THM-B3 Compact-WY."""
+    calib_path: str | Path | None = None,
+    allow_eval_path_for_test: bool = False,
+    project_weights: bool = True,
+) -> dict[torch.nn.Parameter, tuple[torch.Tensor, torch.Tensor]]:
+    """Compute top-k protected input subspaces ``(u_k, v_k)`` per LoRA-A matrix via masked activation covariance."""
+    if calib_path is not None:
+        validate_sst_calib_path(calib_path, allow_eval_path_for_test=allow_eval_path_for_test)
     if rank_k <= 0 or not gc_rows:
-        return []
+        return {}
     device = next(model.parameters()).device
     covs: dict[str, torch.Tensor] = {}
     hook_handles: list[Any] = []
+    current_mask_box: list[torch.Tensor | None] = [None]
 
     def _make_cov_hook(mod_name: str):
         def _hook(_mod, inp):
             x = inp[0].detach()
-            flat = x.reshape(-1, x.shape[-1]).float()
+            mask = current_mask_box[0]
+            if mask is not None and x.ndim >= 2:
+                m = mask.to(device=x.device)
+                if x.ndim == 3 and m.ndim == 2 and x.shape[0] == m.shape[0] and x.shape[1] == m.shape[1]:
+                    flat = x[m.bool()].float()
+                elif m.numel() == x.reshape(-1, x.shape[-1]).shape[0]:
+                    flat = x.reshape(-1, x.shape[-1])[m.reshape(-1).bool()].float()
+                else:
+                    flat = x.reshape(-1, x.shape[-1]).float()
+            else:
+                flat = x.reshape(-1, x.shape[-1]).float()
+            if flat.numel() == 0:
+                return
             gram = flat.T @ flat
             covs[mod_name] = covs[mod_name] + gram if mod_name in covs else gram
 
@@ -1200,46 +1282,86 @@ def _install_thm_b3_sst_lora_guard(
     sample_texts: list[str] = []
     prompt_cap = max(1, int(max_prompts))
     for r in gc_rows[:prompt_cap]:
-        if r.get("task") in ("arc_challenge", "hellaswag"):
-            sample_texts.append(f"{r['context']}{r['choices'][int(r['label_index'])]}")
-        elif r.get("task") == "gsm8k":
-            sample_texts.append(f"Question: {r['question']}\nAnswer: {r['answer_text']}")
-        elif r.get("text"):
-            sample_texts.append(str(r["text"]))
-        elif r.get("prompt"):
-            sample_texts.append(str(r["prompt"]))
+        txt = _extract_sst_calib_text(r)
+        if txt is not None:
+            sample_texts.append(txt)
 
     step_bs = max(1, int(batch_size))
-    with torch.inference_mode():
-        for start in range(0, len(sample_texts), step_bs):
-            enc = tokenizer(
-                sample_texts[start : start + step_bs],
-                return_tensors="pt",
-                padding=True,
-                truncation=True,
-                max_length=1024,
-            )
-            model(input_ids=enc["input_ids"].to(device), attention_mask=enc["attention_mask"].to(device))
-    for h in hook_handles:
-        h.remove()
-    tokenizer.padding_side = orig_side
-    if hasattr(model, "config"):
-        model.config.use_cache = orig_use_cache
+    try:
+        with torch.inference_mode():
+            for start in range(0, len(sample_texts), step_bs):
+                enc = tokenizer(
+                    sample_texts[start : start + step_bs],
+                    return_tensors="pt",
+                    padding=True,
+                    truncation=True,
+                    max_length=1024,
+                )
+                attn_mask = enc["attention_mask"].to(device)
+                current_mask_box[0] = attn_mask
+                model(input_ids=enc["input_ids"].to(device), attention_mask=attn_mask)
+    finally:
+        current_mask_box[0] = None
+        for h in hook_handles:
+            h.remove()
+        tokenizer.padding_side = orig_side
+        if hasattr(model, "config"):
+            model.config.use_cache = orig_use_cache
 
-    grad_hooks: list[Any] = []
+    nulled_subspaces: dict[torch.nn.Parameter, tuple[torch.Tensor, torch.Tensor]] = {}
     for name, lora_a in lora_modules:
         gram = covs.get(name)
         if gram is None:
             continue
-        k_eff = min(rank_k, gram.shape[0] - 1)
+        k_eff = min(int(rank_k), gram.shape[0] - 1)
         if k_eff <= 0:
             continue
         _, eigvecs = torch.linalg.eigh(0.5 * (gram + gram.T))
-        v_k = eigvecs[:, -k_eff:].contiguous()
+        v_k = eigvecs[:, -k_eff:].to(device=lora_a.weight.device, dtype=torch.float32).contiguous()
+        u_k = torch.zeros((lora_a.weight.shape[0], 0), device=lora_a.weight.device, dtype=torch.float32)
+        if project_weights:
+            y_mat, t_mat = compact_wy_householder(v_k)
+            with torch.no_grad():
+                w_proj = _project_perp_right(lora_a.weight.data.float(), y_mat, t_mat, k_eff)
+                lora_a.weight.data.copy_(w_proj.to(lora_a.weight.dtype))
+        nulled_subspaces[lora_a.weight] = (u_k, v_k)
+
+    logger.info(
+        "Computed THM-B3 SST null-subspace basis (rank=%d, prompts=%d) on %d LoRA-A matrices.",
+        rank_k,
+        len(sample_texts),
+        len(nulled_subspaces),
+    )
+    return nulled_subspaces
+
+
+def _install_thm_b3_sst_lora_guard(
+    model: PeftModel,
+    tokenizer: Any,
+    gc_rows: list[dict[str, Any]],
+    rank_k: int,
+    *,
+    max_prompts: int = 512,
+    batch_size: int = 8,
+    calib_path: str | Path | None = None,
+    allow_eval_path_for_test: bool = False,
+) -> list[Any]:
+    """Project LoRA-A updates orthogonal to top-k SST activation subspaces via THM-B3 Compact-WY (AdamW fallback)."""
+    nulled_subspaces = compute_thm_b3_sst_subspaces(
+        model,
+        tokenizer,
+        gc_rows,
+        rank_k,
+        max_prompts=max_prompts,
+        batch_size=batch_size,
+        calib_path=calib_path,
+        allow_eval_path_for_test=allow_eval_path_for_test,
+        project_weights=True,
+    )
+    grad_hooks: list[Any] = []
+    for param, (_, v_k) in nulled_subspaces.items():
+        k_eff = int(v_k.shape[1])
         y_mat, t_mat = compact_wy_householder(v_k)
-        with torch.no_grad():
-            w_proj = _project_perp_right(lora_a.weight.data.float(), y_mat, t_mat, k_eff)
-            lora_a.weight.data.copy_(w_proj.to(lora_a.weight.dtype))
 
         def _make_grad_hook(ym: torch.Tensor, tm: torch.Tensor, kk: int):
             def _grad_hook(grad: torch.Tensor) -> torch.Tensor:
@@ -1249,11 +1371,10 @@ def _install_thm_b3_sst_lora_guard(
 
             return _grad_hook
 
-        grad_hooks.append(lora_a.weight.register_hook(_make_grad_hook(y_mat, t_mat, k_eff)))
+        grad_hooks.append(param.register_hook(_make_grad_hook(y_mat, t_mat, k_eff)))
     logger.info(
-        "Installed THM-B3 SST null-subspace guard (rank=%d, prompts=%d) on %d LoRA-A matrices.",
+        "Installed THM-B3 SST AdamW gradient-hook guard (rank=%d) on %d LoRA-A matrices.",
         rank_k,
-        len(sample_texts),
         len(grad_hooks),
     )
     return grad_hooks
@@ -1348,6 +1469,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--num_rounds", type=int, default=2)
     p.add_argument("--problems_per_round", type=int, default=24)
     p.add_argument("--steps_per_round", type=int, default=24)
+    p.add_argument(
+        "--max_epochs_per_round",
+        type=float,
+        default=3.0,
+        help="Dynamically cap each round's max_steps to at most this many epochs over the surviving training pool.",
+    )
     p.add_argument("--train_micro_batch_size", type=int, default=2, help="Per-device micro-batch size (>=2 activates shared-prefix KV cache).")
     p.add_argument("--grad_accum_steps", type=int, default=8)
     p.add_argument("--optimizer", default="muon", choices=["muon", "adamw"], help="Optimizer for LoRA updates (default: Streaming Muon).")
@@ -1390,6 +1517,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Enable 2-phase training-only <|content_thinking|> budget cap followed by forced transition to <|content_text|>.",
     )
+    p.add_argument(
+        "--think_cap_jitter",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Sample BRPO per-chunk think-cap jitter from [0.8x, 1.0x, 1.25x] capped within max_tok-128 (default: True when --training_think_cap is set).",
+    )
     p.add_argument("--prescriber_think_cap", type=int, default=256)
     p.add_argument("--prescriber_code_cap", type=int, default=896)
     p.add_argument("--coder_think_cap", type=int, default=288)
@@ -1401,9 +1534,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional comma-separated fixed batch-size buckets for --compile_decode (e.g. '32' for 1 compile graph total).",
     )
     p.add_argument("--max_cache_len", type=int, default=5120, help="StaticCache max_cache_len when --compile_decode is active.")
-    p.add_argument("--sst_general_jsonl", default=None, help="Optional general_check_eval.jsonl for THM-B3 SST protection.")
+    p.add_argument(
+        "--sst_calib_jsonl",
+        default=None,
+        help="Optional disjoint public/train calibration JSONL for THM-B3 SST protection (input text only; refuses eval filenames).",
+    )
+    p.add_argument(
+        "--sst_general_jsonl",
+        default=None,
+        help="[DEPRECATED alias for --sst_calib_jsonl] Optional disjoint calibration JSONL for THM-B3 SST protection.",
+    )
+    p.add_argument(
+        "--sst_allow_eval_path_for_test",
+        action="store_true",
+        default=False,
+        help=argparse.SUPPRESS,
+    )
     p.add_argument("--sst_protect_rank", type=int, default=0, help="Rank k for THM-B3 SST null-subspace guard (0 = off).")
-    p.add_argument("--sst_num_prompts", type=int, default=512, help="Maximum calibration prompts from sst_general_jsonl for THM-B3 SST.")
+    p.add_argument("--sst_num_prompts", type=int, default=512, help="Maximum calibration prompts from --sst_calib_jsonl for THM-B3 SST.")
     p.add_argument(
         "--whitecircle_config",
         default="examples/grpo/environmental/inkling2/inkling2-mini-kernelforge-whitecircle.yaml",
@@ -1445,11 +1593,45 @@ def main() -> None:
     total_steps = args.num_rounds * args.steps_per_round
     effective_lr = resolve_learning_rate(args.optimizer, args.learning_rate)
     logger.info("Resolved optimizer=%s learning_rate=%.6g", args.optimizer, effective_lr)
+
+    sst_calib_path = args.sst_calib_jsonl or args.sst_general_jsonl
+    if args.sst_general_jsonl and not args.sst_calib_jsonl:
+        logger.warning("--sst_general_jsonl is deprecated; use --sst_calib_jsonl with a disjoint public/train calibration JSONL.")
+
+    sst_hooks: list[Any] = []
+    sst_nulled_subspaces: dict[torch.nn.Parameter, tuple[torch.Tensor, torch.Tensor]] | None = None
+    if args.sst_protect_rank > 0 and sst_calib_path:
+        validate_sst_calib_path(sst_calib_path, allow_eval_path_for_test=args.sst_allow_eval_path_for_test)
+        gc_rows = load_jsonl_rows(sst_calib_path)
+        if str(args.optimizer).strip().lower() == "muon":
+            sst_nulled_subspaces = compute_thm_b3_sst_subspaces(
+                model,
+                tokenizer,
+                gc_rows,
+                args.sst_protect_rank,
+                max_prompts=args.sst_num_prompts,
+                calib_path=sst_calib_path,
+                allow_eval_path_for_test=args.sst_allow_eval_path_for_test,
+                project_weights=True,
+            )
+        else:
+            sst_hooks = _install_thm_b3_sst_lora_guard(
+                model,
+                tokenizer,
+                gc_rows,
+                args.sst_protect_rank,
+                max_prompts=args.sst_num_prompts,
+                calib_path=sst_calib_path,
+                allow_eval_path_for_test=args.sst_allow_eval_path_for_test,
+            )
+
     optimizer = build_bakeoff_optimizer(
         model,
         optimizer_name=args.optimizer,
         lr=effective_lr,
         weight_decay=0.01,
+        use_spectral_polar=bool(sst_nulled_subspaces),
+        nulled_subspaces=sst_nulled_subspaces,
     )
     scheduler = build_cosine_schedule_with_nonzero_warmup(
         optimizer,
@@ -1457,17 +1639,6 @@ def main() -> None:
         num_warmup_steps=max(1, total_steps // 10),
         warmup_init_factor=0.25,
     )
-
-    sst_hooks: list[Any] = []
-    if args.sst_protect_rank > 0 and args.sst_general_jsonl:
-        gc_rows = load_jsonl_rows(args.sst_general_jsonl)
-        sst_hooks = _install_thm_b3_sst_lora_guard(
-            model,
-            tokenizer,
-            gc_rows,
-            args.sst_protect_rank,
-            max_prompts=args.sst_num_prompts,
-        )
 
     env = KernelForgeEnvironment(target_arch=args.target_arch, l2_flush_mb=160, num_workers=1, standby_workers=1)
     collector_kwargs: dict[str, Any] = {
@@ -1489,6 +1660,9 @@ def main() -> None:
         if args.compile_buckets
         else None
     )
+    eff_think_cap_jitter = (
+        bool(args.training_think_cap) if args.think_cap_jitter is None else bool(args.think_cap_jitter)
+    )
     gen = LocalInklingGenerator(
         model,
         tokenizer,
@@ -1506,6 +1680,7 @@ def main() -> None:
         compile_bucket_sizes=compile_bucket_sizes,
         tail_absorb_ratio=1.0 if compile_bucket_sizes else 1.25,
         training_think_cap=args.training_think_cap,
+        think_cap_jitter=eff_think_cap_jitter,
         prescriber_think_cap=args.prescriber_think_cap,
         prescriber_code_cap=args.prescriber_code_cap,
         coder_think_cap=args.coder_think_cap,
@@ -1600,6 +1775,7 @@ def main() -> None:
             train_runtime_s = 0.0
             train_s_per_step = 0.0
             peak_train_vram_gb = 0.0
+            round_max_steps = 0
 
             if train_ds is None or len(train_ds) == 0:
                 skipped_update = True
@@ -1616,11 +1792,29 @@ def main() -> None:
                 if hasattr(model, "enable_input_require_grads"):
                     model.enable_input_require_grads()
 
+                round_max_steps = compute_round_max_steps(
+                    steps_per_round=args.steps_per_round,
+                    num_train_rows=len(train_ds),
+                    micro_batch_size=max(1, int(args.train_micro_batch_size)),
+                    grad_accum_steps=max(1, int(args.grad_accum_steps)),
+                    max_epochs_per_round=args.max_epochs_per_round,
+                )
+                if round_max_steps < args.steps_per_round:
+                    logger.info(
+                        "Round %d over-epoching guard capped max_steps=%d (from %d; rows=%d, eff_batch=%d, max_epochs=%.2f).",
+                        r_idx,
+                        round_max_steps,
+                        args.steps_per_round,
+                        len(train_ds),
+                        max(1, int(args.train_micro_batch_size)) * max(1, int(args.grad_accum_steps)),
+                        args.max_epochs_per_round,
+                    )
+
                 gc_every_n = int(args.gc_every_n_layers)
                 use_gc = gc_every_n > 0
                 sft_cfg = SFTConfig(
                     output_dir=str(out_dir / f"trainer_r{r_idx}"),
-                    max_steps=args.steps_per_round,
+                    max_steps=round_max_steps,
                     per_device_train_batch_size=max(1, int(args.train_micro_batch_size)),
                     gradient_accumulation_steps=args.grad_accum_steps,
                     learning_rate=effective_lr,
@@ -1661,8 +1855,8 @@ def main() -> None:
                     sdpg_loss="reverse_kl",
                     sdpg_temperature=1.0,
                     sdpg_beta_base=args.sdpg_beta_base,
-                    sdpg_beta_warmup_steps=max(0, args.steps_per_round // 4) if r_idx == 0 else 0,
-                    sdpg_beta_decay_steps=max(0, args.steps_per_round // 3) if r_idx == args.num_rounds - 1 else 0,
+                    sdpg_beta_warmup_steps=max(0, round_max_steps // 4) if r_idx == 0 else 0,
+                    sdpg_beta_decay_steps=max(0, round_max_steps // 3) if r_idx == args.num_rounds - 1 else 0,
                     reference_kl_coef=float(args.reference_kl_coef),
                     reference_kl_loss="unnormalized_kl",
                     confidence_weight_opd=True,
@@ -1689,7 +1883,7 @@ def main() -> None:
                 train_runtime_s = round(time.perf_counter() - t_train_start, 3)
                 steps_done = int(getattr(train_out, "global_step", 0) or 0)
                 if steps_done <= 0:
-                    steps_done = max(1, int(getattr(getattr(trainer, "state", None), "global_step", 0) or args.steps_per_round))
+                    steps_done = max(1, int(getattr(getattr(trainer, "state", None), "global_step", 0) or round_max_steps))
                 train_s_per_step = round(train_runtime_s / max(1, steps_done), 3)
                 trainer.cleanup_ep()
                 if torch.cuda.is_available():
@@ -1697,6 +1891,7 @@ def main() -> None:
 
             r_stats["round"] = r_idx
             r_stats["encoded_rows"] = encoded_rows_cnt
+            r_stats["round_max_steps"] = round_max_steps
             r_stats["skipped_optimizer_update"] = skipped_update
             r_stats["token_efficiency"] = round_tok_eff
             r_stats["train_runtime_s"] = train_runtime_s
@@ -1723,6 +1918,7 @@ def main() -> None:
                 "num_rounds": args.num_rounds,
                 "problems_per_round": args.problems_per_round,
                 "steps_per_round": args.steps_per_round,
+                "max_epochs_per_round": args.max_epochs_per_round,
                 "total_steps": total_steps,
                 "train_micro_batch_size": args.train_micro_batch_size,
                 "grad_accum_steps": args.grad_accum_steps,
@@ -1733,6 +1929,7 @@ def main() -> None:
                 "energy_is_keep_frac": args.energy_is_keep_frac,
                 "use_grouped_gemm": args.use_grouped_gemm,
                 "gc_every_n_layers": args.gc_every_n_layers,
+                "think_cap_jitter": eff_think_cap_jitter,
                 "prescriber_think_cap": args.prescriber_think_cap,
                 "prescriber_code_cap": args.prescriber_code_cap,
                 "coder_think_cap": args.coder_think_cap,

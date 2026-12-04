@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import math
+import random
 import re
 import time
 from collections.abc import Sequence
@@ -532,6 +533,18 @@ def _should_compact_rows(
     return (cur_bs - num_active) / cur_bs >= min_drop_fraction
 
 
+def sample_jittered_think_cap(base_cap: int, max_tok: int, rng: random.Random) -> int:
+    """Sample BRPO think-cap jitter from ``[int(cap*0.8), cap, int(cap*1.25)]`` capped within ``max_tok - 128``."""
+    cap = max(1, int(base_cap))
+    upper = max(1, int(max_tok) - 128) if int(max_tok) > 128 else max(1, min(cap, int(max_tok)))
+    candidates = [
+        min(upper, max(1, int(cap * 0.8))),
+        min(upper, cap),
+        min(upper, max(1, int(cap * 1.25))),
+    ]
+    return int(rng.choice(candidates))
+
+
 class LocalInklingGenerator:
     """Batched HF ``model.generate`` callable compatible with ``eval_kernelforge`` and ``PrescriberCoderCollector``."""
 
@@ -553,6 +566,7 @@ class LocalInklingGenerator:
         compile_decode_mode: str | None = None,
         max_cache_len: int = 5120,
         training_think_cap: bool = False,
+        think_cap_jitter: bool = False,
         prescriber_think_cap: int = 320,
         prescriber_code_cap: int = 512,
         coder_think_cap: int = 448,
@@ -581,6 +595,7 @@ class LocalInklingGenerator:
         self.compile_decode_mode = compile_decode_mode
         self.max_cache_len = int(max_cache_len)
         self.training_think_cap = bool(training_think_cap)
+        self.think_cap_jitter = bool(think_cap_jitter)
         self.prescriber_think_cap = max(1, int(prescriber_think_cap))
         self.prescriber_code_cap = max(1, int(prescriber_code_cap))
         self.coder_think_cap = max(1, int(coder_think_cap))
@@ -1119,7 +1134,12 @@ class LocalInklingGenerator:
                         use_single_pass_think_cap = bool(
                             self.training_think_cap and self._ct_id is not None and transition_ids
                         )
-                        t_cap = self.prescriber_think_cap if role == "prescriber" else self.coder_think_cap
+                        base_t_cap = self.prescriber_think_cap if role == "prescriber" else self.coder_think_cap
+                        if self.training_think_cap and self.think_cap_jitter:
+                            jitter_rng = random.Random(self.seed + gen_step * 9973 + c_i)
+                            t_cap = sample_jittered_think_cap(base_t_cap, max_tok, jitter_rng)
+                        else:
+                            t_cap = base_t_cap
                         c_cap = self.prescriber_code_cap if role == "prescriber" else self.coder_code_cap
                         eff_max_new = (
                             min(max_tok, t_cap + len(transition_ids) + c_cap)
@@ -1127,13 +1147,15 @@ class LocalInklingGenerator:
                             else max_tok
                         )
 
+                        # Check StaticCache capacity BEFORE applying prompt-width or batch-size compile-bucket padding
+                        # so oversized prompts falling back to eager decode never pay dummy padded rows.
+                        can_use_static_compile = bool(
+                            compile_cfg is not None and raw_prompt_w + eff_max_new <= self.max_cache_len
+                        )
+
                         # When torch.compile is enabled with fixed prompt-width buckets, left-pad prompts up to the
                         # smallest bucket >= prompt_w (within max_cache_len - eff_max_new) so every chunk compiles ONCE.
-                        if (
-                            compile_cfg is not None
-                            and self.compile_prompt_bucket_sizes
-                            and raw_prompt_w + eff_max_new <= self.max_cache_len
-                        ):
+                        if can_use_static_compile and self.compile_prompt_bucket_sizes:
                             padded_prompt_w = select_compile_prompt_bucket(
                                 raw_prompt_w,
                                 buckets=self.compile_prompt_bucket_sizes,
@@ -1156,9 +1178,13 @@ class LocalInklingGenerator:
                                 attention_mask = torch.cat([pad_mask, attention_mask], dim=1)
                                 prompt_w = padded_prompt_w
 
-                        # When torch.compile is enabled, pad batch rows up to a fixed compile bucket to avoid recompile storms.
+                        can_use_static_compile = bool(
+                            compile_cfg is not None and prompt_w + eff_max_new <= self.max_cache_len
+                        )
+
+                        # When torch.compile is enabled and StaticCache fits, pad batch rows up to a fixed compile bucket.
                         padded_bs = real_bs
-                        if compile_cfg is not None and compile_buckets:
+                        if can_use_static_compile and compile_buckets:
                             padded_bs = select_compile_bucket(real_bs, buckets=compile_buckets, max_bs=max_bs)
                             if padded_bs > real_bs:
                                 extra = padded_bs - real_bs
@@ -1181,7 +1207,7 @@ class LocalInklingGenerator:
                             "eos_token_id": eos_id,
                             "pad_token_id": pad_id,
                         }
-                        if compile_cfg is not None and prompt_w + eff_max_new <= self.max_cache_len:
+                        if can_use_static_compile:
                             gen_kwargs["cache_implementation"] = "static"
                             gen_kwargs["max_cache_len"] = self.max_cache_len
                             gen_kwargs["compile_config"] = compile_cfg
@@ -1321,7 +1347,12 @@ class LocalInklingGenerator:
 
                             reasoning, content = parse_inkling_raw_completion(raw_txt)
                             out_text = content or _INKLING_SPECIAL_RE.sub("", raw_txt).strip()
-                            self.raw_history[(orig_prompt, out_text)] = (reasoning, content, raw_txt)
+                            hist_key = (orig_prompt, out_text)
+                            prev_hist = self.raw_history.get(hist_key)
+                            if prev_hist is None or (
+                                bool(reasoning) and (not prev_hist[0] or len(reasoning) >= len(prev_hist[0]))
+                            ):
+                                self.raw_history[hist_key] = (reasoning, content, raw_txt)
                             outputs_out[orig_idx] = out_text
                         rs["forced_think_caps"] += chunk_forced
                         rs["wall_s"] += dt_gen

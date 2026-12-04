@@ -648,25 +648,24 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
         t1_presc = [p for p in batch.prescribers if p.turn == 1]
         t0_coders = [c for c in batch.coders if c.turn == 0]
         t1_coders = [c for c in batch.coders if c.turn == 1]
-        assert len(t0_presc) == 3 and len(t1_presc) == 2 and len(t0_coders) == 12 and len(t1_coders) == 4
-        # Turn-0 Prescriber preserves the exact raw portfolio completion (never overwritten with single plan.to_json).
-        assert all(p.completion == raw_t0_portfolio_comp and p.raw_json_valid and not p.was_repaired_fallback for p in t0_presc)
-        assert len({p.plan_json for p in t0_presc}) == 3
+        assert len(t0_presc) == 1 and len(t1_presc) == 2 and len(t0_coders) == 12 and len(t1_coders) == 4
+        # Turn-0 Prescriber emits ONE portfolio row preserving exact raw completion & full portfolio JSON array.
+        assert t0_presc[0].completion == raw_t0_portfolio_comp and t0_presc[0].raw_json_valid and not t0_presc[0].was_repaired_fallback
+        assert len(json.loads(t0_presc[0].plan_json)) == 3
 
-        # Turn-0 Prescriber raw_reward = mean child return (NOT max, zero - R_null inside LOO)
+        # Turn-0 Prescriber raw_reward = max_i mean_child_R_i, advantage = max(0, portfolio_best_r - R_bar_null)
         p0_child_r = [c.reward for c in t0_coders if c.slot_id == "plan_0"]
         p1_child_r = [c.reward for c in t0_coders if c.slot_id == "plan_1"]
         p2_child_r = [c.reward for c in t0_coders if c.slot_id == "plan_2"]
         null_child_r = [c.reward for c in t0_coders if c.is_null_plan]
         r_bar_null = sum(null_child_r) / len(null_child_r)
-        assert t0_presc[0].raw_reward == pytest.approx(sum(p0_child_r) / 3, abs=1e-5)
-        assert t0_presc[1].raw_reward == pytest.approx(sum(p1_child_r) / 3, abs=1e-5)
-        assert t0_presc[2].raw_reward == pytest.approx(sum(p2_child_r) / 3, abs=1e-5)
-        assert t0_presc[0].raw_reward > r_bar_null and t0_presc[0].advantage > 0.0 and t0_presc[0].sdpg_gate == 1
-        assert t0_presc[1].raw_reward < r_bar_null and t0_presc[1].sdpg_gate == 0
-        assert t0_presc[2].raw_reward < r_bar_null and t0_presc[2].sdpg_gate == 0
+        best_plan_mean = max(sum(p0_child_r) / 3, sum(p1_child_r) / 3, sum(p2_child_r) / 3)
+        assert t0_presc[0].raw_reward == pytest.approx(best_plan_mean, abs=1e-5)
+        assert t0_presc[0].raw_reward > r_bar_null
+        assert t0_presc[0].advantage == pytest.approx(best_plan_mean - r_bar_null, abs=1e-5)
+        assert t0_presc[0].sdpg_gate == 1
 
-        # Non-canceling gate test: even if plan beats weaker siblings (A_presc > 0), trailing R_bar_null => gate=0!
+        # Non-canceling gate test: if best plan trails R_bar_null => advantage=0 and gate=0!
         # Verify by making NULL_PLAN fastest across a fresh collector run:
         batch_null_wins = collector.collect(
             prob,
@@ -684,9 +683,10 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
             ],
         )
         t0_presc_nw = [p for p in batch_null_wins.prescribers if p.turn == 0]
-        assert t0_presc_nw[0].advantage > 0.0  # relative LOO winner among the 3 plans
-        assert t0_presc_nw[0].raw_reward < batch_null_wins.null_plan_mean_reward  # yet trails NULL_PLAN!
-        assert all(p.sdpg_gate == 0 for p in t0_presc_nw)  # non-canceling gate blocks bad-plan distillation!
+        assert len(t0_presc_nw) == 1
+        assert t0_presc_nw[0].raw_reward < batch_null_wins.null_plan_mean_reward  # trails NULL_PLAN!
+        assert t0_presc_nw[0].advantage == 0.0
+        assert t0_presc_nw[0].sdpg_gate == 0  # non-canceling gate blocks bad-plan distillation!
 
         # Turn-0 Coder gate (adv > 0 and correctness_passed) & Turn-1 Coder gate (delta_r > 0 or reward > r_compile)
         assert batch.compile_baseline_reward == pytest.approx(
@@ -747,7 +747,8 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
         assert all(c.loss_weight == CODER_LOSS_WEIGHT == 1.0 for c in batch.coders)
         for group_objs in (t0_presc, t1_presc, t0_coders, t1_coders):
             assert {o.norm_group for o in group_objs} == {(prob.problem_id, group_objs[0].norm_group[1], group_objs[0].turn)}
-            assert sum(o.advantage for o in group_objs) == pytest.approx(0.0, abs=1e-4)
+        for loo_objs in (t1_presc, t0_coders):
+            assert sum(o.advantage for o in loo_objs) == pytest.approx(0.0, abs=1e-4)
 
         # Batched cross-problem Turn-0 & Turn-1 collection matches single-problem collect() structure
         batched = collector.collect_batch(
@@ -768,7 +769,7 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
         )
 
         train_rows = batch.to_training_rows()
-        assert len(train_rows) == 21  # 3 t0_presc + 2 t1_presc + 12 t0_coders + 4 t1_coders
+        assert len(train_rows) == 19  # 1 t0_presc portfolio + 2 t1_presc + 12 t0_coders + 4 t1_coders
         assert all(r["student_prompt"].startswith(batch.shared_prefix) and r["teacher_prompt"].startswith(batch.shared_prefix) for r in train_rows)
 
         # ------------------------------------------------------------------
@@ -1024,11 +1025,10 @@ def test_turn0_prescriber_completion_preservation_and_fallback_repair_gating():
             ],
         )
         t0_p = [p for p in b_ok.prescribers if p.turn == 0]
-        assert len(t0_p) == 3
-        assert all(p.completion == raw_array_comp for p in t0_p)
-        assert all(p.raw_json_valid is True and p.was_repaired_fallback is False for p in t0_p)
+        assert len(t0_p) == 1
+        assert t0_p[0].completion == raw_array_comp
+        assert t0_p[0].raw_json_valid is True and t0_p[0].was_repaired_fallback is False
         assert t0_p[0].sdpg_gate == 1 and t0_p[0].children_correct_count == 2
-        assert t0_p[1].sdpg_gate == 0 and t0_p[2].sdpg_gate == 0
 
         # Verify raw_history lookup hits with preserved Turn-0 Prescriber completion
         raw_hist = {(t0_p[0].student_prompt, raw_array_comp): ("prescriber_cot_xyz", raw_array_comp, raw_array_comp)}
@@ -1429,12 +1429,13 @@ def test_iter3_non_dot_block_k_normalization_prompts_and_turn1_rescue_gate():
         assert t0_sub[0].advantage > 0.0 and t0_sub[0].sdpg_gate == 1
         assert t0_sub[1].sdpg_gate == 0 and t0_sub[2].sdpg_gate == 0
 
-        # Turn-1 rescue: parent_0 is 1.235x, child emits 1.203x (delta_r < 0, yet reward > r_compile & adv > 0 -> gate=1!).
+        # Turn-1 rescue: parent_0 is 1.235x, child emits 1.203x beating its crashing sibling on the SAME parent
+        # (delta_r < 0, yet reward > r_compile & within-parent adv > 0 -> gate=1!).
         col_t1 = PrescriberCoderCollector(
-            env, num_plans=0, coders_per_slot=3, enable_turn1=True, turn1_branches=2, turn1_coders_per_parent=1
+            env, num_plans=0, coders_per_slot=3, enable_turn1=True, turn1_branches=2, turn1_coders_per_parent=2
         )
         t0_seq = [code_parent_fast, code_parent_sub, code_t0_fail]
-        t1_seq = [code_t1_rescue, code_t1_crash]
+        t1_seq = [code_t1_rescue, code_t1_crash, code_t1_crash, code_t1_crash]
 
         def _gen_rescue(prompts: list[str]) -> list[str]:
             if "[TURN: 0]" in prompts[0]:
@@ -1443,13 +1444,13 @@ def test_iter3_non_dot_block_k_normalization_prompts_and_turn1_rescue_gate():
 
         b_res = col_t1.collect(prob, prescriber_generate_fn=None, coder_generate_fn=_gen_rescue)
         t1_res = [c for c in b_res.coders if c.turn == 1]
-        assert len(t1_res) == 2
+        assert len(t1_res) == 4
         rescued = t1_res[0]
         assert (rescued.delta_reward or 0.0) < 0.0
         assert rescued.reward > b_res.compile_baseline_reward
         assert rescued.advantage > 0.0
         assert rescued.sdpg_gate == 1
-        assert t1_res[1].sdpg_gate == 0
+        assert all(c.sdpg_gate == 0 for c in t1_res[1:])
     finally:
         env.close()
 

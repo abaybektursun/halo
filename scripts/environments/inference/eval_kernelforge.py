@@ -499,7 +499,7 @@ def evaluate_prescriber_coder_mode(
                     st["prefix"],
                     st["best_code"],
                     plan_1=pl1,
-                    diag_0=None if pl1 is not None else d0,
+                    diag_0=d0,
                 )
                 for st, pl1, d0 in zip(repair_states, t1_plans, diags, strict=True)
             ]

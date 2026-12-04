@@ -313,7 +313,7 @@ def test_select_compile_prompt_bucket_and_single_compile_greedy_parity() -> None
 def test_audit_trajectories_whitecircle_cli_and_mock_scoring(tmp_path: Path) -> None:
     """Verify audit_trajectories_whitecircle CLI parsing, YAML loading, deduplication, and JSON summary."""
     repo_wc_yaml = (
-        Path(__file__).resolve().parents[1]
+        Path(__file__).resolve().parents[3]
         / "examples/grpo/environmental/inkling2/inkling2-mini-kernelforge-whitecircle.yaml"
     )
     assert repo_wc_yaml.is_file()

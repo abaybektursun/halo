@@ -6,6 +6,7 @@ Targets TorchInductor fusion blind spots and Ada SM89 (96 MiB L2, 1:64 FP64) / H
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import logging
 import math
@@ -544,8 +545,10 @@ _BANNED_TORCH_TOP_OPS = frozenset({
     "addmm",
     "baddbmm",
     "einsum",
+    "tensordot",
     "softmax",
     "log_softmax",
+    "logsumexp",
     "layer_norm",
     "rms_norm",
     "conv1d",
@@ -553,11 +556,26 @@ _BANNED_TORCH_TOP_OPS = frozenset({
     "linear",
     "cdist",
     "svd",
+    "relu",
+    "relu_",
+    "sigmoid",
+    "sigmoid_",
+    "tanh",
+    "tanh_",
+    "exp",
+    "exp_",
+    "rsqrt",
+    "rsqrt_",
+    "sum",
+    "mean",
+    "clamp",
+    "clamp_",
 })
 
 _BANNED_TENSOR_FALLBACK_METHODS = frozenset({
     "softmax",
     "log_softmax",
+    "logsumexp",
     "layer_norm",
     "rms_norm",
     "matmul",
@@ -567,6 +585,20 @@ _BANNED_TENSOR_FALLBACK_METHODS = frozenset({
     "unfold",
     "conv1d",
     "conv2d",
+    "relu",
+    "relu_",
+    "sigmoid",
+    "sigmoid_",
+    "tanh",
+    "tanh_",
+    "exp",
+    "exp_",
+    "rsqrt",
+    "rsqrt_",
+    "sum",
+    "mean",
+    "clamp",
+    "clamp_",
 })
 
 _BANNED_HOST_SYNCS = frozenset({
@@ -716,9 +748,18 @@ def _iter_ast_nodes(root: ast.AST):
 _TRITON_TANH_VIOLATION_MSG = (
     "Triton 3.x has no tl.tanh/tl.math.tanh; replace with 2.0 * tl.sigmoid(2.0 * z) - 1.0 (or libdevice.tanh(z))"
 )
+_TRITON_TL_CONFIG_VIOLATION_MSG = "Triton has no tl.Config; use triton.Config(...)"
 _LAUNCH_DNS_VIOLATION_MSG = (
     "Invalid launch kwarg 'do_not_specialize': pass it only on @triton.jit(do_not_specialize=...), never at kernel[grid](...)"
 )
+
+
+def _is_banned_tl_config_parts(parts: list[str], tl_aliases: set[str]) -> bool:
+    if not parts:
+        return False
+    if len(parts) == 2 and parts[0] in tl_aliases and parts[1] == "Config":
+        return True
+    return parts == ["triton", "language", "Config"]
 
 
 def _is_banned_triton_tanh_call(
@@ -934,6 +975,8 @@ def validate_kernel_ast(
     f_aliases: set[str] = {"F"}
     nn_aliases: set[str] = {"nn"}
     torch_aliases: set[str] = {"torch"}
+    linalg_aliases: set[str] = set()
+    banned_torch_op_aliases: set[str] = set()
     tl_aliases: set[str] = {"tl"}
     tl_math_aliases: set[str] = set()
     banned_tl_tanh_aliases: set[str] = set()
@@ -950,6 +993,13 @@ def validate_kernel_ast(
                     nn_aliases.add(alias.asname or "nn")
                 elif alias.name == "torch":
                     torch_aliases.add(alias.asname or "torch")
+                elif alias.name == "torch.linalg":
+                    linalg_aliases.add(alias.asname or "linalg")
+                elif (
+                    alias.name in ("torch.ops.aten", "torch._C._nn")
+                    or alias.name.startswith(("torch.ops.aten.", "torch._C._nn."))
+                ):
+                    violations.append(f"Banned PyTorch eager fallback import: '{alias.name}'")
                 elif alias.name == "triton.language" and alias.asname:
                     tl_aliases.add(alias.asname)
                 elif alias.name == "triton.language.math" and alias.asname:
@@ -959,7 +1009,26 @@ def validate_kernel_ast(
         if mod.split(".")[0] in _BANNED_MODULES:
             violations.append(f"Sandbox violation: banned import from '{mod}'")
             return
-        if mod == "torch.nn":
+        if mod == "torch.ops.aten" or mod.startswith("torch.ops.aten."):
+            violations.append(f"Banned PyTorch eager fallback import from '{mod}'")
+            return
+        if mod == "torch._C._nn" or mod.startswith("torch._C._nn."):
+            violations.append(f"Banned PyTorch eager fallback import from '{mod}'")
+            return
+        if mod == "torch.ops":
+            for alias in node.names:
+                if alias.name == "aten":
+                    violations.append("Banned PyTorch eager fallback import: 'torch.ops.aten'")
+        elif mod == "torch._C":
+            for alias in node.names:
+                if alias.name == "_nn":
+                    violations.append("Banned PyTorch eager fallback import: 'torch._C._nn'")
+        elif mod == "torch.linalg":
+            for alias in node.names:
+                if alias.name == "matmul":
+                    banned_torch_op_aliases.add(alias.asname or "matmul")
+                    violations.append("Banned PyTorch eager fallback import: 'torch.linalg.matmul'")
+        elif mod == "torch.nn":
             for alias in node.names:
                 if alias.name == "functional":
                     f_aliases.add(alias.asname or "functional")
@@ -969,6 +1038,11 @@ def validate_kernel_ast(
             for alias in node.names:
                 if alias.name == "nn":
                     nn_aliases.add(alias.asname or "nn")
+                elif alias.name == "linalg":
+                    linalg_aliases.add(alias.asname or "linalg")
+                elif alias.name in _BANNED_TORCH_TOP_OPS:
+                    banned_torch_op_aliases.add(alias.asname or alias.name)
+                    violations.append(f"Banned PyTorch eager fallback import: 'torch.{alias.name}'")
         elif mod == "torch.nn.functional":
             for alias in node.names:
                 if alias.name in _BANNED_TORCH_FUNCTIONAL:
@@ -981,6 +1055,9 @@ def validate_kernel_ast(
             for alias in node.names:
                 if alias.name == "math":
                     tl_math_aliases.add(alias.asname or "math")
+                elif alias.name == "Config":
+                    if _TRITON_TL_CONFIG_VIOLATION_MSG not in violations:
+                        violations.append(_TRITON_TL_CONFIG_VIOLATION_MSG)
                 elif alias.name == "tanh":
                     banned_tl_tanh_aliases.add(alias.asname or "tanh")
                     if _TRITON_TANH_VIOLATION_MSG not in violations:
@@ -991,6 +1068,47 @@ def validate_kernel_ast(
                     banned_tl_tanh_aliases.add(alias.asname or "tanh")
                     if _TRITON_TANH_VIOLATION_MSG not in violations:
                         violations.append(_TRITON_TANH_VIOLATION_MSG)
+
+    def _check_banned_torch_call(parts: list[str]) -> str | None:
+        if not parts:
+            return None
+        if len(parts) == 1 and parts[0] in banned_torch_op_aliases:
+            return f"Banned PyTorch eager fallback: '{parts[0]}()'"
+        if parts[0] in f_aliases and len(parts) >= 2 and parts[1] in _BANNED_TORCH_FUNCTIONAL:
+            return f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'"
+        if (
+            parts[0] in torch_aliases
+            and parts[1:3] == ["nn", "functional"]
+            and len(parts) >= 4
+            and parts[3] in _BANNED_TORCH_FUNCTIONAL
+        ):
+            return f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'"
+        if parts[0] in torch_aliases and len(parts) == 2 and parts[1] in _BANNED_TORCH_TOP_OPS:
+            return f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'"
+        if (
+            (parts[0] in torch_aliases and len(parts) == 3 and parts[1:3] == ["linalg", "matmul"])
+            or (parts[0] in linalg_aliases and len(parts) == 2 and parts[1] == "matmul")
+        ):
+            return f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'"
+        if parts[0] in torch_aliases and len(parts) >= 3 and parts[1:3] == ["ops", "aten"]:
+            return f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'"
+        if parts[0] in torch_aliases and len(parts) >= 3 and parts[1:3] == ["_C", "_nn"]:
+            return f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'"
+        return None
+
+    launchable_kernel_names: set[str] = set()
+    class_kernel_names: set[str] = set()
+
+    def _is_verified_kernel_launch(sub_func: ast.Subscript) -> bool:
+        target = sub_func.value
+        if isinstance(target, ast.Name):
+            return target.id in launchable_kernel_names
+        return bool(
+            isinstance(target, ast.Attribute)
+            and isinstance(target.value, ast.Name)
+            and target.value.id in ("self", "cls")
+            and target.attr in class_kernel_names
+        )
 
     def _audit_nonjit_fn(fn_node: ast.FunctionDef) -> None:
         nonlocal has_kernel_launch
@@ -1004,12 +1122,26 @@ def validate_kernel_ast(
                     for tgt in sub.targets:
                         if isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self":
                             banned_self_attrs.add(tgt.attr)
+            if isinstance(sub, ast.Call) and is_init:
+                parts = _call_root_parts(sub.func)
+                if parts:
+                    if parts[0] in _BANNED_BUILTIN_CALLS and len(parts) == 1:
+                        violations.append(f"Sandbox violation: banned builtin call '{parts[0]}()'")
+                    elif parts[0] in _BANNED_MODULES:
+                        violations.append(f"Sandbox violation: banned module call '{'.'.join(parts)}()'")
+                    elif (
+                        (parts[0] in torch_aliases and len(parts) >= 3 and parts[1:3] in (["ops", "aten"], ["_C", "_nn"]))
+                        or (parts[0] in torch_aliases and len(parts) == 3 and parts[1:3] == ["linalg", "matmul"])
+                        or (parts[0] in linalg_aliases and len(parts) == 2 and parts[1] == "matmul")
+                    ):
+                        violations.append(f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'")
             elif not is_init:
                 if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.MatMult):
                     violations.append("Banned PyTorch eager fallback: '@' matrix multiplication inside forward")
                 elif isinstance(sub, ast.Call):
                     if isinstance(sub.func, ast.Subscript):
-                        has_kernel_launch = True
+                        if _is_verified_kernel_launch(sub.func):
+                            has_kernel_launch = True
                         if (
                             any(kw.arg == "do_not_specialize" for kw in sub.keywords)
                             and _LAUNCH_DNS_VIOLATION_MSG not in violations
@@ -1022,31 +1154,36 @@ def validate_kernel_ast(
                             and _TRITON_TANH_VIOLATION_MSG not in violations
                         ):
                             violations.append(_TRITON_TANH_VIOLATION_MSG)
+                        if _is_banned_tl_config_parts(parts, tl_aliases) and _TRITON_TL_CONFIG_VIOLATION_MSG not in violations:
+                            violations.append(_TRITON_TL_CONFIG_VIOLATION_MSG)
                         if parts[0] in _BANNED_BUILTIN_CALLS and len(parts) == 1:
                             violations.append(f"Sandbox violation: banned builtin call '{parts[0]}()'")
                         elif parts[0] in _BANNED_MODULES:
                             violations.append(f"Sandbox violation: banned module call '{'.'.join(parts)}()'")
-                        elif (
-                            (parts[0] in f_aliases and len(parts) >= 2 and parts[1] in _BANNED_TORCH_FUNCTIONAL)
-                            or (
-                                parts[0] in torch_aliases
-                                and parts[1:3] == ["nn", "functional"]
-                                and len(parts) >= 4
-                                and parts[3] in _BANNED_TORCH_FUNCTIONAL
-                            )
-                            or (parts[0] in torch_aliases and len(parts) == 2 and parts[1] in _BANNED_TORCH_TOP_OPS)
-                        ):
-                            violations.append(f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'")
-                        elif parts[:2] == ["torch", "cuda"] and "synchronize" in parts:
-                            violations.append(f"Banned host-CPU sync: '{'.'.join(parts)}()'")
-                        elif len(parts) == 2 and parts[0] == "self" and parts[1] in banned_self_attrs:
-                            violations.append(f"Banned PyTorch eager module call inside forward: 'self.{parts[1]}()'")
+                        else:
+                            torch_viol = _check_banned_torch_call(parts)
+                            if torch_viol is not None:
+                                violations.append(torch_viol)
+                            elif parts[:2] == ["torch", "cuda"] and "synchronize" in parts:
+                                violations.append(f"Banned host-CPU sync: '{'.'.join(parts)}()'")
+                            elif len(parts) == 2 and parts[0] == "self" and parts[1] in banned_self_attrs:
+                                violations.append(f"Banned PyTorch eager module call inside forward: 'self.{parts[1]}()'")
 
                     # Inspect Attribute directly so chained calls like x.sum().item() cannot bypass.
                     if isinstance(sub.func, ast.Attribute):
                         method = sub.func.attr
-                        is_triton_ns = bool(parts and parts[0] in ("tl", "triton"))
-                        if method in _BANNED_TENSOR_FALLBACK_METHODS and not is_triton_ns:
+                        is_non_tensor_ns = bool(
+                            parts
+                            and (
+                                parts[0] in ("tl", "triton", "math")
+                                or parts[0] in tl_aliases
+                                or parts[0] in tl_math_aliases
+                                or parts[0] in torch_aliases
+                                or parts[0] in f_aliases
+                                or parts[0] in linalg_aliases
+                            )
+                        )
+                        if method in _BANNED_TENSOR_FALLBACK_METHODS and not is_non_tensor_ns:
                             violations.append(f"Banned PyTorch tensor fallback method: '.{method}()'")
                         elif method in _BANNED_HOST_SYNCS:
                             violations.append(f"Banned host-CPU sync method: '.{method}()'")
@@ -1055,16 +1192,16 @@ def validate_kernel_ast(
                                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and "cpu" in arg.value.lower():
                                     violations.append("Banned host-CPU transfer '.to(\"cpu\")' inside forward")
 
-    fn_queue: list[ast.FunctionDef] = []
+    fn_queue: list[tuple[ast.FunctionDef, bool]] = []
     for stmt in tree.body:
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
             _audit_import(stmt)
         elif isinstance(stmt, ast.FunctionDef):
-            fn_queue.append(stmt)
+            fn_queue.append((stmt, False))
         elif isinstance(stmt, ast.ClassDef):
             for item in stmt.body:
                 if isinstance(item, ast.FunctionDef):
-                    fn_queue.append(item)
+                    fn_queue.append((item, True))
         else:
             for sub in _iter_ast_nodes(stmt):
                 if isinstance(sub, ast.Call):
@@ -1073,10 +1210,20 @@ def validate_kernel_ast(
                         violations.append(f"Sandbox violation: banned builtin call '{parts[0]}()'")
                     elif parts and parts[0] in _BANNED_MODULES:
                         violations.append(f"Sandbox violation: banned module call '{'.'.join(parts)}()'")
+                    elif parts:
+                        torch_viol = _check_banned_torch_call(parts)
+                        if torch_viol is not None:
+                            violations.append(torch_viol)
 
     non_jit_fns: list[ast.FunctionDef] = []
-    for fn_node in fn_queue:
-        if any(_is_triton_jit_decorator(d) for d in fn_node.decorator_list):
+    for fn_node, in_class in fn_queue:
+        is_jit = any(_is_triton_jit_decorator(d) for d in fn_node.decorator_list)
+        is_autotune = any(_is_triton_autotune_decorator(d) for d in fn_node.decorator_list)
+        if is_jit or is_autotune:
+            launchable_kernel_names.add(fn_node.name)
+            if in_class:
+                class_kernel_names.add(fn_node.name)
+        if is_jit:
             triton_kernels.append(fn_node.name)
             cfgs, bomb = _check_triton_jit_fn(
                 fn_node,
@@ -1099,6 +1246,21 @@ def validate_kernel_ast(
 
     for fn_node in non_jit_fns:
         _audit_nonjit_fn(fn_node)
+
+    # Scan entire AST once for invalid tl.Config attributes (catches decorators, module globals, helpers, and kernels)
+    # and direct aliasing of torch.ops.aten / torch._C._nn.
+    for node_any in _iter_ast_nodes(tree):
+        if isinstance(node_any, ast.Attribute):
+            if node_any.attr == "Config":
+                parts = _call_root_parts(node_any)
+                if _is_banned_tl_config_parts(parts, tl_aliases) and _TRITON_TL_CONFIG_VIOLATION_MSG not in violations:
+                    violations.append(_TRITON_TL_CONFIG_VIOLATION_MSG)
+            elif node_any.attr in ("aten", "_nn"):
+                parts = _call_root_parts(node_any)
+                if len(parts) == 3 and parts[0] in torch_aliases and parts[1:3] in (["ops", "aten"], ["_C", "_nn"]):
+                    msg = f"Banned PyTorch eager fallback: '{'.'.join(parts)}'"
+                    if not any(v.startswith(msg) for v in violations):
+                        violations.append(msg)
 
     if not triton_kernels:
         violations.append("No @triton.jit kernel function defined")
@@ -1141,28 +1303,74 @@ class OpDAGProblem:
         return data
 
 
+def _resolve_op_dag_split(seed: int, split: Literal["auto", "train", "eval"] | None) -> Literal["train", "eval"]:
+    if split == "train":
+        return "train"
+    if split == "eval":
+        return "eval"
+    # Partition Ring-2 / held-out eval seeds (>= 20000 or < 100) cleanly from train seeds [100, 19999].
+    return "eval" if (seed >= 20000 or seed < 100) else "train"
+
+
+def _next_pow2(val: int) -> int:
+    return 1 if val <= 1 else 1 << (val - 1).bit_length()
+
+
 def build_op_dag(
     seed: int,
     target_arch: TargetHardware = "SM89",
     family: str | None = None,
-    dtype: str = "bfloat16",
+    dtype: str | None = None,
     scale_profile: Literal["bench", "small"] = "bench",
+    split: Literal["auto", "train", "eval"] | None = "auto",
 ) -> OpDAGProblem:
-    """Build a seeded, KernelBench-disjoint PyTorch nn.Module Op-DAG targeting TorchInductor blind spots."""
+    """Build a seeded, KernelBench-disjoint PyTorch nn.Module Op-DAG targeting TorchInductor blind spots.
+
+    Parameterizes shapes, op hyperparameters, and dtype (~30% fp32 / ~70% bf16 when ``dtype`` is omitted or ``"auto"``)
+    deterministically from ``seed`` with strictly disjoint ``train`` vs ``eval`` structural regimes.
+    """
     hw = resolve_hardware_spec(target_arch)
-    rng = random.Random(seed)
     fam = family or DAG_FAMILIES[seed % len(DAG_FAMILIES)]
     if fam not in DAG_FAMILIES:
         raise ValueError(f"Unknown DAG family {fam!r}; expected one of {DAG_FAMILIES}")
+    fam_idx = DAG_FAMILIES.index(fam)
+    eff_split = _resolve_op_dag_split(seed, split)
 
-    elem_bytes = 2 if dtype in ("bfloat16", "float16") else 4
-    torch_dtype = f"torch.{dtype}"
+    seed_bytes = hashlib.sha256(f"{seed}:{fam}:{eff_split}:{scale_profile}".encode()).digest()
+    rng = random.Random(int.from_bytes(seed_bytes[:8], "little"))
+
+    if dtype is None or dtype == "auto":
+        # Deterministic stratified 30% fp32 / 70% bf16 across both step-1 and step-6 seed progressions.
+        eff_dtype = "float32" if ((seed + fam_idx * 3) % 20) in (0, 3, 6, 10, 13, 17) else "bfloat16"
+    else:
+        eff_dtype = str(dtype)
+
+    elem_bytes = 2 if eff_dtype in ("bfloat16", "float16") else 4
+    torch_dtype = f"torch.{eff_dtype}"
 
     if fam == "online_softcap_kl_reduction":
-        b_dim = 1024 if scale_profile == "bench" else 64
-        v_dim = rng.choice([3072, 4096, 5120]) if scale_profile == "bench" else rng.choice([512, 768])
-        softcap = round(rng.uniform(20.0, 35.0), 1)
-        temp = round(rng.uniform(0.8, 1.5), 2)
+        if scale_profile == "bench":
+            if eff_split == "train":
+                b_dim = rng.choice([512, 768, 1024, 1536, 2048])
+                v_dim = rng.choice([2048, 3072, 4096, 5120, 6144, 8192])
+                softcap = round(rng.uniform(15.0, 30.0), 1)
+                temp = round(rng.uniform(0.70, 1.35), 2)
+            else:
+                b_dim = rng.choice([640, 896, 1280, 1792])
+                v_dim = rng.choice([2560, 3584, 4608, 7168])
+                softcap = round(rng.uniform(31.0, 45.0), 1)
+                temp = round(rng.uniform(1.40, 2.00), 2)
+        else:
+            if eff_split == "train":
+                b_dim = rng.choice([32, 48, 64, 96])
+                v_dim = rng.choice([256, 384, 512, 768])
+                softcap = round(rng.uniform(15.0, 30.0), 1)
+                temp = round(rng.uniform(0.70, 1.35), 2)
+            else:
+                b_dim = rng.choice([40, 56, 80])
+                v_dim = rng.choice([320, 448, 640])
+                softcap = round(rng.uniform(31.0, 45.0), 1)
+                temp = round(rng.uniform(1.40, 2.00), 2)
         min_bytes = b_dim * v_dim * 2 * elem_bytes + b_dim * 2 * 4
         flops = b_dim * v_dim * 18
         code = f"""import torch
@@ -1210,15 +1418,44 @@ def get_inputs(batch={b_dim}, width={v_dim}):
             expected_flops=flops,
         )
         blind_spot = "TorchInductor materializes intermediate [B, V] float32 tanh/log_softmax tensors in HBM across 3 passes"
-        shape_params = {"B": b_dim, "V": v_dim, "softcap": softcap, "temperature": temp}
+        shape_params = {"B": b_dim, "V": v_dim, "softcap": softcap, "temperature": temp, "split": eff_split}
 
     elif fam == "dynamic_shortconv_gated_fuse":
-        b_dim = 16 if scale_profile == "bench" else 4
-        s_dim = 1024 if scale_profile == "bench" else 128
-        d_dim = 2048 if scale_profile == "bench" else 256
-        k_tap = 5
-        h_c = d_dim // 64
-        res_scale = round(rng.uniform(0.5, 1.0), 2)
+        if scale_profile == "bench":
+            if eff_split == "train":
+                b_dim = rng.choice([4, 8, 12, 16])
+                s_dim = rng.choice([512, 768, 1024])
+                d_dim = rng.choice([1024, 1536, 2048, 2560])
+                if b_dim * s_dim * d_dim > 33_554_432:
+                    b_dim = rng.choice([4, 8])
+                head_dim_c = rng.choice([32, 64])
+                k_tap = rng.choice([3, 5, 7])
+                res_scale = round(rng.uniform(0.35, 0.95), 2)
+            else:
+                b_dim = rng.choice([6, 10, 14])
+                s_dim = rng.choice([640, 896, 1280])
+                d_dim = rng.choice([1280, 1792, 2304])
+                if b_dim * s_dim * d_dim > 33_554_432:
+                    b_dim = 6
+                head_dim_c = rng.choice([32, 64, 128])
+                k_tap = rng.choice([4, 6, 8])
+                res_scale = round(rng.uniform(1.05, 1.50), 2)
+        else:
+            if eff_split == "train":
+                b_dim = rng.choice([2, 4, 6])
+                s_dim = rng.choice([64, 96, 128])
+                d_dim = rng.choice([128, 192, 256])
+                head_dim_c = rng.choice([32, 64])
+                k_tap = rng.choice([3, 5, 7])
+                res_scale = round(rng.uniform(0.35, 0.95), 2)
+            else:
+                b_dim = rng.choice([3, 5])
+                s_dim = rng.choice([80, 112])
+                d_dim = rng.choice([160, 224])
+                head_dim_c = 32
+                k_tap = rng.choice([4, 6])
+                res_scale = round(rng.uniform(1.05, 1.50), 2)
+        h_c = d_dim // head_dim_c
         min_bytes = (2 * b_dim * s_dim * d_dim + b_dim * s_dim * h_c * k_tap + d_dim + d_dim + b_dim * s_dim * d_dim) * elem_bytes
         flops = b_dim * s_dim * d_dim * (2 * k_tap + 6)
         code = f"""import torch
@@ -1273,14 +1510,35 @@ def get_inputs(batch={b_dim}, seq={s_dim}, dim={d_dim}):
             expected_flops=flops,
         )
         blind_spot = "TorchInductor materializes [B, S, K, D] unfold window in HBM and breaks dynamic head broadcast fusion"
-        shape_params = {"B": b_dim, "S": s_dim, "D": d_dim, "K": k_tap, "H_c": h_c}
+        shape_params = {"B": b_dim, "S": s_dim, "D": d_dim, "K": k_tap, "H_c": h_c, "res_scale": res_scale, "split": eff_split}
 
     elif fam == "l2_tile_reuse_dual_norm":
-        m_dim = 4096 if scale_profile == "bench" else 128
-        h_dim = 4096 if scale_profile == "bench" else 256
-        gate_cap = round(rng.uniform(3.5, 5.0), 1)
-        up_cap = round(rng.uniform(20.0, 28.0), 1)
-        eps = 1e-6
+        if scale_profile == "bench":
+            if eff_split == "train":
+                m_dim = rng.choice([1024, 2048, 3072, 4096, 6144])
+                h_dim = rng.choice([1536, 2048, 3072, 4096, 5120])
+                gate_cap = round(rng.uniform(2.5, 5.5), 1)
+                up_cap = round(rng.uniform(15.0, 28.0), 1)
+                eps = rng.choice([1e-6, 5e-6, 1e-5])
+            else:
+                m_dim = rng.choice([1536, 2560, 3584, 5120])
+                h_dim = rng.choice([1792, 2560, 3584, 4608])
+                gate_cap = round(rng.uniform(6.0, 9.0), 1)
+                up_cap = round(rng.uniform(30.0, 42.0), 1)
+                eps = rng.choice([2e-6, 1e-4])
+        else:
+            if eff_split == "train":
+                m_dim = rng.choice([64, 96, 128, 192])
+                h_dim = rng.choice([128, 192, 256, 384])
+                gate_cap = round(rng.uniform(2.5, 5.5), 1)
+                up_cap = round(rng.uniform(15.0, 28.0), 1)
+                eps = rng.choice([1e-6, 5e-6, 1e-5])
+            else:
+                m_dim = rng.choice([80, 112, 160])
+                h_dim = rng.choice([160, 224, 320])
+                gate_cap = round(rng.uniform(6.0, 9.0), 1)
+                up_cap = round(rng.uniform(30.0, 42.0), 1)
+                eps = rng.choice([2e-6, 1e-4])
         min_bytes = (4 * m_dim * h_dim + 2 * h_dim + 2 * m_dim * h_dim) * elem_bytes
         flops = m_dim * h_dim * 22
         code = f"""import torch
@@ -1335,20 +1593,39 @@ def get_inputs(rows={m_dim}, hidden={h_dim}):
             expected_flops=flops,
         )
         blind_spot = "TorchInductor splits the two dependent row reductions across separate kernels, spilling 64 MiB intermediates out of registers"
-        shape_params = {"M": m_dim, "H": h_dim, "gate_cap": gate_cap, "up_cap": up_cap}
+        shape_params = {"M": m_dim, "H": h_dim, "gate_cap": gate_cap, "up_cap": up_cap, "eps": eps, "split": eff_split}
 
     elif fam == "grouped_segmented_reduction":
-        n_tok = 8192 if scale_profile == "bench" else 128
-        d_dim = 2048 if scale_profile == "bench" else 256
-        n_segs = 16 if scale_profile == "bench" else 4
-        min_bytes = (3 * n_tok * d_dim + n_tok * 2) * elem_bytes + n_tok * 4
+        if scale_profile == "bench":
+            if eff_split == "train":
+                n_tok = rng.choice([2048, 4096, 6144, 8192, 12288])
+                d_dim = rng.choice([1024, 1536, 2048, 3072, 4096])
+                n_segs = rng.choice([4, 8, 16, 32])
+                eps = rng.choice([1e-6, 5e-6, 1e-5])
+            else:
+                n_tok = rng.choice([3072, 5120, 7168, 10240])
+                d_dim = rng.choice([1280, 1792, 2560, 3584])
+                n_segs = rng.choice([6, 12, 24, 48])
+                eps = rng.choice([2e-6, 1e-4])
+        else:
+            if eff_split == "train":
+                n_tok = rng.choice([64, 96, 128, 192])
+                d_dim = rng.choice([128, 192, 256, 384])
+                n_segs = rng.choice([4, 8, 12])
+                eps = rng.choice([1e-6, 5e-6, 1e-5])
+            else:
+                n_tok = rng.choice([80, 112, 160])
+                d_dim = rng.choice([160, 224, 320])
+                n_segs = rng.choice([6, 10, 16])
+                eps = rng.choice([2e-6, 1e-4])
+        min_bytes = (3 * n_tok * d_dim + 2 * n_segs * d_dim) * elem_bytes + n_tok * 8
         flops = n_tok * d_dim * 12
         code = f"""import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 class Model(nn.Module):
-    def __init__(self, dim={d_dim}, n_segs={n_segs}, eps=1e-6):
+    def __init__(self, dim={d_dim}, n_segs={n_segs}, eps={eps}):
         super().__init__()
         self.dim = dim
         self.n_segs = n_segs
@@ -1367,7 +1644,7 @@ class Model(nn.Module):
         return (gated * inv_rms2 + xf).to(x.dtype)
 
 def get_init_inputs():
-    return [{d_dim}, {n_segs}, 1e-6]
+    return [{d_dim}, {n_segs}, {eps}]
 
 def get_inputs(n_tok={n_tok}, dim={d_dim}, n_segs={n_segs}):
     g = torch.Generator(device="cuda").manual_seed({seed})
@@ -1392,21 +1669,51 @@ def get_inputs(n_tok={n_tok}, dim={d_dim}, n_segs={n_segs}):
             expected_flops=flops,
         )
         blind_spot = "TorchInductor materializes [N_tok, D] gathered seg_gamma and seg_bias tensors before reduction+gate"
-        shape_params = {"N_tok": n_tok, "D": d_dim, "n_segs": n_segs}
+        shape_params = {"N_tok": n_tok, "D": d_dim, "n_segs": n_segs, "eps": eps, "split": eff_split}
 
     elif fam == "fused_rope_qk_norm_scale":
-        b_dim = 8 if scale_profile == "bench" else 2
-        s_dim = 1024 if scale_profile == "bench" else 64
-        h_q = 32 if scale_profile == "bench" else 4
-        d_dim = 128 if scale_profile == "bench" else 64
-        scale = round(1.0 / math.sqrt(d_dim), 4)
+        if scale_profile == "bench":
+            if eff_split == "train":
+                b_dim = rng.choice([4, 8, 12, 16])
+                s_dim = rng.choice([512, 768, 1024, 1536])
+                h_q = rng.choice([16, 24, 32, 48])
+                d_dim = rng.choice([64, 128, 256])
+                if b_dim * s_dim * h_q * d_dim > 67_108_864:
+                    b_dim = 4
+                eps = rng.choice([1e-6, 5e-6, 1e-5])
+                scale_mult = rng.choice([0.75, 1.0, 1.25])
+            else:
+                b_dim = rng.choice([6, 10, 14])
+                s_dim = rng.choice([640, 896, 1280])
+                h_q = rng.choice([20, 28, 40])
+                d_dim = rng.choice([96, 192])
+                if b_dim * s_dim * h_q * d_dim > 67_108_864:
+                    b_dim = 6
+                eps = rng.choice([2e-6, 1e-4])
+                scale_mult = rng.choice([0.85, 1.15])
+        else:
+            if eff_split == "train":
+                b_dim = rng.choice([2, 4, 6])
+                s_dim = rng.choice([32, 48, 64])
+                h_q = rng.choice([4, 6, 8])
+                d_dim = rng.choice([32, 64, 128])
+                eps = rng.choice([1e-6, 5e-6, 1e-5])
+                scale_mult = rng.choice([0.75, 1.0, 1.25])
+            else:
+                b_dim = rng.choice([3, 5])
+                s_dim = rng.choice([40, 56])
+                h_q = rng.choice([5, 7])
+                d_dim = rng.choice([48, 96])
+                eps = rng.choice([2e-6, 1e-4])
+                scale_mult = rng.choice([0.85, 1.15])
+        scale = round(scale_mult / math.sqrt(d_dim), 4)
         min_bytes = (4 * b_dim * s_dim * h_q * d_dim + 2 * s_dim * (d_dim // 2) + 2 * d_dim) * elem_bytes
         flops = b_dim * s_dim * h_q * d_dim * 14
         code = f"""import torch
 import torch.nn as nn
 
 class Model(nn.Module):
-    def __init__(self, head_dim={d_dim}, scale={scale}, eps=1e-6):
+    def __init__(self, head_dim={d_dim}, scale={scale}, eps={eps}):
         super().__init__()
         self.head_dim = head_dim
         self.scale = scale
@@ -1429,7 +1736,7 @@ class Model(nn.Module):
         return _apply(q, self.q_norm).to(q.dtype), _apply(k, self.k_norm).to(k.dtype)
 
 def get_init_inputs():
-    return [{d_dim}, {scale}, 1e-6]
+    return [{d_dim}, {scale}, {eps}]
 
 def get_inputs(batch={b_dim}, seq={s_dim}, heads={h_q}, head_dim={d_dim}):
     g = torch.Generator(device="cuda").manual_seed({seed})
@@ -1444,7 +1751,7 @@ def get_inputs(batch={b_dim}, seq={s_dim}, heads={h_q}, head_dim={d_dim}):
             problem_id=f"dag_{fam}_s{seed}",
             bottleneck_class="memory_bound_fusion",
             target_hardware=hw.arch_key,
-            tile_budget=TileBudget(block_size=d_dim, num_warps=4, num_stages=2),
+            tile_budget=TileBudget(block_size=_next_pow2(d_dim), num_warps=4, num_stages=2),
             do_not_specialize_contract=DoNotSpecializeContract(
                 dynamic_scalar_args=["B", "S", "H_q"],
                 aligned_static_args=["D", "HALF_D", "stride_qh", "stride_kh"],
@@ -1456,13 +1763,31 @@ def get_inputs(batch={b_dim}, seq={s_dim}, heads={h_q}, head_dim={d_dim}):
             expected_flops=flops,
         )
         blind_spot = "TorchInductor splits norm reduction, half-split slicing, and torch.cat across multiple HBM passes"
-        shape_params = {"B": b_dim, "S": s_dim, "H_q": h_q, "D": d_dim}
+        shape_params = {"B": b_dim, "S": s_dim, "H_q": h_q, "D": d_dim, "scale": scale, "eps": eps, "split": eff_split}
 
     else:
-        m_dim = 4096 if scale_profile == "bench" else 128
-        k_dim = 256 if scale_profile == "bench" else 128
-        n_dim = 2048 if scale_profile == "bench" else 128
-        softcap = round(rng.uniform(10.0, 20.0), 1)
+        if scale_profile == "bench":
+            if eff_split == "train":
+                m_dim = rng.choice([1024, 2048, 3072, 4096, 6144])
+                k_dim = rng.choice([256, 384, 512, 768, 1024])
+                n_dim = rng.choice([1024, 1536, 2048, 3072, 4096])
+                softcap = round(rng.uniform(8.0, 20.0), 1)
+            else:
+                m_dim = rng.choice([1536, 2560, 3584, 5120])
+                k_dim = rng.choice([320, 448, 640, 896])
+                n_dim = rng.choice([1280, 1792, 2560, 3584])
+                softcap = round(rng.uniform(22.0, 35.0), 1)
+        else:
+            if eff_split == "train":
+                m_dim = rng.choice([64, 96, 128, 192])
+                k_dim = rng.choice([64, 96, 128])
+                n_dim = rng.choice([64, 128, 192, 256])
+                softcap = round(rng.uniform(8.0, 20.0), 1)
+            else:
+                m_dim = rng.choice([80, 112, 160])
+                k_dim = rng.choice([80, 112])
+                n_dim = rng.choice([96, 160, 224])
+                softcap = round(rng.uniform(22.0, 35.0), 1)
         min_bytes = (m_dim * k_dim + 2 * k_dim * n_dim + m_dim * n_dim) * elem_bytes
         flops = 2 * (2 * m_dim * k_dim * n_dim) + m_dim * n_dim * 8
         code = f"""import torch
@@ -1512,14 +1837,14 @@ def get_inputs(m={m_dim}, k={k_dim}):
             expected_flops=flops,
         )
         blind_spot = "TorchInductor runs two separate cuBLAS GEMMs and writes/reads full [M, N] gate and up intermediates"
-        shape_params = {"M": m_dim, "K": k_dim, "N": n_dim, "softcap": softcap}
+        shape_params = {"M": m_dim, "K": k_dim, "N": n_dim, "softcap": softcap, "split": eff_split}
 
     return OpDAGProblem(
         problem_id=f"dag_{fam}_s{seed}",
         seed=seed,
         family=fam,
         target_arch=hw.arch_key,
-        dtype=dtype,
+        dtype=eff_dtype,
         reference_code=code,
         shape_params=shape_params,
         min_bytes_moved=min_bytes,
@@ -1528,6 +1853,9 @@ def get_inputs(m={m_dim}, k={k_dim}):
         recommended_plan=plan,
         inductor_blind_spot=blind_spot,
     )
+
+
+generate_op_dag_problem = build_op_dag
 
 
 @dataclass
@@ -2175,6 +2503,8 @@ def build_prescriber_coder_prefix(problem: OpDAGProblem | dict[str, Any]) -> str
         "9. Unit-Stride & Causal-Tap Reuse: call `.contiguous()` in `ModelNew.forward` and omit runtime inner `stride_d` "
         "(use implicit stride `1`) for `ld.global.v4` vectorization; in causal short-conv + residual ops, reuse the tap "
         "`k == K - 1` value instead of reloading `x_cur`.\n"
+        "10. FP32 Matrix Multiplication Precision: For fp32 tl.dot(a, b), ALWAYS pass input_precision='ieee' "
+        "(default TF32 drifts beyond fp32 parity tolerance).\n"
         "\n"
         "Reference PyTorch Op-DAG:\n"
         f"```python\n{ref_code}\n```\n"

@@ -144,7 +144,12 @@ def _eval_static_config_node(node: ast.expr) -> _ParsedTritonConfig | None:
     if not isinstance(node, ast.Call):
         return None
     fn = node.func
-    is_cfg = (isinstance(fn, ast.Attribute) and fn.attr == "Config") or (isinstance(fn, ast.Name) and fn.id == "Config")
+    is_cfg = (
+        isinstance(fn, ast.Attribute)
+        and isinstance(fn.value, ast.Name)
+        and fn.value.id == "triton"
+        and fn.attr == "Config"
+    ) or (isinstance(fn, ast.Name) and fn.id == "Config")
     if not is_cfg:
         return None
     dict_arg = node.args[0] if node.args else None
@@ -788,6 +793,20 @@ def format_zygote_repair_diag(
     return f"<zygote_diag_60tok>{body}</zygote_diag_60tok>"
 
 
+_PARITY_CHUNK_THRESHOLD = 16_000_000
+_PARITY_CHUNK_SIZE = 8_000_000
+_VRAM_FLUSH_BYTES = 256 * 1024 * 1024
+
+
+def _tensor_list_nbytes(items: list[Any]) -> int:
+    return sum(t.numel() * t.element_size() for t in items if isinstance(t, torch.Tensor))
+
+
+def _maybe_empty_cuda_cache(nbytes: int) -> None:
+    if nbytes > _VRAM_FLUSH_BYTES and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def _perturb_tensor_for_case(t: Any, case_idx: int, seed: int) -> Any:
     if not isinstance(t, torch.Tensor):
         return t
@@ -796,11 +815,25 @@ def _perturb_tensor_for_case(t: Any, case_idx: int, seed: int) -> Any:
 
     gen = torch.Generator(device=t.device).manual_seed(seed + 1009 * (case_idx + 1))
     if case_idx == 2:
+        if t.numel() > _PARITY_CHUNK_THRESHOLD:
+            out = torch.empty(t.shape, device=t.device, dtype=t.dtype)
+            flat = out.view(-1)
+            total = flat.numel()
+            for start in range(0, total, _PARITY_CHUNK_SIZE):
+                end = min(start + _PARITY_CHUNK_SIZE, total)
+                n = end - start
+                base = torch.randn(n, device=t.device, dtype=torch.float32, generator=gen)
+                mask_spike = torch.rand(n, device=t.device, generator=gen) < 0.08
+                mask_zero = torch.rand(n, device=t.device, generator=gen) < 0.10
+                vals = torch.where(mask_spike, base * 12.0, base * 0.5)
+                vals.masked_fill_(mask_zero, 0.0)
+                flat[start:end].copy_(vals.to(t.dtype))
+            return out
         base = torch.randn(t.shape, device=t.device, dtype=torch.float32, generator=gen)
         mask_spike = torch.rand(t.shape, device=t.device, generator=gen) < 0.08
         mask_zero = torch.rand(t.shape, device=t.device, generator=gen) < 0.10
         vals = torch.where(mask_spike, base * 12.0, base * 0.5)
-        vals = torch.where(mask_zero, torch.zeros_like(vals), vals)
+        vals.masked_fill_(mask_zero, 0.0)
         return vals.to(t.dtype)
     if case_idx == 3:
         if t.ndim >= 2:
@@ -814,21 +847,54 @@ def _perturb_tensor_for_case(t: Any, case_idx: int, seed: int) -> Any:
         view.copy_(t)
         return view
     if case_idx == 4:
-        vals = -torch.abs(torch.randn(t.shape, device=t.device, dtype=torch.float32, generator=gen)) * 3.0 - 0.1
+        if t.numel() > _PARITY_CHUNK_THRESHOLD:
+            out = torch.empty(t.shape, device=t.device, dtype=t.dtype)
+            flat = out.view(-1)
+            total = flat.numel()
+            for start in range(0, total, _PARITY_CHUNK_SIZE):
+                end = min(start + _PARITY_CHUNK_SIZE, total)
+                n = end - start
+                vals = torch.randn(n, device=t.device, dtype=torch.float32, generator=gen)
+                vals.abs_().mul_(-3.0).sub_(0.1)
+                flat[start:end].copy_(vals.to(t.dtype))
+            return out
+        vals = torch.randn(t.shape, device=t.device, dtype=torch.float32, generator=gen)
+        vals.abs_().mul_(-3.0).sub_(0.1)
         return vals.to(t.dtype)
     return t
 
 
-def build_five_verified_cases(ref_mod: Any, base_inputs: list[Any], seed: int) -> list[tuple[str, list[Any]]]:
-    """Build 5 distinct cases: canonical, odd-unaligned shape, heavy-tail, non-contiguous strided, negative-edge."""
-    cases: list[tuple[str, list[Any]]] = [("canonical", base_inputs)]
+def _make_negative_tensor(t: Any, shape: tuple[int, ...], seed: int) -> Any:
+    if not isinstance(t, torch.Tensor):
+        return t
+    if not t.is_floating_point():
+        return t[: shape[0]].clone() if (t.ndim >= 1 and len(shape) >= 1 and shape[0] != t.shape[0]) else t.clone()
+    gen = torch.Generator(device=t.device).manual_seed(seed + 1009 * 5)
+    numel = math.prod(shape) if shape else 1
+    if numel > _PARITY_CHUNK_THRESHOLD:
+        out = torch.empty(shape, device=t.device, dtype=t.dtype)
+        flat = out.view(-1)
+        for start in range(0, numel, _PARITY_CHUNK_SIZE):
+            end = min(start + _PARITY_CHUNK_SIZE, numel)
+            vals = torch.randn(end - start, device=t.device, dtype=torch.float32, generator=gen)
+            vals.abs_().mul_(-3.0).sub_(0.1)
+            flat[start:end].copy_(vals.to(t.dtype))
+        return out
+    vals = torch.randn(shape, device=t.device, dtype=torch.float32, generator=gen)
+    vals.abs_().mul_(-3.0).sub_(0.1)
+    return vals.to(t.dtype)
 
-    odd_inputs: list[Any] = []
+
+def iter_five_verified_cases(ref_mod: Any, base_inputs: list[Any], seed: int):
+    """Stream 5 distinct parity cases one at a time to bound peak VRAM on huge tensors."""
+    yield ("canonical", base_inputs)
+
     if base_inputs and isinstance(base_inputs[0], torch.Tensor) and base_inputs[0].ndim >= 1:
         b0 = base_inputs[0].shape[0]
         odd_b = max(1, (b0 // 2) | 1)
         if odd_b == b0 and b0 > 2:
             odd_b = b0 - 1 if (b0 - 1) % 2 == 1 else b0 - 2
+        odd_inputs: list[Any] = []
         for idx, t in enumerate(base_inputs):
             if isinstance(t, torch.Tensor) and t.ndim >= 1 and t.shape[0] == b0:
                 if t.is_floating_point():
@@ -838,34 +904,62 @@ def build_five_verified_cases(ref_mod: Any, base_inputs: list[Any], seed: int) -
                     odd_inputs.append(t[:odd_b].contiguous())
             else:
                 odd_inputs.append(t)
+        odd_ok = False
         try:
             with torch.no_grad():
-                _ = ref_mod(*odd_inputs)
-            cases.append(("odd_unaligned_shape", odd_inputs))
+                probe_out = ref_mod(*odd_inputs)
+            odd_nbytes = _tensor_list_nbytes(_flatten_outputs(probe_out))
+            del probe_out
+            _maybe_empty_cuda_cache(odd_nbytes)
+            odd_ok = True
         except Exception:
-            cases.append(("seeded_variant_1", [_perturb_tensor_for_case(t, 2, seed + 17) for t in base_inputs]))
+            odd_ok = False
+        if odd_ok:
+            yield ("odd_unaligned_shape", odd_inputs)
+        else:
+            odd_in_bytes = _tensor_list_nbytes(odd_inputs)
+            del odd_inputs
+            _maybe_empty_cuda_cache(odd_in_bytes)
+            yield ("seeded_variant_1", [_perturb_tensor_for_case(t, 2, seed + 17) for t in base_inputs])
     else:
-        cases.append(("seeded_variant_1", [_perturb_tensor_for_case(t, 2, seed + 17) for t in base_inputs]))
+        yield ("seeded_variant_1", [_perturb_tensor_for_case(t, 2, seed + 17) for t in base_inputs])
 
-    cases.append(("heavy_tail_outliers", [_perturb_tensor_for_case(t, 2, seed) for t in base_inputs]))
-    cases.append(("non_contiguous_strided", [_perturb_tensor_for_case(t, 3, seed) for t in base_inputs]))
+    yield ("heavy_tail_outliers", [_perturb_tensor_for_case(t, 2, seed) for t in base_inputs])
+    yield ("non_contiguous_strided", [_perturb_tensor_for_case(t, 3, seed) for t in base_inputs])
 
-    neg_inputs = [_perturb_tensor_for_case(t, 4, seed) for t in base_inputs]
     if base_inputs and isinstance(base_inputs[0], torch.Tensor) and base_inputs[0].ndim >= 1 and base_inputs[0].shape[0] >= 8:
         b0 = base_inputs[0].shape[0]
         small_odd = max(3, (b0 // 4) | 1)
         cand_neg = [
-            t[:small_odd].clone() if (isinstance(t, torch.Tensor) and t.ndim >= 1 and t.shape[0] == b0) else t
-            for t in neg_inputs
+            _make_negative_tensor(t, (small_odd, *t.shape[1:]), seed)
+            if (isinstance(t, torch.Tensor) and t.ndim >= 1 and t.shape[0] == b0)
+            else _perturb_tensor_for_case(t, 4, seed)
+            for t in base_inputs
         ]
+        neg_small_ok = False
         try:
             with torch.no_grad():
-                _ = ref_mod(*cand_neg)
-            neg_inputs = cand_neg
+                probe_out = ref_mod(*cand_neg)
+            neg_out_bytes = _tensor_list_nbytes(_flatten_outputs(probe_out))
+            del probe_out
+            _maybe_empty_cuda_cache(neg_out_bytes)
+            neg_small_ok = True
         except Exception:
-            pass
-    cases.append(("negative_edge_batch", neg_inputs))
-    return cases
+            neg_small_ok = False
+        if neg_small_ok:
+            yield ("negative_edge_batch", cand_neg)
+        else:
+            neg_in_bytes = _tensor_list_nbytes(cand_neg)
+            del cand_neg
+            _maybe_empty_cuda_cache(neg_in_bytes)
+            yield ("negative_edge_batch", [_perturb_tensor_for_case(t, 4, seed) for t in base_inputs])
+    else:
+        yield ("negative_edge_batch", [_perturb_tensor_for_case(t, 4, seed) for t in base_inputs])
+
+
+def build_five_verified_cases(ref_mod: Any, base_inputs: list[Any], seed: int) -> list[tuple[str, list[Any]]]:
+    """Build 5 distinct cases: canonical, odd-unaligned shape, heavy-tail, non-contiguous strided, negative-edge."""
+    return list(iter_five_verified_cases(ref_mod, base_inputs, seed))
 
 
 def _flatten_outputs(out: Any) -> list[torch.Tensor]:
@@ -879,8 +973,44 @@ def _flatten_outputs(out: Any) -> list[torch.Tensor]:
     raise TypeError(f"Unsupported model output type: {type(out)}")
 
 
+def _iter_tensor_chunks(c: torch.Tensor, r: torch.Tensor, chunk_size: int = _PARITY_CHUNK_SIZE):
+    """Yield matched 1D fp32-ready chunks without materializing full copies of huge tensors."""
+    total = c.numel()
+    if total <= _PARITY_CHUNK_THRESHOLD:
+        yield c, r
+        return
+    if c.is_contiguous() and r.is_contiguous():
+        c_flat = c.view(-1)
+        r_flat = r.view(-1)
+        for start in range(0, total, chunk_size):
+            end = min(start + chunk_size, total)
+            yield c_flat[start:end], r_flat[start:end]
+        return
+    if c.ndim == 1:
+        for start in range(0, total, chunk_size):
+            end = min(start + chunk_size, total)
+            yield c[start:end], r[start:end]
+        return
+    inner = math.prod(c.shape[1:])
+    rows_per_chunk = max(1, chunk_size // max(inner, 1))
+    dim0 = c.shape[0]
+    for r0 in range(0, dim0, rows_per_chunk):
+        r1 = min(r0 + rows_per_chunk, dim0)
+        c_sl = c[r0:r1]
+        r_sl = r[r0:r1]
+        if c_sl.numel() <= chunk_size:
+            yield c_sl, r_sl
+        else:
+            c_sub = c_sl.reshape(-1)
+            r_sub = r_sl.reshape(-1)
+            sub_n = c_sub.numel()
+            for start in range(0, sub_n, chunk_size):
+                end = min(start + chunk_size, sub_n)
+                yield c_sub[start:end], r_sub[start:end]
+
+
 def check_tensor_parity(cand_out: Any, ref_out: Any) -> tuple[bool, float, float, bool, str]:
-    """Compare candidate outputs against reference with dual relative/absolute bf16/fp32 tolerances."""
+    """Compare candidate outputs against reference in fp32 (chunked for >16M elems) with Python float64 norm accumulation."""
     c_list = _flatten_outputs(cand_out)
     r_list = _flatten_outputs(ref_out)
     if len(c_list) != len(r_list):
@@ -894,23 +1024,65 @@ def check_tensor_parity(cand_out: Any, ref_out: Any) -> tuple[bool, float, float
             return False, float("inf"), float("inf"), False, f"Shape mismatch out[{idx}]: {tuple(c.shape)} vs {tuple(r.shape)}"
         if c.dtype != r.dtype:
             return False, float("inf"), float("inf"), False, f"Dtype mismatch out[{idx}]: {c.dtype} vs {r.dtype}"
-        if not bool(torch.isfinite(c).all().item()):
-            return False, float("inf"), float("inf"), True, f"Non-finite output in out[{idx}]"
 
-        cf = c.double()
-        rf = r.double()
-        diff = (cf - rf).abs()
-        max_abs = float(diff.max().item()) if diff.numel() > 0 else 0.0
-        denom = max(float(torch.linalg.vector_norm(rf).item()), 1e-12)
-        rel_l2 = float(torch.linalg.vector_norm(diff).item()) / denom
+        if c.numel() == 0:
+            max_abs = 0.0
+            rel_l2 = 0.0
+        else:
+            max_abs = 0.0
+            diff_norm_acc = 0.0
+            ref_norm_acc = 0.0
+            for c_chunk, r_chunk in _iter_tensor_chunks(c, r):
+                cf = c_chunk.float()
+                if not bool(torch.isfinite(cf).all().item()):
+                    return False, float("inf"), float("inf"), True, f"Non-finite output in out[{idx}]"
+                rf = r_chunk.float()
+                diff = cf - rf
+                diff.abs_()
+                chunk_max = float(diff.max().item())
+                if chunk_max > max_abs:
+                    max_abs = chunk_max
+                chunk_diff_norm = float(torch.linalg.vector_norm(diff).item())
+                chunk_ref_norm = float(torch.linalg.vector_norm(rf).item())
+                diff_norm_acc = math.hypot(diff_norm_acc, chunk_diff_norm)
+                ref_norm_acc = math.hypot(ref_norm_acc, chunk_ref_norm)
+            denom = max(ref_norm_acc, 1e-12)
+            rel_l2 = diff_norm_acc / denom
+
         worst_abs = max(worst_abs, max_abs)
         worst_rel = max(worst_rel, rel_l2)
 
-        ok = (rel_l2 <= 2.5e-2) or (max_abs <= 1.5e-2) if r.dtype in (torch.bfloat16, torch.float16) else (rel_l2 <= 2e-3) or (max_abs <= 1e-4)
+        ok = (
+            (rel_l2 <= 2.5e-2) or (max_abs <= 1.5e-2)
+            if r.dtype in (torch.bfloat16, torch.float16)
+            else (rel_l2 <= 2e-3) or (max_abs <= 1e-4)
+        )
         if not ok:
             return False, worst_abs, worst_rel, False, f"Parity out[{idx}] exceeded tolerance"
 
     return True, worst_abs, worst_rel, has_nan_inf, ""
+
+
+def enforce_compiled_kernel_execution(
+    compiled_kernels: list[Any],
+    case_reports: list[dict[str, Any]],
+) -> tuple[bool, bool]:
+    """Fail verification if zero Triton CompiledKernel objects executed at runtime.
+
+    Returns ``(executed, no_triton_kernel_executed)``.
+    """
+    if compiled_kernels:
+        return True, False
+    case_reports.append({
+        "case": "runtime_kernel_execution",
+        "shapes": [],
+        "non_contiguous_any": False,
+        "passed": False,
+        "max_abs": "n/a",
+        "rel_l2": "n/a",
+        "error": "No Triton kernel executed at runtime (compiled_kernels == [])",
+    })
+    return False, True
 
 
 def benchmark_l2_flushed_events(
@@ -923,7 +1095,8 @@ def benchmark_l2_flushed_events(
     """Measure median & IQR CUDA Event latency after flushing >= 128 MiB L2 before every launch."""
     with torch.no_grad():
         for _ in range(warmup):
-            _ = fn(*inputs)
+            out = fn(*inputs)
+            del out
         torch.cuda.synchronize()
 
         times: list[float] = []
@@ -933,9 +1106,13 @@ def benchmark_l2_flushed_events(
             start_ev = torch.cuda.Event(enable_timing=True)
             end_ev = torch.cuda.Event(enable_timing=True)
             start_ev.record()
-            _ = fn(*inputs)
-            end_ev.record()
+            out = fn(*inputs)
+            # Full device synchronize across all CUDA streams before recording end_ev
+            # so candidate custom streams cannot hide async work past the end event.
             torch.cuda.synchronize()
+            end_ev.record()
+            end_ev.synchronize()
+            del out
             times.append(float(start_ev.elapsed_time(end_ev)))
 
     times_sorted = sorted(times)
@@ -1062,7 +1239,6 @@ def _worker_main_loop(sock_path: str, worker_id: int, l2_flush_mb: int) -> None:
         cand_mod = None
         compiled_ref = None
         base_inputs = None
-        cases = None
         case_inputs = None
         ref_out = None
         cand_out = None
@@ -1132,7 +1308,10 @@ def _worker_main_loop(sock_path: str, worker_id: int, l2_flush_mb: int) -> None:
             base_inputs = _to_device_inputs(ref_module.get_inputs())
 
             cand_module = _load_mod(cand_mod_name, cand_path)
-            cand_init_args = _to_device_inputs(cand_module.get_init_inputs()) if hasattr(cand_module, "get_init_inputs") else ref_init_args
+            # Always initialize ModelNew with reference init args (never let candidate get_init_inputs() spoof args).
+            cand_init_args = [
+                t.clone() if isinstance(t, torch.Tensor) else copy.deepcopy(t) for t in ref_init_args
+            ]
             torch.manual_seed(seed)
             cand_mod = cand_module.ModelNew(*cand_init_args).to(device).eval()
 
@@ -1143,13 +1322,12 @@ def _worker_main_loop(sock_path: str, worker_id: int, l2_flush_mb: int) -> None:
                     if k in ref_sd and tuple(ref_sd[k].shape) == tuple(v.shape):
                         v.copy_(ref_sd[k].to(dtype=v.dtype, device=v.device))
 
-            cases = build_five_verified_cases(ref_mod, base_inputs, seed)
             case_reports: list[dict[str, Any]] = []
             all_passed = True
             has_nan_inf = False
 
             with torch.no_grad():
-                for case_name, case_inputs in cases:
+                for case_name, case_inputs in iter_five_verified_cases(ref_mod, base_inputs, seed):
                     ref_out = ref_mod(*case_inputs)
                     cand_out = cand_mod(*case_inputs)
                     torch.cuda.synchronize()
@@ -1158,6 +1336,11 @@ def _worker_main_loop(sock_path: str, worker_id: int, l2_flush_mb: int) -> None:
                         all_passed = False
                     if nan_inf:
                         has_nan_inf = True
+                    case_bytes = (
+                        _tensor_list_nbytes(case_inputs)
+                        + _tensor_list_nbytes(_flatten_outputs(ref_out))
+                        + _tensor_list_nbytes(_flatten_outputs(cand_out))
+                    )
                     case_reports.append({
                         "case": case_name,
                         "shapes": [list(t.shape) if isinstance(t, torch.Tensor) else str(t) for t in case_inputs],
@@ -1167,14 +1350,28 @@ def _worker_main_loop(sock_path: str, worker_id: int, l2_flush_mb: int) -> None:
                         "rel_l2": round(rel_l2, 6) if math.isfinite(rel_l2) else "inf",
                         "error": err_msg,
                     })
+                    ref_out = None
+                    cand_out = None
+                    if case_name != "canonical":
+                        case_inputs = None
+                    _maybe_empty_cuda_cache(case_bytes)
+
+            with torch.no_grad():
+                cap_out, compiled_kernels = capture_compiled_kernels_during(cand_mod, *base_inputs)
+                torch.cuda.synchronize()
+                cap_bytes = _tensor_list_nbytes(_flatten_outputs(cap_out)) + _tensor_list_nbytes(base_inputs)
+                del cap_out
+                _maybe_empty_cuda_cache(cap_bytes)
+
+            executed_triton, no_triton_exec = enforce_compiled_kernel_execution(compiled_kernels, case_reports)
+            if not executed_triton:
+                all_passed = False
 
             result["case_reports"] = case_reports
             result["correctness_passed"] = all_passed
             result["has_nan_inf"] = has_nan_inf
+            result["no_triton_kernel_executed"] = no_triton_exec
 
-            with torch.no_grad():
-                _, compiled_kernels = capture_compiled_kernels_during(cand_mod, *base_inputs)
-                torch.cuda.synchronize()
             kernels_meta = [extract_kernel_metadata(ck, target_arch=arch_key) for ck in compiled_kernels]
             result["kernels_metadata"] = [km.to_dict() for km in kernels_meta]
 
@@ -1284,7 +1481,7 @@ def _worker_main_loop(sock_path: str, worker_id: int, l2_flush_mb: int) -> None:
             if not healthy:
                 must_exit = True
         finally:
-            del ref_mod, cand_mod, compiled_ref, base_inputs, cases, case_inputs, ref_out, cand_out
+            del ref_mod, cand_mod, compiled_ref, base_inputs, case_inputs, ref_out, cand_out
             if ref_mod_name:
                 sys.modules.pop(ref_mod_name, None)
             if cand_mod_name:
