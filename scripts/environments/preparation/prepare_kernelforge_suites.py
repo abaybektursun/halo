@@ -223,7 +223,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eval_seed_start", type=int, default=0)
     p.add_argument("--eval_count", type=int, default=60)
     p.add_argument("--target_arch", default="SM90", choices=["SM89", "SM90"])
-    p.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
+    p.add_argument("--dtype", default="auto", choices=["auto", "bfloat16", "float16", "float32"])
     p.add_argument("--scale_profile", default="bench", choices=["bench", "small"])
     p.add_argument("--arc_count", type=int, default=50)
     p.add_argument("--hellaswag_count", type=int, default=50)

@@ -1391,6 +1391,8 @@ class LocalInklingGenerator:
                 self.model.config.use_cache = orig_use_cache
             if was_training:
                 self.model.train()
+            if is_cuda:
+                torch.cuda.empty_cache()
         return outputs_out
 
 
