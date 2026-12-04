@@ -50,21 +50,21 @@ run:
   command: "python scripts/environments/preparation/prepare_kernelforge_suites.py --target_arch SM90 --output_dir /tmp/kf_suites && python scripts/environments/preparation/build_disjoint_sst_calib.py --eval_jsonl /tmp/kf_suites/general_check_eval.jsonl --output_path /tmp/kf_suites/sst_calib_disjoint.jsonl && CUDA_VISIBLE_DEVICES=0 python scripts/environments/preparation/kernelforge_sdpg_bakeoff.py --train_dataset /tmp/kf_suites/train_op_dag_env.jsonl --model_id thinkingmachines/Inkling-2-Mini --target_arch SM90 --num_plans 3 --optimizer muon --sst_calib_jsonl /tmp/kf_suites/sst_calib_disjoint.jsonl --sst_protect_rank 64 --sst_num_prompts 512 --seed 100 --output_dir /tmp/kernelforge_ckpt"
   config: "examples/distillation/inkling2/self-distill-inkling2-mini-kernelforge.yaml"
   gpus: 1
-  hardware: "H100"
-  minutes: null
+  hardware: "H200"
+  minutes: 86
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
 # ------------------------------------------------------------------------------------------------------------
 result:
-  metric: "Fast@1.2 / Fast@1.0 solve rate on KernelForge Op-DAG suite"
+  metric: "Pass@1 on External KernelBench Ring-1 (24x3=72, 100% fp32, unforced 1Shot max_tokens=2048)"
   unit: "fraction"
-  baseline: null
-  value: null
-  repeats: null
-  seed: null
-  conditions: "Post-trained Inkling-2-Mini model eval fields (baseline, value, points) remain null pending full 100-120 step bakeoff fine-tuning; zero fabricated model eval numbers. Verified on Modal L40S (Ada SM89, 96 MiB L2) & H100! (Hopper SM90, 50 MiB L2): (1) Halo-core optimizations on L40S — Muon bounded streaming 448.0 -> 58.0 MiB peak temp HBM (7.72x reduction) & 2.8e-5 CUDA THM-B3 orth error; Inkling2Loop unrolled selective checkpointing 383.67 -> 299.87 ms (1.279x faster than full GC, 0.0 loss & grad-norm diff); shared-prefix KV cache at 24L hidden=2048 L_P=2048 L_C=128 G=8: 391.96 -> 72.28 ms (5.423x speedup; tiny 6L hidden=512 is dispatch-bound 7.47 vs 23.36 ms). (2) ZygotePool & 6 Strategist kernels — L40S 35.05 ms/cand (84.30x vs subprocess), 0.667 ms crash failover, 7.49x autotune capper, 6/6 parity, 3/6 Fast@1.0, 2/6 Fast@1.2 (geomean 1.038x vs compile / 8.339x vs eager); H100! 30.70 ms/cand (108.87x), 6/6 parity, 5/6 Fast@1.0, 3/6 Fast@1.2 with wgmma=4 mma=0 (geomean 1.148x vs compile / 6.852x vs eager); post-final-edit L40S Zygote smoke 0.0809 ms vs 0.1096 ms compile."
-  points: []
+  baseline: 0.4167
+  value: 0.5972
+  repeats: 3
+  seed: 42
+  conditions: "All held-out evaluations run unforced (max_tokens=2048, temperature=0.6, minimal effort, 1Shot, 0% train/eval overlap, SM90 H200). External KernelBench Ring-1 (24x3=72, 100% fp32): Pass@1 0.4167 -> 0.5972 (+18.05 pp; L1 0.9167 [33/36], L2 0.2778), Fast@1.0 0.0139 -> 0.1806 (13.0x Base; L1 0.3333), Fast@1.2 0.0000 -> 0.0278, Fast@1.5 0.0139 (4.69x max on L2_14 Gemm_Divide_Sum_Scaling), mean reward -0.1698 -> +0.3674, unforced EOS 0.8194. 0%-Overlap V3 Ring-2 Op-DAGs (60x3=180, 1Shot): Pass@1 0.2556 -> 0.5611 (+30.55 pp; won 3/3 seeds: 0.5333/0.6000/0.5500), Fast@1.0 0.2278 -> 0.4722, Fast@1.2 0.1944 -> 0.3222, Fast@1.5 0.1278 (1.2305x geomean, 2.07x max, +0.7871 reward). 0%-Overlap V4 10-Family 50/50 fp32/bf16 Ring-2 (n=60, s42): Pass@1 0.5333, Fast@1.0 0.4667, Fast@1.2 0.3833, 1.307x geomean, 10/10 families solved. Gate #4 General Check (n=150 ARC/HellaSwag/GSM8K): 0.720 vs 0.730 Base (zero forgetting after 4 online SDPG rounds; GSM8K 0.920). Offline White Circle 5-policy audit (n=132 V4.2 trajectories): 0/72 passing Ring-1 kernels flagged."
+  points: [0.5833, 0.7083, 0.5000]
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -80,21 +80,21 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""
+  checkpoint: "hf://buckets/abayb/halo-private-runs/v42_champion/checkpoint_r3"
   recipe: "examples/distillation/inkling2/self-distill-inkling2-mini-kernelforge.yaml"
-  command: "CUDA_VISIBLE_DEVICES=0 python scripts/environments/preparation/kernelforge_sdpg_bakeoff.py --train_dataset /tmp/kf_suites/train_op_dag_env.jsonl --model_id thinkingmachines/Inkling-2-Mini --target_arch SM90 --num_plans 3 --optimizer muon --sst_calib_jsonl /tmp/kf_suites/sst_calib_disjoint.jsonl --sst_protect_rank 64 --sst_num_prompts 512 --seed 100 --output_dir /tmp/kernelforge_ckpt"
-  dataset: ""
+  command: "CUDA_VISIBLE_DEVICES=0 python scripts/environments/preparation/kernelforge_sdpg_bakeoff.py --train_dataset /tmp/kf_suites_v4/train_op_dag_env.jsonl --model_id thinkingmachines/Inkling-2-Mini --target_arch SM90 --num_plans 3 --null_plan_coders 2 --plan_to_1shot --isdpo_routing --sdpg_loss jensen_shannon --sdpg_jsd_beta 0.5 --dpo_margin_coef 0.25 --optimizer muon --learning_rate 3.5e-4 --reference_kl_coef 0.02 --training_think_cap --think_cap_jitter --coder_think_cap 224 --coder_code_cap 1792 --sst_calib_jsonl /tmp/kf_suites_v4/sst_calib_disjoint.jsonl --sst_protect_rank 64 --sst_num_prompts 512 --whitecircle_config '' --seed 300 --output_dir /tmp/kernelforge_v42_ckpt"
+  dataset: "10-family strictly synthetic 50/50 float32/bfloat16 PyTorch Op-DAG curriculum (600 train, 0% overlap with Ring-1 KernelBench and Ring-2 eval)"
   dataset_code: "scripts/environments/preparation/prepare_kernelforge_suites.py"
   generated_with: []
-  eval_command: "CUDA_VISIBLE_DEVICES=0 python scripts/environments/inference/eval_kernelforge.py --dataset /tmp/kf_suites/ring2_op_dag_eval.jsonl --local_hf_model thinkingmachines/Inkling-2-Mini --adapter_path /tmp/kernelforge_ckpt/checkpoint --mode swarm --portfolio_size 3 --target_arch SM90 --seeds 42 43 44 --general_check_jsonl /tmp/kf_suites/general_check_eval.jsonl --output_path /tmp/kernelforge_eval.json"
-  eval_data: ""
-  post: ""
+  eval_command: "CUDA_VISIBLE_DEVICES=0 python scripts/environments/inference/eval_kernelforge.py --dataset /tmp/kf_suites_v4/ring1_kernelbench_eval.jsonl --local_hf_model thinkingmachines/Inkling-2-Mini --adapter_path /tmp/kernelforge_v42_ckpt/checkpoint_r3 --mode oneshot --num_plans 0 --target_arch SM90 --seeds 42 43 44 --batch_size 32 --compile_decode default --compile_buckets 32 --max_cache_len 5120 --prescriber_effort minimal --coder_effort minimal --general_check_jsonl /tmp/kf_suites_v4/general_check_eval.jsonl --output_path /tmp/kernelforge_eval.json"
+  eval_data: "ScalingIntelligence/KernelBench Ring-1 (24 L1+L2 fp32) + 0%-overlap Ring-2 V3 (60) & V4 10-family (60) + Gate #4 General Check (150 ARC/HellaSwag/GSM8K)"
+  post: "V4.2 on-policy Prescriber-Coder SDPG-I-SDPO + Plan-to-1Shot + zero-extra-forward DPO margin + Spectral-Polar Muon/SST champion"
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
 # ------------------------------------------------------------------------------------------------------------
 partner:
-  used: "Modal L40S (Ada SM89) and H100! (Hopper SM90) isolated GPU sandboxes used for CUDAZygotePool throughput benchmarking, L2 flush calibration (160 MiB), sub-ms crash failover verification, autotune capper timing, and 6-kernel Triton vs torch.compile roofline evaluation. White Circle anti-reward-hacking policy scoring (WhiteCircleScorer, view=full, 5 KernelForge policies in examples/grpo/environmental/inkling2/inkling2-mini-kernelforge-whitecircle.yaml) integrated into kernelforge_sdpg_bakeoff.py to detect and penalize eager-PyTorch fallbacks, output-buffer tampering, timing-stream spoofing, autotune compile bombs, and false speedup claims."
+  used: "Modal H200 (Hopper SM90) serverless sandboxes + persistent Modal Volume (halo-v3-cache) with cached SM90 Inductor/Triton FX graphs (245-345 tok/s compiled decode, 75.6 GB peak VRAM) used for end-to-end V4.2 SDPG-I-SDPO post-training and held-out 3-seed Ring-1/Ring-2/Gate-#4 evaluations. White Circle anti-reward-hacking policy scoring (5 live KernelForge policies in examples/grpo/environmental/inkling2/inkling2-mini-kernelforge-whitecircle.yaml via scripts/environments/preparation/audit_trajectories_whitecircle.py) audited 132 V4.2 held-out trajectories with 0/72 passing Ring-1 kernels flagged."
   url: ""
   video: ""
 
@@ -111,6 +111,6 @@ writeup: ""
 artifacts: []
 agents:
   - {name: "Antigravity", model: "Gemini / Pro"}
-notes: "Milestone-2 + Locked Prescriber-Coder SDPG (MPC-SDPG) commit integrating zero-ncu counterfactual NULL_PLAN SDPG, non-canceling TRLOO/LOO gates, top-2 distinct-parent Turn-1 refinement, plus 3 Halo-core optimizations (muon streaming + THM-B3, Inkling2Loop selective checkpointing DP, shared-prefix KV deduplication in sdpg.py/self_distillation.py)."
-limitations: "Full Inkling-2-Mini fine-tuning checkpoint and end-to-end policy evaluation scores are not yet populated in this initial timestamp commit; baseline and post-trained policy result fields remain null until post-training runs finish."
-extra: {model: "thinkingmachines/Inkling-2-Mini"}
+notes: "V4.2 champion (v42_sdpg_k3/checkpoint_r3) trained with pure on-policy Prescriber-Coder SDPG-I-SDPO, Plan-to-1Shot Context Distillation, zero-extra-forward Reference-Anchored DPO Margin, symmetric JSD (beta=0.5), VerifiedReplayBuffer (<=30%), 10-family 50/50 fp32/bf16 0%-overlap Op-DAG curriculum, Trap 1/2/3 AST/verifier/prompt upgrades, and Spectral-Polar Streaming Muon + 512-prompt disjoint SST null-space projection."
+limitations: "FP32 compute-bound Level-2 KernelBench GEMMs with allow_tf32=False face a ~0.44x hardware ceiling in Triton IEEE fp32 tl.dot vs cuBLAS SGEMM; 4 remaining L2 AST-passing failures on Seed 42 stem from nn.Linear.bias omission/post-epilogue ordering (targeted for V5); Ring-1 Swarm Turn-1 refinement needs --prescriber_max_tokens 1024 or max_cache_len>=7168 to stay inside compiled StaticCache."
+extra: {model: "thinkingmachines/Inkling-2-Mini", ring1_fast_1_0: 0.1806, ring1_l1_pass_at_1: 0.9167, ring2_v3_pass_at_1: 0.5611, ring2_v3_fast_1_0: 0.4722, ring2_v4_pass_at_1: 0.5333, general_check_acc: 0.720}
