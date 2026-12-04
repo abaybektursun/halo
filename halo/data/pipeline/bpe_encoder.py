@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import unicodedata
 from typing import Any
 
 import numpy as np
@@ -246,7 +247,8 @@ def _extract_native_spec(meta: dict[str, Any], split_special: bool) -> tuple[int
         return None
 
     normalizer = meta.get("normalizer")
-    if normalizer is not None and not (isinstance(normalizer, dict) and normalizer.get("type") == "NFC"):
+    has_nfc = isinstance(normalizer, dict) and normalizer.get("type") == "NFC"
+    if normalizer is not None and not has_nfc:
         return None
 
     pre = meta.get("pre_tokenizer")
@@ -285,6 +287,7 @@ def _extract_native_spec(meta: dict[str, Any], split_special: bool) -> tuple[int
         return None
 
     added_bytes: list[bytes] = []
+    seen_added: set[bytes] = set()
     for entry in meta.get("added_tokens") or ():
         if not isinstance(entry, dict):
             continue
@@ -292,7 +295,21 @@ def _extract_native_spec(meta: dict[str, Any], split_special: bool) -> tuple[int
             continue
         content = entry.get("content")
         if isinstance(content, str) and content:
-            added_bytes.append(content.encode("utf-8"))
+            if "\x00" in content:
+                return None
+            raw_b = content.encode("utf-8")
+            if raw_b not in seen_added:
+                seen_added.add(raw_b)
+                added_bytes.append(raw_b)
+            if has_nfc and entry.get("normalized", False):
+                nfc_content = unicodedata.normalize("NFC", content)
+                if "\x00" in nfc_content:
+                    return None
+                if nfc_content and nfc_content != content:
+                    nfc_b = nfc_content.encode("utf-8")
+                    if nfc_b not in seen_added:
+                        seen_added.add(nfc_b)
+                        added_bytes.append(nfc_b)
     return max_digits, added_bytes
 
 
@@ -352,7 +369,21 @@ def encode_arrow_column_native(
     lib = model._lib
     if hasattr(pa.types, "is_string_view") and pa.types.is_string_view(text_col.type):
         text_col = text_col.cast(pa.large_string())
-    arr = text_col.chunk(0) if text_col.num_chunks == 1 else text_col.combine_chunks()
+    if text_col.num_chunks == 1:
+        arr = text_col.chunk(0)
+    else:
+        if pa.types.is_string(text_col.type):
+            total_bytes = sum(
+                c.buffers()[2].size if (len(c) > 0 and len(c.buffers()) > 2 and c.buffers()[2] is not None) else 0
+                for c in text_col.chunks
+            )
+            if total_bytes >= (1 << 31) - 1024:
+                text_col = text_col.cast(pa.large_string())
+        try:
+            arr = text_col.combine_chunks()
+        except (pa.ArrowCapacityError, pa.ArrowInvalid):
+            text_col = text_col.cast(pa.large_string())
+            arr = text_col.combine_chunks()
     if not (pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type)):
         return None
 
@@ -472,27 +503,44 @@ def encode_arrow_column_native(
     if num_chunks == 0:
         return [], [], 0
 
-    id_chunks: list[pa.Array] = []
-    mask_chunks: list[pa.Array] = []
-    max_toks = max(int(res.chunk_tokens[c]) for c in range(num_chunks))
-    ones_np = np.ones(max_toks, dtype=np.int8)
-    ones_pa = pa.array(ones_np, type=pa.int8())
-
-    for c in range(num_chunks):
-        c_rows = int(res.chunk_rows[c])
-        c_toks = int(res.chunk_tokens[c])
-        off_buf_c = _wrap_buffer(lib, int(res.chunk_offsets[c] or 0), (c_rows + 1) * 4)
-        val_buf_c = _wrap_buffer(lib, int(res.chunk_values[c] or 0), c_toks * 4)
-        child_ids = pa.Array.from_buffers(pa.int32(), c_toks, [None, val_buf_c])
-        ids_arr = pa.ListArray.from_buffers(pa.list_(pa.int32()), c_rows, [None, off_buf_c], children=[child_ids])
-        mask_arr = pa.ListArray.from_buffers(
-            pa.list_(pa.int8()), c_rows, [None, off_buf_c], children=[ones_pa.slice(0, c_toks)]
-        )
-        id_chunks.append(ids_arr)
-        mask_chunks.append(mask_arr)
-
+    chunk_rows = [int(res.chunk_rows[c]) for c in range(num_chunks)]
+    chunk_toks = [int(res.chunk_tokens[c]) for c in range(num_chunks)]
+    off_ptrs = [int(res.chunk_offsets[c] or 0) for c in range(num_chunks)]
+    val_ptrs = [int(res.chunk_values[c] or 0) for c in range(num_chunks)]
     lib.halo_bpe_free_buffer(ctypes.cast(res.chunk_rows, ctypes.c_void_p).value)
     lib.halo_bpe_free_buffer(ctypes.cast(res.chunk_tokens, ctypes.c_void_p).value)
     lib.halo_bpe_free_buffer(ctypes.cast(res.chunk_offsets, ctypes.c_void_p).value)
     lib.halo_bpe_free_buffer(ctypes.cast(res.chunk_values, ctypes.c_void_p).value)
+
+    id_chunks: list[pa.Array] = []
+    mask_chunks: list[pa.Array] = []
+    try:
+        max_toks = max(chunk_toks)
+        ones_np = np.ones(max_toks, dtype=np.int8)
+        ones_pa = pa.array(ones_np, type=pa.int8())
+
+        for c in range(num_chunks):
+            c_rows = chunk_rows[c]
+            c_toks = chunk_toks[c]
+            optr = off_ptrs[c]
+            off_ptrs[c] = 0
+            off_buf_c = _wrap_buffer(lib, optr, (c_rows + 1) * 4)
+            vptr = val_ptrs[c]
+            val_ptrs[c] = 0
+            val_buf_c = _wrap_buffer(lib, vptr, c_toks * 4)
+            child_ids = pa.Array.from_buffers(pa.int32(), c_toks, [None, val_buf_c])
+            ids_arr = pa.ListArray.from_buffers(pa.list_(pa.int32()), c_rows, [None, off_buf_c], children=[child_ids])
+            mask_arr = pa.ListArray.from_buffers(
+                pa.list_(pa.int8()), c_rows, [None, off_buf_c], children=[ones_pa.slice(0, c_toks)]
+            )
+            id_chunks.append(ids_arr)
+            mask_chunks.append(mask_arr)
+    except BaseException:
+        for ptr in off_ptrs:
+            if ptr:
+                lib.halo_bpe_free_buffer(ptr)
+        for ptr in val_ptrs:
+            if ptr:
+                lib.halo_bpe_free_buffer(ptr)
+        raise
     return id_chunks, mask_chunks, total_rows

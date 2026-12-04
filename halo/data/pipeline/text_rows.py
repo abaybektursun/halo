@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 import pyarrow as pa
-from transformers import PreTrainedTokenizer
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.chat_render import (
     render_chat_template,
@@ -159,6 +159,9 @@ def can_batch_text_tokenize(tokenizer: Any) -> bool:
     return (
         type(tokenizer).__name__ != "GigatokenTokenizerProxy"
         and getattr(tokenizer, "is_fast", False) is True
+        and isinstance(tokenizer, PreTrainedTokenizerFast)
+        and type(tokenizer)._encode_plus is PreTrainedTokenizerFast._encode_plus
+        and type(tokenizer).__call__ is PreTrainedTokenizerFast.__call__
         and getattr(tokenizer, "backend_tokenizer", None) is not None
         and callable(getattr(tokenizer.backend_tokenizer, "encode_batch", None))
     )
@@ -241,13 +244,24 @@ def build_text_batch_processor(
             encoded_lists = tokenizer(selected, add_special_tokens=False, truncation=False)["input_ids"]
         else:
             backend = tokenizer.backend_tokenizer
-            if backend.truncation is not None:
-                backend.no_truncation()
-            if backend.padding is not None:
-                backend.no_padding()
-            if getattr(backend, "encode_special_tokens", False):
-                backend.encode_special_tokens = False
-            encoded_lists = [enc.ids for enc in backend.encode_batch(selected, add_special_tokens=False)]
+            saved_truncation = backend.truncation
+            saved_padding = backend.padding
+            saved_encode_special = getattr(backend, "encode_special_tokens", False)
+            try:
+                if saved_truncation is not None:
+                    backend.no_truncation()
+                if saved_padding is not None:
+                    backend.no_padding()
+                if saved_encode_special:
+                    backend.encode_special_tokens = False
+                encoded_lists = [enc.ids for enc in backend.encode_batch(selected, add_special_tokens=False)]
+            finally:
+                if saved_padding is not None:
+                    backend.enable_padding(**saved_padding)
+                if saved_truncation is not None:
+                    backend.enable_truncation(**saved_truncation)
+                if getattr(backend, "encode_special_tokens", False) != saved_encode_special:
+                    backend.encode_special_tokens = saved_encode_special
 
         eos_tail = [eos_id] if add_eos else []
         if len(valid_pos) == row_count:

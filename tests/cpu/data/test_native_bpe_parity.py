@@ -11,17 +11,18 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
+from trl.data_utils import _pack_bfd as trl_pack_bfd
 
-from halo.data.pipeline import bpe_encoder
+from halo.data.pipeline import bfd_packer, bpe_encoder
 from halo.data.pipeline.coordinated_map import (
     coordinated_map,
     coordinated_pack,
     resolve_map_num_proc,
     scratch_dataset_maps,
 )
-from halo.data.pipeline.text_rows import build_text_row_processor
+from halo.data.pipeline.text_rows import build_text_batch_processor, build_text_row_processor, can_batch_text_tokenize
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import _can_fast_tokenize_text, _drop_rejected_rows, tokenize_dataset
 from halo.data.sources.loading import load_dataset_from_source
@@ -259,6 +260,254 @@ def test_direct_local_parquet_and_in_memory_scratch_pack(tmp_path, monkeypatch) 
         inmem_packed = coordinated_pack(tokenized, seq_length=8, strategy="bfd", num_proc=2)
         assert not inmem_packed.cache_files
     assert digest_rows(inmem_packed, PACKED_COLUMNS) == digest_rows(cached_packed, PACKED_COLUMNS)
+
+
+def _bytelevel_base_vocab() -> dict[str, int]:
+    alphabet = pre_tokenizers.ByteLevel.alphabet()
+    return {ch: idx for idx, ch in enumerate(alphabet)}
+
+
+def _build_custom_bytelevel_bpe(
+    extra_vocab: dict[str, int],
+    merges: list[tuple[str, str]],
+    *,
+    with_nfc: bool = False,
+    added_tokens: list[AddedToken] | None = None,
+) -> PreTrainedTokenizerFast:
+    vocab = _bytelevel_base_vocab()
+    vocab.update(extra_vocab)
+    pattern = next(iter(bpe_encoder._SUPPORTED_REGEX_MAX_DIGITS))
+    backend = Tokenizer(models.BPE(vocab=vocab, merges=merges))
+    if with_nfc:
+        backend.normalizer = normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(pattern=Regex(pattern), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+    if added_tokens:
+        backend.add_tokens(added_tokens)
+    tok = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token=None)
+    tok.name_or_path = "local/test-custom-bpe"
+    return tok
+
+
+def test_non_monotonic_bpe_merge_table_matches_hf_bit_for_bit(tmp_path, monkeypatch) -> None:
+    """Adversarial non-monotonic merge ranks must match HF's (rank, pos) min-heap exactly, including cached words."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    # Rank 0 ("ab", "a") -> "aba" precedes rank 1 ("a", "b") -> "ab", so "abab" must merge to ["aba", "b"], not ["abab"].
+    extra = {"ab": 256, "aba": 257, "abab": 258}
+    merges = [("ab", "a"), ("a", "b"), ("ab", "ab")]
+    tok = _build_custom_bytelevel_bpe(extra, merges)
+
+    model = bpe_encoder.get_native_bpe_model(tok._tokenizer)
+    assert model is not None
+    texts = ["abab", "ababab", "abababab", "abab", "ababa abab", "ab" * 160]
+    ds = Dataset.from_dict({"text": texts})
+    cfg = PreprocessingConfig(
+        model_name_or_path=tok.name_or_path,
+        mode="text",
+        max_length=512,
+        append_eos=False,
+        pack_sequences=True,
+        num_proc=2,
+    )
+    fast = tokenize_dataset(ds, tok, cfg, split_name="train")
+    legacy = _legacy_tokenize_text(ds, tok, cfg)
+    assert fast["input_ids"] == legacy["input_ids"]
+    # Confirm HF itself took the non-monotonic ["aba", "b"] path on "abab".
+    assert fast["input_ids"][0] == [257, tok.convert_tokens_to_ids("b")]
+
+
+def test_nfc_normalized_added_token_and_nul_added_token_fallback(tmp_path, monkeypatch) -> None:
+    """NFD normalized=True added tokens under NFC must match NFC text; NUL added tokens must fall back cleanly."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    tok_nfc = _build_custom_bytelevel_bpe(
+        {},
+        [],
+        with_nfc=True,
+        added_tokens=[AddedToken("e\u0301", normalized=True, special=False)],
+    )
+    assert bpe_encoder.get_native_bpe_model(tok_nfc._tokenizer) is not None
+    ds = Dataset.from_dict({"text": ["caf\u00e9", "cafe\u0301", "plain ascii"]})
+    cfg = PreprocessingConfig(
+        model_name_or_path=tok_nfc.name_or_path,
+        mode="text",
+        max_length=64,
+        append_eos=False,
+        pack_sequences=True,
+        num_proc=2,
+    )
+    fast = tokenize_dataset(ds, tok_nfc, cfg, split_name="train")
+    legacy = _legacy_tokenize_text(ds, tok_nfc, cfg)
+    assert fast["input_ids"] == legacy["input_ids"]
+
+    # An added token containing NUL (\x00) must disable native BPE cleanly rather than raising ValueError.
+    tok_nul = _build_custom_bytelevel_bpe(
+        {},
+        [],
+        with_nfc=False,
+        added_tokens=[AddedToken("a\x00b", normalized=False, special=False)],
+    )
+    assert bpe_encoder.get_native_bpe_model(tok_nul._tokenizer) is None
+    ds_nul = Dataset.from_dict({"text": ["hello a\x00b world", "plain"]})
+    fast_nul = tokenize_dataset(ds_nul, tok_nul, cfg, split_name="train")
+    legacy_nul = _legacy_tokenize_text(ds_nul, tok_nul, cfg)
+    assert fast_nul["input_ids"] == legacy_nul["input_ids"]
+
+
+def test_text_batch_processor_restores_backend_on_error_and_rejects_overrides() -> None:
+    tok = _build_wordlevel_fast_tokenizer()
+    assert can_batch_text_tokenize(tok) is True
+
+    class _CustomCallTok(PreTrainedTokenizerFast):
+        def __call__(self, *args, **kwargs):
+            return super().__call__(*args, **kwargs)
+
+    class _CustomEncodePlusTok(PreTrainedTokenizerFast):
+        def _encode_plus(self, *args, **kwargs):
+            return super()._encode_plus(*args, **kwargs)
+
+    assert can_batch_text_tokenize(_CustomCallTok(tokenizer_object=tok._tokenizer)) is False
+    assert can_batch_text_tokenize(_CustomEncodePlusTok(tokenizer_object=tok._tokenizer)) is False
+
+    # Backend padding/truncation/encode_special_tokens must be restored even when encode_batch raises.
+    tok.backend_tokenizer.enable_truncation(max_length=4)
+    tok.backend_tokenizer.enable_padding(length=8, pad_id=0, pad_token="<unk>")
+    tok.backend_tokenizer.encode_special_tokens = True
+    saved_trunc = dict(tok.backend_tokenizer.truncation)
+    saved_pad = dict(tok.backend_tokenizer.padding)
+
+    class _BoomBackend:
+        def __init__(self, inner):
+            self._inner = inner
+
+        @property
+        def truncation(self):
+            return self._inner.truncation
+
+        @property
+        def padding(self):
+            return self._inner.padding
+
+        @property
+        def encode_special_tokens(self):
+            return self._inner.encode_special_tokens
+
+        @encode_special_tokens.setter
+        def encode_special_tokens(self, val):
+            self._inner.encode_special_tokens = val
+
+        def no_truncation(self):
+            self._inner.no_truncation()
+
+        def no_padding(self):
+            self._inner.no_padding()
+
+        def enable_truncation(self, **kw):
+            self._inner.enable_truncation(**kw)
+
+        def enable_padding(self, **kw):
+            self._inner.enable_padding(**kw)
+
+        def encode_batch(self, *_a, **_kw):
+            raise RuntimeError("injected encode_batch failure")
+
+    class _TokShell:
+        eos_token_id = 1
+        split_special_tokens = False
+        backend_tokenizer = _BoomBackend(tok.backend_tokenizer)
+
+    try:
+        proc = build_text_batch_processor(_TokShell(), max_length=16)  # type: ignore[arg-type]
+        with pytest.raises(RuntimeError, match="injected encode_batch failure"):
+            proc({"text": ["hello world"]})
+        assert tok.backend_tokenizer.truncation == saved_trunc
+        assert tok.backend_tokenizer.padding == saved_pad
+        assert tok.backend_tokenizer.encode_special_tokens is True
+    finally:
+        tok.backend_tokenizer.no_truncation()
+        tok.backend_tokenizer.no_padding()
+        tok.backend_tokenizer.encode_special_tokens = False
+
+
+def test_bfd_packer_overflow_fallback_and_no_leak_on_wrap_error(monkeypatch) -> None:
+    table = pa.table({"input_ids": pa.array([[1, 2, 3], [4, 5]], type=pa.list_(pa.int32()))})
+    expected = trl_pack_bfd(table, 4, on_seq_length_overflow="truncate")
+
+    # Simulate combine_chunks() ArrowCapacityError (>2 GiB) -> clean fallback to TRL.
+    class _HugeChunkedTable:
+        num_columns = 1
+        column_names = ["input_ids"]
+
+        class _Col:
+            num_chunks = 2
+
+            def combine_chunks(self):
+                raise pa.ArrowCapacityError("simulated >2GiB string/list")
+
+        columns = [_Col()]
+
+    cols, names = bfd_packer._validate_and_extract_columns(_HugeChunkedTable())  # type: ignore[arg-type]
+    assert cols is None and names == ["input_ids"]
+
+    # Simulate native rc == -3 (E_OVERFLOW_I32) -> frees res and falls back cleanly to TRL.
+    lib = bfd_packer._native_lib()
+    assert lib is not None
+    freed_structs: list[int] = []
+
+    class _OverflowLib:
+        def __getattr__(self, name):
+            return getattr(lib, name)
+
+        def halo_pack_bfd_arrow(self, *_a):
+            return -3
+
+        def halo_pack_bfd_batches_arrow(self, *_a):
+            return -3
+
+        def halo_result_free_struct(self, res_ptr):
+            freed_structs.append(1)
+            lib.halo_result_free_struct(res_ptr)
+
+    monkeypatch.setattr(bfd_packer, "_native_lib", lambda: _OverflowLib())
+    assert bfd_packer.pack_bfd(table, 4).to_pydict() == expected.to_pydict()
+    assert bfd_packer.pack_bfd_batches(table, 4, strategy="bfd", batch_size=10).to_pydict() == expected.to_pydict()
+    assert len(freed_structs) == 2
+
+    # Simulate exception during _build_arrow_outputs -> all unwrapped C buffers must be freed.
+    monkeypatch.undo()
+    freed_ptrs: list[int] = []
+    orig_wrap = bfd_packer._wrap_buffer
+    wrap_calls = [0]
+
+    def _failing_wrap(wlib, ptr, nbytes):
+        wrap_calls[0] += 1
+        if wrap_calls[0] == 3:
+            if ptr:
+                wlib.halo_free_buffer(ptr)
+            raise RuntimeError("injected wrap error")
+        return orig_wrap(wlib, ptr, nbytes)
+
+    class _TrackingLib:
+        def __getattr__(self, name):
+            return getattr(lib, name)
+
+        def halo_free_buffer(self, ptr):
+            freed_ptrs.append(int(ptr))
+            lib.halo_free_buffer(ptr)
+
+        def halo_result_free_struct(self, res_ptr):
+            lib.halo_result_free_struct(res_ptr)
+
+    monkeypatch.setattr(bfd_packer, "_wrap_buffer", _failing_wrap)
+    monkeypatch.setattr(bfd_packer, "_native_lib", lambda: _TrackingLib())
+    with pytest.raises(RuntimeError, match="injected wrap error"):
+        bfd_packer.pack_bfd(table, 4)
+    # col_values array + unwrapped column data buffer + wrapped buffers were all freed cleanly.
+    assert len(freed_ptrs) >= 2
 
 
 if __name__ == "__main__":

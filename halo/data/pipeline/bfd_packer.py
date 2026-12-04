@@ -262,7 +262,12 @@ def _validate_and_extract_columns(table: pa.Table) -> tuple[list[pa.Array] | Non
     """Validate TRL list-length invariants; return None columns if native zero-copy types are unsupported."""
     if table.num_columns == 0:
         raise ValueError("Packing requires at least one column.")
-    columns: list[pa.Array] = [col.chunk(0) if col.num_chunks == 1 else col.combine_chunks() for col in table.columns]
+    try:
+        columns: list[pa.Array] = [
+            col.chunk(0) if col.num_chunks == 1 else col.combine_chunks() for col in table.columns
+        ]
+    except (pa.ArrowCapacityError, pa.ArrowInvalid):
+        return None, list(table.column_names)
     col0 = columns[0]
     for idx, col in enumerate(columns):
         if not (pa.types.is_list(col.type) or pa.types.is_large_list(col.type)):
@@ -332,36 +337,48 @@ def _build_arrow_outputs(
         lib.halo_free_buffer(ctypes.cast(res.col_values, ctypes.c_void_p).value)
         res.col_values = None
 
-    off_elem_bytes = 8 if off_is_i64 else 4
-    out_off_raw = res.out_offsets_i64 if off_is_i64 else res.out_offsets_i32
-    out_off_buf = _wrap_buffer(lib, out_off_raw, (nbins + 1) * off_elem_bytes)
-    if off_is_i64:
-        res.out_offsets_i64 = None
-    else:
-        res.out_offsets_i32 = None
+    try:
+        off_elem_bytes = 8 if off_is_i64 else 4
+        out_off_raw = res.out_offsets_i64 if off_is_i64 else res.out_offsets_i32
+        if off_is_i64:
+            res.out_offsets_i64 = None
+        else:
+            res.out_offsets_i32 = None
+        out_off_buf = _wrap_buffer(lib, out_off_raw, (nbins + 1) * off_elem_bytes)
 
-    sl_off_buf = _wrap_buffer(lib, res.seq_len_offsets, (nbins + 1) * 4)
-    res.seq_len_offsets = None
+        sl_off_raw = res.seq_len_offsets
+        res.seq_len_offsets = None
+        sl_off_buf = _wrap_buffer(lib, sl_off_raw, (nbins + 1) * 4)
 
-    sl_val_raw = res.seq_len_vals_i64 if off_is_i64 else res.seq_len_vals_i32
-    sl_val_buf = _wrap_buffer(lib, sl_val_raw, piece_count * off_elem_bytes)
-    if off_is_i64:
-        res.seq_len_vals_i64 = None
-    else:
-        res.seq_len_vals_i32 = None
+        sl_val_raw = res.seq_len_vals_i64 if off_is_i64 else res.seq_len_vals_i32
+        if off_is_i64:
+            res.seq_len_vals_i64 = None
+        else:
+            res.seq_len_vals_i32 = None
+        sl_val_buf = _wrap_buffer(lib, sl_val_raw, piece_count * off_elem_bytes)
 
-    sl_val_type = pa.int64() if off_is_i64 else pa.int32()
-    sl_child = pa.Array.from_buffers(sl_val_type, piece_count, [None, sl_val_buf])
-    seq_lengths_arr = pa.ListArray.from_buffers(pa.list_(sl_val_type), nbins, [None, sl_off_buf], children=[sl_child])
+        sl_val_type = pa.int64() if off_is_i64 else pa.int32()
+        sl_child = pa.Array.from_buffers(sl_val_type, piece_count, [None, sl_val_buf])
+        seq_lengths_arr = pa.ListArray.from_buffers(
+            pa.list_(sl_val_type), nbins, [None, sl_off_buf], children=[sl_child]
+        )
 
-    out_cols: list[pa.Array] = []
-    list_cls = pa.LargeListArray if off_is_i64 else pa.ListArray
-    for c, col in enumerate(columns):
-        vbuf = _wrap_buffer(lib, col_val_ptrs_raw[c], tot_tok * elem_bytes[c])
-        child = pa.Array.from_buffers(col.type.value_type, tot_tok, [None, vbuf])
-        out_cols.append(list_cls.from_buffers(col.type, nbins, [None, out_off_buf], children=[child]))
+        out_cols: list[pa.Array] = []
+        list_cls = pa.LargeListArray if off_is_i64 else pa.ListArray
+        for c, col in enumerate(columns):
+            vptr = col_val_ptrs_raw[c]
+            col_val_ptrs_raw[c] = 0
+            vbuf = _wrap_buffer(lib, vptr, tot_tok * elem_bytes[c])
+            child = pa.Array.from_buffers(col.type.value_type, tot_tok, [None, vbuf])
+            out_cols.append(list_cls.from_buffers(col.type, nbins, [None, out_off_buf], children=[child]))
 
-    return pa.Table.from_arrays([*out_cols, seq_lengths_arr], names=[*col_names, "seq_lengths"])
+        return pa.Table.from_arrays([*out_cols, seq_lengths_arr], names=[*col_names, "seq_lengths"])
+    except BaseException:
+        for ptr in col_val_ptrs_raw:
+            if ptr:
+                lib.halo_free_buffer(ptr)
+        lib.halo_result_free_struct(ctypes.byref(res))
+        raise
 
 
 def arrow_table_from_dataset(rows) -> pa.Table:
@@ -417,6 +434,8 @@ def pack_bfd(
     )
     if rc != 0:
         lib.halo_result_free_struct(ctypes.byref(res))
+        if rc == -3:
+            return _trl_pack_bfd(examples, seq_length, on_seq_length_overflow=on_seq_length_overflow)
         raise ValueError(_ERR_MESSAGES.get(rc, f"Native BFD pack failed with status {rc}"))
     return _build_arrow_outputs(lib, res, columns, off_is_i64, elem_bytes, col_names)
 
@@ -475,5 +494,7 @@ def pack_bfd_batches(
     )
     if rc != 0:
         lib.halo_result_free_struct(ctypes.byref(res))
+        if rc == -3:
+            return _trl_pack_batches(examples, seq_length, overflow_name, batch_size)
         raise ValueError(_ERR_MESSAGES.get(rc, f"Native batched BFD pack failed with status {rc}"))
     return _build_arrow_outputs(lib, res, columns, off_is_i64, elem_bytes, col_names)

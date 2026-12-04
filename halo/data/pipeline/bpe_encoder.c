@@ -190,6 +190,7 @@ typedef struct {
     MergeSlot *merges;
     size_t merge_mask;
     i32 max_digits; /* 1 for Qwen2/Qwen3/cl100k, 3 for Llama-3 */
+    i32 has_non_monotonic;
     i32 num_added;
     AddedTok *added;
     u8 added_first[256];
@@ -544,7 +545,8 @@ static int parse_vocab_and_merges(
     size_t json_len,
     i32 byte_to_id[256],
     MergeSlot **out_merges,
-    size_t *out_mask
+    size_t *out_mask,
+    i32 *out_non_monotonic
 ) {
     JsonCur cur = {json_buf, json_buf + json_len};
     skip_ws(&cur);
@@ -722,6 +724,45 @@ static int parse_vocab_and_merges(
 
     *out_merges = mtab;
     *out_mask = mask;
+
+    /* Detect non-monotonic merge ranks where a newly created token can participate in a lower-rank merge. */
+    i32 non_monotonic = 0;
+    i32 max_id = 0;
+    for (size_t r = 0; r < rm_len; ++r) {
+        i32 id1 = (i32)(raw_merges[r].key >> 32);
+        i32 id2 = (i32)(raw_merges[r].key & 0xFFFFFFFFu);
+        i32 mid = raw_merges[r].merged_id;
+        if (id1 > max_id) max_id = id1;
+        if (id2 > max_id) max_id = id2;
+        if (mid > max_id) max_id = mid;
+    }
+    if (rm_len > 0) {
+        if (max_id < 0 || max_id > (1 << 24)) {
+            non_monotonic = 1;
+        } else {
+            i32 *max_birth = (i32 *)malloc((size_t)(max_id + 1) * sizeof(i32));
+            if (!max_birth) {
+                non_monotonic = 1;
+            } else {
+                memset(max_birth, 0xFF, (size_t)(max_id + 1) * sizeof(i32));
+                for (size_t r = 0; r < rm_len; ++r) {
+                    i32 mid = raw_merges[r].merged_id;
+                    if ((i32)r > max_birth[mid]) max_birth[mid] = (i32)r;
+                }
+                for (size_t r = 0; r < rm_len; ++r) {
+                    i32 id1 = (i32)(raw_merges[r].key >> 32);
+                    i32 id2 = (i32)(raw_merges[r].key & 0xFFFFFFFFu);
+                    if (max_birth[id1] >= (i32)r || max_birth[id2] >= (i32)r) {
+                        non_monotonic = 1;
+                        break;
+                    }
+                }
+                free(max_birth);
+            }
+        }
+    }
+    *out_non_monotonic = non_monotonic;
+
     free(raw_merges);
     vmap_free(&vmap);
     free(kbuf); free(sbuf); free(rbuf1); free(rbuf2); free(cbuf);
@@ -750,7 +791,9 @@ void *halo_bpe_create(
     m->max_digits = max_digits;
     m->single_first_byte = -1;
 
-    if (parse_vocab_and_merges(json_buf, json_len, m->byte_to_id, &m->merges, &m->merge_mask) != 0) {
+    if (parse_vocab_and_merges(
+            json_buf, json_len, m->byte_to_id, &m->merges, &m->merge_mask, &m->has_non_monotonic
+        ) != 0) {
         free(m);
         return NULL;
     }
@@ -982,6 +1025,31 @@ static inline int encode_pretoken(const BpeModel *m, ThreadCtx *tc, const u8 *to
         if (tctx_reserve(tc, 1) != 0) return -1;
         tc->out_buf[tc->out_len++] = m->byte_to_id[tok[0]];
         return 0;
+    }
+    if (__builtin_expect(m->has_non_monotonic, 0)) {
+        if (len <= WCACHE_MAX_BYTES) {
+            u64 h = hash_bytes(tok, len);
+            WordCacheSlot *slot = &tc->cache[h & WCACHE_MASK];
+            if (slot->hash == h && slot->len == (u8)len && memcmp(slot->bytes, tok, len) == 0) {
+                size_t nt = slot->ntoks;
+                if (tctx_reserve(tc, nt) != 0) return -1;
+                memcpy(tc->out_buf + tc->out_len, slot->toks, nt * sizeof(i32));
+                tc->out_len += nt;
+                return 0;
+            }
+            size_t before = tc->out_len;
+            if (encode_pretoken_long(m, tc, tok, len) != 0) return -1;
+            size_t nt = tc->out_len - before;
+            if (nt <= WCACHE_MAX_TOKS) {
+                slot->hash = h;
+                slot->len = (u8)len;
+                slot->ntoks = (u8)nt;
+                memcpy(slot->bytes, tok, len);
+                memcpy(slot->toks, tc->out_buf + before, nt * sizeof(i32));
+            }
+            return 0;
+        }
+        return encode_pretoken_long(m, tc, tok, len);
     }
     if (len <= WCACHE_MAX_BYTES) {
         u64 h = hash_bytes(tok, len);
@@ -1476,12 +1544,29 @@ i32 halo_bpe_encode_arrow(
     } else {
         pthread_t *threads = (pthread_t *)malloc((size_t)(P - 1) * sizeof(pthread_t));
         EncodeWorkerArg *args = (EncodeWorkerArg *)malloc((size_t)P * sizeof(EncodeWorkerArg));
+        u8 *launched = (u8 *)calloc((size_t)P, sizeof(u8));
+        if (!threads || !args || !launched) {
+            free(threads); free(args); free(launched);
+            for (int t = 0; t < P; ++t) tctx_free(&job->tctxs[t]);
+            free(job->shard_starts); free(job->tctxs); free(job->row_status); free(job);
+            return -4;
+        }
         for (int t = 0; t < P; ++t) { args[t].job = job; args[t].tid = t; }
-        for (int t = 1; t < P; ++t) pthread_create(&threads[t - 1], NULL, encode_worker, &args[t]);
+        for (int t = 1; t < P; ++t) {
+            if (pthread_create(&threads[t - 1], NULL, encode_worker, &args[t]) == 0) {
+                launched[t] = 1;
+            }
+        }
         encode_worker(&args[0]);
-        for (int t = 1; t < P; ++t) pthread_join(threads[t - 1], NULL);
+        for (int t = 1; t < P; ++t) {
+            if (!launched[t]) encode_worker(&args[t]);
+        }
+        for (int t = 1; t < P; ++t) {
+            if (launched[t]) pthread_join(threads[t - 1], NULL);
+        }
         free(threads);
         free(args);
+        free(launched);
     }
 
     if (job->err != 0) {
@@ -1721,6 +1806,11 @@ i32 halo_bpe_finalize_arrow(
     } else {
         pthread_t *threads = (pthread_t *)malloc((size_t)(P - 1) * sizeof(pthread_t));
         CopyWorkerArg *args = (CopyWorkerArg *)malloc((size_t)P * sizeof(CopyWorkerArg));
+        u8 *launched = (u8 *)calloc((size_t)P, sizeof(u8));
+        if (!threads || !args || !launched) {
+            free(threads); free(args); free(launched);
+            goto oom;
+        }
         for (int t = 0; t < P; ++t) {
             args[t].job = job;
             args[t].fb_vals = fb_vals;
@@ -1734,11 +1824,21 @@ i32 halo_bpe_finalize_arrow(
             args[t].shard_fb_start = shard_fb_start;
             args[t].tid = t;
         }
-        for (int t = 1; t < P; ++t) pthread_create(&threads[t - 1], NULL, copy_worker, &args[t]);
+        for (int t = 1; t < P; ++t) {
+            if (pthread_create(&threads[t - 1], NULL, copy_worker, &args[t]) == 0) {
+                launched[t] = 1;
+            }
+        }
         copy_worker(&args[0]);
-        for (int t = 1; t < P; ++t) pthread_join(threads[t - 1], NULL);
+        for (int t = 1; t < P; ++t) {
+            if (!launched[t]) copy_worker(&args[t]);
+        }
+        for (int t = 1; t < P; ++t) {
+            if (launched[t]) pthread_join(threads[t - 1], NULL);
+        }
         free(threads);
         free(args);
+        free(launched);
     }
 
     free(co_typed); free(cv_typed);

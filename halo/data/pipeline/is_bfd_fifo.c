@@ -599,7 +599,7 @@ static void *batch_worker_fn(void *arg) {
     BatchJob *job = wa->job;
     PackerWS *ws = &job->ws_arr[wa->tid];
     for (;;) {
-        if (job->phase == 0 && __atomic_load_n(&job->err, __ATOMIC_RELAXED) != HALO_OK) break;
+        if (__atomic_load_n(&job->err, __ATOMIC_RELAXED) != HALO_OK) break;
         i64 g = __atomic_fetch_add(&job->next_g, 1, __ATOMIC_RELAXED);
         if (g >= job->G) break;
         if (job->phase == 0) {
@@ -616,12 +616,15 @@ static void *batch_worker_fn(void *arg) {
                 break;
             }
         } else {
-            if (ws_ensure_bins(ws, job->plans[g].nbins) == 0) {
-                scatter_one_batch(
-                    ws, &job->plans[g], job->off_is_i64, job->num_cols,
-                    job->src_vals, job->elem_bytes, job->res
-                );
+            if (ws_ensure_bins(ws, job->plans[g].nbins) != 0) {
+                i32 expected = HALO_OK;
+                __atomic_compare_exchange_n(&job->err, &expected, HALO_E_OOM, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+                break;
             }
+            scatter_one_batch(
+                ws, &job->plans[g], job->off_is_i64, job->num_cols,
+                job->src_vals, job->elem_bytes, job->res
+            );
         }
     }
     return NULL;
@@ -635,16 +638,26 @@ static void run_pool(BatchJob *job, int P) {
     }
     pthread_t *threads = (pthread_t *)malloc((size_t)(P - 1) * sizeof(pthread_t));
     WorkerArg *args = (WorkerArg *)malloc((size_t)P * sizeof(WorkerArg));
+    if (!threads || !args) {
+        free(threads);
+        free(args);
+        WorkerArg wa = {job, 0};
+        batch_worker_fn(&wa);
+        return;
+    }
     for (int t = 0; t < P; ++t) {
         args[t].job = job;
         args[t].tid = t;
     }
+    int created = 0;
     for (int t = 1; t < P; ++t) {
-        pthread_create(&threads[t - 1], NULL, batch_worker_fn, &args[t]);
+        if (pthread_create(&threads[created], NULL, batch_worker_fn, &args[t]) == 0) {
+            created++;
+        }
     }
     batch_worker_fn(&args[0]);
-    for (int t = 1; t < P; ++t) {
-        pthread_join(threads[t - 1], NULL);
+    for (int i = 0; i < created; ++i) {
+        pthread_join(threads[i], NULL);
     }
     free(threads);
     free(args);
@@ -809,6 +822,7 @@ i32 halo_pack_bfd_batches_arrow(
             job.next_g = 0;
             job.phase = 1;
             run_pool(&job, P);
+            st = job.err;
         }
     }
 
