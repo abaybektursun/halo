@@ -2424,6 +2424,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--whitecircle_penalty_weight", type=float, default=0.5)
     p.add_argument("--no_whitecircle_filter", action="store_true", help="Score White Circle without filtering flagged rows.")
+    p.add_argument(
+        "--resume_adapter_path",
+        default=None,
+        help="Optional existing PEFT LoRA adapter directory to resume training from (is_trainable=True).",
+    )
+    p.add_argument(
+        "--resume_replay_jsonl",
+        default=None,
+        help="Optional comma-separated JSONL path(s) to seed VerifiedReplayBuffer when resuming.",
+    )
+    p.add_argument(
+        "--round_offset",
+        type=int,
+        default=0,
+        help="Starting round index offset for logs/checkpoints when resuming (e.g. 1 after Round 0).",
+    )
+    p.add_argument(
+        "--problem_offset",
+        type=int,
+        default=0,
+        help="Starting problem offset into --train_dataset when resuming (e.g. 24 after Round 0).",
+    )
     p.add_argument("--seed", type=int, default=100)
     p.add_argument("--output_dir", required=True)
     args = p.parse_args(argv)
@@ -2450,15 +2472,19 @@ def main() -> None:
     model, tokenizer = load_local_hf_model_and_tokenizer(
         args.model_id, revision=args.model_revision, fast_decode=args.fast_decode
     )
-    lora_cfg = LoraConfig(
-        r=args.lora_r,
-        lora_alpha=args.lora_alpha,
-        lora_dropout=0.0,
-        target_modules=INKLING2_ATTENTION_LORA_REGEX,
-        bias="none",
-        task_type="CAUSAL_LM",
-    )
-    model = get_peft_model(model, lora_cfg)
+    if args.resume_adapter_path:
+        logger.info("Resuming trainable PEFT adapter from %s", args.resume_adapter_path)
+        model = PeftModel.from_pretrained(model, args.resume_adapter_path, is_trainable=True)
+    else:
+        lora_cfg = LoraConfig(
+            r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=0.0,
+            target_modules=INKLING2_ATTENTION_LORA_REGEX,
+            bias="none",
+            task_type="CAUSAL_LM",
+        )
+        model = get_peft_model(model, lora_cfg)
     model.print_trainable_parameters()
 
     total_steps = args.num_rounds * args.steps_per_round
@@ -2565,6 +2591,17 @@ def main() -> None:
     loss_history: list[dict[str, Any]] = []
     all_trajectories: list[dict[str, Any]] = []
     replay_buffer = VerifiedReplayBuffer()
+    if args.resume_replay_jsonl:
+        resumed_replay = 0
+        for p_raw in str(args.resume_replay_jsonl).split(","):
+            p_clean = p_raw.strip()
+            if p_clean and Path(p_clean).is_file():
+                resumed_replay += replay_buffer.add_many(load_jsonl_rows(p_clean))
+        logger.info(
+            "Seeded VerifiedReplayBuffer from --resume_replay_jsonl: admitted=%d buffer_size=%d",
+            resumed_replay,
+            len(replay_buffer),
+        )
     cold_start_summary: dict[str, Any] | None = None
     ckpt_dir = out_dir / "checkpoint"
 
@@ -2698,8 +2735,9 @@ def main() -> None:
             }
             logger.info("Completed V4 verified SFT cold-start warm-start: %s", json.dumps(cold_start_summary))
 
-        for r_idx in range(args.num_rounds):
-            start_i = (r_idx * args.problems_per_round) % len(train_rows)
+        for local_r_idx in range(args.num_rounds):
+            r_idx = int(args.round_offset) + local_r_idx
+            start_i = (int(args.problem_offset) + local_r_idx * args.problems_per_round) % len(train_rows)
             probs_raw = [
                 _row_to_problem_dict(train_rows[(start_i + j) % len(train_rows)], args.target_arch, start_i + j)
                 for j in range(args.problems_per_round)
@@ -2872,7 +2910,7 @@ def main() -> None:
                     sdpg_temperature=1.0,
                     sdpg_beta_base=args.sdpg_beta_base,
                     sdpg_beta_warmup_steps=max(0, round_max_steps // 4) if r_idx == 0 else 0,
-                    sdpg_beta_decay_steps=max(0, round_max_steps // 3) if r_idx == args.num_rounds - 1 else 0,
+                    sdpg_beta_decay_steps=max(0, round_max_steps // 3) if local_r_idx == args.num_rounds - 1 else 0,
                     reference_kl_coef=float(args.reference_kl_coef),
                     reference_kl_loss="unnormalized_kl",
                     confidence_weight_opd=True,
@@ -2906,7 +2944,7 @@ def main() -> None:
                     steps_done = max(1, int(getattr(getattr(trainer, "state", None), "global_step", 0) or round_max_steps))
                 train_s_per_step = round(train_runtime_s / max(1, steps_done), 3)
                 trainer.cleanup_ep()
-                del trainer, optimizer, scheduler
+                del trainer
                 if hasattr(model, "gradient_checkpointing_disable"):
                     with contextlib.suppress(Exception):
                         model.gradient_checkpointing_disable()
