@@ -3,6 +3,7 @@ and the dense shards, and the forwarding rank streams them under hub names, PEFT
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections import deque
 from collections.abc import Iterable, Iterator
@@ -41,7 +42,7 @@ from halo.models.moe.family_specs import find_moe_family_spec, moe_family_spelli
 from halo.models.peft_adapters import LoraFolds, adapted_tied_embeddings, lora_fold_targets
 from halo.runtime.collectives import collective_side_stream
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
-from halo.runtime.dtensor import materialize_dtensor
+from halo.runtime.dtensor import materialize_dtensor, to_local
 from halo.runtime.ranks import is_global_main_process
 from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES
 from halo.weight_sync.registry import resolve_weight_sync_client
@@ -415,6 +416,10 @@ class _HubForwarder:
         fp8_plan: Fp8RolloutPlan | None = None,
     ):
         self._client = client
+        params = inspect.signature(client.update_named_param).parameters
+        self._accepts_owned = "owned" in params or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
         self._guard = guard
         self._fp8_plan = fp8_plan
         self._ep_layers = ep_layers
@@ -425,14 +430,16 @@ class _HubForwarder:
         self._conversions = export_conversions(self._model)
         self._renamings, self._converters = reversed_export_transforms(self._conversions)
 
-    def send(self, name: str, tensor: torch.Tensor, *, bounded: bool = True, clone_held: bool = False) -> None:
+    def send(
+        self, name: str, tensor: torch.Tensor, *, bounded: bool = True, clone_held: bool = False, owned: bool = False
+    ) -> None:
         """``bounded=False`` for a tensor the caller keeps alive and flushes itself, whose hold adds no bytes."""
-        self._guard.run(partial(self._forward, name, tensor, bounded, clone_held))
+        self._guard.run(partial(self._forward, name, tensor, bounded, clone_held, owned))
 
     def flush(self) -> None:
         self._guard.run(self._revert_held)
 
-    def _forward(self, name: str, tensor: torch.Tensor, bounded: bool, clone_held: bool) -> None:
+    def _forward(self, name: str, tensor: torch.Tensor, bounded: bool, clone_held: bool, owned: bool) -> None:
         for layer_name, layer in self._ep_layers.items():
             prefix = f"{layer_name}."
             if name.startswith(prefix):
@@ -443,13 +450,13 @@ class _HubForwarder:
             if name is None:
                 return
         if not self._conversions:
-            self._emit(name, tensor)
+            self._emit(name, tensor, owned=owned)
             return
         renamed, claimed_by = rename_source_key(name, self._renamings, self._converters, reverse=True)
         if claimed_by is None:
-            self._emit(renamed, tensor)
+            self._emit(renamed, tensor, owned=owned)
             return
-        self._held[name] = tensor.clone() if clone_held else tensor
+        self._held[name] = tensor.clone() if (clone_held and not owned) else tensor
         if not bounded:
             return
         self._held_bytes += tensor.nbytes
@@ -470,14 +477,17 @@ class _HubForwarder:
         for hub_name, hub_tensor in revert_conversions(self._model, held, self._conversions).items():
             self._emit(hub_name, hub_tensor)
 
-    def _emit(self, hub_name: str, tensor: torch.Tensor) -> None:
+    def _emit(self, hub_name: str, tensor: torch.Tensor, *, owned: bool = False) -> None:
         """Under block-FP8 rollouts a selected weight goes out as the fp8 values and scales the server stores."""
         if self._fp8_plan is None:
-            self._client.update_named_param(hub_name, tensor)
+            if owned and self._accepts_owned:
+                self._client.update_named_param(hub_name, tensor, owned=True)
+            else:
+                self._client.update_named_param(hub_name, tensor)
             return
         for sent_name, sent in self._fp8_plan.expand(hub_name, tensor):
             # A tensor the plan made is nobody else's; one it passed through still aliases the live weight.
-            self._client.update_named_param(sent_name, sent, owned=sent is not tensor)
+            self._client.update_named_param(sent_name, sent, owned=owned or sent is not tensor)
 
 
 def _send_ep_expert_weights(
@@ -514,17 +524,28 @@ def _send_ep_expert_weights(
 
     for index in range(min(ahead, len(layers))):
         issue(index)
-    for index, (layer_name, _) in enumerate(layers):
+    for index, (layer_name, layer) in enumerate(layers):
         if index + ahead < len(layers):
             issue(index + ahead)
         pending = issued.popleft()
         gathered = guard.run(pending.finish) if forwarder is not None and pending is not None else None
         del pending
         if gathered:
+            # Multi-rank EP/ETP gathers allocate fresh storage per tensor, so the sync client can take ownership
+            # without cloning 36+ GiB of assembled experts a second time.
+            ep_config = getattr(layer, "ep_config", None)
+            owned_experts = (
+                fast_weight_sync_enabled()
+                and isinstance(forwarder, _HubForwarder)
+                and (getattr(ep_config, "ep_size", 1) > 1 or getattr(layer, "expert_tp_size", 1) > 1)
+            )
             for param_name, param_data in gathered.items():
                 # Alive in ``gathered`` until the flush below, so a hub split's hold costs nothing here; Step-3.7's
                 # fused bank alone is 5.6 GiB per layer at its release shape.
-                forwarder.send(f"{layer_name}.{param_name}", param_data, bounded=False)
+                if owned_experts:
+                    forwarder.send(f"{layer_name}.{param_name}", param_data, bounded=False, owned=True)
+                else:
+                    forwarder.send(f"{layer_name}.{param_name}", param_data, bounded=False)
             # Per layer, so a hub split of these experts never outlives the next gather.
             forwarder.flush()
             del param_data  # the loop's last binding would hold one tensor through the next gather
@@ -592,9 +613,11 @@ def _emit_dense_param(
     *,
     clone_held: bool,
 ) -> None:
+    src_ptr = to_local(target.data).untyped_storage().data_ptr()
     data = materialize_dtensor(lora_folded_data(target, folds))
+    owned = fast_weight_sync_enabled() and data.untyped_storage().data_ptr() != src_ptr
     if forwarder is not None:
-        forwarder.send(name, data, clone_held=clone_held)
+        forwarder.send(name, data, clone_held=clone_held and not owned, owned=owned)
     del data
 
 
@@ -623,6 +646,16 @@ def _send_dense_weights(
                 runs[-1][1].append((name, param))
             else:
                 runs.append((active, [(name, param)]))
+        # A tiny split slice of a large group (e.g. final norm sharing the embed_tokens backbone group) is cheaper
+        # to gather per-parameter than to re-unshard the whole group a second time.
+        runs = [
+            (None, items)
+            if group is not None
+            and len(items) < len(group.fsdp_params)
+            and sum(param.nbytes for _, param in items) * 2 < sum(fp.sharded_param.nbytes for fp in group.fsdp_params)
+            else (group, items)
+            for group, items in runs
+        ]
         active_group = None
         prefetched_group = None
         try:

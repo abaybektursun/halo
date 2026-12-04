@@ -15,8 +15,6 @@ GROUPED_MM_SMALL_TILE_DIM = 128
 
 def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bool):
     """``grad_output`` and the operands must already share a dtype, as mixed-dtype ``grouped_mm`` raises."""
-    if not (needs_a or needs_b):
-        return None, None
     if any(s == 0 for s in grad_output.stride()):
         if grad_output.numel() == 0:
             # ``contiguous()`` keeps a 0-element broadcast grad's [0, 0] strides, and the kernel validates strides even
@@ -37,12 +35,7 @@ class _GroupedMMFunction(Function):
     def forward(ctx, mat_a, mat_b, offs):
         if offs is not None:
             offs = offs.to(torch.int32)
-        needs_a, needs_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
-        ctx.save_for_backward(
-            mat_a if needs_b else None,
-            mat_b if needs_a else None,
-            offs if (needs_a or needs_b) else None,
-        )
+        ctx.save_for_backward(mat_a, mat_b, offs)
         return F.grouped_mm(mat_a, mat_b, offs=offs)
 
     @staticmethod

@@ -46,27 +46,5 @@ def test_int64_offsets_are_normalized_and_grads_keep_input_dtype():
     assert mat_b.grad is not None and mat_b.grad.dtype == torch.bfloat16
 
 
-@pytest.mark.parametrize(("grad_a", "grad_b"), [(True, False), (False, True)])
-def test_frozen_operand_is_not_saved_for_backward(grad_a, grad_b):
-    mat_a, mat_b, offs = _inputs()
-    mat_a.requires_grad_(grad_a)
-    mat_b.requires_grad_(grad_b)
-    saved = []
-
-    def pack(tensor):
-        saved.append(tensor)
-        return tensor
-
-    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
-        out = grouped_mm(mat_a, mat_b, offs=offs)
-    expected_unfrozen = mat_b if grad_a else mat_a
-    assert all(tensor is not (mat_a if not grad_b else mat_b) for tensor in saved)
-    out.float().sum().backward()
-    if grad_a:
-        assert mat_a.grad is not None and mat_b.grad is None and expected_unfrozen is not None
-    else:
-        assert mat_b.grad is not None and mat_a.grad is None and expected_unfrozen is not None
-
-
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

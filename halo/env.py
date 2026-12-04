@@ -124,7 +124,8 @@ def weight_sync_gather_ahead() -> int:
 
 
 def fast_weight_sync_enabled() -> bool:
-    """Coalesced FSDP2 unsharding and 2-slot GPU staging ring during weight sync; ``0`` keeps the baseline path."""
+    """Fast weight-sync path (coalesced FSDP2 unsharding with prefetch, peer-only EP ring reduce, owned zero-copy
+    snapshots, single-tensor zero-copy staging, and 2-slot CUDA staging ring); ``0`` keeps the baseline path."""
     return env_flag("HALO_FAST_WEIGHT_SYNC", True)
 
 

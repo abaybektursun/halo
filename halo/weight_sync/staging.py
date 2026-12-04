@@ -129,8 +129,16 @@ class PackedChunkStager(ChunkStager):
     def _stage(self, tensors: Sequence[torch.Tensor], readers: list[torch.cuda.Event]) -> StagedChunk:
         if not tensors:
             return StagedChunk(tensors, [], None)
-        if not (tensors[0].is_cuda and fast_weight_sync_enabled()):
+        if not (fast_weight_sync_enabled() and all(tensor.is_cuda for tensor in tensors)):
             return self._stage_fallback(tensors)
+        device = tensors[0].device
+        if any(tensor.device != device for tensor in tensors):
+            return self._stage_fallback(tensors)
+        caller = torch.cuda.current_stream(device)
+        if len(tensors) == 1 and tensors[0].is_contiguous():
+            # A lone contiguous snapshot is already packed wire bytes: view directly without copying or growing slots.
+            wire_buf = tensors[0].view(-1).view(torch.uint8)
+            return StagedChunk(tensors, [wire_buf], _record_ready(caller))
         groups = 1
         group_bytes = 0
         for index, tensor in enumerate(tensors):
@@ -141,8 +149,11 @@ class PackedChunkStager(ChunkStager):
         if groups > 1:
             return self._stage_fallback(tensors)
         total = group_bytes
-        device = tensors[0].device
-        caller = torch.cuda.current_stream(device)
+        # Materialize any strided tensor on the caller stream so ``self._stream`` never strands its own allocator pool.
+        flats = [
+            (tensor if tensor.is_contiguous() else tensor.contiguous()).view(-1).view(torch.uint8)
+            for tensor in tensors
+        ]
         if self._stream is None:
             self._stream = torch.cuda.Stream(device=device)
         slot = self._next_slot
@@ -160,12 +171,11 @@ class PackedChunkStager(ChunkStager):
         wire_buf = self._slots[slot][:total]
         offset = 0
         with _on(self._stream):
-            for tensor in tensors:
-                flat = tensor.contiguous().view(torch.uint8).view(-1)
+            for tensor, flat in zip(tensors, flats, strict=True):
                 nbytes = flat.numel()
                 wire_buf[offset : offset + nbytes].copy_(flat, non_blocking=True)
                 hold_for_stream(tensor, self._stream)
-                if flat is not tensor:
+                if flat.untyped_storage().data_ptr() != tensor.untyped_storage().data_ptr():
                     hold_for_stream(flat, self._stream)
                 offset += nbytes
         staged = StagedChunk(tensors, [wire_buf], _record_ready(self._stream))
