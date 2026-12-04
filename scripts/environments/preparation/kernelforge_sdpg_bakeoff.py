@@ -2673,6 +2673,18 @@ def main() -> None:
                     torch.cuda.synchronize()
                 cold_runtime_s = round(time.perf_counter() - t_cs, 3)
                 cold_trainer.cleanup_ep()
+                del cold_trainer, cold_opt, cold_sched
+                if hasattr(model, "gradient_checkpointing_disable"):
+                    with contextlib.suppress(Exception):
+                        model.gradient_checkpointing_disable()
+                if hasattr(model, "config"):
+                    model.config.use_cache = True
+                model.eval()
+                tokenizer.padding_side = "left"
+                cs_ckpt_dir = out_dir / "checkpoint_cold_start"
+                cs_ckpt_dir.mkdir(parents=True, exist_ok=True)
+                model.save_pretrained(str(cs_ckpt_dir))
+                tokenizer.save_pretrained(str(cs_ckpt_dir))
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
             cold_start_summary = {
@@ -2894,6 +2906,14 @@ def main() -> None:
                     steps_done = max(1, int(getattr(getattr(trainer, "state", None), "global_step", 0) or round_max_steps))
                 train_s_per_step = round(train_runtime_s / max(1, steps_done), 3)
                 trainer.cleanup_ep()
+                del trainer, optimizer, scheduler
+                if hasattr(model, "gradient_checkpointing_disable"):
+                    with contextlib.suppress(Exception):
+                        model.gradient_checkpointing_disable()
+                if hasattr(model, "config"):
+                    model.config.use_cache = True
+                model.eval()
+                tokenizer.padding_side = "left"
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
@@ -2912,6 +2932,10 @@ def main() -> None:
             ckpt_dir.mkdir(parents=True, exist_ok=True)
             model.save_pretrained(str(ckpt_dir))
             tokenizer.save_pretrained(str(ckpt_dir))
+            round_ckpt_dir = out_dir / f"checkpoint_r{r_idx}"
+            round_ckpt_dir.mkdir(parents=True, exist_ok=True)
+            model.save_pretrained(str(round_ckpt_dir))
+            tokenizer.save_pretrained(str(round_ckpt_dir))
             (out_dir / "all_train_trajectories.jsonl").write_text(
                 "\n".join(json.dumps(x, ensure_ascii=False) for x in all_trajectories) + ("\n" if all_trajectories else ""),
                 encoding="utf-8",
