@@ -828,5 +828,76 @@ def test_fix6_mode_a_isdpo_zeroing_without_contrastive_sibling_or_plan() -> None
     assert stats_with_sib["isdpo_zero_opd_rows"] == 0
 
 
+def test_expand_peft_adapter_to_scope_preserves_weights_and_true_base_anchor(tmp_path: Any) -> None:
+    """Expanding a narrower LoRA into a superset scope must preserve outputs bit-exact without mutating W_base."""
+    import torch  # noqa: PLC0415
+    import torch.nn as nn  # noqa: PLC0415
+    from peft import LoraConfig, PeftModel, get_peft_model  # noqa: PLC0415
+    from transformers import PretrainedConfig  # noqa: PLC0415
+
+    from scripts.environments.preparation.kernelforge_sdpg_bakeoff import (  # noqa: PLC0415
+        expand_peft_adapter_to_scope,
+    )
+
+    class _TinyLoopedNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = PretrainedConfig(model_type="tiny", use_cache=False)
+            self.attn_linear = nn.Linear(16, 16, bias=False)
+            self.gate_proj = nn.Linear(16, 16, bias=False)
+
+        def forward(self, input_ids: torch.Tensor, **_kw: Any) -> torch.Tensor:
+            return self.gate_proj(self.attn_linear(input_ids))
+
+        def prepare_inputs_for_generation(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {}
+
+    torch.manual_seed(0)
+    base_orig = _TinyLoopedNet()
+    base_state = {k: v.detach().clone() for k, v in base_orig.state_dict().items()}
+    x = torch.randn(4, 16)
+    with torch.no_grad():
+        y_base = base_orig(x)
+
+    # Train/populate a narrow LoRA on attn_linear only and save it
+    narrow_cfg = LoraConfig(r=4, lora_alpha=8, target_modules=r".*attn_linear", bias="none", task_type="CAUSAL_LM")
+    narrow_peft = get_peft_model(base_orig, narrow_cfg)
+    with torch.no_grad():
+        for name, param in narrow_peft.named_parameters():
+            if "lora_B" in name:
+                param.fill_(0.25)
+        y_narrow = narrow_peft(x)
+    assert not torch.allclose(y_base, y_narrow)
+
+    narrow_dir = tmp_path / "narrow_ckpt"
+    narrow_peft.save_pretrained(str(narrow_dir))
+
+    # Expand narrow LoRA onto a fresh unmodified base model covering BOTH attn_linear and gate_proj
+    base_fresh = _TinyLoopedNet()
+    base_fresh.load_state_dict(base_state)
+    expanded = expand_peft_adapter_to_scope(
+        base_fresh,
+        narrow_dir,
+        target_regex=r".*(attn_linear|gate_proj)",
+    )
+    with torch.no_grad():
+        y_expanded = expanded(x)
+        with expanded.disable_adapter():
+            y_disabled = expanded(x)
+
+    assert torch.allclose(y_expanded, y_narrow, atol=1e-6), "Expanded LoRA must match resumed LoRA bit-exact"
+    assert torch.allclose(y_disabled, y_base, atol=1e-6), "disable_adapter() must recover TRUE unmodified W_base"
+
+    # Saving expanded adapter and reloading onto fresh unmodified W_base must preserve narrow + expanded weights!
+    expanded_dir = tmp_path / "expanded_ckpt"
+    expanded.save_pretrained(str(expanded_dir))
+    base_reload = _TinyLoopedNet()
+    base_reload.load_state_dict(base_state)
+    reloaded = PeftModel.from_pretrained(base_reload, str(expanded_dir), is_trainable=False)
+    with torch.no_grad():
+        y_reloaded = reloaded(x)
+    assert torch.allclose(y_reloaded, y_narrow, atol=1e-6), "Standalone saved expanded adapter must preserve V7 R7!"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

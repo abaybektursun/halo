@@ -297,8 +297,9 @@ class SelectiveCheckpointingController:
     def _finalize_probe(self, device: torch.device) -> None:
         step2_start_alloc = self._reader.allocated(device)
         opt_state_growth = max(0, step2_start_alloc - self._probe_start_alloc)
-        # If grad accumulation delayed optimizer.step(), reserve conservative 4x trainable bytes for AdamW moments.
-        opt_reserve = opt_state_growth if opt_state_growth > 0 else 4 * self._trainable_bytes
+        # If grad accumulation delayed optimizer.step(), step2_start_alloc includes grads (~1x) but NOT
+        # AdamW/Muon optimizer moments; always reserve at least 4x trainable bytes.
+        opt_reserve = max(opt_state_growth, 4 * self._trainable_bytes)
         # Combine peaks sampled during Step 1 with current counters so an on_step_begin() peak reset before Step 2
         # cannot zero out Step 1's true peak allocation or inflate reserved/allocated fragmentation.
         step1_peak = max(self._probe_max_alloc, self._reader.max_allocated(device))

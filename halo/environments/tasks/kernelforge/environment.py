@@ -120,8 +120,9 @@ def extract_python_source(text: str) -> str | None:
                 return valid_blocks[-1]
             return None
     if "class ModelNew" in text and "@triton.jit" in text:
-        # Handle an unclosed ```python fence cleanly so Turn-1 Code_0 never has double fences.
-        cleaned = re.sub(r"^\s*```(?:python|py)?\s*\n", "", text.strip(), count=1, flags=re.IGNORECASE)
+        # Handle an unclosed ```python fence cleanly (even after leading prose) so Turn-1 Code_0 is pure Python.
+        fence_m = re.search(r"```(?:python|py)?\s*\n", text, flags=re.IGNORECASE)
+        cleaned = text[fence_m.end() :] if fence_m is not None else text.strip()
         cleaned = re.sub(r"\n?```\s*$", "", cleaned)
         return cleaned.strip()
     return None

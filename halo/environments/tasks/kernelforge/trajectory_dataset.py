@@ -1417,6 +1417,7 @@ def _build_cold_start_sft_rows(
             rec.wc_flagged
             or not rec.passed_parity
             or rec.abstained
+            or rec.ast_identical_to_parent
             or rec.quality_tier not in tier_conf
             or rec.speedup_vs_compile < 1.0
             or int(rec.n_spills) != 0
@@ -1460,7 +1461,7 @@ def _build_cold_start_sft_rows(
                 "role": "coder",
                 "turn": 0,
                 "task_mode": task_mode,
-                "reasoning_effort": "medium",
+                "reasoning_effort": "medium" if r_txt else "minimal",
                 "messages": [
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": rec.user_prompt},

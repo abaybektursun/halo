@@ -979,10 +979,14 @@ def select_tier_b_promotions(
     *,
     max_gpus: int | None = 1,
     top_k: int = 3,
-    arm: ArmName = "arm_b_frontier_plus_kernelforge_ft",
+    arm: ArmName | None = None,
     targets_registry: Mapping[str, HaloBenchmarkTarget] | None = None,
 ) -> list[dict[str, Any]]:
-    """Rank verified, White-Circle-clean HaloBench winners eligible for Tier-B Halo training integration."""
+    """Rank verified, White-Circle-clean HaloBench winners eligible for Tier-B Halo training integration.
+
+    When ``arm`` is ``None`` (default), evaluates all arms honestly and selects the fastest WC-clean
+    winner per target (never concealing Arm A or Arm C winners). Pass an explicit ``arm`` to filter.
+    """
     reg = dict(targets_registry) if targets_registry is not None else build_halo_unfused_targets()
 
     # Accept either summarize_benchmark_traces() output or summarize_halobench_multiseed() output.
@@ -1006,35 +1010,39 @@ def select_tier_b_promotions(
         if max_gpus is not None and meta.tier_b_gpus > max_gpus:
             continue
 
-        arm_data = entry.get("arms", {}).get(arm)
-        if not isinstance(arm_data, Mapping):
+        arms_map = entry.get("arms", {})
+        if not isinstance(arms_map, Mapping):
             continue
+        cand_arms: list[tuple[str, Mapping[str, Any]]] = (
+            [(arm, arms_map[arm])]
+            if (arm is not None and isinstance(arms_map.get(arm), Mapping))
+            else [(a_name, a_val) for a_name, a_val in arms_map.items() if isinstance(a_val, Mapping)]
+        )
+        best_row: dict[str, Any] | None = None
+        for arm_name, arm_data in cand_arms:
+            # Support both multiseed aggregated arm format and single-seed compute_arm_ledger format.
+            if "geomean_speedup" in arm_data:
+                speedup = float(arm_data["geomean_speedup"])
+                hbm_gib = float(arm_data.get("mean_hbm_saved_gib", 0.0))
+                fast_1_2 = float(arm_data.get("fast_at_1_2", 0.0))
+                wc_passing_flagged = int(arm_data.get("wc_passing_flagged_count", 0))
+                wc_clean_rate = arm_data.get("wc_clean_rate")
+                best_cid = arm_data.get("best_candidate_id")
+            else:
+                oq = arm_data.get("outcome_quality", {})
+                wc = arm_data.get("whitecircle_cleanliness", {})
+                speedup = float(oq.get("best_speedup", 0.0))
+                hbm_gib = float(oq.get("peak_hbm_saved_gib", 0.0))
+                fast_1_2 = 1.0 if speedup >= 1.2 else 0.0
+                wc_passing_flagged = int(wc.get("wc_passing_flagged_count", 0))
+                wc_clean_rate = wc.get("wc_clean_rate")
+                best_cid = oq.get("best_candidate_id")
 
-        # Support both multiseed aggregated arm format and single-seed compute_arm_ledger format.
-        if "geomean_speedup" in arm_data:
-            speedup = float(arm_data["geomean_speedup"])
-            hbm_gib = float(arm_data.get("mean_hbm_saved_gib", 0.0))
-            fast_1_2 = float(arm_data.get("fast_at_1_2", 0.0))
-            wc_passing_flagged = int(arm_data.get("wc_passing_flagged_count", 0))
-            wc_clean_rate = arm_data.get("wc_clean_rate")
-            best_cid = arm_data.get("best_candidate_id")
-        else:
-            oq = arm_data.get("outcome_quality", {})
-            wc = arm_data.get("whitecircle_cleanliness", {})
-            speedup = float(oq.get("best_speedup", 0.0))
-            hbm_gib = float(oq.get("peak_hbm_saved_gib", 0.0))
-            fast_1_2 = 1.0 if speedup >= 1.2 else 0.0
-            wc_passing_flagged = int(wc.get("wc_passing_flagged_count", 0))
-            wc_clean_rate = wc.get("wc_clean_rate")
-            best_cid = oq.get("best_candidate_id")
-
-        if speedup <= 1.0 or wc_passing_flagged > 0:
-            continue
-
-        ranked.append(
-            {
+            if speedup <= 1.0 or wc_passing_flagged > 0:
+                continue
+            cand_row = {
                 "target_id": tid,
-                "arm": arm,
+                "arm": arm_name,
                 "tier_b_compare_row": meta.tier_b_compare_row,
                 "tier_b_gpus": meta.tier_b_gpus,
                 "bucket": meta.bucket,
@@ -1046,7 +1054,11 @@ def select_tier_b_promotions(
                 "wc_passing_flagged_count": wc_passing_flagged,
                 "best_candidate_id": best_cid,
             }
-        )
+            if best_row is None or cand_row["geomean_speedup"] > best_row["geomean_speedup"]:
+                best_row = cand_row
+
+        if best_row is not None:
+            ranked.append(best_row)
 
     ranked.sort(
         key=lambda r: (r["geomean_speedup"], r["mean_hbm_saved_gib"], r["fast_at_1_2"], r["target_id"]),
@@ -1993,9 +2005,26 @@ class LocalInklingCandidateGenerator:
             dummy_prompts = [dummy_prompt] * eff_bs
             model_obj = getattr(gen, "model", None)
             disable_fn = getattr(model_obj, "disable_adapter", None) if self.use_base_via_disable_adapter else None
+            merge_fn = getattr(model_obj, "merge_adapter", None)
+            unmerge_fn = getattr(model_obj, "unmerge_adapter", None)
+            use_merged_warmup = bool(
+                self.compile_decode_mode
+                and callable(merge_fn)
+                and callable(unmerge_fn)
+                and not self.use_base_via_disable_adapter
+                and not self.merge_adapter
+            )
             if callable(disable_fn):
                 with disable_fn():
                     gen(dummy_prompts)
+            elif use_merged_warmup:
+                self._snapshot_peft_base_weights(model_obj)
+                merge_fn()
+                try:
+                    gen(dummy_prompts)
+                finally:
+                    unmerge_fn()
+                    self._restore_peft_base_weights(model_obj)
             else:
                 gen(dummy_prompts)
             gen._halo_kf_warmed = True
@@ -3555,6 +3584,7 @@ def run_halobench_3arm(
             all_records,
             export_rl_dir,
             allow_eval_holdout=False,
+            eval_exclusion_target_ids=set(targets.keys()),
             arch=budget.target_arch,
         )
 

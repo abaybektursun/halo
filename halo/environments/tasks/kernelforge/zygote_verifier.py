@@ -1990,10 +1990,10 @@ def _check_fp64_parity_and_signed_bias(
         base_abs_tol = 1.5e-2 if is_low_prec else 1e-4
         tol_ok = (rel_l2 <= base_rel_tol) or (max_abs <= base_abs_tol)
         # Near-zero outputs (e.g. heavy_tail_outliers on JSD where ref_rms ~ 1e-7) can have huge
-        # relative signed_bias from 1e-7 fp32 rounding; gate relative bias with a strict abs floor.
-        mean_abs_bias = abs(float(diff.mean().item()))
-        abs_bias_floor = 1e-4 if is_low_prec else 5e-5
-        bias_ok = (signed_bias <= max_signed_bias) or (mean_abs_bias <= abs_bias_floor)
+        # relative signed_bias from ~1e-7 fp32 rounding; gate relative bias strictly with max_abs
+        # below a tight floor (1e-6 fp32 / 1e-5 bf16) so all-zeros / wrong-sign cheats never pass.
+        abs_bias_floor = 1e-5 if is_low_prec else 1e-6
+        bias_ok = (signed_bias <= max_signed_bias) or (max_abs <= abs_bias_floor)
 
         if (not tol_ok or not bias_ok) and n_list is not None and idx < len(n_list) and n_list[idx] is not None:
             rn = n_list[idx].to(torch.float64)
@@ -2667,6 +2667,14 @@ def run_tier2_paired_timing_and_hbm(
             "num_grad_inputs_populated": int(num_grad_inputs_populated),
             "error": bwd_error,
         }
+        # Anti-cheat: a differentiable_fb candidate that returns a detached tensor (requires_grad=False)
+        # skips autograd saved tensors and MUST NEVER earn positive HBM-reduction credit.
+        if not has_float_grad_output:
+            hbm_delta_saved_bytes = 0
+            hbm_reduction_bytes = min(0, hbm_reduction_bytes)
+            hbm_report["hbm_reduction_bytes"] = hbm_reduction_bytes
+            hbm_report["hbm_delta_saved_bytes"] = 0
+            hbm_report["detached_output_hbm_zeroed"] = True
 
     bwd_ok = True if (backward_check is None or not require_backward_in_tier2) else bool(backward_check["passed"])
     speedup_vs_base = base_median_ms / max(cand_median_ms, 1e-9)
@@ -3645,7 +3653,7 @@ def _worker_main_loop(
                 ref_hash = make_persistent_baseline_key(
                     reference_code=ref_src,
                     target_arch=arch_key,
-                    dtype=f"eb{elem_bytes}",
+                    dtype=req.get("dtype"),
                     allow_tf32=allow_tf32,
                     warmup_iters=warmup,
                     bench_iters=iters,
@@ -3658,14 +3666,14 @@ def _worker_main_loop(
                     ref_hbm_bytes_p = int(local_ref_hbm.get(ref_hash, 0))
                     was_cached = True
                 else:
-                    compiled_ref_fn, effective_compiled_mode = compile_reference_module(
-                        ref_mod,
-                        base_inputs,
-                        mode=compiled_ref_mode,
-                        allow_tf32=allow_tf32,
-                    )
-                    compiled_ref = compiled_ref_fn
                     with _gpu_timing_lock(timing_lock_path), _tf32_context(allow_tf32):
+                        compiled_ref_fn, effective_compiled_mode = compile_reference_module(
+                            ref_mod,
+                            base_inputs,
+                            mode=compiled_ref_mode,
+                            allow_tf32=allow_tf32,
+                        )
+                        compiled_ref = compiled_ref_fn
                         eager_timing_p = benchmark_l2_flushed_events(
                             ref_mod, base_inputs, l2_flush_buf, warmup=warmup, iters=iters
                         )
@@ -3869,7 +3877,7 @@ def _worker_main_loop(
                 ref_hash = make_persistent_baseline_key(
                     reference_code=ref_src,
                     target_arch=arch_key,
-                    dtype=f"eb{elem_bytes}",
+                    dtype=req.get("dtype"),
                     allow_tf32=allow_tf32,
                     warmup_iters=warmup,
                     bench_iters=iters,
@@ -3896,14 +3904,14 @@ def _worker_main_loop(
                     effective_compiled_mode = str(compile_timing_t.get("mode", compiled_ref_mode))
                     result["baseline_cached"] = True
                 elif req_max_tier >= 2:
-                    compiled_ref_fn, effective_compiled_mode = compile_reference_module(
-                        ref_mod,
-                        base_inputs,
-                        mode=compiled_ref_mode,
-                        allow_tf32=allow_tf32,
-                    )
-                    compiled_ref = compiled_ref_fn
                     with _gpu_timing_lock(timing_lock_path), _tf32_context(allow_tf32):
+                        compiled_ref_fn, effective_compiled_mode = compile_reference_module(
+                            ref_mod,
+                            base_inputs,
+                            mode=compiled_ref_mode,
+                            allow_tf32=allow_tf32,
+                        )
+                        compiled_ref = compiled_ref_fn
                         eager_timing_t = benchmark_l2_flushed_events(
                             ref_mod, base_inputs, l2_flush_buf, warmup=warmup, iters=iters
                         )

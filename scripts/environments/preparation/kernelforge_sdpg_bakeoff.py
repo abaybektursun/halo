@@ -117,6 +117,90 @@ INKLING2_LOOPED_CORE_LORA_REGEX = (
 )
 
 
+def expand_peft_adapter_to_scope(
+    base_model: torch.nn.Module,
+    resume_adapter_path: str | Path,
+    *,
+    target_regex: str,
+    lora_r: int | None = None,
+    lora_alpha: int | None = None,
+) -> PeftModel:
+    """Expand a narrower PEFT LoRA (e.g. attention) to a superset scope (e.g. looped_core) WITHOUT merging into W_base.
+
+    Preserves 100% of resumed LoRA weights exactly (function-preserving identity at step 0 since newly added
+    modules initialize lora_B == 0), keeps base_model untouched so ``disable_adapter()`` anchors Reference-KL,
+    DPO reference, and SST strictly to Base Inkling-2-Mini, and produces a single self-contained PEFT checkpoint.
+    """
+    from peft import PeftConfig  # noqa: PLC0415
+
+    ckpt_dir = Path(resume_adapter_path)
+    prev_cfg = PeftConfig.from_pretrained(str(ckpt_dir))
+    eff_r = int(getattr(prev_cfg, "r", lora_r or 16))
+    eff_alpha = int(getattr(prev_cfg, "lora_alpha", lora_alpha or 32))
+    lora_cfg = LoraConfig(
+        r=eff_r,
+        lora_alpha=eff_alpha,
+        lora_dropout=0.0,
+        target_modules=target_regex,
+        bias="none",
+        task_type="CAUSAL_LM",
+    )
+    expanded = get_peft_model(base_model, lora_cfg)
+
+    st_path = ckpt_dir / "adapter_model.safetensors"
+    bin_path = ckpt_dir / "adapter_model.bin"
+    if st_path.is_file():
+        from safetensors.torch import load_file  # noqa: PLC0415
+
+        saved_sd = load_file(str(st_path), device="cpu")
+    elif bin_path.is_file():
+        saved_sd = torch.load(str(bin_path), map_location="cpu", weights_only=True)
+    else:
+        raise FileNotFoundError(f"No adapter_model.safetensors or adapter_model.bin in {ckpt_dir}")
+
+    target_params = dict(expanded.named_parameters())
+    copied = 0
+    unmatched: list[str] = []
+    with torch.no_grad():
+        for raw_k, val in saved_sd.items():
+            cand_keys = [
+                raw_k,
+                raw_k.replace(".lora_A.weight", ".lora_A.default.weight").replace(
+                    ".lora_B.weight", ".lora_B.default.weight"
+                ),
+            ]
+            if not raw_k.startswith("base_model.model."):
+                cand_keys.extend([f"base_model.model.{c}" for c in list(cand_keys)])
+            matched_k = next((ck for ck in cand_keys if ck in target_params), None)
+            if matched_k is None:
+                unmatched.append(raw_k)
+                continue
+            dst = target_params[matched_k]
+            if tuple(dst.shape) != tuple(val.shape):
+                raise ValueError(
+                    f"Shape mismatch expanding LoRA key {raw_k!r} -> {matched_k!r}: "
+                    f"saved {tuple(val.shape)} vs target {tuple(dst.shape)}"
+                )
+            dst.copy_(val.to(device=dst.device, dtype=dst.dtype))
+            copied += 1
+
+    if unmatched:
+        raise ValueError(
+            f"expand_peft_adapter_to_scope failed to map {len(unmatched)}/{len(saved_sd)} resumed adapter keys "
+            f"(first 5: {unmatched[:5]}). Target scope must be a strict superset of the resumed adapter."
+        )
+    logger.info(
+        "Expanded PEFT adapter %s -> superset scope (%d/%d resumed LoRA tensors copied bit-exact, "
+        "W_base unmodified for true Base Reference-KL/DPO/SST anchor, r=%d, alpha=%d).",
+        ckpt_dir,
+        copied,
+        len(saved_sd),
+        eff_r,
+        eff_alpha,
+    )
+    return expanded
+
+
 def resolve_inkling_lora_target_regex(scope: str = "attention") -> str:
     """Resolve PEFT ``target_modules`` regex for Inkling-2 ``--inkling_lora_scope``."""
     norm = str(scope or "attention").strip().lower()
@@ -2574,6 +2658,13 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         raw_margin = delta.index_select(0, w_idx) - delta.index_select(0, l_idx)
         clamped_margin = torch.clamp(raw_margin, -2.0, 2.0)
         dpo_loss = -F.logsigmoid(float(self.dpo_beta) * clamped_margin - float(self.dpo_gamma)).mean()
+        if self.constant_token_scale is not None and self.constant_token_scale > 0.0:
+            # Keep DPO loss on the same scale as KILL-E1 constant-token-normalized SFT/OPD terms
+            # so unscaled -logsigmoid(0)=0.693 cannot swamp SFT/KL gradients by orders of magnitude.
+            pair_tok_scale = (
+                tok_counts.index_select(0, w_idx).mean() / float(self.constant_token_scale)
+            ).clamp(min=0.05, max=1.0)
+            dpo_loss = dpo_loss * pair_tok_scale
         dpo_margin_acc = (raw_margin > 0.0).float().mean()
         return dpo_loss, dpo_margin_acc
 
@@ -2904,7 +2995,13 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         ref_loss = None
         if reference is not None:
             ref_ce_fused = bool(reference.returns_cross_entropy)
-            ref_loss = self._reduce_token_loss(per_token(terms[-2 if ref_ce_fused else -1]), supervised_head)
+            # Reference KL is a regularizer (not an advantage-weighted policy term): always use true
+            # per-token mean (never divided by constant_token_scale=4096) so reference_kl_coef stays active.
+            ref_loss = weighted_pooled_token_mean(
+                per_token(terms[-2 if ref_ce_fused else -1]),
+                supervised_head,
+                token_scale=None,
+            )
             if ref_ce_fused:
                 ref_ce_tok = terms[-1].detach()
 
@@ -3263,6 +3360,7 @@ def batches_to_self_distill_rows(
             }
             g_rel_c = float(c.reward_breakdown.get("g_rel", 0.0) or 0.0)
             is_ast_copy_c = bool(c.reward_breakdown.get("is_ast_copy", False))
+            eff_adv_c = thm_e9_adv_by_cid.get(str(c.coder_id), float(c.advantage))
             if v7_refine_reward and task_mode == "mode_a":
                 if is_ast_copy_c:
                     v7_ast_copy_rejected += 1
@@ -3273,11 +3371,13 @@ def batches_to_self_distill_rows(
                     if (
                         not (is_wc_flagged and whitecircle_filter)
                         and compute_v7_sdpg_gate(
-                            float(c.advantage), g_rel_c, passed=passed, is_ast_copy=is_ast_copy_c
+                            float(eff_adv_c), g_rel_c, passed=passed, is_ast_copy=is_ast_copy_c
                         )
                     )
                     else 0
                 )
+            elif str(c.coder_id) in thm_e9_adv_by_cid:
+                eff_gate = 0 if (is_wc_flagged and whitecircle_filter) or (not passed) else (1 if eff_adv_c > 0.0 else 0)
             else:
                 eff_gate = 0 if (is_wc_flagged and whitecircle_filter) or (not passed) else int(c.sdpg_gate)
 
@@ -4880,21 +4980,17 @@ def main() -> None:
     )
     if args.resume_adapter_path and args.merge_resume_adapter:
         logger.info(
-            "Loading PEFT adapter from %s, merging into frozen base/KL anchor, and attaching fresh %r LoRA",
+            "Expanding PEFT adapter from %s into superset %r LoRA (zero-loss copy; W_base kept unmodified for true Base KL/DPO/SST anchor)",
             args.resume_adapter_path,
             args.inkling_lora_scope,
         )
-        resumed_model = PeftModel.from_pretrained(model, args.resume_adapter_path, is_trainable=False)
-        model = resumed_model.merge_and_unload()
-        lora_cfg = LoraConfig(
-            r=args.lora_r,
+        model = expand_peft_adapter_to_scope(
+            model,
+            args.resume_adapter_path,
+            target_regex=resolve_inkling_lora_target_regex(args.inkling_lora_scope),
+            lora_r=args.lora_r,
             lora_alpha=args.lora_alpha,
-            lora_dropout=0.0,
-            target_modules=resolve_inkling_lora_target_regex(args.inkling_lora_scope),
-            bias="none",
-            task_type="CAUSAL_LM",
         )
-        model = get_peft_model(model, lora_cfg)
     elif args.resume_adapter_path:
         logger.info("Resuming trainable PEFT adapter from %s", args.resume_adapter_path)
         model = PeftModel.from_pretrained(model, args.resume_adapter_path, is_trainable=True)
@@ -4910,9 +5006,24 @@ def main() -> None:
         model = get_peft_model(model, lora_cfg)
     model.print_trainable_parameters()
 
-    total_steps = args.num_rounds * args.steps_per_round
+    eff_bs_sched = max(1, int(args.train_micro_batch_size)) * max(1, int(args.grad_accum_steps))
+    if args.max_epochs_per_round is not None:
+        est_rows_per_round = max(eff_bs_sched, int(args.problems_per_round) * 4)
+        est_steps_per_round = max(
+            1, int(math.ceil(float(args.max_epochs_per_round) * float(est_rows_per_round) / float(eff_bs_sched)))
+        )
+        eff_steps_per_round = min(int(args.steps_per_round), est_steps_per_round)
+    else:
+        eff_steps_per_round = int(args.steps_per_round)
+    total_steps = max(2, int(args.num_rounds) * eff_steps_per_round)
     effective_lr = resolve_learning_rate(args.optimizer, args.learning_rate)
-    logger.info("Resolved optimizer=%s learning_rate=%.6g", args.optimizer, effective_lr)
+    logger.info(
+        "Resolved optimizer=%s learning_rate=%.6g total_steps=%d (est_steps_per_round=%d)",
+        args.optimizer,
+        effective_lr,
+        total_steps,
+        eff_steps_per_round,
+    )
 
     sst_calib_path = args.sst_calib_jsonl or args.sst_general_jsonl
     if args.sst_general_jsonl and not args.sst_calib_jsonl:
@@ -5167,7 +5278,7 @@ def main() -> None:
                     sdpg_loss="reverse_kl",
                     sdpg_temperature=1.0,
                     sdpg_beta_base=0.0,
-                    reference_kl_coef=0.02,
+                    reference_kl_coef=float(args.reference_kl_coef),
                     reference_kl_loss="unnormalized_kl",
                     confidence_weight_opd=True,
                     opd_exclude_eos=True,

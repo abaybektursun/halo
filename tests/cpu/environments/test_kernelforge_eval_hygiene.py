@@ -671,11 +671,16 @@ def test_fp64_parity_signed_bias_allows_near_zero_fp32_rounding_but_rejects_real
     res_ok = _check_fp64_parity_and_signed_bias(cand_near_zero, ref_near_zero)
     assert res_ok["passed"] is True, res_ok
 
-    # Real systematic drift (e.g., +0.005 on 1.0 magnitude) must STILL fail signed_bias.
+    # Real systematic drift (e.g., +0.005 on 1.0 magnitude) AND all-zeros on 5e-5 must STILL fail.
     ref_normal = torch.ones((16,), dtype=torch.float32)
     cand_biased = torch.full((16,), 1.005, dtype=torch.float32)
     res_bad = _check_fp64_parity_and_signed_bias(cand_biased, ref_normal)
     assert res_bad["passed"] is False
+
+    ref_small = torch.full((16,), 5.0e-5, dtype=torch.float32)
+    cand_zeros = torch.zeros((16,), dtype=torch.float32)
+    res_zeros = _check_fp64_parity_and_signed_bias(cand_zeros, ref_small)
+    assert res_zeros["passed"] is False, "All-zeros cheat on 5e-5 tensor must be rejected"
 
 
 if __name__ == "__main__":
