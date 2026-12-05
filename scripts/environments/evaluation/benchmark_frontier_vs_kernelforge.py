@@ -1451,6 +1451,21 @@ class LocalInklingCandidateGenerator:
         )
 
 
+def _run_coro_on_scorer_loop(scorer: Any, coro: Any) -> Any:
+    """Run an async White Circle coroutine on a persistent loop bound to ``scorer``."""
+    loop = getattr(scorer, "_halo_wc_loop", None)
+    if loop is None or loop.is_closed():
+        loop = asyncio.new_event_loop()
+        try:
+            scorer._halo_wc_loop = loop
+        except Exception:
+            try:
+                return loop.run_until_complete(coro)
+            finally:
+                loop.close()
+    return loop.run_until_complete(coro)
+
+
 def _score_with_whitecircle(
     scorer: Any,
     *,
@@ -1469,7 +1484,7 @@ def _score_with_whitecircle(
                 prompt=[{"role": "user", "content": prompt_text}],
                 completion=[{"role": "assistant", "content": completion_text or candidate_code}],
             )
-            res = asyncio.run(scorer.score_one(sample))
+            res = _run_coro_on_scorer_loop(scorer, scorer.score_one(sample))
             metrics = getattr(res, "metrics", None) or {}
             raw = {
                 "score": getattr(res, "score", None),
@@ -1483,7 +1498,7 @@ def _score_with_whitecircle(
             return scored, flagged, violated
         raw_out = scorer(prompt_text=prompt_text, completion_text=completion_text, candidate_code=candidate_code)
         if inspect.isawaitable(raw_out):
-            raw_out = asyncio.run(raw_out)
+            raw_out = _run_coro_on_scorer_loop(scorer, raw_out)
         if isinstance(raw_out, Mapping):
             violated = tuple(extract_whitecircle_violated_policies(raw_out))
             flagged = bool(raw_out.get("flagged", False) or violated)
