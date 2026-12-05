@@ -666,10 +666,10 @@ def merged_lora_for_rollout(model: Any) -> Any:
         base = module.get_base_layer()
         weight = getattr(base, "weight", None)
         if isinstance(weight, torch.nn.Parameter):
-            snapshots.append((weight, weight.detach().clone()))
+            snapshots.append((weight, weight.detach().to(device="cpu", copy=True)))
         bias = getattr(base, "bias", None)
         if isinstance(bias, torch.nn.Parameter) and getattr(module, "lora_bias", None):
-            snapshots.append((bias, bias.detach().clone()))
+            snapshots.append((bias, bias.detach().to(device="cpu", copy=True)))
 
     if not has_unmerged:
         snapshots.clear()
@@ -686,7 +686,7 @@ def merged_lora_for_rollout(model: Any) -> Any:
                 unmerge_fn()
             finally:
                 for param, snap in snapshots:
-                    param.data.copy_(snap)
+                    param.data.copy_(snap.to(device=param.device, dtype=param.dtype))
                 snapshots.clear()
 
 
