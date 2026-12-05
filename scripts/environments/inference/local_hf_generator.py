@@ -21,7 +21,11 @@ import torch.nn.functional as F
 from transformers import AutoTokenizer, CompileConfig, LogitsProcessor, LogitsProcessorList
 from transformers.generation.logits_process import TemperatureLogitsWarper, TopPLogitsWarper
 
-from scripts.environments.inference.fast_inkling2_decode import FAST_DECODE_MODES, enable_fast_inkling2_decode
+from scripts.environments.inference.fast_inkling2_decode import (
+    FAST_DECODE_MODES,
+    enable_fast_inkling2_decode,
+    enable_loop_cd_hidden,
+)
 
 try:
     from halo.environments.tasks.kernelforge.environment import (
@@ -88,6 +92,7 @@ def load_local_hf_model_and_tokenizer(
     dtype_name: str = "bfloat16",
     device: str = "cuda",
     fast_decode: str = "triton_gather_mm",
+    loop_cd_alpha: float = 0.0,
 ) -> tuple[Any, Any]:
     """Load base or PEFT-adapted HF CausalLM via Halo's verified loader with Inkling-2-Mini patches."""
     from peft import PeftConfig  # noqa: PLC0415
@@ -158,6 +163,8 @@ def load_local_hf_model_and_tokenizer(
         if model_type_matches(base_cfg, "inkling2", "inkling2_loop"):
             apply_inkling2_patches()
             enable_fast_inkling2_decode(model, mode=fast_decode)
+            if loop_cd_alpha != 0.0:
+                enable_loop_cd_hidden(model, alpha=loop_cd_alpha)
     finalize_loaded_model(model)
     model.eval()
 

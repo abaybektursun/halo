@@ -3650,7 +3650,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check-contamination",
         action="store_true",
-        help="Run automated 0%-contamination check against training JSONL suites and kernelforge code.",
+        help="Run automated 0%%-contamination check against training JSONL suites and kernelforge code.",
     )
     parser.add_argument(
         "--suite-paths",

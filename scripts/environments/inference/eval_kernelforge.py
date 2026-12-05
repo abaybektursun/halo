@@ -768,6 +768,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=list(FAST_DECODE_MODES),
         help="Inkling-2-Mini decode kernel mode for --local_hf_model.",
     )
+    p.add_argument(
+        "--loop_cd_alpha",
+        type=float,
+        default=0.0,
+        help="Optional zero-extra-FLOP LoopCD-Hidden extrapolation weight at Inkling-2-Mini loop exit (default: 0.0 = off).",
+    )
     p.add_argument("--prescriber_effort", default=None, help="Override reasoning_effort for [ROLE: PRESCRIBER].")
     p.add_argument("--coder_effort", default=None, help="Override reasoning_effort for [ROLE: CODER].")
     p.add_argument("--prescriber_max_tokens", type=int, default=None, help="Max new tokens for [ROLE: PRESCRIBER].")
@@ -956,6 +962,7 @@ def main() -> None:
                     adapter_path=args.adapter_path,
                     merge_adapter=not args.no_merge_adapter,
                     fast_decode=args.fast_decode,
+                    loop_cd_alpha=args.loop_cd_alpha,
                 )
                 model_load_s = time.perf_counter() - t_ml
                 logger.info("Loaded local HF model %s in %.2fs", args.local_hf_model, model_load_s)

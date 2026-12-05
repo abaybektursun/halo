@@ -404,3 +404,118 @@ def enable_fast_inkling2_decode(model: Any, *, mode: str = "triton_gather_mm") -
             model.set_experts_implementation("batched_mm" if dev.type == "cuda" else "grouped_mm")
     logger.info("Configured Inkling-2-Mini decode mode: %s", effective_mode)
     return effective_mode
+
+
+def _resolve_looped_text_backbone(model: Any) -> Any | None:
+    """Locate the inner text backbone carrying ``layers`` and ``loop_num_passes``."""
+    candidates: list[Any] = [model]
+    seen: set[int] = set()
+    while candidates:
+        cur = candidates.pop(0)
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        cfg = getattr(cur, "config", None)
+        if (
+            cfg is not None
+            and hasattr(cur, "layers")
+            and getattr(cfg, "loop_num_passes", 1)
+            and int(getattr(cfg, "loop_num_passes", 1) or 1) > 1
+            and getattr(cfg, "loop_layer_index_start", None) is not None
+            and getattr(cfg, "loop_layer_index_end", None) is not None
+        ):
+            return cur
+        for attr in ("base_model", "model", "language_model", "module"):
+            nxt = getattr(cur, attr, None)
+            if nxt is not None and id(nxt) not in seen:
+                candidates.append(nxt)
+    return None
+
+
+def disable_loop_cd_hidden(model: Any) -> bool:
+    """Restore original ``layers[loop_end - 1].forward`` if LoopCD-Hidden was installed."""
+    backbone = _resolve_looped_text_backbone(model)
+    if backbone is None:
+        return False
+    loop_end = int(backbone.config.loop_layer_index_end)
+    if loop_end <= 0 or loop_end > len(backbone.layers):
+        return False
+    exit_layer = backbone.layers[loop_end - 1]
+    orig = getattr(exit_layer, "_loop_cd_orig_forward", None)
+    if orig is None:
+        return False
+    exit_layer.forward = orig
+    delattr(exit_layer, "_loop_cd_orig_forward")
+    if hasattr(exit_layer, "_loop_cd_alpha"):
+        delattr(exit_layer, "_loop_cd_alpha")
+    return True
+
+
+def enable_loop_cd_hidden(model: Any, *, alpha: float = 0.0) -> bool:
+    """Enable zero-extra-FLOP inference-only LoopCD-Hidden at the looped-core exit.
+
+    At the exit of ``layers[loop_end - 1]``, captures Pass-0 hidden state ``h_pass0``
+    (``cache_offset == 0``) and extrapolates the final loop pass before the post-loop coda:
+    ``h_cd = h_final + alpha * (h_final - h_pass0)``.
+
+    When ``alpha == 0.0``, disables any prior wrapper and leaves the model bit-exact.
+    """
+    alpha_val = float(alpha)
+    if alpha_val == 0.0:
+        disable_loop_cd_hidden(model)
+        return False
+    if not math.isfinite(alpha_val):
+        raise ValueError(f"loop_cd_alpha must be finite, got {alpha!r}")
+
+    backbone = _resolve_looped_text_backbone(model)
+    if backbone is None:
+        logger.warning("enable_loop_cd_hidden(alpha=%.3f) skipped: no looped backbone found.", alpha_val)
+        return False
+
+    cfg = backbone.config
+    loop_start = int(cfg.loop_layer_index_start)
+    loop_end = int(cfg.loop_layer_index_end)
+    loop_passes = int(cfg.loop_num_passes)
+    num_hidden_layers = int(getattr(cfg, "num_hidden_layers", len(backbone.layers)))
+    if loop_passes <= 1 or not (0 <= loop_start < loop_end <= len(backbone.layers)):
+        return False
+
+    num_loop_layers = loop_end - loop_start
+    final_cache_offset = num_hidden_layers + (loop_passes - 2) * num_loop_layers - loop_start
+
+    # Restore first so repeated calls with a new alpha never stack wrappers.
+    disable_loop_cd_hidden(model)
+    exit_layer = backbone.layers[loop_end - 1]
+    orig_forward = exit_layer.forward
+    pass0_slot: list[torch.Tensor | None] = [None]
+
+    @wraps(orig_forward)
+    def _loop_cd_exit_forward(*args: Any, **kwargs: Any) -> Any:
+        out = orig_forward(*args, **kwargs)
+        cache_offset = int(kwargs.get("cache_offset", 0) or 0)
+        is_tuple = isinstance(out, tuple)
+        hidden = out[0] if is_tuple else out
+        if not isinstance(hidden, torch.Tensor):
+            return out
+        if cache_offset == 0:
+            pass0_slot[0] = hidden
+            return out
+        if cache_offset == final_cache_offset:
+            h0 = pass0_slot[0]
+            pass0_slot[0] = None
+            if h0 is not None and h0.shape == hidden.shape:
+                extrap = (hidden.float() + alpha_val * (hidden.float() - h0.float())).to(hidden.dtype)
+                return (extrap, *out[1:]) if is_tuple else extrap
+        return out
+
+    exit_layer._loop_cd_orig_forward = orig_forward
+    exit_layer._loop_cd_alpha = alpha_val
+    exit_layer.forward = _loop_cd_exit_forward
+    logger.info(
+        "Enabled LoopCD-Hidden on looped exit layer %d (passes=%d, final_cache_offset=%d, alpha=%.3f)",
+        loop_end - 1,
+        loop_passes,
+        final_cache_offset,
+        alpha_val,
+    )
+    return True
