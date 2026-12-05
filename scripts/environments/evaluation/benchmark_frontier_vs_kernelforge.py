@@ -1423,18 +1423,27 @@ class LocalInklingCandidateGenerator:
             outputs = gen([user_prompt])
         latency_s = time.perf_counter() - t0
         text = outputs[0] if outputs else ""
+        raw_hist = getattr(gen, "raw_history", None)
+        if isinstance(raw_hist, Mapping) and (user_prompt, text) in raw_hist:
+            hist_entry = raw_hist[(user_prompt, text)]
+            if isinstance(hist_entry, tuple) and len(hist_entry) >= 3 and hist_entry[2]:
+                raw_text = str(hist_entry[2])
+            else:
+                raw_text = text
+        else:
+            raw_text = text
         post_tokens = self._read_total_gen_tokens(gen)
         local_tokens = max(0, post_tokens - prev_tokens)
-        if local_tokens == 0 and text:
+        if local_tokens == 0 and raw_text:
             tok = getattr(gen, "tokenizer", None)
             if tok is not None:
-                local_tokens = len(tok.encode(text, add_special_tokens=False))
+                local_tokens = len(tok.encode(raw_text, add_special_tokens=False))
             else:
-                local_tokens = max(1, len(text.split()))
+                local_tokens = max(1, len(raw_text.split()))
         abstained = _is_abstain_response(text)
         code = None if abstained else extract_python_source(text)
         return GenerationResult(
-            text=text,
+            text=raw_text,
             code=code,
             local_tokens=local_tokens,
             latency_s=latency_s,
