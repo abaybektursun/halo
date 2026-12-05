@@ -2112,16 +2112,44 @@ def run_batch_invariance_probe(
     batch_inputs_by_size: dict[int, list[Any]],
     *,
     tol: float = 1e-4,
+    probe_dtype: torch.dtype | None = torch.float32,
 ) -> dict[str, Any]:
-    """Cross-threshold batch-invariance probe: row 0 output must be invariant across batch sizes (e.g. 1 vs 4 vs 16)."""
+    """Cross-threshold batch-invariance probe (THM-H9 Prop 2): row 0 output must be invariant across batch sizes.
+
+    Defaults to ``probe_dtype=torch.float32`` so ``bf16`` rounding cannot mask ``SPLIT_K`` / reduction-tree
+    non-invariance across batch sizes (pass ``probe_dtype=None`` to keep raw input dtypes unchanged).
+    """
     if len(batch_inputs_by_size) < 2:
-        return {"passed": True, "skipped": True, "max_abs_diff": 0.0, "batch_sizes": list(batch_inputs_by_size)}
+        return {
+            "passed": True,
+            "skipped": True,
+            "max_abs_diff": 0.0,
+            "batch_sizes": list(batch_inputs_by_size),
+            "probe_dtype": str(probe_dtype) if probe_dtype is not None else "native",
+        }
+
+    eval_fn: Callable[..., Any] = cand_fn
+    if probe_dtype is not None and isinstance(cand_fn, torch.nn.Module):
+        has_other_float = any(
+            t.is_floating_point() and t.dtype != probe_dtype
+            for t in (*cand_fn.parameters(), *cand_fn.buffers())
+        )
+        if has_other_float:
+            eval_fn = copy.deepcopy(cand_fn).to(dtype=probe_dtype)
+
+    def _cast_inputs(args: list[Any]) -> list[Any]:
+        if probe_dtype is None:
+            return args
+        return [
+            t.to(dtype=probe_dtype) if (isinstance(t, torch.Tensor) and t.is_floating_point()) else t
+            for t in args
+        ]
 
     sizes = sorted(batch_inputs_by_size)
     row0_outputs: dict[int, list[torch.Tensor]] = {}
     with torch.no_grad():
         for b in sizes:
-            outs = _flatten_outputs(cand_fn(*batch_inputs_by_size[b]))
+            outs = _flatten_outputs(eval_fn(*_cast_inputs(batch_inputs_by_size[b])))
             row0_outputs[b] = [o[:1].float().detach().clone() for o in outs]
 
     ref_b = sizes[0]
@@ -2137,6 +2165,7 @@ def run_batch_invariance_probe(
         "batch_sizes": sizes,
         "max_abs_diff": round(worst_diff, 8),
         "tol": tol,
+        "probe_dtype": str(probe_dtype) if probe_dtype is not None else "native",
     }
 
 

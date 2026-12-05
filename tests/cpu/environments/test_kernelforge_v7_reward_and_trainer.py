@@ -558,7 +558,7 @@ def test_sst_subspaces_anchored_to_base_via_disable_adapter() -> None:
     rows = [{"prompt": f"p{i}"} for i in range(8)]
 
     subs_fresh = compute_thm_b3_sst_subspaces(peft_model, _Tok(), rows, rank_k=4, batch_size=4, project_weights=False)
-    assert len(subs_fresh) == 2
+    assert len(subs_fresh) == 4
 
     # Perturb LoRA-A and LoRA-B on l1 violently (simulating resumed trained adapter weights that would drift l2 inputs!).
     with torch.no_grad():
@@ -567,10 +567,14 @@ def test_sst_subspaces_anchored_to_base_via_disable_adapter() -> None:
                 p.fill_(15.0)
 
     subs_resumed = compute_thm_b3_sst_subspaces(peft_model, _Tok(), rows, rank_k=4, batch_size=4, project_weights=False)
-    assert len(subs_resumed) == 2
-    for (_, (_, v_fresh)), (_, (_, v_res)) in zip(subs_fresh.items(), subs_resumed.items(), strict=True):
-        proj_diff = (v_fresh @ v_fresh.T - v_res @ v_res.T).abs().max().item()
-        assert proj_diff < 1e-5, f"Trained LoRA weights drifted SST subspace V_k (diff={proj_diff:.3e})!"
+    assert len(subs_resumed) == 4
+    for (_, (u_fresh, v_fresh)), (_, (u_res, v_res)) in zip(subs_fresh.items(), subs_resumed.items(), strict=True):
+        if v_fresh.shape[1] > 0:
+            proj_diff = (v_fresh @ v_fresh.T - v_res @ v_res.T).abs().max().item()
+            assert proj_diff < 1e-5, f"Trained LoRA weights drifted SST V_k subspace (diff={proj_diff:.3e})!"
+        if u_fresh.shape[1] > 0:
+            proj_diff_u = (u_fresh @ u_fresh.T - u_res @ u_res.T).abs().max().item()
+            assert proj_diff_u < 1e-5, f"Trained LoRA weights drifted SST U_k subspace (diff={proj_diff_u:.3e})!"
 
 
 def test_static_cache_teardown_and_step0_debug_report() -> None:

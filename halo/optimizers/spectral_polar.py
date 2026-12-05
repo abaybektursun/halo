@@ -3,6 +3,7 @@ exact skinny-matrix eigh polar, round-once Remez chains, 2-GEMM Gram-space polar
 reduced-coordinate subspace projection without ambient bf16 zero-repulsion or +2P buffer bloat."""
 
 import math
+import weakref
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 
@@ -334,13 +335,16 @@ def thin_polar_eigh(
     lam, vecs = torch.linalg.eigh(gram)
     lam_max = lam[..., -1:].clamp_min(0.0)
     lam_min = lam[..., :1].clamp_min(0.0)
-    need_pass2 = two_pass and bool(((lam_min * (kappa_thresh * kappa_thresh)) < lam_max).any().item())
 
-    if not need_pass2:
-        inv_sqrt = torch.where(lam > lam_max * 1e-10, lam.clamp_min(1e-30).rsqrt(), torch.zeros_like(lam))
-        w = torch.bmm(vecs * (inv_sqrt * nonzero).unsqueeze(-2), vecs.mT)
-        q_out = torch.bmm(w, x_s.float())
+    # Sync-free pass-1 (never calls .any().item(), avoiding blocking CUDA host sync per param).
+    inv_sqrt = torch.where(lam > lam_max * 1e-10, lam.clamp_min(1e-30).rsqrt(), torch.zeros_like(lam))
+    w = torch.bmm(vecs * (inv_sqrt * nonzero).unsqueeze(-2), vecs.mT)
+    q_pass1 = torch.bmm(w, x_s.float())
+
+    if not two_pass:
+        q_out = q_pass1
     else:
+        need_pass2_mask = ((lam_min * (kappa_thresh * kappa_thresh)) < lam_max).unsqueeze(-1)
         reg_lam = (lam + lam_max * 1e-6).clamp_min(1e-30)
         inv_sqrt1 = torch.where(lam_max > 0, reg_lam.rsqrt(), torch.zeros_like(lam)) * nonzero
         w1 = torch.bmm(vecs * inv_sqrt1.unsqueeze(-2), vecs.mT)
@@ -351,7 +355,8 @@ def thin_polar_eigh(
         lam2_max = lam2[..., -1:].clamp_min(0.0)
         inv_sqrt2 = torch.where(lam2 > lam2_max * 1e-12, lam2.clamp_min(1e-30).rsqrt(), torch.zeros_like(lam2))
         w2 = torch.bmm(vecs2 * (inv_sqrt2 * nonzero).unsqueeze(-2), vecs2.mT)
-        q_out = torch.bmm(w2, q1)
+        q_pass2 = torch.bmm(w2, q1)
+        q_out = torch.where(need_pass2_mask, q_pass2, q_pass1)
 
     if transposed:
         q_out = q_out.mT
@@ -508,6 +513,31 @@ def compact_wy_householder(u_k: Tensor) -> tuple[Tensor, Tensor]:
     return y_mat, t_mat
 
 
+_wy_cache: dict[tuple[int, int, int, tuple[int, ...], str], tuple[Tensor, Tensor]] = {}
+_WY_CACHE_MAX_ENTRIES = 2048
+
+
+def clear_compact_wy_cache() -> None:
+    """Clear the cached Compact-WY ``(Y, T)`` table."""
+    _wy_cache.clear()
+
+
+def cached_compact_wy_householder(u_k: Tensor) -> tuple[Tensor, Tensor]:
+    """Return cached Compact-WY ``(Y, T)`` factors for static protected basis ``u_k``, evicting on tensor GC."""
+    if u_k.shape[1] == 0:
+        return compact_wy_householder(u_k)
+    key = (id(u_k), int(u_k.data_ptr()), int(u_k._version), tuple(u_k.shape), str(u_k.device))
+    cached = _wy_cache.get(key)
+    if cached is not None:
+        return cached
+    if len(_wy_cache) >= _WY_CACHE_MAX_ENTRIES:
+        _wy_cache.clear()
+    y_mat, t_mat = compact_wy_householder(u_k)
+    _wy_cache[key] = (y_mat, t_mat)
+    weakref.finalize(u_k, _wy_cache.pop, key, None)
+    return y_mat, t_mat
+
+
 def _wy_apply_qt(y_mat: Tensor, t_mat: Tensor, mat: Tensor) -> Tensor:
     return mat - y_mat @ (t_mat.T @ (y_mat.T @ mat))
 
@@ -524,17 +554,19 @@ def nulled_polar_subspace(
     kappa: float = 20.0,
     steps: int = 5,
     out_dtype: torch.dtype = torch.float32,
+    wy_u: tuple[Tensor, Tensor] | None = None,
+    wy_v: tuple[Tensor, Tensor] | None = None,
 ) -> Tensor:
     """Re-projected double-sided subspace nulling (THM-B3): reduces ``H = U_perp^T G V_perp`` via
-    Compact-WY Householder blocks, computes Polar(H), and lifts back to ambient space."""
+    cached Compact-WY Householder blocks, computes Polar(H), and lifts back to ambient space."""
     m_dim, n_dim = grad.shape
     k_u = u_k.shape[1]
     k_v = v_k.shape[1]
     if k_u >= m_dim or k_v >= n_dim:
         return torch.zeros_like(grad, dtype=out_dtype)
 
-    yu, tu = compact_wy_householder(u_k)
-    yv, tv = compact_wy_householder(v_k)
+    yu, tu = wy_u if wy_u is not None else cached_compact_wy_householder(u_k)
+    yv, tv = wy_v if wy_v is not None else cached_compact_wy_householder(v_k)
     g32 = grad.float()
     y_left = _wy_apply_qt(yu, tu, g32)[k_u:, :] if k_u > 0 else g32
     h_mat = (_wy_apply_qt(yv, tv, y_left.T)[k_v:, :].T if k_v > 0 else y_left).contiguous()

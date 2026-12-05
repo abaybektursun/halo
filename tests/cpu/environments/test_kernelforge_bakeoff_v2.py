@@ -563,7 +563,7 @@ def test_peft_reference_kl_and_sst_num_prompts(tmp_path: Path):
     hooks = _install_thm_b3_sst_lora_guard(peft_model, tok, gc_rows, rank_k=2, max_prompts=40, batch_size=8)
     try:
         assert tok.rows_called == 40
-        assert len(hooks) == 2
+        assert len(hooks) == 4  # double-sided THM-B3: 2 LoRA-A + 2 LoRA-B
     finally:
         for h in hooks:
             h.remove()

@@ -137,17 +137,26 @@ def compensated_opd_divergence(
     temperature: float,
     *,
     mode: str = "reverse_kl",
+    beta: float = 0.5,
     exclude_token_ids: Sequence[int] = (),
 ) -> torch.Tensor:
     """Token-level ``[...]`` compensated non-negative OPD divergence in fp32 with optional stop-token masking."""
     masked_student = mask_excluded_token_logits(student_logits, exclude_token_ids)
     masked_teacher = mask_excluded_token_logits(teacher_logits.detach(), exclude_token_ids)
     if mode == "reverse_kl":
-        elementwise = unnormalized_kl_loss(masked_student, masked_teacher, temperature)
+        student_lp = softened_log_probs(masked_student, temperature)
+        teacher_lp = softened_log_probs(masked_teacher, temperature)
+        elementwise = temperature_rescaled(_phi_bregman(student_lp, teacher_lp), temperature)
     elif mode == "forward_kl":
-        elementwise = compensated_forward_kl_loss(masked_student, masked_teacher, temperature)
+        student_lp = softened_log_probs(masked_student, temperature)
+        teacher_lp = softened_log_probs(masked_teacher, temperature)
+        elementwise = temperature_rescaled(_phi_bregman(teacher_lp, student_lp), temperature)
+    elif mode == "jensen_shannon":
+        elementwise = compensated_jsd_loss(masked_student, masked_teacher, temperature, beta=beta)
     else:
-        raise ValueError(f"Unsupported compensated_opd_divergence mode={mode!r}; expected 'reverse_kl' or 'forward_kl'.")
+        raise ValueError(
+            f"Unsupported compensated_opd_divergence mode={mode!r}; expected 'reverse_kl', 'forward_kl', or 'jensen_shannon'."
+        )
     if exclude_token_ids:
         # Excluded tokens have -inf logits so both exp(logprob) and logprob*exp(logprob) are 0, never 0 * -inf.
         keep = torch.ones(elementwise.shape[-1], dtype=torch.bool, device=elementwise.device)
@@ -156,6 +165,51 @@ def compensated_opd_divergence(
             keep[valid_ids] = False
         elementwise = torch.where(keep, elementwise, torch.zeros_like(elementwise))
     return elementwise.clamp_min(0.0).sum(dim=-1)
+
+
+def _phi_bregman(log_a: torch.Tensor, log_b: torch.Tensor) -> torch.Tensor:
+    """Non-negative Bregman generator ``a * phi(log_b - log_a)`` with ``phi(t) = expm1(t) - t >= 0``.
+
+    Algebraically equal to ``(b - a) + a * (log_a - log_b)``, avoiding catastrophic cancellation near
+    ``a == b`` (via small-``|t|`` Taylor + ``expm1(t) - t``) and avoiding ``exp`` overflow when ``a << b``.
+    """
+    a = log_a.exp()
+    b = log_b.exp()
+    t = log_b - log_a
+    t_safe = t.clamp(-20.0, 20.0)
+    small = t.abs() < 1e-2
+    taylor = t_safe * t_safe * (0.5 + t_safe * (1.0 / 6.0 + t_safe * (1.0 / 24.0 + t_safe / 120.0)))
+    expm1_form = torch.expm1(t_safe) - t_safe
+    phi_mid = a * torch.where(small, taylor, expm1_form)
+    direct = (b - a) + a * (log_a - log_b)
+    return torch.where(t.abs() <= 20.0, phi_mid, direct).clamp_min(0.0)
+
+
+def compensated_jsd_loss(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    temperature: float,
+    *,
+    beta: float = 0.5,
+) -> torch.Tensor:
+    """THM-D1 Theorem 5a compensated non-negative generalized JSD per ``(token, vocab)`` in fp32.
+
+    Uses ``phi(t) = expm1(t) - t >= 0`` on both ``KL(q || M)`` and ``KL(p || M)`` with
+    ``M = beta * q + (1 - beta) * p``, eliminating near-``p == q`` cancellation (``~3e-2 -> <1e-7``)
+    while preserving exact vocab sum and student gradient.
+    """
+    if not 0.0 <= beta <= 1.0:
+        raise ValueError(f"beta must be in [0, 1], got {beta}")
+    student_logprobs = softened_log_probs(student_logits, temperature)
+    teacher_logprobs = softened_log_probs(teacher_logits.detach(), temperature)
+    if beta == 0.0:
+        return temperature_rescaled(_phi_bregman(teacher_logprobs, student_logprobs), temperature)
+    if beta == 1.0:
+        return temperature_rescaled(_phi_bregman(student_logprobs, teacher_logprobs), temperature)
+    mixture_logprobs = torch.logaddexp(teacher_logprobs + math.log(beta), student_logprobs + math.log1p(-beta))
+    teacher_term = _phi_bregman(teacher_logprobs, mixture_logprobs)
+    student_term = _phi_bregman(student_logprobs, mixture_logprobs)
+    return temperature_rescaled(beta * teacher_term + (1.0 - beta) * student_term, temperature)
 
 
 def mse_loss_fn(student_logits: torch.Tensor, teacher_logits: torch.Tensor) -> torch.Tensor:

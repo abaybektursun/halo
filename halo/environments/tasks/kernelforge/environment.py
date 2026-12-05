@@ -448,8 +448,18 @@ def compile_baseline_reward(spec: dict[str, Any], ver: dict[str, Any] | None = N
     return 1.40
 
 
-def loo_group_advantages(raw_rewards: list[float], *, eps: float = 1e-6) -> tuple[list[float], list[int]]:
-    """Unbiased Leave-One-Out (TRLOO / LOO) advantages and positive indicators within ``(problem_id, role, turn)``."""
+def loo_group_advantages(
+    raw_rewards: list[float],
+    *,
+    eps: float = 1e-6,
+    normalize_std: bool = False,
+) -> tuple[list[float], list[int]]:
+    """Unbiased Leave-One-Out (TRLOO / LOO) advantages and positive indicators within ``(problem_id, role, turn)``.
+
+    Defaults to ``normalize_std=False`` (THM-E9): pure unbiased ``r_i - mean_{j != i}(r_j)`` without
+    non-LOO ``std`` division, eliminating the 2.8-7.9x MSE inflation and ``n=2 -> +-2.0`` collapse.
+    Pass ``normalize_std=True`` only for legacy std-divided behavior.
+    """
     n = len(raw_rewards)
     if n == 0:
         return [], []
@@ -457,10 +467,13 @@ def loo_group_advantages(raw_rewards: list[float], *, eps: float = 1e-6) -> tupl
         return [0.0], [0]
     vals = [float(r) for r in raw_rewards]
     total = sum(vals)
-    mu = total / n
-    std = math.sqrt(sum((v - mu) ** 2 for v in vals) / n)
-    denom = std + eps
-    advs = [round((v - (total - v) / (n - 1)) / denom, 6) for v in vals]
+    if normalize_std:
+        mu = total / n
+        std = math.sqrt(sum((v - mu) ** 2 for v in vals) / n)
+        denom = std + eps
+        advs = [round((v - (total - v) / (n - 1)) / denom, 6) for v in vals]
+    else:
+        advs = [round(v - (total - v) / (n - 1), 6) for v in vals]
     gates = [1 if a > 0.0 else 0 for a in advs]
     return advs, gates
 

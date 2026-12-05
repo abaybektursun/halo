@@ -243,6 +243,14 @@ def compute_v7_sdpg_gate(
     return bool(passed and (not is_ast_copy) and float(advantage) > 0.0 and float(g_rel) > 0.0)
 
 
+def compute_complexity_target_tokens(n_ops: int, mode: str = "C") -> float:
+    """Compute Op-DAG complexity-conditioned target think token budget ``L_target(x)`` (v2.1 §3.2)."""
+    mode_norm = str(mode or "C").strip().upper()
+    is_a = 1 if mode_norm in ("A", "MODE_A", "SEED_TO_SPEED") else 0
+    is_b = 1 if mode_norm in ("B", "MODE_B", "PAIRED_FB") else 0
+    return float(140.0 + 25.0 * max(0, int(n_ops)) + 80.0 * is_a + 180.0 * is_b)
+
+
 def compute_complexity_eff_multiplier(n_ops: int, think_tokens: int, mode: str = "C") -> float:
     """Compute Op-DAG complexity-conditioned efficiency multiplier ``m_eff`` (v2.1 §3.2).
 
@@ -250,13 +258,68 @@ def compute_complexity_eff_multiplier(n_ops: int, think_tokens: int, mode: str =
         ``L_target = 140 + 25 * n_ops + 80 * I[mode == 'A'] + 180 * I[mode == 'B']``
         ``m_eff = clip(1.15 - 0.35 * max(0.0, think_tokens / L_target - 1.0), 0.70, 1.15)``
     """
-    mode_norm = str(mode or "C").strip().upper()
-    is_a = 1 if mode_norm in ("A", "MODE_A", "SEED_TO_SPEED") else 0
-    is_b = 1 if mode_norm in ("B", "MODE_B", "PAIRED_FB") else 0
-    l_target = 140.0 + 25.0 * max(0, int(n_ops)) + 80.0 * is_a + 180.0 * is_b
+    l_target = compute_complexity_target_tokens(n_ops, mode=mode)
     ratio = float(max(0, int(think_tokens))) / l_target
     raw = 1.15 - 0.35 * max(0.0, ratio - 1.0)
     return float(min(1.15, max(0.70, raw)))
+
+
+def compute_thm_e9_length_advantages(
+    rewards: Sequence[float],
+    lengths: Sequence[float],
+    solved_flags: Sequence[bool | int | float],
+    *,
+    beta: float = 0.02,
+    l0: float = 0.0,
+    l1: float = 1.0,
+    max_beta_scale_guard: float = 0.99,
+) -> tuple[list[float], list[int]]:
+    """Exact THM-E9 Theorem LP solve-rate-adaptive length-regularized LOO advantages.
+
+    Uses strictly ``tau_g``-free leave-one-out statistics ``(b_g, p_{-g}, Lbar_{-g})``:
+        ``A_g = (1 - beta * l1 * Lbar_{-g}) * (R_g - b_g) - beta * (l0 + l1 * p_{-g}) * (L_g - Lbar_{-g})``
+    with a sign-preservation guard ensuring ``beta * l1 * Lbar_{-g} < 1.0`` so reward sign can never flip.
+    """
+    n = len(rewards)
+    if len(lengths) != n or len(solved_flags) != n:
+        raise ValueError(
+            f"rewards ({n}), lengths ({len(lengths)}), and solved_flags ({len(solved_flags)}) must have equal length."
+        )
+    if n == 0:
+        return [], []
+    if n == 1:
+        return [0.0], [0]
+
+    r_vals = [float(r) for r in rewards]
+    l_vals = [max(0.0, float(x)) for x in lengths]
+    s_vals = [1.0 if bool(f) else 0.0 for f in solved_flags]
+
+    r_sum = sum(r_vals)
+    l_sum = sum(l_vals)
+    s_sum = sum(s_vals)
+    beta_f = max(0.0, float(beta))
+    l0_f = max(0.0, float(l0))
+    l1_f = max(0.0, float(l1))
+    guard = min(0.999999, max(1e-6, float(max_beta_scale_guard)))
+    denom = float(n - 1)
+
+    advs: list[float] = []
+    for r_g, l_g, s_g in zip(r_vals, l_vals, s_vals, strict=True):
+        b_g = (r_sum - r_g) / denom
+        p_minus_g = (s_sum - s_g) / denom
+        lbar_minus_g = (l_sum - l_g) / denom
+
+        # Guard: guarantee beta * l1 * Lbar_{-g} < 1.0 so (1 - beta * l1 * Lbar_{-g}) > 0 (never flips reward sign).
+        l1_lbar = l1_f * lbar_minus_g
+        eff_beta = (guard / l1_lbar) if (beta_f * l1_lbar >= guard and l1_lbar > 0.0) else beta_f
+
+        reward_coeff = 1.0 - eff_beta * l1_lbar
+        length_coeff = eff_beta * (l0_f + l1_f * p_minus_g)
+        adv_g = reward_coeff * (r_g - b_g) - length_coeff * (l_g - lbar_minus_g)
+        advs.append(round(float(adv_g), 6))
+
+    gates = [1 if a > 0.0 else 0 for a in advs]
+    return advs, gates
 
 
 def apply_sign_safe_eff_multiplier(r_refine: float, m_eff: float) -> float:

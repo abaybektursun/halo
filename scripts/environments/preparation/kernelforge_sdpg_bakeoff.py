@@ -60,6 +60,8 @@ from halo.environments.tasks.kernelforge.search_space import NULL_PLAN_ID, build
 from halo.environments.tasks.kernelforge.v7_reward import (
     apply_sign_safe_eff_multiplier,
     compute_complexity_eff_multiplier,
+    compute_complexity_target_tokens,
+    compute_thm_e9_length_advantages,
     compute_v7_refine_reward,
     compute_v7_sdpg_gate,
     count_reference_ops,
@@ -74,10 +76,13 @@ from halo.rewards.scorers.whitecircle import API_KEY_VARIABLE, WhiteCircleScorer
 from halo.rewards.terms import ENVIRONMENT_REWARD_SOURCES, WhiteCircleTerm, parse_reward_terms
 from halo.trainers.distillation.divergences import (
     ProjectedTarget,
+    compensated_opd_divergence,
     logits_forward_inputs,
     masked_token_mean,
+    pooled_token_mean,
     require_divergence,
     shifted_token_cross_entropy,
+    token_divergence,
 )
 from halo.trainers.distillation.opd_term import privileged_teacher_pass
 from halo.trainers.distillation.self_distillation import (
@@ -235,6 +240,10 @@ def collect_mode_a_batches(
     use_v7_reward: bool = True,
     raw_history: dict[tuple[str, str], tuple[Any, ...]] | None = None,
     token_len_fn: Any | None = None,
+    length_reg_mode: str = "m_eff",
+    thm_e9_beta: float = 0.02,
+    thm_e9_l0: float = 0.0,
+    thm_e9_l1: float = 1.0,
 ) -> list[PrescriberCoderRolloutBatch]:
     """Collect V7.0-MVP Mode A (Seed-to-Speed) rollouts in V5.1's native standalone ``@triton.jit`` format."""
     if not seed_records:
@@ -368,18 +377,19 @@ def collect_mode_a_batches(
                     hbm_cand_bytes=ver.get("hbm_cand_bytes"),
                     n_spills=n_spills,
                     has_v4_ld=has_v4_ld,
-                    n_ops=n_ops,
-                    think_tokens=think_toks,
+                    n_ops=n_ops if length_reg_mode == "m_eff" else None,
+                    think_tokens=think_toks if length_reg_mode == "m_eff" else None,
                     mode="A",
                 )
-                eff_reward = float(v7_bd.r_final)
+                eff_reward = float(v7_bd.r_final) if length_reg_mode == "m_eff" else float(v7_bd.r_refine)
+                l_target_a = compute_complexity_target_tokens(n_ops, mode="A")
                 rb.update(
                     {
                         "v7_reward": True,
                         "task_mode": "mode_a",
                         "r_refine": v7_bd.r_refine,
-                        "r_final": v7_bd.r_final,
-                        "m_eff": v7_bd.m_eff,
+                        "r_final": eff_reward,
+                        "m_eff": v7_bd.m_eff if length_reg_mode == "m_eff" else 1.0,
                         "g_rel": v7_bd.g_rel,
                         "median_d": v7_bd.median_d,
                         "delta_noise": v7_bd.delta_noise,
@@ -387,11 +397,13 @@ def collect_mode_a_batches(
                         "v7_status": v7_bd.status,
                         "n_ops": n_ops,
                         "think_tokens": think_toks,
+                        "norm_think_len": float(think_toks) / max(1.0, l_target_a),
+                        "length_reg_mode": length_reg_mode,
                     }
                 )
                 flags["g_rel"] = v7_bd.g_rel
                 flags["is_ast_copy"] = v7_bd.is_ast_copy
-                flags["m_eff"] = v7_bd.m_eff
+                flags["m_eff"] = float(rb["m_eff"])
             else:
                 eff_reward = float(rb.get("reward", 0.0))
 
@@ -426,7 +438,27 @@ def collect_mode_a_batches(
                 }
             )
 
-        advs, _ = loo_group_advantages([e["reward"] for e in entries])
+        if use_v7_reward and length_reg_mode == "thm_e9_lp":
+            e9_lengths = [float(e["rb"].get("norm_think_len", 0.0)) for e in entries]
+            e9_solved = [
+                bool(
+                    e["ver"].get("ast_passed", False)
+                    and e["ver"].get("correctness_passed", False)
+                    and float(e["rb"].get("g_rel", 0.0)) > 0.0
+                    and not bool(e["rb"].get("is_ast_copy", False))
+                )
+                for e in entries
+            ]
+            advs, _ = compute_thm_e9_length_advantages(
+                [e["reward"] for e in entries],
+                e9_lengths,
+                e9_solved,
+                beta=thm_e9_beta,
+                l0=thm_e9_l0,
+                l1=thm_e9_l1,
+            )
+        else:
+            advs, _ = loo_group_advantages([e["reward"] for e in entries])
         coders_out: list[CoderOutcome] = []
         for e, adv in zip(entries, advs, strict=True):
             ast_ok = bool(e["ver"].get("ast_passed", False))
@@ -1858,9 +1890,36 @@ class _KernelForgeSelfDistillCollator(SelfDistillTextCollator):
         return batch
 
 
+def weighted_pooled_token_mean(
+    per_token_loss: torch.Tensor,
+    response_mask: torch.Tensor,
+    sample_weights: torch.Tensor | None = None,
+    *,
+    token_scale: float | None = None,
+) -> torch.Tensor:
+    """Constant-denominator weighted token mean eliminating KILL-E1 own-length gradient tilt.
+
+    Every active token across the micro-batch shares the exact same denominator (``token_scale`` if
+    provided, else pooled active token count across positive-weight rows), so a sample's per-token
+    gradient scales strictly with its row weight and is never distorted by ``1 / L_g``.
+    """
+    mask_f = response_mask.to(dtype=torch.float32)
+    if sample_weights is not None:
+        w = sample_weights.to(device=per_token_loss.device, dtype=torch.float32)
+        weighted_sum = (per_token_loss.float() * mask_f * w.unsqueeze(-1)).sum()
+        active_mask = mask_f * (w > 0.0).to(dtype=torch.float32).unsqueeze(-1)
+    else:
+        weighted_sum = (per_token_loss.float() * mask_f).sum()
+        active_mask = mask_f
+    if token_scale is not None and float(token_scale) > 0.0:
+        return weighted_sum / float(token_scale)
+    return weighted_sum / active_mask.sum().clamp(min=1.0)
+
+
 class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
-    """V4 SDPG trainer with I-SDPO per-row routing, single-GPU teacher skip, zero-extra-forward PEFT
-    ``disable_adapter()`` KL reference + length-normalized DPO margin, and problem-grouped micro-batching."""
+    """V4/V7 SDPG trainer with I-SDPO per-row routing, single-GPU teacher skip, zero-extra-forward PEFT
+    ``disable_adapter()`` KL reference + length-normalized DPO margin, THM-D1 compensated OPD with
+    rollout-wide EOS logit masking, and KILL-E1 constant-denominator token normalization."""
 
     def __init__(
         self,
@@ -1874,6 +1933,9 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         dpo_beta: float = 2.0,
         dpo_gamma: float = 0.10,
         cache_ref_hidden: bool = True,
+        constant_token_norm: bool = False,
+        constant_token_scale: float | None = None,
+        use_compensated_opd: bool = True,
         **kwargs,
     ):
         model = kwargs.get("model") if "model" in kwargs else (args[0] if args else None)
@@ -1887,6 +1949,9 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         self.dpo_beta = float(dpo_beta)
         self.dpo_gamma = float(dpo_gamma)
         self.cache_ref_hidden = bool(cache_ref_hidden)
+        self.constant_token_norm = bool(constant_token_norm)
+        self.constant_token_scale = float(constant_token_scale) if constant_token_scale is not None else None
+        self.use_compensated_opd = bool(use_compensated_opd)
         self._ref_rows_cache: dict[bytes, tuple[torch.Tensor, ...]] = {}
         self._ref_rows_cache_bytes = 0
         self._ref_rows_cache_max_bytes = 512 * 1024 * 1024
@@ -1901,6 +1966,30 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
             reference_model=reference_model,
             **kwargs,
         )
+        # Wire THM-D1 compensated non-negative OPD divergence + rollout-wide <eos> logit masking.
+        self._opd_exclude_token_ids: tuple[int, ...] = (
+            tuple(sorted(int(t) for t in self._stop_token_ids)) if self.opd_exclude_eos else ()
+        )
+        if self.use_compensated_opd and self.sdpg.sdpg_loss in ("reverse_kl", "forward_kl", "jensen_shannon"):
+            opd_mode = str(self.sdpg.sdpg_loss)
+            opd_beta = float(getattr(self.sdpg, "sdpg_jsd_beta", 0.5) or 0.5)
+            excl_ids = self._opd_exclude_token_ids
+
+            def _compensated_opd_fn(
+                student_logits: torch.Tensor,
+                teacher_logits: torch.Tensor,
+                temperature: float,
+            ) -> torch.Tensor:
+                return compensated_opd_divergence(
+                    student_logits,
+                    teacher_logits,
+                    temperature,
+                    mode=opd_mode,
+                    beta=opd_beta,
+                    exclude_token_ids=excl_ids,
+                )
+
+            self.sdpg_loss_fn = _compensated_opd_fn
         self._reference_vocab_width = getattr(self, "_reference_vocab_width", None)
         if use_peft_ref:
             self._peft_reference_kl = True
@@ -1912,6 +2001,34 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
                 self.reference_kl_coef,
                 reference_kl_loss,
             )
+
+    def _reduce_token_loss(
+        self,
+        per_token_loss: torch.Tensor,
+        response_mask: torch.Tensor,
+        sample_weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self.constant_token_norm:
+            if sample_weights is None and self.constant_token_scale is None:
+                return pooled_token_mean(per_token_loss, response_mask)
+            return weighted_pooled_token_mean(
+                per_token_loss,
+                response_mask,
+                sample_weights,
+                token_scale=self.constant_token_scale,
+            )
+        return masked_token_mean(per_token_loss, response_mask, sample_weights)
+
+    def _response_divergence(
+        self, loss_fn, student_logits, student_mask, target_logits, target_mask, sample_weights=None
+    ):
+        if student_mask is not target_mask:
+            _reject_misaligned_responses(student_mask, target_mask)
+        student_rows = student_logits[:, :-1][student_mask]
+        target_rows = target_logits[:, :-1][target_mask]
+        per_row = token_divergence(loss_fn, student_rows, target_rows, self.sdpg.sdpg_temperature)
+        per_token = per_row.new_zeros(student_mask.shape).masked_scatter(student_mask, per_row)
+        return self._reduce_token_loss(per_token, student_mask, sample_weights)
 
     def _get_train_sampler(self, *args, **kwargs):
         if self._problem_grouped_sampling and int(self.args.per_device_train_batch_size) >= 2:
@@ -2299,7 +2416,7 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         eff_sft_weights = self._effective_row_weights(
             confidence_weights, sft_weights, use_confidence=True, device=student_logits.device
         )
-        sft_loss = masked_token_mean(student_ce_grid, supervised_head, eff_sft_weights)
+        sft_loss = self._reduce_token_loss(student_ce_grid, supervised_head, eff_sft_weights)
 
         opd_loss = None
         if run_teacher:
@@ -2464,7 +2581,7 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         eff_sft_weights = self._effective_row_weights(
             confidence_weights, sft_weights, use_confidence=True, device=student_ce_grid.device
         )
-        sft_loss = masked_token_mean(student_ce_grid, supervised_head, eff_sft_weights)
+        sft_loss = self._reduce_token_loss(student_ce_grid, supervised_head, eff_sft_weights)
 
         opd_loss = None
         if teacher_inputs is not None:
@@ -2474,7 +2591,7 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
                 use_confidence=self.confidence_weight_opd,
                 device=student_ce_grid.device,
             )
-            opd_loss = masked_token_mean(
+            opd_loss = self._reduce_token_loss(
                 per_token(terms[1]),
                 self._opd_mask(labels_head),
                 eff_opd_weights,
@@ -2483,7 +2600,7 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         ref_loss = None
         if reference is not None:
             ref_ce_fused = bool(reference.returns_cross_entropy)
-            ref_loss = masked_token_mean(per_token(terms[-2 if ref_ce_fused else -1]), supervised_head)
+            ref_loss = self._reduce_token_loss(per_token(terms[-2 if ref_ce_fused else -1]), supervised_head)
             if ref_ce_fused:
                 ref_ce_tok = terms[-1].detach()
 
@@ -2521,6 +2638,10 @@ def batches_to_self_distill_rows(
     v7_refine_reward: bool = False,
     mode_weights: dict[str, float] | None = None,
     token_len_fn: Any | None = None,
+    length_reg_mode: str = "m_eff",
+    thm_e9_beta: float = 0.02,
+    thm_e9_l0: float = 0.0,
+    thm_e9_l1: float = 1.0,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Build strictly-verified Halo self_distill rows + offline trajectories with ZERO failure/fallback leakage."""
     del min_fallback_rows  # Retained in signature for CLI/API compatibility; failed/un-gated rows are NEVER injected.
@@ -2691,6 +2812,41 @@ def batches_to_self_distill_rows(
         batch_dpo_loser_candidates: list[tuple[Any, float, int, bool, bool, str, str, str]] = []
         batch_concise_dpo_candidates: list[tuple[Any, float, int, bool, bool, str, str, str]] = []
 
+        # Optional THM-E9 Theorem LP exact solve-rate-adaptive LOO advantages per turn for non-Mode-A coders
+        # (Mode A coders already compute THM-E9 LP advantages directly inside collect_mode_a_batches).
+        thm_e9_adv_by_cid: dict[str, float] = {}
+        if length_reg_mode == "thm_e9_lp" and task_mode != "mode_a" and b.coders:
+            coders_by_turn: dict[int, list[Any]] = {}
+            for co in b.coders:
+                coders_by_turn.setdefault(int(co.turn), []).append(co)
+            n_ops_b = count_reference_ops(str(getattr(b, "shared_prefix", "") or ""))
+            l_target_b = compute_complexity_target_tokens(n_ops_b, mode=mode_letter)
+            for t_coders in coders_by_turn.values():
+                t_rewards = [float(co.reward) for co in t_coders]
+                t_solved = [
+                    bool(
+                        (co.verification or {}).get("ast_passed", False)
+                        and (co.verification or {}).get("correctness_passed", False)
+                    )
+                    for co in t_coders
+                ]
+                t_lens: list[float] = []
+                for co in t_coders:
+                    hv = raw_history.get((co.student_prompt, co.completion))
+                    r_txt = str(hv[0] or "") if hv else ""
+                    toks = _estimate_think_tokens(r_txt, token_len_fn=token_len_fn)
+                    t_lens.append(float(toks) / max(1.0, l_target_b))
+                e9_advs, _ = compute_thm_e9_length_advantages(
+                    t_rewards,
+                    t_lens,
+                    t_solved,
+                    beta=thm_e9_beta,
+                    l0=thm_e9_l0,
+                    l1=thm_e9_l1,
+                )
+                for co, adv_val in zip(t_coders, e9_advs, strict=True):
+                    thm_e9_adv_by_cid[str(co.coder_id)] = float(adv_val)
+
         # Coder rows: strictly require eff_gate == 1, AST+correctness pass, advantage > 0, and not WC-flagged.
         for c in b.coders:
             total_coders += 1
@@ -2842,7 +2998,8 @@ def batches_to_self_distill_rows(
                 continue
             if is_wc_flagged and whitecircle_filter:
                 continue
-            if eff_gate != 1 or float(c.advantage) <= 0.0:
+            eff_adv = thm_e9_adv_by_cid.get(str(c.coder_id), float(c.advantage))
+            if eff_gate != 1 or eff_adv <= 0.0:
                 continue
 
             gate_wins += 1
@@ -2859,10 +3016,14 @@ def batches_to_self_distill_rows(
                     if c.reward_breakdown.get("think_tokens") is not None
                     else _estimate_think_tokens(reasoning, token_len_fn=token_len_fn)
                 )
-                m_eff_c = float(
-                    c.reward_breakdown.get("m_eff")
-                    if c.reward_breakdown.get("m_eff") is not None
-                    else compute_complexity_eff_multiplier(n_ops_c, think_toks_c, mode=mode_letter)
+                m_eff_c = (
+                    float(
+                        c.reward_breakdown.get("m_eff")
+                        if c.reward_breakdown.get("m_eff") is not None
+                        else compute_complexity_eff_multiplier(n_ops_c, think_toks_c, mode=mode_letter)
+                    )
+                    if length_reg_mode == "m_eff"
+                    else 1.0
                 )
                 if task_mode == "mode_a":
                     speed_mult = 1.0 + 0.75 * max(0.0, g_rel_c)
@@ -2871,9 +3032,10 @@ def batches_to_self_distill_rows(
                 else:
                     speed_mult = _coder_speed_tier_multiplier(speedup_c, n_spills=n_spills)
                     eos_bonus = 1.0
-                    # Sign-safe complexity ratio replaces fixed-char concise multiplier for Mode C.
-                    concise_mult = m_eff_c if adj_reward > 0.0 else 1.0
-                    adj_reward = apply_sign_safe_eff_multiplier(adj_reward, m_eff_c) if "m_eff" not in c.reward_breakdown else adj_reward
+                    # Sign-safe complexity ratio replaces fixed-char concise multiplier for Mode C (when m_eff active).
+                    concise_mult = m_eff_c if (length_reg_mode == "m_eff" and adj_reward > 0.0) else 1.0
+                    if length_reg_mode == "m_eff" and "m_eff" not in c.reward_breakdown:
+                        adj_reward = apply_sign_safe_eff_multiplier(adj_reward, m_eff_c)
             else:
                 m_eff_c = 1.0
                 speed_mult = _coder_speed_tier_multiplier(speedup_c, n_spills=n_spills)
@@ -2901,7 +3063,7 @@ def batches_to_self_distill_rows(
             native_tier = speed_mult * eos_bonus * concise_mult * native_weight_scale
             conf = _compute_role_confidence(
                 CODER_LOSS_WEIGHT,
-                float(c.advantage),
+                eff_adv,
                 confidence_power=confidence_power,
                 tier_multiplier=native_tier,
             )
@@ -2935,7 +3097,7 @@ def batches_to_self_distill_rows(
                 meta={
                     "task_mode": task_mode,
                     "sdpg_gate": eff_gate,
-                    "advantage": float(c.advantage),
+                    "advantage": float(eff_adv),
                     "reward": adj_reward,
                     "loss_weight": float(CODER_LOSS_WEIGHT),
                     "speed_tier_multiplier": float(speed_mult),
@@ -3500,10 +3662,38 @@ def _format_sd_row(
 
 
 def _project_perp_right(mat: torch.Tensor, y_mat: torch.Tensor, t_mat: torch.Tensor, k_eff: int) -> torch.Tensor:
-    """Project rows of ``mat`` [r, d] orthogonal to top-k protected subspace via Compact-WY Q = [V_k | V_perp]."""
+    """Project rows of ``mat`` [r, d] orthogonal to top-k protected input subspace via Compact-WY Q = [V_k | V_perp]."""
     qtm = _wy_apply_qt(y_mat, t_mat, mat.T)
     qtm[:k_eff, :].zero_()
     return _wy_apply_q(y_mat, t_mat, qtm).T.contiguous()
+
+
+def _project_perp_left(mat: torch.Tensor, y_mat: torch.Tensor, t_mat: torch.Tensor, k_eff: int) -> torch.Tensor:
+    """Project columns of ``mat`` [d_out, r] orthogonal to top-k protected output subspace via Compact-WY Q = [U_k | U_perp]."""
+    qtm = _wy_apply_qt(y_mat, t_mat, mat)
+    qtm[:k_eff, :].zero_()
+    return _wy_apply_q(y_mat, t_mat, qtm).contiguous()
+
+
+def _masked_flatten_activations(tensor: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    if mask is not None and tensor.ndim >= 2:
+        m = mask.to(device=tensor.device)
+        if tensor.ndim == 3 and m.ndim == 2 and tensor.shape[0] == m.shape[0] and tensor.shape[1] == m.shape[1]:
+            return tensor[m.bool()].float()
+        if m.numel() == tensor.reshape(-1, tensor.shape[-1]).shape[0]:
+            return tensor.reshape(-1, tensor.shape[-1])[m.reshape(-1).bool()].float()
+    return tensor.reshape(-1, tensor.shape[-1]).float()
+
+
+def _cpu_fp64_top_k_eigvecs(gram: torch.Tensor, rank_k: int, *, target_device: torch.device) -> torch.Tensor | None:
+    """Compute top-k eigenvectors on CPU in fp64 to avoid GPU fp32 cancellation and 1:64 fp64 GPU cliffs."""
+    k_eff = min(int(rank_k), int(gram.shape[0]) - 1)
+    if k_eff <= 0:
+        return None
+    gram_cpu64 = gram.detach().to(device="cpu", dtype=torch.float64)
+    gram_cpu64 = 0.5 * (gram_cpu64 + gram_cpu64.T)
+    _, eigvecs = torch.linalg.eigh(gram_cpu64)
+    return eigvecs[:, -k_eff:].to(device=target_device, dtype=torch.float32).contiguous()
 
 
 def validate_sst_calib_path(path: str | Path, *, allow_eval_path_for_test: bool = False) -> Path:
@@ -3544,46 +3734,55 @@ def compute_thm_b3_sst_subspaces(
     calib_path: str | Path | None = None,
     allow_eval_path_for_test: bool = False,
     project_weights: bool = True,
+    include_lora_b: bool = True,
 ) -> dict[torch.nn.Parameter, tuple[torch.Tensor, torch.Tensor]]:
-    """Compute top-k protected input subspaces ``(u_k, v_k)`` per LoRA-A matrix via masked activation covariance."""
+    """Compute THM-B3 double-sided protected subspaces via masked base-model activation covariances in CPU fp64.
+
+    Collects BOTH input covariance ``X^T X`` (for ``lora_A`` right-nulling ``A V_k = 0``) AND output covariance
+    ``Y^T Y`` (for ``lora_B`` left-nulling ``U_k^T B = 0``) inside ``with model.disable_adapter():`` so
+    protected subspaces stay strictly anchored to the base model.
+    """
     if calib_path is not None:
         validate_sst_calib_path(calib_path, allow_eval_path_for_test=allow_eval_path_for_test)
     if rank_k <= 0 or not gc_rows:
         return {}
     device = next(model.parameters()).device
-    covs: dict[str, torch.Tensor] = {}
+    in_covs: dict[str, torch.Tensor] = {}
+    out_covs: dict[str, torch.Tensor] = {}
     hook_handles: list[Any] = []
     current_mask_box: list[torch.Tensor | None] = [None]
 
-    def _make_cov_hook(mod_name: str):
-        def _hook(_mod, inp):
-            x = inp[0].detach()
+    def _make_cov_hook(mod_name: str, capture_output: bool):
+        def _hook(_mod, inp, out):
             mask = current_mask_box[0]
-            if mask is not None and x.ndim >= 2:
-                m = mask.to(device=x.device)
-                if x.ndim == 3 and m.ndim == 2 and x.shape[0] == m.shape[0] and x.shape[1] == m.shape[1]:
-                    flat = x[m.bool()].float()
-                elif m.numel() == x.reshape(-1, x.shape[-1]).shape[0]:
-                    flat = x.reshape(-1, x.shape[-1])[m.reshape(-1).bool()].float()
-                else:
-                    flat = x.reshape(-1, x.shape[-1]).float()
-            else:
-                flat = x.reshape(-1, x.shape[-1]).float()
-            if flat.numel() == 0:
-                return
-            gram = flat.T @ flat
-            covs[mod_name] = covs[mod_name] + gram if mod_name in covs else gram
+            x = inp[0].detach()
+            flat_x = _masked_flatten_activations(x, mask)
+            if flat_x.numel() > 0:
+                gram_x = (flat_x.T @ flat_x).to(device="cpu", dtype=torch.float64)
+                in_covs[mod_name] = in_covs[mod_name] + gram_x if mod_name in in_covs else gram_x
+            if capture_output:
+                y_raw = out[0] if isinstance(out, tuple) else out
+                if torch.is_tensor(y_raw):
+                    flat_y = _masked_flatten_activations(y_raw.detach(), mask)
+                    if flat_y.numel() > 0:
+                        gram_y = (flat_y.T @ flat_y).to(device="cpu", dtype=torch.float64)
+                        out_covs[mod_name] = out_covs[mod_name] + gram_y if mod_name in out_covs else gram_y
 
         return _hook
 
-    lora_modules = []
+    lora_modules: list[tuple[str, Any, Any | None]] = []
     for name, mod in model.named_modules():
         if hasattr(mod, "lora_A") and "default" in getattr(mod, "lora_A", {}):
             lora_a = mod.lora_A["default"]
-            lora_modules.append((name, lora_a))
-            # Hook parent LoRA wrapper module (NOT lora_a) so inputs are still captured under
-            # `model.disable_adapter()`, where PEFT bypasses lora_A and calls base_layer(x) directly.
-            hook_handles.append(mod.register_forward_pre_hook(_make_cov_hook(name)))
+            lora_b = (
+                mod.lora_B["default"]
+                if (include_lora_b and hasattr(mod, "lora_B") and "default" in getattr(mod, "lora_B", {}))
+                else None
+            )
+            lora_modules.append((name, lora_a, lora_b))
+            # Hook parent LoRA wrapper module (NOT lora_a/lora_b) so BOTH X and Y are captured under
+            # `model.disable_adapter()`, where PEFT bypasses lora_A/B and calls base_layer(x) directly.
+            hook_handles.append(mod.register_forward_hook(_make_cov_hook(name, capture_output=(lora_b is not None))))
 
     orig_side = tokenizer.padding_side
     orig_use_cache = getattr(getattr(model, "config", None), "use_cache", True)
@@ -3626,28 +3825,44 @@ def compute_thm_b3_sst_subspaces(
             model.config.use_cache = orig_use_cache
 
     nulled_subspaces: dict[torch.nn.Parameter, tuple[torch.Tensor, torch.Tensor]] = {}
-    for name, lora_a in lora_modules:
-        gram = covs.get(name)
-        if gram is None:
-            continue
-        k_eff = min(int(rank_k), gram.shape[0] - 1)
-        if k_eff <= 0:
-            continue
-        _, eigvecs = torch.linalg.eigh(0.5 * (gram + gram.T))
-        v_k = eigvecs[:, -k_eff:].to(device=lora_a.weight.device, dtype=torch.float32).contiguous()
-        u_k = torch.zeros((lora_a.weight.shape[0], 0), device=lora_a.weight.device, dtype=torch.float32)
-        if project_weights:
-            y_mat, t_mat = compact_wy_householder(v_k)
-            with torch.no_grad():
-                w_proj = _project_perp_right(lora_a.weight.data.float(), y_mat, t_mat, k_eff)
-                lora_a.weight.data.copy_(w_proj.to(lora_a.weight.dtype))
-        nulled_subspaces[lora_a.weight] = (u_k, v_k)
+    n_lora_a = 0
+    n_lora_b = 0
+    for name, lora_a, lora_b in lora_modules:
+        gram_x = in_covs.get(name)
+        if gram_x is not None:
+            v_k = _cpu_fp64_top_k_eigvecs(gram_x, rank_k, target_device=lora_a.weight.device)
+            if v_k is not None:
+                k_eff = int(v_k.shape[1])
+                empty_u = torch.zeros((lora_a.weight.shape[0], 0), device=lora_a.weight.device, dtype=torch.float32)
+                if project_weights:
+                    y_mat, t_mat = compact_wy_householder(v_k)
+                    with torch.no_grad():
+                        w_proj = _project_perp_right(lora_a.weight.data.float(), y_mat, t_mat, k_eff)
+                        lora_a.weight.data.copy_(w_proj.to(lora_a.weight.dtype))
+                nulled_subspaces[lora_a.weight] = (empty_u, v_k)
+                n_lora_a += 1
+
+        if lora_b is not None:
+            gram_y = out_covs.get(name)
+            if gram_y is not None:
+                u_k = _cpu_fp64_top_k_eigvecs(gram_y, rank_k, target_device=lora_b.weight.device)
+                if u_k is not None:
+                    k_eff_b = int(u_k.shape[1])
+                    empty_v = torch.zeros((lora_b.weight.shape[1], 0), device=lora_b.weight.device, dtype=torch.float32)
+                    if project_weights:
+                        yu_mat, tu_mat = compact_wy_householder(u_k)
+                        with torch.no_grad():
+                            b_proj = _project_perp_left(lora_b.weight.data.float(), yu_mat, tu_mat, k_eff_b)
+                            lora_b.weight.data.copy_(b_proj.to(lora_b.weight.dtype))
+                    nulled_subspaces[lora_b.weight] = (u_k, empty_v)
+                    n_lora_b += 1
 
     logger.info(
-        "Computed THM-B3 SST null-subspace basis (rank=%d, prompts=%d) on %d LoRA-A matrices.",
+        "Computed THM-B3 SST double-sided null-subspace basis in CPU fp64 (rank=%d, prompts=%d) on %d LoRA-A + %d LoRA-B matrices.",
         rank_k,
         len(sample_texts),
-        len(nulled_subspaces),
+        n_lora_a,
+        n_lora_b,
     )
     return nulled_subspaces
 
@@ -3662,8 +3877,9 @@ def _install_thm_b3_sst_lora_guard(
     batch_size: int = 8,
     calib_path: str | Path | None = None,
     allow_eval_path_for_test: bool = False,
+    include_lora_b: bool = True,
 ) -> list[Any]:
-    """Project LoRA-A updates orthogonal to top-k SST activation subspaces via THM-B3 Compact-WY (AdamW fallback)."""
+    """Project LoRA-A (right) and LoRA-B (left) updates orthogonal to top-k SST subspaces via Compact-WY (AdamW fallback)."""
     nulled_subspaces = compute_thm_b3_sst_subspaces(
         model,
         tokenizer,
@@ -3674,23 +3890,38 @@ def _install_thm_b3_sst_lora_guard(
         calib_path=calib_path,
         allow_eval_path_for_test=allow_eval_path_for_test,
         project_weights=True,
+        include_lora_b=include_lora_b,
     )
     grad_hooks: list[Any] = []
-    for param, (_, v_k) in nulled_subspaces.items():
-        k_eff = int(v_k.shape[1])
-        y_mat, t_mat = compact_wy_householder(v_k)
+    for param, (u_k, v_k) in nulled_subspaces.items():
+        k_u = int(u_k.shape[1])
+        k_v = int(v_k.shape[1])
+        if k_u <= 0 and k_v <= 0:
+            continue
+        wy_u = compact_wy_householder(u_k) if k_u > 0 else None
+        wy_v = compact_wy_householder(v_k) if k_v > 0 else None
 
-        def _make_grad_hook(ym: torch.Tensor, tm: torch.Tensor, kk: int):
+        def _make_grad_hook(
+            wyu: tuple[torch.Tensor, torch.Tensor] | None,
+            ku: int,
+            wyv: tuple[torch.Tensor, torch.Tensor] | None,
+            kv: int,
+        ):
             def _grad_hook(grad: torch.Tensor) -> torch.Tensor:
                 if grad is None:
                     return grad
-                return _project_perp_right(grad.float(), ym, tm, kk).to(grad.dtype)
+                out = grad.float()
+                if wyu is not None and ku > 0:
+                    out = _project_perp_left(out, wyu[0], wyu[1], ku)
+                if wyv is not None and kv > 0:
+                    out = _project_perp_right(out, wyv[0], wyv[1], kv)
+                return out.to(grad.dtype)
 
             return _grad_hook
 
-        grad_hooks.append(param.register_hook(_make_grad_hook(y_mat, t_mat, k_eff)))
+        grad_hooks.append(param.register_hook(_make_grad_hook(wy_u, k_u, wy_v, k_v)))
     logger.info(
-        "Installed THM-B3 SST AdamW gradient-hook guard (rank=%d) on %d LoRA-A matrices.",
+        "Installed THM-B3 SST AdamW double-sided gradient-hook guard (rank=%d) on %d LoRA matrices.",
         rank_k,
         len(grad_hooks),
     )
@@ -4040,6 +4271,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Number of Mode A candidate refinements sampled per seed per round (default: 4).",
     )
     p.add_argument(
+        "--constant_token_norm",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use constant-denominator pooled token norm on SFT/OPD/Ref-KL eliminating KILL-E1 own-length tilt (default: True when --v7_refine_reward, else False).",
+    )
+    p.add_argument(
+        "--length_reg_mode",
+        default="m_eff",
+        choices=["m_eff", "thm_e9_lp", "none"],
+        help="Length regularization mode under V7.0-MVP: m_eff (sign-safe complexity ratio), thm_e9_lp (exact solve-rate-adaptive LOO LP), or none.",
+    )
+    p.add_argument("--thm_e9_beta", type=float, default=0.02, help="THM-E9 Theorem LP length-penalty scale beta.")
+    p.add_argument("--thm_e9_l0", type=float, default=0.0, help="THM-E9 Theorem LP baseline length weight l0 (0 = zero penalty when p_{-g}=0).")
+    p.add_argument("--thm_e9_l1", type=float, default=1.0, help="THM-E9 Theorem LP solve-rate-coupled length weight l1.")
+    p.add_argument(
         "--print_step0_debug",
         action="store_true",
         default=False,
@@ -4053,6 +4299,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.null_plan_coders = 2
     if args.plan_to_1shot is None:
         args.plan_to_1shot = bool(args.num_plans > 0)
+    if args.constant_token_norm is None:
+        args.constant_token_norm = bool(args.v7_refine_reward)
     if args.v7_refine_reward:
         # Locked v2.1 §3.2: fixed-char concise DPO & concise_rc_bonus MUST be OFF when v7 complexity m_eff is active.
         args.concise_dpo = False
@@ -4454,6 +4702,10 @@ def main() -> None:
                         use_v7_reward=bool(args.v7_refine_reward),
                         raw_history=gen.raw_history,
                         token_len_fn=tok_len_fn,
+                        length_reg_mode=str(args.length_reg_mode),
+                        thm_e9_beta=float(args.thm_e9_beta),
+                        thm_e9_l0=float(args.thm_e9_l0),
+                        thm_e9_l1=float(args.thm_e9_l1),
                     )
                     if round_mode_a_seeds
                     else []
@@ -4489,6 +4741,10 @@ def main() -> None:
                 concise_rc_bonus=float(args.concise_rc_bonus),
                 v7_refine_reward=bool(args.v7_refine_reward),
                 token_len_fn=tok_len_fn,
+                length_reg_mode=str(args.length_reg_mode),
+                thm_e9_beta=float(args.thm_e9_beta),
+                thm_e9_l0=float(args.thm_e9_l0),
+                thm_e9_l1=float(args.thm_e9_l1),
             )
             all_trajectories.extend(round_trajs)
             candidate_rows, replay_rows, energy_is_stats, replay_stats = assemble_round_training_rows(
@@ -4660,6 +4916,8 @@ def main() -> None:
                     optimizers=(optimizer, scheduler),
                     problem_grouped_sampling=True,
                     sampler_seed=args.seed + r_idx,
+                    constant_token_norm=bool(args.constant_token_norm),
+                    use_compensated_opd=True,
                     **sdpg_extra_kwargs,
                 )
                 if use_gc and gc_every_n > 1:
@@ -4733,6 +4991,11 @@ def main() -> None:
                 "concise_dpo": bool(args.concise_dpo),
                 "concise_rc_bonus": float(args.concise_rc_bonus),
                 "v7_refine_reward": bool(args.v7_refine_reward),
+                "constant_token_norm": bool(args.constant_token_norm),
+                "length_reg_mode": str(args.length_reg_mode),
+                "thm_e9_beta": float(args.thm_e9_beta),
+                "thm_e9_l0": float(args.thm_e9_l0),
+                "thm_e9_l1": float(args.thm_e9_l1),
                 "mode_a_seed_jsonl": args.mode_a_seed_jsonl,
                 "mode_a_ratio": float(args.mode_a_ratio),
                 "mode_a_coders_per_seed": int(args.mode_a_coders_per_seed),

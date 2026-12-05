@@ -192,11 +192,15 @@ def test_sst_padding_mask_gives_identical_subspace_as_unpadded() -> None:
     sub_padded = compute_thm_b3_sst_subspaces(
         peft_model, tok, rows, rank_k=4, batch_size=2, project_weights=False
     )
-    assert len(sub_unpadded) == len(sub_padded) == 2
-    for (_, (_, v_unpad)), (_, (_, v_pad)) in zip(sub_unpadded.items(), sub_padded.items(), strict=True):
-        # Compare invariant subspace projectors P = V_k V_k^T (sign-flip invariant).
-        proj_diff = (v_unpad @ v_unpad.T - v_pad @ v_pad.T).abs().max().item()
-        assert proj_diff < 1e-5, f"Padded tokens leaked into SST Gram matrix! projector diff={proj_diff:.3e}"
+    assert len(sub_unpadded) == len(sub_padded) == 4
+    for (_, (u_unpad, v_unpad)), (_, (u_pad, v_pad)) in zip(sub_unpadded.items(), sub_padded.items(), strict=True):
+        # Compare invariant subspace projectors P = U_k U_k^T / V_k V_k^T (sign-flip invariant).
+        if v_unpad.shape[1] > 0:
+            proj_diff = (v_unpad @ v_unpad.T - v_pad @ v_pad.T).abs().max().item()
+            assert proj_diff < 1e-5, f"Padded tokens leaked into SST V_k Gram matrix! projector diff={proj_diff:.3e}"
+        if u_unpad.shape[1] > 0:
+            proj_diff_u = (u_unpad @ u_unpad.T - u_pad @ u_pad.T).abs().max().item()
+            assert proj_diff_u < 1e-5, f"Padded tokens leaked into SST U_k Gram matrix! projector diff={proj_diff_u:.3e}"
 
 
 def test_kill_b3_k7_muon_spectral_polar_wires_nulled_subspaces_with_tiny_leak() -> None:
@@ -246,7 +250,7 @@ def test_kill_b3_k7_muon_spectral_polar_wires_nulled_subspaces_with_tiny_leak() 
     model = get_peft_model(_TinyLM(), LoraConfig(r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"], bias="none"))
     rows = [{"prompt": f"calib prompt {i}"} for i in range(6)]
     subs = compute_thm_b3_sst_subspaces(model, _Tok(), rows, rank_k=4, batch_size=3, project_weights=True)
-    assert len(subs) == 2
+    assert len(subs) == 4
 
     opt = build_bakeoff_optimizer(
         model,
