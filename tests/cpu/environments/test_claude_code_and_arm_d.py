@@ -184,5 +184,57 @@ def test_claude_code_frontier_generator_direct(monkeypatch: pytest.MonkeyPatch) 
     assert out.in_cached == 250 and out.in_uncached == 600 and out.out_tokens == 60
 
 
+def test_agy_neon_completion_and_bridge_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured_cmd: list[str] = []
+
+    def _fake_agy_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_cmd.extend(cmd)
+        payload = {
+            "status": "SUCCESS",
+            "response": "```python\nimport torch\nclass ModelNew(torch.nn.Module):\n    def forward(self, x): return x\n```",
+            "duration_seconds": 1.25,
+            "usage": {"input_tokens": 900, "cache_read_tokens": 100, "output_tokens": 70, "thinking_tokens": 20},
+        }
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(cc, "resolve_agy_bin", lambda _b=None: "/usr/bin/fake-agy")
+    monkeypatch.setattr(cc.subprocess, "run", _fake_agy_run)
+
+    target = hb.build_halo_unfused_targets()["muse_spark_residual_gate"]
+    gen = hb.AgyFrontierGenerator(model="agy:gemini-4-neon-high")
+    out = gen.generate(system_prompt="SYS", user_prompt="USR", seed=42, role="outer_seed", target=target)
+    assert captured_cmd[:3] == ["/usr/bin/fake-agy", "--model", "gemini-4-neon-high"]
+    assert "--disable-slash-commands" in captured_cmd
+    assert any(a.startswith("-p=") for a in captured_cmd)
+    assert out.code is not None and "class ModelNew" in out.code
+    assert out.in_cached == 100 and out.in_uncached == 800 and out.out_tokens == 70
+
+    # Verify the loopback HTTP bridge routes `agy:gemini-4-neon-high` strictly to agy CLI.
+    server = cc.create_server(host="127.0.0.1", port=0, default_model="fable")
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps(
+                {
+                    "model": "agy:gemini-4-neon-high",
+                    "messages": [{"role": "user", "content": "hi"}],
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        assert data["model"] == "gemini-4-neon-high"
+        assert data["usage"]["prompt_tokens"] == 900
+        assert data["usage"]["prompt_tokens_details"]["cached_tokens"] == 100
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

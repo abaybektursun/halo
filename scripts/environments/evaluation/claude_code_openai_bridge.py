@@ -21,6 +21,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 DEFAULT_CLAUDE_BIN = os.path.expanduser("~/.local/bin/claude")
+DEFAULT_AGY_BIN = os.path.expanduser("~/.local/bin/agy")
 
 
 def resolve_claude_bin(claude_bin: str | None = None) -> str:
@@ -39,12 +40,130 @@ def resolve_claude_bin(claude_bin: str | None = None) -> str:
     )
 
 
+def resolve_agy_bin(agy_bin: str | None = None) -> str:
+    """Resolve the local Antigravity (`agy`) CLI binary."""
+    candidates = [
+        agy_bin,
+        os.environ.get("AGY_BIN"),
+        shutil.which("agy"),
+        DEFAULT_AGY_BIN,
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    raise FileNotFoundError("agy CLI binary not found (checked AGY_BIN, PATH, and ~/.local/bin/agy).")
+
+
 def normalize_claude_code_model(model: str) -> str:
     """Normalize prefixes like `claude-code:fable` -> `fable`."""
     cleaned = model.strip()
     if cleaned.lower().startswith("claude-code:"):
         cleaned = cleaned.split(":", 1)[1].strip()
     return cleaned or "fable"
+
+
+def normalize_agy_model(model: str) -> str:
+    """Normalize prefixes like `agy:gemini-4-neon-high` or `neon` -> `gemini-4-neon-high`."""
+    cleaned = model.strip()
+    if cleaned.lower().startswith("agy:"):
+        cleaned = cleaned.split(":", 1)[1].strip()
+    low = cleaned.lower()
+    if low in ("", "neon", "gemini-4-neon"):
+        return "gemini-4-neon-high"
+    return cleaned
+
+
+def is_agy_model(model: str) -> bool:
+    """Return True if model should be routed through the local `agy` subscription CLI."""
+    low = model.strip().lower()
+    return low.startswith("agy:") or low == "neon" or "gemini-4-neon" in low
+
+
+def run_agy_completion(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    model: str = "gemini-4-neon-high",
+    agy_bin: str | None = None,
+    effort: str | None = None,
+    timeout_s: float = 300.0,
+) -> dict[str, Any]:
+    """Invoke local `agy` CLI in print JSON mode using the logged-in agy subscription (never GEMINI_API_KEY)."""
+    bin_path = resolve_agy_bin(agy_bin)
+    resolved_model = normalize_agy_model(model)
+    combined_parts: list[str] = []
+    if system_prompt:
+        combined_parts.append(f"[SYSTEM INSTRUCTIONS]\n{system_prompt.strip()}")
+    combined_parts.append(
+        "[IMPORTANT EXECUTION CONSTRAINT]\n"
+        "Do NOT invoke any tools, shell commands, or file operations. Respond directly with text/code only."
+    )
+    combined_parts.append(user_prompt)
+    combined_prompt = "\n\n".join(combined_parts)
+
+    cmd: list[str] = [
+        bin_path,
+        "--model",
+        resolved_model,
+        "--disable-slash-commands",
+        "--output-format",
+        "json",
+    ]
+    if effort:
+        cmd.extend(["--effort", effort])
+    cmd.append(f"-p={combined_prompt}")
+
+    t0 = time.perf_counter()
+    proc = subprocess.run(
+        cmd,
+        cwd="/tmp",
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    elapsed_s = time.perf_counter() - t0
+    if proc.returncode != 0:
+        err_snip = (proc.stderr or proc.stdout or "").strip()[:500]
+        raise RuntimeError(f"agy -p failed (exit {proc.returncode}): {err_snip}")
+
+    raw_out = proc.stdout.strip()
+    # Strip any leading spinner/status lines before the final JSON line.
+    json_line = raw_out
+    for ln in reversed(raw_out.splitlines()):
+        stripped = ln.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            json_line = stripped
+            break
+    try:
+        payload = json.loads(json_line)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Failed to parse agy JSON output: {exc}: {raw_out[:300]}") from exc
+
+    status = str(payload.get("status") or "").upper()
+    if status and status != "SUCCESS":
+        raise RuntimeError(f"agy returned non-SUCCESS status={status}: {raw_out[:400]}")
+
+    usage = payload.get("usage") or {}
+    in_cached = int(usage.get("cache_read_tokens") or 0)
+    in_total = int(usage.get("input_tokens") or 0)
+    in_uncached = max(0, in_total - in_cached)
+    out_tokens = int(usage.get("output_tokens") or 0)
+    thinking_tokens = int(usage.get("thinking_tokens") or 0)
+    dur_s = float(payload.get("duration_seconds") or elapsed_s)
+
+    return {
+        "text": str(payload.get("response") or ""),
+        "canonical_model": resolved_model,
+        "in_uncached": in_uncached,
+        "in_cached": in_cached,
+        "out_tokens": out_tokens,
+        "total_cost_usd": 0.0,
+        "cache_creation_input_tokens": 0,
+        "thinking_tokens": thinking_tokens,
+        "duration_api_ms": dur_s * 1000.0,
+        "latency_s": elapsed_s,
+    }
 
 
 def run_claude_code_completion(
@@ -227,14 +346,23 @@ def create_server(
                 req_model = str(body.get("model") or default_model)
                 req_effort = body.get("reasoning_effort") or effort
                 sys_prompt, user_prompt = _messages_to_prompts(messages)
-                res = run_claude_code_completion(
-                    system_prompt=sys_prompt,
-                    user_prompt=user_prompt,
-                    model=req_model,
-                    claude_bin=claude_bin,
-                    effort=str(req_effort) if req_effort else None,
-                    timeout_s=timeout_s,
-                )
+                if is_agy_model(req_model):
+                    res = run_agy_completion(
+                        system_prompt=sys_prompt,
+                        user_prompt=user_prompt,
+                        model=req_model,
+                        effort=str(req_effort) if req_effort else None,
+                        timeout_s=timeout_s,
+                    )
+                else:
+                    res = run_claude_code_completion(
+                        system_prompt=sys_prompt,
+                        user_prompt=user_prompt,
+                        model=req_model,
+                        claude_bin=claude_bin,
+                        effort=str(req_effort) if req_effort else None,
+                        timeout_s=timeout_s,
+                    )
                 self._send_json(200, build_openai_response(res))
             except Exception as exc:
                 logger.exception("Claude Code bridge request failed")

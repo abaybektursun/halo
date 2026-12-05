@@ -159,6 +159,9 @@ OPENROUTER_API_BASE_URL = "https://openrouter.ai/api/v1"
 
 # Pricing presets in USD per 1M tokens: uncached input, cached input, output.
 FRONTIER_MODEL_PRICING_PRESETS: dict[str, tuple[float, float, float]] = {
+    "agy:gemini-4-neon-high": (2.0, 0.20, 12.0),
+    "gemini-4-neon-high": (2.0, 0.20, 12.0),
+    "gemini-4-neon-medium": (2.0, 0.20, 12.0),
     "gemini-4-neon": (2.0, 0.20, 12.0),
     "gemini-3.1-pro-preview": (2.0, 0.20, 12.0),
     "gemini-2.5-pro": (1.25, 0.125, 10.0),
@@ -1695,6 +1698,64 @@ class ClaudeCodeFrontierGenerator:
             user_prompt=user_prompt,
             model=self.model,
             claude_bin=self.claude_bin,
+            effort=self.effort,
+            timeout_s=self.request_timeout,
+        )
+        text = str(res["text"])
+        abstained = _is_abstain_response(text)
+        code = None if abstained else _extract_model_new_source(text)
+        return GenerationResult(
+            text=text,
+            code=code,
+            abstained=abstained,
+            in_cached=int(res["in_cached"]),
+            in_uncached=int(res["in_uncached"]),
+            out_tokens=int(res["out_tokens"]),
+            local_tokens=0,
+            latency_s=float(res["latency_s"]),
+        )
+
+
+class AgyFrontierGenerator:
+    """Frontier generator backed strictly by the local authenticated `agy` CLI subscription (never GEMINI_API_KEY)."""
+
+    def __init__(
+        self,
+        model: str = "gemini-4-neon-high",
+        *,
+        agy_bin: str | None = None,
+        effort: str | None = None,
+        request_timeout: float = 300.0,
+    ) -> None:
+        from scripts.environments.evaluation.claude_code_openai_bridge import (  # noqa: PLC0415
+            normalize_agy_model,
+        )
+
+        self.model = normalize_agy_model(model)
+        self.agy_bin = agy_bin
+        self.effort = effort
+        self.request_timeout = float(request_timeout)
+
+    def generate(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        seed: int,
+        role: Literal["outer_seed", "inner_refine"],
+        target: HaloBenchmarkTarget,
+    ) -> GenerationResult:
+        del seed, role
+        assert_rediscovery_isolation(target, (system_prompt, user_prompt))
+        from scripts.environments.evaluation.claude_code_openai_bridge import (  # noqa: PLC0415
+            run_agy_completion,
+        )
+
+        res = run_agy_completion(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            model=self.model,
+            agy_bin=self.agy_bin,
             effort=self.effort,
             timeout_s=self.request_timeout,
         )
@@ -4046,8 +4107,11 @@ def main(argv: list[str] | None = None) -> int:
         from halo.environments.tasks.kernelforge.zygote_verifier import CUDAZygotePool  # noqa: PLC0415
 
         def _build_frontier_gen(model_name: str, base_url: str | None) -> FrontierCandidateGenerator:
-            if model_name.strip().lower().startswith("claude-code:"):
+            low = model_name.strip().lower()
+            if low.startswith("claude-code:") and not base_url:
                 return ClaudeCodeFrontierGenerator(model=model_name, effort=args.claude_code_effort)
+            if low.startswith("agy:") and not base_url:
+                return AgyFrontierGenerator(model=model_name)
             return OpenAIFrontierGenerator(model=model_name, base_url=base_url)
 
         frontier_gen = _build_frontier_gen(args.frontier_model, args.frontier_base_url)
