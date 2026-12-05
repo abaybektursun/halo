@@ -2018,13 +2018,13 @@ class LocalInklingCandidateGenerator:
                 with disable_fn():
                     gen(dummy_prompts)
             elif use_merged_warmup:
-                self._snapshot_peft_base_weights(model_obj)
+                self._ensure_base_weight_snapshots(model_obj)
                 merge_fn()
                 try:
                     gen(dummy_prompts)
                 finally:
                     unmerge_fn()
-                    self._restore_peft_base_weights(model_obj)
+                    self._restore_base_weight_snapshots(model_obj)
             else:
                 gen(dummy_prompts)
             gen._halo_kf_warmed = True
