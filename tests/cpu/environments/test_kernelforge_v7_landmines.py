@@ -640,8 +640,6 @@ def test_tier_a_looped_core_lora_regex_and_cli_flag() -> None:
         "model.language_model.layers.3.self_attn.relative_position_bias.linear",
         "model.language_model.layers.3.self_attn.o_proj.linear",
         "model.language_model.layers.3.self_attn.o_proj.gate_proj",
-        "model.language_model.layers.3.self_attn.k_proj.sconv.weight_proj",
-        "model.language_model.layers.3.self_attn.v_proj.sconv.weight_proj",
         "model.language_model.layers.3.q_message_gate.down_proj",
         "model.language_model.layers.3.q_message_gate.forget_gate_proj",
         "model.language_model.layers.3.q_message_gate.message_gate_proj",
@@ -653,6 +651,8 @@ def test_tier_a_looped_core_lora_regex_and_cli_flag() -> None:
         assert re.fullmatch(regex, key) is not None, f"Expected LOOPED_CORE regex to match {key}"
 
     must_not_match = [
+        "model.language_model.layers.3.self_attn.k_proj.sconv.weight_proj",
+        "model.language_model.layers.3.self_attn.v_proj.sconv.weight_proj",
         "model.language_model.layers.3.mlp.experts.0.gate_proj",
         "model.language_model.layers.3.mlp.shared_experts.gate_proj",
         "model.language_model.embed_tokens",

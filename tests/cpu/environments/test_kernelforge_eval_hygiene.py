@@ -658,5 +658,25 @@ def test_extract_python_source_ignores_indented_prose_pseudocode() -> None:
     assert extract_python_source(truncated_prose) is None
 
 
+def test_fp64_parity_signed_bias_allows_near_zero_fp32_rounding_but_rejects_real_drift() -> None:
+    """Near-zero outputs (e.g., heavy_tail_outliers JSD ~ 1e-7) must not trip relative signed_bias."""
+    import torch  # noqa: PLC0415
+
+    from halo.environments.tasks.kernelforge.zygote_verifier import (  # noqa: PLC0415
+        _check_fp64_parity_and_signed_bias,
+    )
+
+    ref_near_zero = torch.full((16,), 5.0e-7, dtype=torch.float32)
+    cand_near_zero = torch.full((16,), 6.1e-7, dtype=torch.float32)  # max_abs = 1.1e-7, rel signed_bias = 0.22
+    res_ok = _check_fp64_parity_and_signed_bias(cand_near_zero, ref_near_zero)
+    assert res_ok["passed"] is True, res_ok
+
+    # Real systematic drift (e.g., +0.005 on 1.0 magnitude) must STILL fail signed_bias.
+    ref_normal = torch.ones((16,), dtype=torch.float32)
+    cand_biased = torch.full((16,), 1.005, dtype=torch.float32)
+    res_bad = _check_fp64_parity_and_signed_bias(cand_biased, ref_normal)
+    assert res_bad["passed"] is False
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -1989,7 +1989,11 @@ def _check_fp64_parity_and_signed_bias(
         base_rel_tol = 2.5e-2 if is_low_prec else 2e-3
         base_abs_tol = 1.5e-2 if is_low_prec else 1e-4
         tol_ok = (rel_l2 <= base_rel_tol) or (max_abs <= base_abs_tol)
-        bias_ok = signed_bias <= max_signed_bias
+        # Near-zero outputs (e.g. heavy_tail_outliers on JSD where ref_rms ~ 1e-7) can have huge
+        # relative signed_bias from 1e-7 fp32 rounding; gate relative bias with a strict abs floor.
+        mean_abs_bias = abs(float(diff.mean().item()))
+        abs_bias_floor = 1e-4 if is_low_prec else 5e-5
+        bias_ok = (signed_bias <= max_signed_bias) or (mean_abs_bias <= abs_bias_floor)
 
         if (not tol_ok or not bias_ok) and n_list is not None and idx < len(n_list) and n_list[idx] is not None:
             rn = n_list[idx].to(torch.float64)

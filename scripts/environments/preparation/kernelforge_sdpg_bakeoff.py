@@ -106,11 +106,12 @@ logger = logging.getLogger(__name__)
 INKLING2_ATTENTION_LORA_REGEX = (
     r".*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear"
 )
+# Note: sconv.weight_proj is intentionally excluded because PEFT 0.22 + Transformers v5
+# weight conversion mangles `.weight_proj.lora_A` into `.weight_proj.weight.lora_A` on reload.
 INKLING2_LOOPED_CORE_LORA_REGEX = (
     r".*language_model\.layers\.\d+\.("
     r"self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear|"
     r"self_attn\.o_proj\.gate_proj|"
-    r"self_attn\.(q_proj|k_proj|v_proj)\.sconv\.weight_proj|"
     r"(q_message_gate|k_message_gate|v_message_gate|mlp_message_gate)\.(down_proj|forget_gate_proj|message_gate_proj)"
     r")"
 )
