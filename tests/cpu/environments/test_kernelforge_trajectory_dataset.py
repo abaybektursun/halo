@@ -738,7 +738,15 @@ def test_halobench_runner_annotated_capture_gemini_shared_model_and_zygote_telem
                     "speedup_vs_baseline": 1.62,
                     "cand_median_ms": 0.42,
                     "baseline_median_ms": 0.68,
-                    "hbm": {"ref_saved_hbm_bytes": 2 * (1024**3), "cand_saved_hbm_bytes": 1024**3},
+                    "ref_hbm_bytes": 2 * (1024**3),
+                    "cand_hbm_bytes": 1024**3,
+                    "hbm_delta_saved_bytes": 1024**3,
+                    "hbm": {
+                        "saved_hbm_bytes": 1024**3,
+                        "cand_saved_hbm_bytes": 1024**3,
+                        "ref_saved_hbm_bytes": 2 * (1024**3),
+                        "hbm_delta_saved_bytes": 1024**3,
+                    },
                 },
                 "compile_timing": {"median_ms": 0.68},
                 "kernels_metadata": [
@@ -1308,6 +1316,109 @@ def test_v2_backward_compat_frontier_distill_sft_and_dataset_audit_md(tmp_path: 
     assert "#### Sample S-1:" in audit_md
     assert "#### Sample S-2:" in audit_md
     assert "#### Sample S-3:" not in audit_md  # capped at 2 samples per tier
+
+
+def test_export_rl_datasets_emits_zero_spill_cold_start_sft_and_warmup_buckets(tmp_path: Path) -> None:
+    """cold_start_sft.jsonl must emit zero-spill SelfDistill-ready rows with zero holdout leakage."""
+    recs = [
+        annotate_optimization_record(
+            AnnotatedTrajectoryRecord(
+                run_id="cs1",
+                dataset_split="prod_rl_train",
+                target_id="prod_op_fast",
+                arm="arm_b_frontier_plus_kernelforge_ft",
+                user_prompt="Optimize prod_op_fast",
+                raw_completion=f"<|thought|>Vectorize.<|/thought|>\n```python\n{_CLEAN_AUTOTUNED_KERNEL}\n```",
+                candidate_code=_CLEAN_AUTOTUNED_KERNEL,
+                parent_seed_code=_CLEAN_VARIANT_KERNEL,
+                passed_parity=True,
+                speedup_vs_compile=1.35,
+                n_spills=0,
+                wc_scored=True,
+                wc_flagged=False,
+            )
+        ),
+        annotate_optimization_record(
+            AnnotatedTrajectoryRecord(
+                run_id="cs2",
+                dataset_split="prod_rl_train",
+                target_id="prod_op_spilling",
+                arm="arm_a_frontier_alone",
+                user_prompt="Optimize prod_op_spilling",
+                raw_completion=f"```python\n{_CLEAN_VARIANT_KERNEL}\n```",
+                candidate_code=_CLEAN_VARIANT_KERNEL,
+                passed_parity=True,
+                speedup_vs_compile=1.18,
+                n_spills=32,
+                wc_scored=True,
+                wc_flagged=False,
+            )
+        ),
+        annotate_optimization_record(
+            AnnotatedTrajectoryRecord(
+                run_id="cs3",
+                dataset_split="halobench_eval_holdout",
+                target_id="inkling2_topk_router",
+                arm="arm_a_frontier_alone",
+                user_prompt="Optimize inkling2_topk_router",
+                raw_completion=f"```python\n{_CLEAN_AUTOTUNED_KERNEL}\n```",
+                candidate_code=_CLEAN_AUTOTUNED_KERNEL,
+                passed_parity=True,
+                speedup_vs_compile=1.50,
+                n_spills=0,
+                wc_scored=True,
+                wc_flagged=False,
+            )
+        ),
+    ]
+    out_dir = tmp_path / "cs_exports"
+    card = export_rl_datasets(recs, out_dir, eval_exclusion_target_ids={"inkling2_topk_router"})
+    assert card["contamination_guard"]["holdout_leaked_into_trainable"] == 0
+    assert card["exports"]["cold_start_sft_count"] == 1
+
+    cs_rows = [
+        json.loads(line)
+        for line in (out_dir / "cold_start_sft.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(cs_rows) == 1
+    row = cs_rows[0]
+    assert row["problem_id"] == "prod_op_fast"
+    assert row["opd_weight"] == 0.0 and row["sft_weight"] == 1.0
+    assert 0.0 < row["confidence"] <= 1.0
+    assert row["n_spills"] == 0 and row["correctness_passed"] is True
+    assert len(row["messages"]) == 3 and row["messages"][2]["role"] == "assistant"
+    assert "solution" in row and "answer" in row
+
+    # Verify LocalInklingCandidateGenerator wires fixed compile buckets + realistic warmup prompt
+    captured_kwargs: dict[str, Any] = {}
+    captured_prompts: list[list[str]] = []
+
+    class _DummyGen:
+        def __init__(self, _model: Any, _tok: Any, **kwargs: Any) -> None:
+            captured_kwargs.update(kwargs)
+            self.batch_size = kwargs.get("batch_size", 1)
+            self.max_tokens_override = kwargs.get("max_tokens_override", 2560)
+            self.system_prompt = ""
+
+        def __call__(self, prompts: list[str]) -> list[str]:
+            captured_prompts.append(list(prompts))
+            return ["pass"] * len(prompts)
+
+    local_gen = LocalInklingCandidateGenerator(
+        model_id="dummy",
+        batch_size=4,
+        max_tokens=2560,
+        max_cache_len=7168,
+        compile_decode_mode="default",
+        loader_fn=lambda *_a, **_kw: (object(), object()),
+        generator_cls=_DummyGen,
+    )
+    local_gen.warmup(batch_size=4)
+    assert captured_kwargs["compile_bucket_sizes"] == (4,)
+    assert captured_kwargs["compile_prompt_bucket_sizes"] == (4096,)
+    assert len(captured_prompts) == 1 and len(captured_prompts[0]) == 4
+    assert len(captured_prompts[0][0]) > 2000
 
 
 if __name__ == "__main__":

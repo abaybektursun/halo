@@ -7,7 +7,7 @@
 # are. Section 7 also says which submission is judged.
 #
 # You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
+# Dec 13, 2026. Pull requests are not submissions, and nothing replies when you push. The judges
 # rerun and measure your submission after the cutoff.
 #
 # Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
@@ -86,7 +86,7 @@ finetune:
   dataset: "V5 10-family strictly synthetic 50/50 float32/bfloat16 PyTorch Op-DAG curriculum with real nn.Linear(bias=True), non-pow2 head_dim/k_tap, and wide-row reductions (600 train, 0% overlap with Ring-1 and Ring-2 eval)"
   dataset_code: "scripts/environments/preparation/prepare_kernelforge_suites.py"
   generated_with: []
-  eval_command: "CUDA_VISIBLE_DEVICES=0 python scripts/environments/inference/eval_kernelforge.py --dataset /tmp/kf_suites_v5/ring1_kernelbench_eval.jsonl --local_hf_model thinkingmachines/Inkling-2-Mini --adapter_path /tmp/kernelforge_v51_ckpt/checkpoint_r5 --mode swarm --num_plans 3 --swarm_refine_turn1 --prescriber_max_tokens 1024 --target_arch SM90 --seeds 42 43 44 --batch_size 32 --compile_decode default --compile_buckets 32 --max_cache_len 5120 --prescriber_effort minimal --coder_effort minimal --general_check_jsonl /tmp/kf_suites_v5/general_check_eval.jsonl --output_path /tmp/kernelforge_eval.json"
+  eval_command: "CUDA_VISIBLE_DEVICES=0 python scripts/environments/inference/eval_kernelforge.py --dataset /tmp/kf_suites_v5/ring1_kernelbench_eval.jsonl --local_hf_model thinkingmachines/Inkling-2-Mini --adapter_path /tmp/kernelforge_v51_ckpt/checkpoint_r5 --mode swarm --num_plans 3 --swarm_refine_turn1 --prescriber_max_tokens 1024 --target_arch SM90 --seeds 42 43 44 --batch_size 32 --compile_decode default --compile_buckets 32 --max_cache_len 7168 --prescriber_effort minimal --coder_effort minimal --general_check_jsonl /tmp/kf_suites_v5/general_check_eval.jsonl --output_path /tmp/kernelforge_eval.json"
   eval_data: "ScalingIntelligence/KernelBench Ring-1 (24 L1+L2 fp32) + 0%-overlap Ring-2 V3 (60) & V4 10-family (60) + Gate #4 General Check (150 ARC/HellaSwag/GSM8K)"
   post: "V5.1 on-policy Prescriber-Coder SDPG-I-SDPO + Plan-to-1Shot + DPO margin + difficulty-adaptive curriculum + Spectral-Polar Muon/SST champion"
 
@@ -113,4 +113,4 @@ agents:
   - {name: "Antigravity", model: "Gemini / Pro"}
 notes: "V5.1 champion (v5_sdpg_k3/checkpoint_r5 + commit e62c5eb2) trained over 6 cumulative on-policy Prescriber-Coder SDPG-I-SDPO rounds with Plan-to-1Shot Context Distillation, zero-extra-forward Reference-Anchored DPO Margin (1.05x vs 0.95x), symmetric JSD (beta=0.5), VerifiedReplayBuffer (<=30%, <=25%/family), difficulty-adaptive family sampling, V5 synthetic nn.Linear(bias=True) / non-pow2 / wide-row curriculum, 4 static AST guardrails, Rule #13 row-count gated split-reduction, and Spectral-Polar Streaming Muon + 512-prompt disjoint SST."
 limitations: "FP32 compute-bound Level-2 KernelBench GEMMs with allow_tf32=False face a ~0.44x hardware ceiling in Triton IEEE fp32 tl.dot vs cuBLAS SGEMM; remaining Ring-2 dynamic_shortconv/fused_rope and Ring-1 L2 1Shot misses are ~89% 2048-token truncation despite 94.5% AST->Pass conversion (targeted for V6 Concise-Kernel DPO)."
-extra: {model: "thinkingmachines/Inkling-2-Mini", ring1_swarm_s42_pass_at_1: 0.9167, ring1_swarm_s42_fast_1_0: 0.2500, ring1_1shot_pass_at_1: 0.5556, ring2_v3_pass_at_1: 0.6667, ring2_v3_fast_1_0: 0.5500, ring2_v3_fast_1_2: 0.3889, ring2_v4_pass_at_1: 0.6333, general_check_acc: 0.720, gsm8k_acc: 0.960}
+extra: {model: "thinkingmachines/Inkling-2-Mini", ring1_swarm_s42_pass_at_1: "0.9167", ring1_swarm_s42_fast_1_0: "0.2500", ring1_1shot_pass_at_1: "0.5556", ring2_v3_pass_at_1: "0.6667", ring2_v3_fast_1_0: "0.5500", ring2_v3_fast_1_2: "0.3889", ring2_v4_pass_at_1: "0.6333", general_check_acc: "0.720", gsm8k_acc: "0.960"}

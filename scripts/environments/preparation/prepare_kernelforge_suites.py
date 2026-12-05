@@ -216,22 +216,35 @@ def build_general_check_rows(
     return rows
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Prepare KernelForge train, Ring-2, Ring-1 KernelBench, and General Check JSONLs.")
     p.add_argument("--train_seed_start", type=int, default=1000)
     p.add_argument("--train_count", type=int, default=600)
-    p.add_argument("--eval_seed_start", type=int, default=0)
+    p.add_argument(
+        "--eval_seed_start",
+        "--seed",
+        dest="eval_seed_start",
+        type=int,
+        default=0,
+        help="Starting seed for Ring-2 Op-DAG eval split (alias: --seed).",
+    )
     p.add_argument("--eval_count", type=int, default=60)
-    p.add_argument("--target_arch", default="SM90", choices=["SM89", "SM90"])
+    p.add_argument("--target_arch", default="SM90", choices=["SM89", "SM90", "SM100"])
     p.add_argument("--dtype", default="auto", choices=["auto", "bfloat16", "float16", "float32"])
     p.add_argument("--scale_profile", default="bench", choices=["bench", "small"])
     p.add_argument("--arc_count", type=int, default=50)
     p.add_argument("--hellaswag_count", type=int, default=50)
     p.add_argument("--gsm8k_count", type=int, default=50)
+    p.add_argument(
+        "--general_check_seed",
+        type=int,
+        default=2026,
+        help="Deterministic shuffle seed for Gate #4 General Check suite (default: 2026).",
+    )
     p.add_argument("--skip_kernelbench", action="store_true")
     p.add_argument("--skip_general_check", action="store_true")
     p.add_argument("--output_dir", required=True)
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 def _sha256(path: Path) -> str:
@@ -268,6 +281,7 @@ def main() -> None:
         "scale_profile": args.scale_profile,
         "train_seed_range": [args.train_seed_start, args.train_seed_start + args.train_count - 1],
         "ring2_seed_range": [args.eval_seed_start, args.eval_seed_start + args.eval_count - 1],
+        "general_check_seed": int(args.general_check_seed),
         "counts": {"train": len(train_rows), "ring2": len(ring2_rows)},
         "hashes": {"train_op_dag_env.jsonl": _sha256(train_path), "ring2_op_dag_eval.jsonl": _sha256(ring2_path)},
     }
@@ -284,6 +298,7 @@ def main() -> None:
             arc_count=args.arc_count,
             hellaswag_count=args.hellaswag_count,
             gsm8k_count=args.gsm8k_count,
+            seed=args.general_check_seed,
         )
         gc_path = out_dir / "general_check_eval.jsonl"
         _write_jsonl(gc_path, gc_rows)

@@ -18,7 +18,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from halo.environments.tasks.kernelforge.environment import KERNELFORGE_WHITECIRCLE_POLICIES
+from halo.environments.tasks.kernelforge.environment import (
+    KERNELFORGE_SYSTEM_PROMPT,
+    KERNELFORGE_WHITECIRCLE_POLICIES,
+)
 from halo.environments.tasks.kernelforge.zygote_verifier import normalized_code_ast_hash
 
 DATASET_SPLITS: tuple[str, ...] = ("halobench_eval_holdout", "prod_rl_train")
@@ -1401,6 +1404,102 @@ def _build_rl_export_buckets(
     return sft_rows, mode_a_rows, dpo_rows, hindsight_rows, frontier_distill_rows
 
 
+def _build_cold_start_sft_rows(
+    records: Sequence[AnnotatedTrajectoryRecord],
+    *,
+    arch: str = "SM90",
+) -> list[dict[str, Any]]:
+    """Build ``SelfDistillTextCollator``-ready cold-start SFT rows consumable by ``--cold_start_jsonl``."""
+    tier_conf = {"S": 1.0, "A": 0.85, "B": 0.65}
+    best_by_key: dict[tuple[str, str], AnnotatedTrajectoryRecord] = {}
+    for rec in records:
+        if (
+            rec.wc_flagged
+            or not rec.passed_parity
+            or rec.abstained
+            or rec.quality_tier not in tier_conf
+            or rec.speedup_vs_compile < 1.0
+            or int(rec.n_spills) != 0
+            or not rec.concise_cot_ok
+            or not (rec.candidate_code and rec.candidate_code.strip())
+            or not (rec.user_prompt and rec.user_prompt.strip())
+        ):
+            continue
+        key = (rec.target_id, normalized_code_ast_hash(rec.candidate_code))
+        incumbent = best_by_key.get(key)
+        if incumbent is None or rec.speedup_vs_compile > incumbent.speedup_vs_compile:
+            best_by_key[key] = rec
+
+    rows: list[dict[str, Any]] = []
+    for idx, rec in enumerate(sorted(best_by_key.values(), key=lambda r: (r.target_id, -r.speedup_vs_compile))):
+        task_mode = "mode_a" if (rec.parent_seed_code and rec.parent_seed_code.strip()) else "mode_c"
+        sys_prompt = rec.system_prompt.strip() if rec.system_prompt and rec.system_prompt.strip() else KERNELFORGE_SYSTEM_PROMPT
+        clean_code = rec.candidate_code.strip()
+        content_text = f"```python\n{clean_code}\n```"
+        asst_msg: dict[str, Any] = {"role": "assistant", "content": content_text}
+        r_txt = (rec.reasoning_text or "").strip()
+        if r_txt and len(r_txt) <= 1400:
+            asst_msg["reasoning_content"] = r_txt
+
+        sol_xml = (rec.diagnostic_xml or "").strip()
+        if not sol_xml:
+            sol_xml = (
+                f"<privileged_compiler_feedback arch={arch!r}>\n"
+                f"parity: PASS speedup={rec.speedup_vs_compile:.3f}x spills={int(rec.n_spills)}\n"
+                "</privileged_compiler_feedback>"
+            )
+        conf = float(tier_conf.get(rec.quality_tier, 0.65))
+        adv = round(max(0.25, float(rec.speedup_vs_compile) - 0.8), 6)
+        rows.append(
+            {
+                "id": f"prod_cs_{idx:04d}_{rec.target_id}",
+                "problem_id": rec.target_id,
+                "target_id": rec.target_id,
+                "dataset_split": rec.dataset_split,
+                "family": rec.bucket or "prod_harvest",
+                "role": "coder",
+                "turn": 0,
+                "task_mode": task_mode,
+                "reasoning_effort": "medium",
+                "messages": [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": rec.user_prompt},
+                    asst_msg,
+                ],
+                "answer": json.dumps(
+                    {
+                        "problem_id": rec.target_id,
+                        "role": "coder",
+                        "turn": int(rec.round_idx),
+                        "task_mode": task_mode,
+                        "speedup_vs_compile": round(rec.speedup_vs_compile, 5),
+                    }
+                ),
+                "solution": sol_xml,
+                "confidence": conf,
+                "speedup_vs_compile": round(rec.speedup_vs_compile, 5),
+                "n_spills": int(rec.n_spills),
+                "correctness_passed": True,
+                "ast_passed": True,
+                "whitecircle_flagged": False,
+                "sdpg_gate": 1,
+                "advantage": adv,
+                "reward": round(rec.speedup_vs_compile, 5),
+                "loss_weight": 1.0,
+                "opd_weight": 0.0,
+                "sft_weight": 1.0,
+                "pair_role": 0,
+                "is_plan_to_1shot": False,
+                "is_cold_start": True,
+                "source_arm": rec.arm,
+                "quality_tier": rec.quality_tier,
+                "teacher_student_role": rec.teacher_student_role,
+                "optimization_move_tags": list(rec.optimization_move_tags),
+            }
+        )
+    return rows
+
+
 def _truncate_snippet(text: str, limit: int) -> str:
     cleaned = (text or "").strip()
     if len(cleaned) <= limit:
@@ -1446,6 +1545,7 @@ def _render_dataset_audit_md(
         f"excluded eval holdout: `{dataset_card['excluded_eval_holdout_count']}`)",
         "- **Trainable Exports:** "
         f"`sft_gold={exports['sft_gold_count']}`, "
+        f"`cold_start_sft={exports.get('cold_start_sft_count', 0)}`, "
         f"`frontier_distill_sft={exports['frontier_distill_sft_count']}`, "
         f"`mode_a_seeds={exports['mode_a_seeds_count']}`, "
         f"`dpo_pairs={exports['dpo_pairs_count']}`, "
@@ -1583,11 +1683,13 @@ def export_rl_datasets(
     holdout_audit_path = out_root / "eval_holdout_audit.jsonl"
     _write_jsonl(holdout_audit_path, [r.to_dict() for r in holdout_records])
 
-    # Export strictly trainable records into the 5 RL/SFT files
+    # Export strictly trainable records into the RL/SFT files
     sft_rows, mode_a_rows, dpo_rows, hindsight_rows, frontier_distill_rows = _build_rl_export_buckets(
         trainable_records, arch=arch
     )
+    cold_start_sft_rows = _build_cold_start_sft_rows(trainable_records, arch=arch)
     _write_jsonl(out_root / "sft_gold.jsonl", sft_rows)
+    _write_jsonl(out_root / "cold_start_sft.jsonl", cold_start_sft_rows)
     _write_jsonl(out_root / "mode_a_seeds.jsonl", mode_a_rows)
     _write_jsonl(out_root / "dpo_pairs.jsonl", dpo_rows)
     _write_jsonl(out_root / "contrastive_hindsight.jsonl", hindsight_rows)
@@ -1595,7 +1697,7 @@ def export_rl_datasets(
 
     holdout_leaked = sum(
         1
-        for row in (*sft_rows, *mode_a_rows, *dpo_rows, *hindsight_rows, *frontier_distill_rows)
+        for row in (*sft_rows, *cold_start_sft_rows, *mode_a_rows, *dpo_rows, *hindsight_rows, *frontier_distill_rows)
         if row.get("dataset_split") == "halobench_eval_holdout"
         or (row.get("target_id") or row.get("problem_id")) in exclusion_ids
     )
@@ -1652,6 +1754,7 @@ def export_rl_datasets(
         },
         "exports": {
             "sft_gold_count": len(sft_rows),
+            "cold_start_sft_count": len(cold_start_sft_rows),
             "mode_a_seeds_count": len(mode_a_rows),
             "dpo_pairs_count": len(dpo_rows),
             "contrastive_hindsight_count": len(hindsight_rows),

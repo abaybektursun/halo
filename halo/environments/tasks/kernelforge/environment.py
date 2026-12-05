@@ -100,14 +100,25 @@ def extract_python_source(text: str) -> str | None:
         return None
     matches = _PYTHON_BLOCK_RE.findall(text)
     if matches:
-        stripped = [m.strip() for m in matches]
-        model_new_triton = [m for m in stripped if "class ModelNew" in m and "@triton.jit" in m]
-        if model_new_triton:
-            return model_new_triton[-1]
-        model_new_only = [m for m in stripped if "class ModelNew" in m]
-        if model_new_only:
-            return model_new_only[-1]
-        return stripped[-1]
+        stripped = [m.strip() for m in matches if m.strip()]
+        if stripped:
+            model_new_triton = [m for m in stripped if "class ModelNew" in m and "@triton.jit" in m]
+            if model_new_triton:
+                return model_new_triton[-1]
+            model_new_only = [m for m in stripped if "class ModelNew" in m]
+            if model_new_only:
+                return model_new_only[-1]
+            # Avoid grabbing indented/broken pseudocode snippets from prose when no ModelNew block exists.
+            valid_blocks: list[str] = []
+            for blk in stripped:
+                try:
+                    ast.parse(blk)
+                except SyntaxError:
+                    continue
+                valid_blocks.append(blk)
+            if valid_blocks:
+                return valid_blocks[-1]
+            return None
     if "class ModelNew" in text and "@triton.jit" in text:
         # Handle an unclosed ```python fence cleanly so Turn-1 Code_0 never has double fences.
         cleaned = re.sub(r"^\s*```(?:python|py)?\s*\n", "", text.strip(), count=1, flags=re.IGNORECASE)

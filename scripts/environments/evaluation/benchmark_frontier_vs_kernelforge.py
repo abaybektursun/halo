@@ -1647,9 +1647,10 @@ class OpenAIFrontierGenerator:
             self.api_key = _load_env_or_dotenv("OPENAI_API_KEY")
 
         self.max_tokens = int(max_tokens)
-        if self._is_gemini and self.max_tokens < 16384:
-            # Gemini 2.5/3.x thinking models count internal reasoning tokens against max_tokens.
-            self.max_tokens = 16384
+        if self._is_gemini and self.max_tokens < 24576:
+            # Gemini 2.5/3.x thinking models count internal reasoning tokens against max_tokens;
+            # 24576 prevents mid-code truncation on complex forward+backward kernels.
+            self.max_tokens = 24576
         self.reasoning_effort: str | None = "medium" if self._is_gemini else None
         self.temperature = temperature
         self.request_timeout = float(request_timeout)
@@ -1840,13 +1841,24 @@ class LocalInklingCandidateGenerator:
                 gen_kwargs["prescriber_code_cap"] = max(512, self.max_tokens - self.think_cap)
             try:
                 gen_params = inspect.signature(gen_cls).parameters
-                accepts_suppress = "suppress_tool_calls" in gen_params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in gen_params.values()
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in gen_params.values())
+                accepts_suppress = "suppress_tool_calls" in gen_params or has_varkw
+                accepts_compile_buckets = (
+                    ("compile_bucket_sizes" in gen_params and "compile_prompt_bucket_sizes" in gen_params)
+                    or has_varkw
                 )
             except (TypeError, ValueError):
                 accepts_suppress = True
+                accepts_compile_buckets = False
             if accepts_suppress:
                 gen_kwargs["suppress_tool_calls"] = self.suppress_tool_calls
+            if self.compile_decode_mode and accepts_compile_buckets:
+                # Pad all prompts <= 4096 into one fixed compile bucket so warmup compiles the exact
+                # Inductor StaticCache graph reused across every HaloBench target without mid-timer recompiles.
+                max_prompt_room = max(1024, self.max_cache_len - self.max_tokens)
+                prompt_bucket = min(4096, max_prompt_room)
+                gen_kwargs["compile_bucket_sizes"] = (self.batch_size,)
+                gen_kwargs["compile_prompt_bucket_sizes"] = (prompt_bucket,)
             self._generator = gen_cls(model, tokenizer, **gen_kwargs)
         return self._generator
 
@@ -1963,7 +1975,22 @@ class LocalInklingCandidateGenerator:
                 gen.batch_size = eff_bs
             if hasattr(gen, "system_prompt"):
                 gen.system_prompt = _build_halobench_system_prompt()
-            dummy_prompts = ["Emit `pass`."] * eff_bs
+            # Use a realistic ~2,400-token synthetic refinement prompt so torch.compile warms the
+            # exact prompt-width bucket (e.g. pw=4096, bs=eff_bs) used during live HaloBench rounds.
+            warmup_block = (
+                "Optimize `class ModelNew(nn.Module)` with a fused `@triton.jit` kernel.\n"
+                "```python\n"
+                "import torch, triton, triton.language as tl\n"
+                "class Model(torch.nn.Module):\n"
+                "    def forward(self, x, y):\n"
+                "        return (x * torch.sigmoid(y)).to(x.dtype)\n"
+                "```\n"
+                "<privileged_compiler_feedback>\n"
+                "parity: PASS | speedup=0.92x | spills=0 | vec4_ratio=1.00\n"
+                "</privileged_compiler_feedback>\n"
+            )
+            dummy_prompt = warmup_block * 24
+            dummy_prompts = [dummy_prompt] * eff_bs
             model_obj = getattr(gen, "model", None)
             disable_fn = getattr(model_obj, "disable_adapter", None) if self.use_base_via_disable_adapter else None
             if callable(disable_fn):
@@ -2375,12 +2402,14 @@ class ZygoteCandidateEvaluator:
         whitecircle_scorer: Any = None,
         eval_timeout_s: float | None = None,
         allow_hybrid_cublas_triton: bool = True,
+        require_backward_in_tier2: bool = False,
     ) -> None:
         self.pool = pool
         self.max_tier = int(max_tier)
         self.whitecircle_scorer = whitecircle_scorer
         self.eval_timeout_s = eval_timeout_s
         self.allow_hybrid_cublas_triton = bool(allow_hybrid_cublas_triton)
+        self.require_backward_in_tier2 = bool(require_backward_in_tier2)
 
     def prewarm_target(
         self,
@@ -2393,12 +2422,14 @@ class ZygoteCandidateEvaluator:
             return None
         pool_timeout = float(getattr(self.pool, "eval_timeout_s", 40.0) or 40.0)
         eff_timeout = max(180.0, float(self.eval_timeout_s or 0.0), pool_timeout)
-        return prewarm_fn(
-            target.reference_code,
-            allow_tf32=budget.allow_tf32,
-            compiled_ref_mode=budget.compiled_ref_mode,
-            timeout_s=eff_timeout,
-        )
+        pw_kwargs: dict[str, Any] = {
+            "allow_tf32": budget.allow_tf32,
+            "compiled_ref_mode": budget.compiled_ref_mode,
+            "timeout_s": eff_timeout,
+        }
+        if _supports_kwarg(prewarm_fn, "diff_mode"):
+            pw_kwargs["diff_mode"] = target.diff_mode
+        return prewarm_fn(target.reference_code, **pw_kwargs)
 
     def evaluate(
         self,
@@ -2427,6 +2458,8 @@ class ZygoteCandidateEvaluator:
         }
         if _supports_kwarg(self.pool.verify_tiered, "allow_hybrid_cublas_triton"):
             vt_kwargs["allow_hybrid_cublas_triton"] = eff_allow_hybrid
+        if _supports_kwarg(self.pool.verify_tiered, "require_backward_in_tier2"):
+            vt_kwargs["require_backward_in_tier2"] = self.require_backward_in_tier2
         res = self.pool.verify_tiered(**vt_kwargs)
         verify_s = time.perf_counter() - t0
         res_map = res if isinstance(res, Mapping) else {}
@@ -3613,7 +3646,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target-arch", default="SM90", help="Target GPU arch for exported specs and runs.")
     parser.add_argument("--summarize-traces", default=None, help="Path to recorded 3-arm trace JSON.")
     parser.add_argument("--run-benchmark", action="store_true", help="Execute live 3-arm matched-budget runner.")
-    parser.add_argument("--seeds", default="42,43,44", help="Comma-separated seeds for --run-benchmark.")
+    parser.add_argument(
+        "--seeds",
+        nargs="+",
+        default=["42,43,44"],
+        help="Seeds for --run-benchmark (accepts comma-separated like '42,43,44' or space-separated like '42 43 44').",
+    )
     parser.add_argument("--max-rounds", type=int, default=24, help="Max rounds per arm per target per seed.")
     parser.add_argument("--max-wall-clock-s", type=float, default=180.0, help="Matched wall-clock cap (s).")
     parser.add_argument("--max-total-usd", type=float, default=0.50, help="Matched all-in USD cap.")
@@ -3809,7 +3847,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.run_benchmark:
-        seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+        raw_seeds = [args.seeds] if isinstance(args.seeds, str) else list(args.seeds)
+        seeds = [int(tok.strip()) for item in raw_seeds for tok in str(item).split(",") if tok.strip()]
         budget = MatchedBudgetSpec.for_frontier_model(
             args.frontier_model,
             max_wall_clock_s=args.max_wall_clock_s,

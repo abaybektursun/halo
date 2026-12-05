@@ -127,9 +127,9 @@ def resolve_verifier_hardware_spec(arch: str | tuple[int, int] | list[int]) -> H
 
 
 def _ast_compat_arch(arch_key: str) -> TargetHardware:
-    """Map Blackwell SM100/SM120 to SM90 when invoking search_space helpers expecting SM89|SM90."""
+    """Map Blackwell SM120 to SM90 when invoking search_space helpers expecting SM89|SM90|SM100."""
     hw = resolve_verifier_hardware_spec(arch_key)
-    if hw.arch_key in ("SM100", "SM120"):
+    if hw.arch_key == "SM120":
         return "SM90"
     return hw.arch_key  # type: ignore[return-value]
 
@@ -3631,8 +3631,6 @@ def _worker_main_loop(
                 ref_mod = ref_module.Model(*ref_init_args).to(device).eval()
                 torch.manual_seed(seed)
                 base_inputs = _to_device_inputs(ref_module.get_inputs())
-                ref_param_bytes = sum(p.numel() * p.element_size() for p in ref_mod.parameters())
-                pre_import_alloc = int(torch.cuda.memory_allocated())
                 elem_bytes = _infer_elem_bytes(
                     ref_src,
                     base_inputs=base_inputs,
@@ -3680,12 +3678,13 @@ def _worker_main_loop(
                             else t
                             for t in base_inputs
                         ]
+                        ref_pre_alloc = int(torch.cuda.memory_allocated())
                         ref_hbm_rep = measure_saved_hbm_bytes(
                             ref_mod,
                             ref_hbm_inputs,
                             candidate_source=None,
-                            pre_import_alloc_bytes=pre_import_alloc,
-                            ref_param_bytes=ref_param_bytes,
+                            pre_import_alloc_bytes=ref_pre_alloc,
+                            ref_param_bytes=0,
                             require_cuda=True,
                         )
                         ref_hbm_bytes_p = int(ref_hbm_rep.get("saved_hbm_bytes", 0))

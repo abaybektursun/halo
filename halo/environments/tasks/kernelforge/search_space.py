@@ -47,7 +47,7 @@ BottleneckClass = Literal[
     "l2_tile_reuse",
     "grouped_gemm_epilogue",
 ]
-TargetHardware = Literal["SM89", "SM90"]
+TargetHardware = Literal["SM89", "SM90", "SM100"]
 
 
 @dataclass(frozen=True)
@@ -120,23 +120,46 @@ HARDWARE_SPECS: dict[TargetHardware, HardwareSpec] = {
         supports_wgmma=True,
         min_dot_bm=64,
     ),
+    "SM100": HardwareSpec(
+        arch_key="SM100",
+        ptx_arch="sm100",
+        device_name="NVIDIA B200",
+        sm_count=148,
+        max_threads_per_sm=2048,
+        max_warps_per_sm=64,
+        max_blocks_per_sm=32,
+        max_regs_per_sm=65536,
+        max_regs_per_thread=255,
+        reg_alloc_unit=256,
+        max_shared_bytes_per_sm=233472,
+        l2_cache_bytes=126 * 1024 * 1024,
+        l2_flush_min_bytes=256 * 1024 * 1024,
+        hbm_bw_gbps=8000.0,
+        fp16_bf16_tc_tflops=2250.0,
+        fp64_ratio=1.0 / 2.0,
+        supports_wgmma=True,
+        min_dot_bm=64,
+    ),
 }
 
 
 def resolve_hardware_spec(arch: str | tuple[int, int] | list[int]) -> HardwareSpec:
-    """Resolve SM89/L40S/sm89/(8,9) or SM90/H100/sm90/(9,0) to a HardwareSpec."""
+    """Resolve SM89/L40S/sm89/(8,9), SM90/H100/sm90/(9,0), or SM100/B200/sm100/(10,0) to a HardwareSpec."""
     if isinstance(arch, (tuple, list)) and len(arch) == 2:
-        key = f"SM{int(arch[0])}{int(arch[1])}"
+        major, minor = int(arch[0]), int(arch[1])
+        key = "SM100" if major == 10 else f"SM{major}{minor}"
     else:
-        norm = str(arch).strip().upper().replace("_", "")
+        norm = str(arch).strip().upper().replace("_", "").replace("-", "").replace(" ", "")
         if norm in ("L40S", "ADA", "SM89"):
             key = "SM89"
-        elif norm in ("H100", "H100!", "HOPPER", "SM90", "SM90A"):
+        elif norm in ("H100", "H100!", "H200", "HOPPER", "SM90", "SM90A"):
             key = "SM90"
+        elif norm in ("B100", "B200", "GB200", "BLACKWELL", "SM100", "SM100A", "SM103", "SM103A"):
+            key = "SM100"
         else:
             key = norm
     if key not in HARDWARE_SPECS:
-        raise ValueError(f"Unsupported hardware spec {arch!r}; expected SM89 or SM90")
+        raise ValueError(f"Unsupported hardware spec {arch!r}; expected SM89, SM90, or SM100")
     return HARDWARE_SPECS[key]
 
 
@@ -165,7 +188,7 @@ STRATEGIST_PLAN_JSON_SCHEMA: dict[str, Any] = {
                 "grouped_gemm_epilogue",
             ],
         },
-        "target_hardware": {"type": "string", "enum": ["SM89", "SM90"]},
+        "target_hardware": {"type": "string", "enum": ["SM89", "SM90", "SM100"]},
         "layout_family": {"type": "string", "enum": list(LAYOUT_FAMILIES)},
         "uses_tl_dot": {"type": "boolean"},
         "fusion_boundary": {"type": "string"},
@@ -1626,20 +1649,20 @@ def _check_triton_jit_fn(
                     f"miscompiles % 64 == 0 vocab reductions in Triton 3.9; put '{carg}' in do_not_specialize"
                 )
                 (violations if strict_silicon_lessons else warnings).append(msg)
-    if uses_dot and target_arch == "SM90":
+    if uses_dot and target_arch in ("SM90", "SM100"):
         for bm_name in ("BLOCK_M", "BM"):
             val = constexpr_args.get(bm_name)
             if val is not None and val < 64:
                 msg = (
-                    f"Silicon Lesson #2 violation on SM90 in '{node.name}': {bm_name}={val} < 64 "
-                    f"forces slow mma.sync instead of Hopper wgmma.mma_async"
+                    f"Silicon Lesson #2 violation on {target_arch} in '{node.name}': {bm_name}={val} < 64 "
+                    f"forces slow mma.sync instead of Tensor Core wgmma/tcgen05"
                 )
                 (violations if strict_silicon_lessons else warnings).append(msg)
         for bm_val in bm_autotune_vals:
             if bm_val < 64:
                 msg = (
-                    f"Silicon Lesson #2 violation on SM90 in '{node.name}': autotune BLOCK_M={bm_val} < 64 "
-                    f"drops off Hopper wgmma"
+                    f"Silicon Lesson #2 violation on {target_arch} in '{node.name}': autotune BLOCK_M={bm_val} < 64 "
+                    f"drops off Tensor Core wgmma/tcgen05"
                 )
                 (violations if strict_silicon_lessons else warnings).append(msg)
 
@@ -2309,6 +2332,15 @@ def validate_kernel_ast(
         for stmt in tree.body
         if isinstance(stmt, ast.FunctionDef) and stmt.name not in launchable_kernel_names
     }
+    top_level_class_methods: dict[str, dict[str, ast.FunctionDef]] = {
+        stmt.name: {
+            item.name: item
+            for item in stmt.body
+            if isinstance(item, ast.FunctionDef) and item.name not in launchable_kernel_names
+        }
+        for stmt in tree.body
+        if isinstance(stmt, ast.ClassDef)
+    }
 
     def _extract_launch_arg_target_vars(expr: ast.AST) -> set[str]:
         if isinstance(expr, ast.Name):
@@ -2465,21 +2497,35 @@ def validate_kernel_ast(
                 )
             return set()
 
-        def _resolve_helper_call(func_expr: ast.AST) -> tuple[ast.FunctionDef, bool] | None:
+        def _resolve_helper_call(
+            func_expr: ast.AST,
+        ) -> tuple[ast.FunctionDef, bool, dict[str, ast.FunctionDef]] | None:
             if isinstance(func_expr, ast.Name):
                 if func_expr.id in nested_fns:
-                    return nested_fns[func_expr.id], False
+                    return nested_fns[func_expr.id], False, cls_methods
                 if func_expr.id in top_level_nonjit_fns:
-                    return top_level_nonjit_fns[func_expr.id], False
+                    return top_level_nonjit_fns[func_expr.id], False, cls_methods
             elif isinstance(func_expr, ast.Attribute) and isinstance(func_expr.value, ast.Name):
                 if func_expr.value.id in ("self", "cls") and func_expr.attr in cls_methods:
                     fn_def = cls_methods[func_expr.attr]
                     if fn_def.name not in launchable_kernel_names:
-                        return fn_def, not _is_staticmethod_fn(fn_def)
+                        return fn_def, not _is_staticmethod_fn(fn_def), cls_methods
                 elif func_expr.value.id == "ModelNew" and func_expr.attr in cls_methods:
                     fn_def = cls_methods[func_expr.attr]
                     if fn_def.name not in launchable_kernel_names:
-                        return fn_def, False
+                        return fn_def, False, cls_methods
+                elif func_expr.value.id in top_level_class_methods:
+                    target_methods = top_level_class_methods[func_expr.value.id]
+                    if func_expr.attr == "apply" and "forward" in target_methods:
+                        fn_def = target_methods["forward"]
+                        f_pos = [a.arg for a in list(fn_def.args.posonlyargs) + list(fn_def.args.args)]
+                        has_ctx = bool(f_pos) and (
+                            "setup_context" not in target_methods or f_pos[0] in ("ctx", "context")
+                        )
+                        return fn_def, has_ctx, target_methods
+                    if func_expr.attr in target_methods:
+                        fn_def = target_methods[func_expr.attr]
+                        return fn_def, False, target_methods
             return None
 
         def _eval_expr(
@@ -2625,7 +2671,7 @@ def validate_kernel_ast(
                 # Case 2: Helper method or top-level/nested Python function
                 helper = _resolve_helper_call(expr.func)
                 if helper is not None:
-                    callee_fn, is_bound = helper
+                    callee_fn, is_bound, callee_cls_methods = helper
                     pos_res = [_eval_expr(a, touched, c_vars, aliases, cbools, kaliases) for a in expr.args]
                     kw_res = {
                         kw.arg: _eval_expr(kw.value, touched, c_vars, aliases, cbools, kaliases)
@@ -2641,7 +2687,7 @@ def validate_kernel_ast(
                     c_kw = frozenset(k for k, (t, c) in kw_res.items() if not t and c)
                     sub_res = _analyze_nonjit_fn(
                         callee_fn,
-                        cls_methods=cls_methods,
+                        cls_methods=callee_cls_methods,
                         tainted_param_indices=t_idx,
                         tainted_param_names=t_kw,
                         cublas_param_indices=c_idx,

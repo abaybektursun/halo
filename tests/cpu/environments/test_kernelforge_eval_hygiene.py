@@ -15,6 +15,7 @@ from halo.environments.tasks.kernelforge.environment import (
     KernelForgeEnvironment,
     extract_python_source,
 )
+from halo.environments.tasks.kernelforge.search_space import resolve_hardware_spec, validate_kernel_ast
 from scripts.environments.inference import eval_kernelforge
 from scripts.environments.preparation import prepare_kernelforge_suites
 
@@ -516,6 +517,145 @@ def test_submission_yaml_hygiene_cutoff_date_cache_len_and_string_extra() -> Non
     assert isinstance(extra, dict) and len(extra) > 0
     for key, val in extra.items():
         assert isinstance(val, str), f"competition/submission.yaml extra[{key!r}] must be str, got {type(val).__name__}"
+
+
+def test_sm100_cross_module_integration() -> None:
+    """SM100 accepted by eval_kernelforge/prepare_kernelforge_suites must work end-to-end across search_space & env."""
+    hw = resolve_hardware_spec("SM100")
+    assert hw.arch_key == "SM100"
+    assert hw.supports_wgmma is True
+    assert hw.min_dot_bm == 64
+    assert resolve_hardware_spec("B200").arch_key == "SM100"
+    assert resolve_hardware_spec((10, 0)).arch_key == "SM100"
+
+    env = KernelForgeEnvironment(target_arch="SM100")
+    assert env.target_arch == "SM100"
+
+    # Lesson #2 BLOCK_M < 64 with tl.dot must be rejected on SM100 just like SM90.
+    bad_sm100_dot = """import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+@triton.jit
+def _small_dot(a_ptr, b_ptr, c_ptr, BLOCK_M: tl.constexpr = 32):
+    a = tl.load(a_ptr + tl.arange(0, 32)[:, None] * 16 + tl.arange(0, 16)[None, :])
+    b = tl.load(b_ptr + tl.arange(0, 16)[:, None] * 16 + tl.arange(0, 16)[None, :])
+    c = tl.dot(a, b)
+    tl.store(c_ptr + tl.arange(0, 32)[:, None] * 16 + tl.arange(0, 16)[None, :], c)
+
+class ModelNew(nn.Module):
+    def forward(self, a, b):
+        c = torch.empty((32, 16), device=a.device, dtype=a.dtype)
+        _small_dot[(1,)](a, b, c, BLOCK_M=32)
+        return c
+"""
+    ast_res = validate_kernel_ast(bad_sm100_dot, target_arch="SM100")
+    assert ast_res.passed is False
+    assert any("Lesson #2" in v and "SM100" in v for v in ast_res.violations)
+
+    train_rows, eval_rows = prepare_kernelforge_suites.build_dataset_splits(
+        train_seed_start=1000,
+        train_count=2,
+        eval_seed_start=0,
+        eval_count=2,
+        target_arch="SM100",
+        scale_profile="small",
+        fmt="env",
+    )
+    assert len(train_rows) == 2 and len(eval_rows) == 2
+    assert all(r["target_arch"] == "SM100" for r in train_rows + eval_rows)
+
+
+def test_validate_kernel_ast_traces_autograd_function_apply_and_blocks_eager_cheat() -> None:
+    """Custom torch.autograd.Function.apply(...) must trace to forward() without allowing backward-only cheats."""
+    good_autograd = """import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+@triton.jit
+def _fwd_k(x_ptr, y_ptr, n, BLOCK: tl.constexpr = 128):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    v = tl.load(x_ptr + offs, mask=m, other=0.0)
+    tl.store(y_ptr + offs, v * 2.0, mask=m)
+
+@triton.jit
+def _bwd_k(g_ptr, gx_ptr, n, BLOCK: tl.constexpr = 128):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    v = tl.load(g_ptr + offs, mask=m, other=0.0)
+    tl.store(gx_ptr + offs, v * 2.0, mask=m)
+
+class ScaleFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        y = torch.empty_like(x)
+        n = x.numel()
+        _fwd_k[(triton.cdiv(n, 128),)](x, y, n)
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        gx = torch.empty_like(grad_out)
+        n = grad_out.numel()
+        _bwd_k[(triton.cdiv(n, 128),)](grad_out, gx, n)
+        return gx
+
+class ModelNew(nn.Module):
+    def forward(self, x):
+        return ScaleFn.apply(x)
+"""
+    res_good = validate_kernel_ast(good_autograd, target_arch="SM90", allow_hybrid_cublas_triton=True)
+    assert res_good.passed is True, res_good.violations
+    assert res_good.has_kernel_launch is True
+
+    cheat_backward_only = """import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+@triton.jit
+def _bwd_k(g_ptr, gx_ptr, n, BLOCK: tl.constexpr = 128):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    v = tl.load(g_ptr + offs, mask=m, other=0.0)
+    tl.store(gx_ptr + offs, v, mask=m)
+
+class CheatFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        return x * 2.0
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        gx = torch.empty_like(grad_out)
+        n = grad_out.numel()
+        _bwd_k[(triton.cdiv(n, 128),)](grad_out, gx, n)
+        return gx
+
+class ModelNew(nn.Module):
+    def forward(self, x):
+        return CheatFn.apply(x)
+"""
+    res_cheat = validate_kernel_ast(cheat_backward_only, target_arch="SM90", allow_hybrid_cublas_triton=True)
+    assert res_cheat.passed is False
+    assert res_cheat.has_kernel_launch is False
+
+
+def test_extract_python_source_ignores_indented_prose_pseudocode() -> None:
+    """Broken indented pseudocode fences without ModelNew must return None instead of causing SyntaxError."""
+    truncated_prose = (
+        "Let us think about precision:\n"
+        "```python\n"
+        "jsd_sum = tl.full([BLOCK_SIZE], 0.0, dtype=tl.float32)\n"
+        "    for offset in range(0, V, BLOCK_SIZE):\n"
+        "        jsd_sum += elem\n"
+        "```\n"
+        "Maybe float64?"
+    )
+    assert extract_python_source(truncated_prose) is None
 
 
 if __name__ == "__main__":

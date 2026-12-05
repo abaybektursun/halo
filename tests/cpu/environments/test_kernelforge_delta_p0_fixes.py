@@ -331,10 +331,10 @@ def test_halobench_never_latches_failing_seed_code_and_prewarms_compiled_decode(
             return {"overall": {"total_gen_tokens": self.real_calls * 32}}
 
         def __call__(self, prompts: list[str]) -> list[str]:
-            if prompts == ["Emit `pass`."]:
+            if self.max_tokens_override == 16:
                 self.warmup_calls += 1
                 call_order.append("local_warmup_decode")
-                return ["pass"]
+                return ["pass"] * len(prompts)
             self.real_calls += 1
             call_order.append(f"local_real_decode_{self.real_calls}")
             code = passing_r1_code if self.real_calls == 1 else passing_r2_code
@@ -613,3 +613,7 @@ def test_thm_e9_max_norm_length_2_preserves_sign_at_norm_think_len_1_8() -> None
         kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
         assert "max_norm_length" in kw, f"Missing max_norm_length kwarg at line {call.lineno}"
         assert isinstance(kw["max_norm_length"], ast.Constant) and float(kw["max_norm_length"].value) == 2.0
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

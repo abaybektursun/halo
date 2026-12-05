@@ -741,6 +741,13 @@ def _parse_int_csv(raw: str | None) -> tuple[int, ...] | None:
     return vals or None
 
 
+def _non_negative_int(value: str) -> int:
+    ival = int(value)
+    if ival < 0:
+        raise argparse.ArgumentTypeError(f"Expected non-negative integer, got {value!r}")
+    return ival
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Evaluate KernelForge-SDPG policies on PyTorch Op-DAG tasks.")
     p.add_argument("--dataset", required=True, help="JSONL eval split produced by generate_kernelforge_dataset.py.")
@@ -779,8 +786,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--max_cache_len",
         type=int,
-        default=5120,
-        help="StaticCache max_cache_len when --compile_decode is active (default: 5120).",
+        default=7168,
+        help="StaticCache max_cache_len when --compile_decode is active (default: 7168).",
     )
     p.add_argument("--general_check_jsonl", default=None, help="Optional Gate #4 general check JSONL to score alongside.")
     p.add_argument("--training_config", default=None, help="Optional YAML contract for rollout sampling defaults.")
@@ -806,12 +813,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--portfolio_size",
         "--num_plans",
         dest="portfolio_size",
-        type=int,
+        type=_non_negative_int,
         default=3,
-        choices=[0, 3],
-        help="Prescriber plan count in {0, 3} (0 toggles single-agent Markovian baseline, 3 enables k=3 + NULL_PLAN).",
+        help="Prescriber plan count >= 0 (0 toggles single-agent Markovian baseline; k >= 1 enables k plans + NULL_PLAN).",
     )
-    p.add_argument("--target_arch", default="SM89", choices=["SM89", "SM90"], help="Target GPU architecture (SM89 or SM90).")
+    p.add_argument(
+        "--target_arch",
+        default="SM90",
+        choices=["SM89", "SM90", "SM100"],
+        help="Target GPU architecture (SM89, SM90, or SM100; default: SM90).",
+    )
+    p.add_argument(
+        "--allow_tf32",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable TF32 tensor cores for FP32 cuBLAS/Inductor verification and timing (default: True; use --no-allow_tf32 for strict IEEE FP32).",
+    )
+    p.add_argument(
+        "--allow_hybrid_cublas_triton",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Allow hybrid cuBLAS GEMM + Triton epilogue kernels in AST/verifier checks (default: False).",
+    )
     p.add_argument("--solve_speedup_threshold", type=float, default=1.0, help="Minimum speedup vs torch.compile required to count as solved.")
     p.add_argument("--l2_flush_mb", type=int, default=160, help="Cold L2 cache flush buffer size in MiB (must exceed L2 capacity).")
     p.add_argument("--max_turns", type=int, default=None, help="Maximum tool interaction turns per episode in endpoint mode.")
@@ -893,6 +916,8 @@ def main() -> None:
         target_arch=arch,
         solve_speedup_threshold=args.solve_speedup_threshold,
         l2_flush_mb=args.l2_flush_mb,
+        allow_tf32=bool(args.allow_tf32),
+        allow_hybrid_cublas_triton=bool(args.allow_hybrid_cublas_triton),
         **(({"max_turns": args.max_turns}) if args.max_turns is not None else {}),
     )
     hf_model_obj = None
@@ -908,6 +933,8 @@ def main() -> None:
             payload: dict[str, Any] = {
                 "target_arch": arch,
                 "mode": "offline_predictions",
+                "allow_tf32": bool(args.allow_tf32),
+                "allow_hybrid_cublas_triton": bool(args.allow_hybrid_cublas_triton),
                 "summary": summary,
                 "records": records,
                 "timing_s": {
@@ -968,6 +995,8 @@ def main() -> None:
             payload: dict[str, Any] = {
                 "target_arch": arch,
                 "mode": args.mode,
+                "allow_tf32": bool(args.allow_tf32),
+                "allow_hybrid_cublas_triton": bool(args.allow_hybrid_cublas_triton),
                 "num_plans": args.portfolio_size,
                 "swarm_refine_turn1": bool(args.swarm_refine_turn1),
                 "swarm_speed_threshold": float(args.swarm_speed_threshold),
@@ -1097,24 +1126,42 @@ def main() -> None:
                     )
                 )
                 report(results, num_samples=args.num_samples, title=f"kernelforge ({arch}, seed={seed})")
-                seed_records = [
-                    {
-                        "id": r.get("id"),
-                        "reward": float(r.get("reward", 0.0)),
-                        "solve_rate": float((r.get("metrics") or {}).get(SOLVE_RATE_KEY, 0.0)),
-                        "ast_passed": bool((r.get("metrics") or {}).get("outcome/ast_pass", 0.0) >= 1.0),
-                        "correctness_passed": bool(
-                            (r.get("metrics") or {}).get("outcome/correctness_pass", 0.0) >= 1.0
-                        ),
-                        "fast_1_0": bool((r.get("metrics") or {}).get("outcome/fast_1_0", 0.0) >= 1.0),
-                        "fast_1_2": bool((r.get("metrics") or {}).get("outcome/fast_1_2", 0.0) >= 1.0),
-                        "fast_1_5": bool((r.get("metrics") or {}).get("outcome/fast_1_5", 0.0) >= 1.0),
-                        "speedup_vs_compile": float((r.get("metrics") or {}).get("outcome/speedup_vs_compile", 0.0)),
-                    }
-                    for r in results
-                ]
-                per_seed[seed] = summarize_kernelforge_outcomes(seed_records)
-            payload = {"target_arch": arch, "mode": "endpoint_rollouts", "per_seed": per_seed}
+                row_specs_by_id = {
+                    str(row.get("id") or f"row_{i}"): _row_to_spec(row, arch, i)
+                    for i, row in enumerate(dataset_rows)
+                }
+                seed_records = []
+                for r in results:
+                    rid = str(r.get("id") or "")
+                    spec_i = row_specs_by_id.get(rid, {})
+                    seed_records.append(
+                        {
+                            "id": r.get("id"),
+                            "family": str(spec_i.get("family") or ""),
+                            "bottleneck_class": str(spec_i.get("bottleneck_class") or ""),
+                            "dtype": _normalize_dtype_str(spec_i.get("dtype")),
+                            "reward": float(r.get("reward", 0.0)),
+                            "solve_rate": float((r.get("metrics") or {}).get(SOLVE_RATE_KEY, 0.0)),
+                            "ast_passed": bool((r.get("metrics") or {}).get("outcome/ast_pass", 0.0) >= 1.0),
+                            "correctness_passed": bool(
+                                (r.get("metrics") or {}).get("outcome/correctness_pass", 0.0) >= 1.0
+                            ),
+                            "fast_1_0": bool((r.get("metrics") or {}).get("outcome/fast_1_0", 0.0) >= 1.0),
+                            "fast_1_2": bool((r.get("metrics") or {}).get("outcome/fast_1_2", 0.0) >= 1.0),
+                            "fast_1_5": bool((r.get("metrics") or {}).get("outcome/fast_1_5", 0.0) >= 1.0),
+                            "speedup_vs_compile": float((r.get("metrics") or {}).get("outcome/speedup_vs_compile", 0.0)),
+                        }
+                    )
+                seed_summary = summarize_kernelforge_outcomes(seed_records)
+                seed_summary["dual_ring1"] = summarize_dual_ring1(seed_records)
+                per_seed[seed] = seed_summary
+            payload = {
+                "target_arch": arch,
+                "mode": "endpoint_rollouts",
+                "allow_tf32": bool(args.allow_tf32),
+                "allow_hybrid_cublas_triton": bool(args.allow_hybrid_cublas_triton),
+                "per_seed": per_seed,
+            }
         if args.output_path:
             out_path = Path(args.output_path)
             out_path.parent.mkdir(parents=True, exist_ok=True)

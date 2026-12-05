@@ -1998,5 +1998,97 @@ def test_interrupted_arm_resume_dedup_multiseed_budget_survivorship_geomean_and_
         assert torch.equal(peft_model.layer.base_layer.weight, initial_w)
 
 
+def test_zygote_evaluator_prewarm_diff_mode_backward_flag_and_cli_seeds(tmp_path: Path) -> None:
+    """Verify ZygoteCandidateEvaluator forwards target.diff_mode & require_backward_in_tier2, and CLI accepts space/comma --seeds."""
+    targets = build_halo_unfused_targets()
+    fwd_only_target = targets["head_logprobs_softcap_tile"]
+    diff_target = targets["muse_spark_residual_gate"]
+    assert fwd_only_target.diff_mode == "forward_only"
+    assert diff_target.diff_mode == "differentiable_fb"
+
+    prewarm_calls: list[dict[str, Any]] = []
+    verify_calls: list[dict[str, Any]] = []
+
+    class _SpyPool:
+        eval_timeout_s = 60.0
+
+        def prewarm_baseline(
+            self,
+            reference_code: str,
+            *,
+            allow_tf32: bool = True,
+            compiled_ref_mode: str = "max-autotune-no-cudagraphs",
+            timeout_s: float = 180.0,
+            diff_mode: str = "differentiable_fb",
+        ) -> dict[str, Any]:
+            prewarm_calls.append({"diff_mode": diff_mode, "allow_tf32": allow_tf32, "timeout_s": timeout_s})
+            return {"baseline_ms": 1.0, "ref_hbm_bytes": 0, "cached": False}
+
+        def verify_tiered(
+            self,
+            *,
+            require_backward_in_tier2: bool = False,
+            allow_hybrid_cublas_triton: bool = False,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            verify_calls.append({
+                "require_backward_in_tier2": require_backward_in_tier2,
+                "allow_hybrid_cublas_triton": allow_hybrid_cublas_triton,
+                "diff_mode": kwargs.get("diff_mode"),
+            })
+            return {"passed": True, "tier2": {"speedup_vs_baseline": 1.2}}
+
+    ev = ZygoteCandidateEvaluator(_SpyPool(), require_backward_in_tier2=True)
+    ev.prewarm_target(fwd_only_target, TIER_A_BUDGET_SPEC)
+    ev.prewarm_target(diff_target, TIER_A_BUDGET_SPEC)
+    assert [c["diff_mode"] for c in prewarm_calls] == ["forward_only", "differentiable_fb"]
+
+    ev.evaluate(
+        target=diff_target,
+        candidate_code="class ModelNew: pass",
+        seed_code=None,
+        seed=42,
+        budget=TIER_A_BUDGET_SPEC,
+    )
+    assert verify_calls[-1]["require_backward_in_tier2"] is True
+    assert verify_calls[-1]["diff_mode"] == "differentiable_fb"
+
+    # CLI accepts BOTH space-separated (--seeds 42 43) and comma-separated (--seeds 42,43)
+    out_space = tmp_path / "space_seeds.json"
+    rc_space = main([
+        "--run-benchmark",
+        "--dry-run",
+        "--target-ids",
+        "muse_spark_residual_gate",
+        "--seeds",
+        "42",
+        "43",
+        "--max-rounds",
+        "1",
+        "--out",
+        str(out_space),
+    ])
+    assert rc_space == 0
+    payload_space = json.loads(out_space.read_text(encoding="utf-8"))
+    assert payload_space["multiseed_summary"]["per_target"]["muse_spark_residual_gate"]["seeds"] == [42, 43]
+
+    out_comma = tmp_path / "comma_seeds.json"
+    rc_comma = main([
+        "--run-benchmark",
+        "--dry-run",
+        "--target-ids",
+        "muse_spark_residual_gate",
+        "--seeds",
+        "42,43",
+        "--max-rounds",
+        "1",
+        "--out",
+        str(out_comma),
+    ])
+    assert rc_comma == 0
+    payload_comma = json.loads(out_comma.read_text(encoding="utf-8"))
+    assert payload_comma["multiseed_summary"]["per_target"]["muse_spark_residual_gate"]["seeds"] == [42, 43]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

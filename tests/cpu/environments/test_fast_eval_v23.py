@@ -195,7 +195,7 @@ def test_merge_and_unload_helper_and_loader_and_eval_cli(monkeypatch: pytest.Mon
     assert args_default.no_merge_adapter is False
     assert args_default.compile_buckets is None
     assert args_default.compile_prompt_buckets is None
-    assert args_default.max_cache_len == 5120
+    assert args_default.max_cache_len == 7168
 
     args_custom = eval_kernelforge.parse_args(
         [
