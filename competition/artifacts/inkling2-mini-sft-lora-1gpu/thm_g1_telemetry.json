@@ -1,0 +1,870 @@
+{
+  "1024x1/head-1/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:07<02:54,  7.28s/it]12/05/2026 00:32:45 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 48/48 layer calls (tokens=1024, predicted_peak=64.60 GiB <= budget=116.77 GiB, step1_peak=50.90 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 48,
+      "total_calls": 48,
+      "tokens": 1024,
+      "predicted_peak_gib": 64.6,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 50.9,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 64.12,
+      "peak_allocated_gb": 64.01,
+      "step_time_seconds": 0.56
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 64.12,
+      "peak_allocated_gb": 64.01,
+      "step_time_seconds": 0.56
+    }
+  },
+  "1024x1/head-2/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:07<02:52,  7.17s/it]12/05/2026 00:34:01 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 48/48 layer calls (tokens=1024, predicted_peak=64.60 GiB <= budget=116.77 GiB, step1_peak=50.90 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 48,
+      "total_calls": 48,
+      "tokens": 1024,
+      "predicted_peak_gib": 64.6,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 50.9,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 64.12,
+      "peak_allocated_gb": 64.01,
+      "step_time_seconds": 0.55
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 64.12,
+      "peak_allocated_gb": 64.01,
+      "step_time_seconds": 0.56
+    }
+  },
+  "1024x1/head-3/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:07<02:53,  7.22s/it]12/05/2026 00:38:06 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 48/48 layer calls (tokens=1024, predicted_peak=64.60 GiB <= budget=116.77 GiB, step1_peak=50.90 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 48,
+      "total_calls": 48,
+      "tokens": 1024,
+      "predicted_peak_gib": 64.6,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 50.9,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 64.12,
+      "peak_allocated_gb": 64.01,
+      "step_time_seconds": 0.56
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 64.12,
+      "peak_allocated_gb": 64.01,
+      "step_time_seconds": 0.57
+    }
+  },
+  "1024x1/warm-up-head/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:19<07:54, 19.76s/it]12/05/2026 00:28:40 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 48/48 layer calls (tokens=1024, predicted_peak=64.60 GiB <= budget=116.77 GiB, step1_peak=50.90 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 48,
+      "total_calls": 48,
+      "tokens": 1024,
+      "predicted_peak_gib": 64.6,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 50.9,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 64.13,
+      "peak_allocated_gb": 64.01,
+      "step_time_seconds": 0.54
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 64.13,
+      "peak_allocated_gb": 64.01,
+      "step_time_seconds": 0.56
+    }
+  },
+  "1024x16/head-1/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:27<10:51, 27.13s/it]12/05/2026 00:39:44 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 9/48 layer calls (tokens=16384, predicted_peak=112.12 GiB <= budget=116.83 GiB, step1_peak=73.39 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 9,
+      "total_calls": 48,
+      "tokens": 16384,
+      "predicted_peak_gib": 112.12,
+      "budget_gib": 116.83,
+      "step1_peak_reported_gib": 73.39,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 2.74
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 2.74
+    }
+  },
+  "1024x16/head-2/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:09<03:46,  9.42s/it]12/05/2026 00:49:08 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 9/48 layer calls (tokens=16384, predicted_peak=112.12 GiB <= budget=116.83 GiB, step1_peak=73.39 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 9,
+      "total_calls": 48,
+      "tokens": 16384,
+      "predicted_peak_gib": 112.12,
+      "budget_gib": 116.83,
+      "step1_peak_reported_gib": 73.39,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.0,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 2.73
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.0,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 2.74
+    }
+  },
+  "1024x16/head-3/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:09<03:43,  9.30s/it]12/05/2026 00:51:18 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 9/48 layer calls (tokens=16384, predicted_peak=112.12 GiB <= budget=116.83 GiB, step1_peak=73.39 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 9,
+      "total_calls": 48,
+      "tokens": 16384,
+      "predicted_peak_gib": 112.12,
+      "budget_gib": 116.83,
+      "step1_peak_reported_gib": 73.39,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 2.73
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 2.73
+    }
+  },
+  "16384x1/head-1/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:10<04:14, 10.59s/it]12/05/2026 02:25:43 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 9/48 layer calls (tokens=16384, predicted_peak=112.19 GiB <= budget=116.77 GiB, step1_peak=73.40 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 9,
+      "total_calls": 48,
+      "tokens": 16384,
+      "predicted_peak_gib": 112.19,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 73.4,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.3,
+      "step_time_seconds": 4.04
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.3,
+      "step_time_seconds": 4.03
+    }
+  },
+  "16384x1/head-2/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:10<04:16, 10.71s/it]12/05/2026 02:28:26 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 9/48 layer calls (tokens=16384, predicted_peak=112.19 GiB <= budget=116.77 GiB, step1_peak=73.40 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 9,
+      "total_calls": 48,
+      "tokens": 16384,
+      "predicted_peak_gib": 112.19,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 73.4,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.3,
+      "step_time_seconds": 4.03
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.3,
+      "step_time_seconds": 4.03
+    }
+  },
+  "16384x1/head-3/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:10<04:11, 10.50s/it]12/05/2026 02:38:30 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 9/48 layer calls (tokens=16384, predicted_peak=112.19 GiB <= budget=116.77 GiB, step1_peak=73.40 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 9,
+      "total_calls": 48,
+      "tokens": 16384,
+      "predicted_peak_gib": 112.19,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 73.4,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.0,
+      "peak_allocated_gb": 106.3,
+      "step_time_seconds": 4.04
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.0,
+      "peak_allocated_gb": 106.3,
+      "step_time_seconds": 4.03
+    }
+  },
+  "2048x1/head-1/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:09<03:39,  9.14s/it]12/05/2026 00:58:32 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 48/48 layer calls (tokens=2048, predicted_peak=79.74 GiB <= budget=116.77 GiB, step1_peak=52.46 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 48,
+      "total_calls": 48,
+      "tokens": 2048,
+      "predicted_peak_gib": 79.74,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 52.46,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 78.92,
+      "peak_allocated_gb": 78.67,
+      "step_time_seconds": 0.58
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 78.92,
+      "peak_allocated_gb": 78.67,
+      "step_time_seconds": 0.59
+    }
+  },
+  "2048x1/head-2/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:07<02:53,  7.21s/it]12/05/2026 00:59:49 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 48/48 layer calls (tokens=2048, predicted_peak=79.74 GiB <= budget=116.77 GiB, step1_peak=52.46 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 48,
+      "total_calls": 48,
+      "tokens": 2048,
+      "predicted_peak_gib": 79.74,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 52.46,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 78.92,
+      "peak_allocated_gb": 78.67,
+      "step_time_seconds": 0.58
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 78.92,
+      "peak_allocated_gb": 78.67,
+      "step_time_seconds": 0.56
+    }
+  },
+  "2048x1/head-3/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:07<02:52,  7.18s/it]12/05/2026 01:03:55 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 48/48 layer calls (tokens=2048, predicted_peak=79.74 GiB <= budget=116.77 GiB, step1_peak=52.46 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 48,
+      "total_calls": 48,
+      "tokens": 2048,
+      "predicted_peak_gib": 79.74,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 52.46,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 78.92,
+      "peak_allocated_gb": 78.67,
+      "step_time_seconds": 0.58
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 78.92,
+      "peak_allocated_gb": 78.67,
+      "step_time_seconds": 0.58
+    }
+  },
+  "2048x8/head-1/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:20<08:22, 20.92s/it]12/05/2026 01:05:25 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 9/48 layer calls (tokens=16384, predicted_peak=112.12 GiB <= budget=116.83 GiB, step1_peak=73.39 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 9,
+      "total_calls": 48,
+      "tokens": 16384,
+      "predicted_peak_gib": 112.12,
+      "budget_gib": 116.83,
+      "step1_peak_reported_gib": 73.39,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 2.97
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 2.98
+    }
+  },
+  "2048x8/head-2/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:09<03:48,  9.53s/it]12/05/2026 01:14:35 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 9/48 layer calls (tokens=16384, predicted_peak=112.12 GiB <= budget=116.83 GiB, step1_peak=73.39 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 9,
+      "total_calls": 48,
+      "tokens": 16384,
+      "predicted_peak_gib": 112.12,
+      "budget_gib": 116.83,
+      "step1_peak_reported_gib": 73.39,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 2.97
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 2.99
+    }
+  },
+  "2048x8/head-3/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:09<03:49,  9.58s/it]12/05/2026 01:16:51 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 9/48 layer calls (tokens=16384, predicted_peak=112.12 GiB <= budget=116.83 GiB, step1_peak=73.39 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 9,
+      "total_calls": 48,
+      "tokens": 16384,
+      "predicted_peak_gib": 112.12,
+      "budget_gib": 116.83,
+      "step1_peak_reported_gib": 73.39,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 2.97
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 2.98
+    }
+  },
+  "32768x1/head-1/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:16<06:43, 16.82s/it]12/05/2026 02:41:18 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 2/48 layer calls (tokens=32768, predicted_peak=114.57 GiB <= budget=116.77 GiB, step1_peak=97.41 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 2,
+      "total_calls": 48,
+      "tokens": 32768,
+      "predicted_peak_gib": 114.57,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 97.41,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 104.7,
+      "peak_allocated_gb": 103.4,
+      "step_time_seconds": 10.18
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 104.7,
+      "peak_allocated_gb": 103.4,
+      "step_time_seconds": 10.18
+    }
+  },
+  "32768x1/head-2/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:16<06:31, 16.33s/it]12/05/2026 02:48:48 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 2/48 layer calls (tokens=32768, predicted_peak=114.57 GiB <= budget=116.77 GiB, step1_peak=97.41 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 2,
+      "total_calls": 48,
+      "tokens": 32768,
+      "predicted_peak_gib": 114.57,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 97.41,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 104.6,
+      "peak_allocated_gb": 103.4,
+      "step_time_seconds": 10.17
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 104.6,
+      "peak_allocated_gb": 103.4,
+      "step_time_seconds": 10.16
+    }
+  },
+  "32768x1/head-3/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:17<06:53, 17.22s/it]12/05/2026 02:54:04 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 2/48 layer calls (tokens=32768, predicted_peak=114.57 GiB <= budget=116.77 GiB, step1_peak=97.41 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 2,
+      "total_calls": 48,
+      "tokens": 32768,
+      "predicted_peak_gib": 114.57,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 97.41,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 104.6,
+      "peak_allocated_gb": 103.4,
+      "step_time_seconds": 10.18
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 104.6,
+      "peak_allocated_gb": 103.4,
+      "step_time_seconds": 10.18
+    }
+  },
+  "4096x1/head-1/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:07<03:03,  7.65s/it]12/05/2026 01:24:15 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 48/48 layer calls (tokens=4096, predicted_peak=109.25 GiB <= budget=116.77 GiB, step1_peak=55.38 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 48,
+      "total_calls": 48,
+      "tokens": 4096,
+      "predicted_peak_gib": 109.25,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 55.38,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.7,
+      "peak_allocated_gb": 107.2,
+      "step_time_seconds": 0.79
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.7,
+      "peak_allocated_gb": 107.2,
+      "step_time_seconds": 0.78
+    }
+  },
+  "4096x1/head-2/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:07<03:00,  7.53s/it]12/05/2026 01:25:38 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 48/48 layer calls (tokens=4096, predicted_peak=109.25 GiB <= budget=116.77 GiB, step1_peak=55.38 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 48,
+      "total_calls": 48,
+      "tokens": 4096,
+      "predicted_peak_gib": 109.25,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 55.38,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.7,
+      "peak_allocated_gb": 107.2,
+      "step_time_seconds": 0.8
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.7,
+      "peak_allocated_gb": 107.2,
+      "step_time_seconds": 0.78
+    }
+  },
+  "4096x1/head-3/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:07<02:57,  7.38s/it]12/05/2026 01:30:23 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 48/48 layer calls (tokens=4096, predicted_peak=109.25 GiB <= budget=116.77 GiB, step1_peak=55.38 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 48,
+      "total_calls": 48,
+      "tokens": 4096,
+      "predicted_peak_gib": 109.25,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 55.38,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.7,
+      "peak_allocated_gb": 107.2,
+      "step_time_seconds": 0.79
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.7,
+      "peak_allocated_gb": 107.2,
+      "step_time_seconds": 0.78
+    }
+  },
+  "4096x5/head-1/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:10<04:14, 10.62s/it]12/05/2026 01:31:48 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 7/48 layer calls (tokens=20480, predicted_peak=115.43 GiB <= budget=116.83 GiB, step1_peak=79.40 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 7,
+      "total_calls": 48,
+      "tokens": 20480,
+      "predicted_peak_gib": 115.43,
+      "budget_gib": 116.83,
+      "step1_peak_reported_gib": 79.4,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 109.2,
+      "peak_allocated_gb": 108.3,
+      "step_time_seconds": 3.98
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 109.2,
+      "peak_allocated_gb": 108.3,
+      "step_time_seconds": 3.98
+    }
+  },
+  "4096x5/head-2/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:10<04:12, 10.54s/it]12/05/2026 01:42:30 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 7/48 layer calls (tokens=20480, predicted_peak=115.43 GiB <= budget=116.83 GiB, step1_peak=79.40 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 7,
+      "total_calls": 48,
+      "tokens": 20480,
+      "predicted_peak_gib": 115.43,
+      "budget_gib": 116.83,
+      "step1_peak_reported_gib": 79.4,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 109.2,
+      "peak_allocated_gb": 108.3,
+      "step_time_seconds": 3.99
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 109.2,
+      "peak_allocated_gb": 108.3,
+      "step_time_seconds": 3.99
+    }
+  },
+  "4096x5/head-3/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:10<04:12, 10.53s/it]12/05/2026 01:45:11 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 7/48 layer calls (tokens=20480, predicted_peak=115.43 GiB <= budget=116.83 GiB, step1_peak=79.40 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 7,
+      "total_calls": 48,
+      "tokens": 20480,
+      "predicted_peak_gib": 115.43,
+      "budget_gib": 116.83,
+      "step1_peak_reported_gib": 79.4,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 109.3,
+      "peak_allocated_gb": 108.3,
+      "step_time_seconds": 3.98
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 109.3,
+      "peak_allocated_gb": 108.3,
+      "step_time_seconds": 3.99
+    }
+  },
+  "8192x1/head-1/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:08<03:19,  8.33s/it]12/05/2026 01:54:09 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 23/48 layer calls (tokens=8192, predicted_peak=115.97 GiB <= budget=116.77 GiB, step1_peak=61.39 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 23,
+      "total_calls": 48,
+      "tokens": 8192,
+      "predicted_peak_gib": 115.97,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 61.39,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 113.4,
+      "peak_allocated_gb": 112.9,
+      "step_time_seconds": 1.71
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 113.4,
+      "peak_allocated_gb": 112.9,
+      "step_time_seconds": 1.72
+    }
+  },
+  "8192x1/head-2/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:08<03:21,  8.40s/it]12/05/2026 01:55:55 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 23/48 layer calls (tokens=8192, predicted_peak=115.97 GiB <= budget=116.77 GiB, step1_peak=61.39 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 23,
+      "total_calls": 48,
+      "tokens": 8192,
+      "predicted_peak_gib": 115.97,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 61.39,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 113.4,
+      "peak_allocated_gb": 112.9,
+      "step_time_seconds": 1.71
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 113.4,
+      "peak_allocated_gb": 112.9,
+      "step_time_seconds": 1.72
+    }
+  },
+  "8192x1/head-3/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:08<03:19,  8.32s/it]12/05/2026 02:02:17 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 23/48 layer calls (tokens=8192, predicted_peak=115.97 GiB <= budget=116.77 GiB, step1_peak=61.39 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 23,
+      "total_calls": 48,
+      "tokens": 8192,
+      "predicted_peak_gib": 115.97,
+      "budget_gib": 116.77,
+      "step1_peak_reported_gib": 61.39,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 113.4,
+      "peak_allocated_gb": 112.9,
+      "step_time_seconds": 1.71
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 113.4,
+      "peak_allocated_gb": 112.9,
+      "step_time_seconds": 1.72
+    }
+  },
+  "8192x2/head-1/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:10<04:01, 10.07s/it]12/05/2026 02:04:03 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 9/48 layer calls (tokens=16384, predicted_peak=112.12 GiB <= budget=116.83 GiB, step1_peak=73.39 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 9,
+      "total_calls": 48,
+      "tokens": 16384,
+      "predicted_peak_gib": 112.12,
+      "budget_gib": 116.83,
+      "step1_peak_reported_gib": 73.39,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 3.48
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 3.48
+    }
+  },
+  "8192x2/head-2/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:11<04:32, 11.34s/it]12/05/2026 02:13:33 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 9/48 layer calls (tokens=16384, predicted_peak=112.12 GiB <= budget=116.83 GiB, step1_peak=73.39 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 9,
+      "total_calls": 48,
+      "tokens": 16384,
+      "predicted_peak_gib": 112.12,
+      "budget_gib": 116.83,
+      "step1_peak_reported_gib": 73.39,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 3.49
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.2,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 3.48
+    }
+  },
+  "8192x2/head-3/launch.log": {
+    "thm_g1_lines": [
+      "4%|\u258d         | 1/25 [00:09<03:58,  9.94s/it]12/05/2026 02:16:01 - INFO - halo.models.families.inkling2_selective_gc - Inkling2Loop selective checkpointing (THM-G1): skipping recompute on last 9/48 layer calls (tokens=16384, predicted_peak=112.12 GiB <= budget=116.83 GiB, step1_peak=73.39 GiB, device=139.81 GiB)."
+    ],
+    "thm_g1_plan": {
+      "uncheckpointed_calls": 9,
+      "total_calls": 48,
+      "tokens": 16384,
+      "predicted_peak_gib": 112.12,
+      "budget_gib": 116.83,
+      "step1_peak_reported_gib": 73.39,
+      "device_gib": 139.81
+    },
+    "step3_mem": {
+      "step": 3,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.0,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 3.49
+    },
+    "step25_mem": {
+      "step": 25,
+      "allocated_gb": 49.29,
+      "reserved_gb": 107.0,
+      "peak_allocated_gb": 106.4,
+      "step_time_seconds": 3.48
+    }
+  }
+}

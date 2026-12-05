@@ -25,20 +25,20 @@ Adds a modular Triton and MoE optimization stack for `thinkingmachines/Inkling-2
 
 ## Result
 
-Measured on 1x NVIDIA `H200` (`141 GiB`, image `public.ecr.aws/whitecircle/halo:hopper-1.3.0`) using the official reference benchmark `compare.py run inkling2-mini-sft-lora-1gpu` (`scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml`, `HuggingFaceH4/ultrachat_200k` `train_sft`, 25 steps, 3 interleaved repeats per side, seed 42, base `2e91de0e3aab1387d608845ecc3ec119c7924775` vs head `feaa30a25016c597084108cd699f20e979c3a014`, 87 launches):
+Measured on 1x NVIDIA `H200` (`141 GiB`, image `public.ecr.aws/whitecircle/halo:hopper-1.3.0`) using the official reference benchmark `compare.py run inkling2-mini-sft-lora-1gpu` (`scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml`, `HuggingFaceH4/ultrachat_200k` `train_sft`, 25 steps, 3 interleaved repeats per side, seed 42, base `2e91de0e3aab1387d608845ecc3ec119c7924775` vs head `caaac702769a90a36fa258f8cd55419eddef3995`, 87 launches):
 
-- **Headline geometric mean (9 matched points, all outside noise):** **2,394.3 -> 3,701.5 tokens/s/GPU (`1.5460x`, `+54.60%`)**
+- **Headline geometric mean (9 matched points, all outside noise):** **2,432.5 -> 4,344.1 tokens/s/GPU (`1.7858x`, `+78.58%`)**
 - **Per-point throughput & peak allocated HBM (`base -> head`):**
-  - `seq 1k, batch 1`: `1,013.9 -> 1,278.8` tokens/s/GPU, `53.6 -> 50.8 GiB`
-  - `seq 1k, largest batch that fits (16)`: `2,697.6 -> 5,680.2` tokens/s/GPU, `119.2 -> 73.4 GiB`
-  - `seq 2k, batch 1`: `2,133.5 -> 2,391.5` tokens/s/GPU, `58.0 -> 52.4 GiB`
-  - `seq 2k, largest batch that fits (8)`: `2,863.3 -> 5,231.3` tokens/s/GPU, `119.2 -> 73.4 GiB`
-  - `seq 4k, batch 1`: `2,667.6 -> 4,025.7` tokens/s/GPU, `66.7 -> 55.3 GiB`
-  - `seq 4k, largest batch that fits (5)`: `2,891.1 -> 4,919.2` tokens/s/GPU, `136.6 -> 79.4 GiB`
-  - `seq 8k, batch 1`: `2,738.8 -> 4,209.1` tokens/s/GPU, `84.2 -> 61.3 GiB`
-  - `seq 8k, largest batch that fits (2)`: `2,809.1 -> 4,460.1` tokens/s/GPU, `119.2 -> 73.4 GiB`
-  - `seq 16k, batch 1` (and `largest batch that fits (1)`): `2,608.5 -> 3,860.8` tokens/s/GPU, `119.2 -> 73.4 GiB`
-  - `seq 32k, batch 1` (and `largest batch that fits (1)`): Base OOM vs head **`3,139.9` tokens/s/GPU (`97.5 GiB`)**
+  - `seq 1k, batch 1`: `1,152.8 -> 1,871.0` tokens/s/GPU, `53.6 -> 64.0 GiB`
+  - `seq 1k, largest batch that fits (16)`: `2,697.6 -> 6,019.5` tokens/s/GPU, `119.2 -> 106.4 GiB`
+  - `seq 2k, batch 1`: `2,155.0 -> 3,565.2` tokens/s/GPU, `58.0 -> 78.7 GiB`
+  - `seq 2k, largest batch that fits (8)`: `2,865.2 -> 5,536.8` tokens/s/GPU, `119.2 -> 106.4 GiB`
+  - `seq 4k, batch 1`: `2,668.3 -> 5,204.7` tokens/s/GPU, `66.7 -> 107.2 GiB`
+  - `seq 4k, largest batch that fits (5)`: `2,897.0 -> 5,162.5` tokens/s/GPU, `136.6 -> 108.3 GiB`
+  - `seq 8k, batch 1`: `2,739.1 -> 4,801.2` tokens/s/GPU, `84.2 -> 112.9 GiB`
+  - `seq 8k, largest batch that fits (2)`: `2,811.3 -> 4,718.8` tokens/s/GPU, `119.2 -> 106.4 GiB`
+  - `seq 16k, batch 1` (and `largest batch that fits (1)`): `2,609.3 -> 4,070.9` tokens/s/GPU, `119.2 -> 106.3 GiB`
+  - `seq 32k, batch 1` (and `largest batch that fits (1)`): Base OOM vs head **`3,213.5` tokens/s/GPU (`103.4 GiB`)**
 - **Judging checks (`judging.py` PASS):** `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, and `loss_mean` passed on every repeat; `stepped_parameters` `240/240` matched base repeat 1 on every matched point (`competition/artifacts/inkling2-mini-sft-lora-1gpu/result.json`).
 
 ## How to reproduce
@@ -47,7 +47,7 @@ Measured on 1x NVIDIA `H200` (`141 GiB`, image `public.ecr.aws/whitecircle/halo:
 python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1
 ```
 
-Single H200 GPU run on `scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml` (`compare.py run` artifacts stored in `competition/artifacts/inkling2-mini-sft-lora-1gpu/`).
+Single H200 GPU run on `scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml` (~2 minutes per launch; `compare.py run` artifacts stored in `competition/artifacts/inkling2-mini-sft-lora-1gpu/`).
 
 ## What it builds on
 
@@ -55,7 +55,7 @@ Nothing.
 
 ## Limits
 
-`seq 32k, batch 1` fits on head (`97.5 GiB`, `3,139.9` tokens/s/GPU) while OOMing on base, so `32k` sits outside the 9-point geometric mean (`points_fit_on_head_only`). Multi-GPU `inkling2-small-sft-lora-ep4` was not measured with `compare.py`. Standalone `compare.py measure --point 4096x1` was not timed outside `compare.py run`.
+`seq 32k, batch 1` fits on head (`103.4 GiB`, `3,213.5` tokens/s/GPU) while OOMing on base, so `32k` sits outside the 9-point geometric mean (`points_fit_on_head_only`). Multi-GPU `inkling2-small-sft-lora-ep4` was not measured with `compare.py`. `run.minutes` (`2`) is derived from the measured `4096x1` launch wall time inside `compare.py run` (`78.6 s` head / `97.9 s` base).
 
 ## Acknowledgment
 

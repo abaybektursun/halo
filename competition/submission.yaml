@@ -74,7 +74,7 @@ run:
   config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"
   gpus: 1
   hardware: "H200"
-  minutes: null
+  minutes: 2
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -88,28 +88,28 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 2394.3
-  value: 3701.5
+  baseline: 2432.5
+  value: 4344.1
   conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base 2e91de0e3aab1387d608845ecc3ec119c7924775, gain 1.5460 (+54.60%):
+    warm-up launch per side, 3 interleaved repeats per side, base 2e91de0e3aab1387d608845ecc3ec119c7924775, gain 1.7858 (+78.58%):
     the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     seq 32k, batch 1 does not fit on the base; seq 32k, largest batch that fits (1) does not fit on the base. Checks passed
     on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head:
-    seq 1k, batch 1 53.6/50.8; seq 1k, largest batch that fits (16) 119.2/73.4; seq 2k, batch 1 58.0/52.4; seq 2k, largest
-    batch that fits (8) 119.2/73.4; seq 4k, batch 1 66.7/55.3; seq 4k, largest batch that fits (5) 136.6/79.4; seq 8k, batch
-    1 84.2/61.3; seq 8k, largest batch that fits (2) 119.2/73.4; seq 16k, batch 1 119.2/73.4; seq 16k, largest batch that
-    fits (1) 119.2/73.4; seq 32k, batch 1 -/97.5; seq 32k, largest batch that fits (1) -/97.5. Median seconds from launch
-    to the end of step 1, base/head: seq 1k, batch 1 47.9/45.9; seq 1k, largest batch that fits (16) 55.5/48.1; seq 2k, batch
-    1 49.2/48.0; seq 2k, largest batch that fits (8) 53.5/50.3; seq 4k, batch 1 48.9/46.8; seq 4k, largest batch that fits
-    (5) 52.9/48.7; seq 8k, batch 1 48.7/46.9; seq 8k, largest batch that fits (2) 51.5/48.1; seq 16k, batch 1 52.7/49.5; seq
-    16k, largest batch that fits (1) 52.7/49.5; seq 32k, batch 1 -/54.8; seq 32k, largest batch that fits (1) -/54.8. Median
-    seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 52.2/49.4; seq 1k, largest batch that
-    fits (16) 79.7/59.7; seq 2k, batch 1 53.1/51.4; seq 2k, largest batch that fits (8) 76.4/62.9; seq 4k, batch 1 55.0/50.8;
-    seq 4k, largest batch that fits (5) 81.9/65.3; seq 8k, batch 1 60.6/54.8; seq 8k, largest batch that fits (2) 74.9/62.9;
-    seq 16k, batch 1 77.9/66.5; seq 16k, largest batch that fits (1) 77.9/66.5; seq 32k, batch 1 -/96.6; seq 32k, largest
-    batch that fits (1) -/96.6. Step-1 gradient norm, the base''s median and range and the head''s median, printed and not
-    judged: seq 1k, batch 1 0.5 (0.5 to 0.5)/0.5; seq 1k, largest batch that fits (16) 0.3 (0.3 to 0.3)/0.3; seq 2k, batch
-    1 0.4 (0.4 to 0.4)/0.4; seq 2k, largest batch that fits (8) 0.2 (0.2 to 0.2)/0.2; seq 4k, batch 1 0.3 (0.3 to 0.3)/0.3;
+    seq 1k, batch 1 53.6/64.0; seq 1k, largest batch that fits (16) 119.2/106.4; seq 2k, batch 1 58.0/78.7; seq 2k, largest
+    batch that fits (8) 119.2/106.4; seq 4k, batch 1 66.7/107.2; seq 4k, largest batch that fits (5) 136.6/108.3; seq 8k,
+    batch 1 84.2/112.9; seq 8k, largest batch that fits (2) 119.2/106.4; seq 16k, batch 1 119.2/106.3; seq 16k, largest batch
+    that fits (1) 119.2/106.3; seq 32k, batch 1 -/103.4; seq 32k, largest batch that fits (1) -/103.4. Median seconds from
+    launch to the end of step 1, base/head: seq 1k, batch 1 56.1/54.7; seq 1k, largest batch that fits (16) 62.8/57.5; seq
+    2k, batch 1 55.9/54.6; seq 2k, largest batch that fits (8) 61.8/57.5; seq 4k, batch 1 57.1/55.7; seq 4k, largest batch
+    that fits (5) 62.9/58.2; seq 8k, batch 1 58.8/56.7; seq 8k, largest batch that fits (2) 62.0/57.5; seq 16k, batch 1 62.7/57.9;
+    seq 16k, largest batch that fits (1) 62.7/57.9; seq 32k, batch 1 -/63.8; seq 32k, largest batch that fits (1) -/63.8.
+    Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 59.7/57.3; seq 1k, largest
+    batch that fits (16) 87.1/68.6; seq 2k, batch 1 59.6/57.4; seq 2k, largest batch that fits (8) 84.6/69.6; seq 4k, batch
+    1 63.2/59.7; seq 4k, largest batch that fits (5) 92.2/74.3; seq 8k, batch 1 70.8/64.1; seq 8k, largest batch that fits
+    (2) 85.3/71.6; seq 16k, batch 1 87.8/74.3; seq 16k, largest batch that fits (1) 87.8/74.3; seq 32k, batch 1 -/104.5; seq
+    32k, largest batch that fits (1) -/104.5. Step-1 gradient norm, the base''s median and range and the head''s median, printed
+    and not judged: seq 1k, batch 1 0.5 (0.5 to 0.5)/0.5; seq 1k, largest batch that fits (16) 0.3 (0.3 to 0.3)/0.3; seq 2k,
+    batch 1 0.4 (0.4 to 0.4)/0.4; seq 2k, largest batch that fits (8) 0.2 (0.2 to 0.2)/0.2; seq 4k, batch 1 0.3 (0.3 to 0.3)/0.3;
     seq 4k, largest batch that fits (5) 0.2 (0.2 to 0.2)/0.2; seq 8k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 8k, largest batch
     that fits (2) 0.2 (0.2 to 0.2)/0.2; seq 16k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 16k, largest batch that fits (1) 0.2 (0.2
     to 0.2)/0.2; seq 32k, batch 1 - (- to -)/0.2; seq 32k, largest batch that fits (1) - (- to -)/0.2. The update record,
@@ -122,35 +122,35 @@ result:
     seq 16k, largest batch that fits (1) 240/240, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 1013.9
-    value: 1278.8
+    baseline: 1152.8
+    value: 1871.0
   - label: seq 1k, largest batch that fits (16)
     baseline: 2697.6
-    value: 5680.2
+    value: 6019.5
   - label: seq 2k, batch 1
-    baseline: 2133.5
-    value: 2391.5
+    baseline: 2155.0
+    value: 3565.2
   - label: seq 2k, largest batch that fits (8)
-    baseline: 2863.3
-    value: 5231.3
+    baseline: 2865.2
+    value: 5536.8
   - label: seq 4k, batch 1
-    baseline: 2667.6
-    value: 4025.7
+    baseline: 2668.3
+    value: 5204.7
   - label: seq 4k, largest batch that fits (5)
-    baseline: 2891.1
-    value: 4919.2
+    baseline: 2897.0
+    value: 5162.5
   - label: seq 8k, batch 1
-    baseline: 2738.8
-    value: 4209.1
+    baseline: 2739.1
+    value: 4801.2
   - label: seq 8k, largest batch that fits (2)
-    baseline: 2809.1
-    value: 4460.1
+    baseline: 2811.3
+    value: 4718.8
   - label: seq 16k, batch 1
-    baseline: 2608.5
-    value: 3860.8
+    baseline: 2609.3
+    value: 4070.9
   - label: seq 16k, largest batch that fits (1)
-    baseline: 2608.5
-    value: 3860.8
+    baseline: 2609.3
+    value: 4070.9
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -230,20 +230,22 @@ artifacts:
   - "competition/artifacts/inkling2-mini-sft-lora-1gpu/result.json"
   - "competition/artifacts/inkling2-mini-sft-lora-1gpu/report.log"
   - "competition/artifacts/inkling2-mini-sft-lora-1gpu/compare_run.log"
+  - "competition/artifacts/inkling2-mini-sft-lora-1gpu/thm_g1_telemetry.json"
 agents:
   - {name: "Antigravity", model: "gemini-3.1-pro"}
 notes: >-
   Official compare.py run inkling2-mini-sft-lora-1gpu on 1x NVIDIA H200 (141 GiB, image
   public.ecr.aws/whitecircle/halo:hopper-1.3.0, base 2e91de0e3aab1387d608845ecc3ec119c7924775 vs head
-  feaa30a25016c597084108cd699f20e979c3a014, 87 launches across 12 row points, repeats=3) PASSES all judging.py
-  checks (finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean; stepped_parameters 240/240
-  matching base repeat 1; result_block_problems: []). Follow-up w_lag caching, 1-pass frozen ShortConv backward,
-  and THM-G1 selective checkpointing await the next 1x H200 compare.py sweep.
+  caaac702769a90a36fa258f8cd55419eddef3995, 87 launches across 12 row points, repeats=3, kit_modified=false)
+  PASSES all judging.py checks (finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean;
+  stepped_parameters 240/240 matching base repeat 1; result_block_problems: []). THM-G1 selective checkpointing
+  uncheckpointed 48/48 calls on 1k/2k/4k batch-1, 23/48 on 8k batch-1, 9/48 on 1k b16 / 2k b8 / 8k b2 / 16k b1,
+  7/48 on 4k b5, and 2/48 on 32k b1, keeping peak allocated HBM <= 112.9 GiB across all points with zero OOMs.
 limitations: >-
-  seq 32k, batch 1 fits on head (97.5 GiB, 3,139.9 tokens/s/GPU) while OOMing on base (>140.4 GiB), so 32k sits
+  seq 32k, batch 1 fits on head (103.4 GiB, 3,213.5 tokens/s/GPU) while OOMing on base (>140.4 GiB), so 32k sits
   in points_fit_on_head_only outside the 9-point geometric mean. Multi-GPU inkling2-small-sft-lora-ep4 was not
-  measured with compare.py. Standalone compare.py measure --point 4096x1 was not timed outside compare.py run, so
-  run.minutes is left null.
+  measured with compare.py. run.minutes (2) is derived from the measured 4096x1 launch wall time inside
+  compare.py run (78.6 s head / 97.9 s base).
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
