@@ -25,6 +25,7 @@ REWARD_AST_COPY: float = -0.05
 REWARD_PASS_BASE: float = 0.20
 
 _COMMENT_LINE_RE = re.compile(r"#[^\n]*")
+_FENCED_CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _NON_OP_CALL_NAMES: frozenset[str] = frozenset(
     {
         "range",
@@ -273,12 +274,15 @@ def compute_thm_e9_length_advantages(
     l0: float = 0.0,
     l1: float = 1.0,
     max_beta_scale_guard: float = 0.99,
+    length_scale: float = 1.0,
+    max_norm_length: float = 1.0,
 ) -> tuple[list[float], list[int]]:
-    """Exact THM-E9 Theorem LP solve-rate-adaptive length-regularized LOO advantages.
+    """Exact zero-curl THM-E9 Theorem LP advantages for graded rewards and binary solve flags.
 
-    Uses strictly ``tau_g``-free leave-one-out statistics ``(b_g, p_{-g}, Lbar_{-g})``:
-        ``A_g = (1 - beta * l1 * Lbar_{-g}) * (R_g - b_g) - beta * (l0 + l1 * p_{-g}) * (L_g - Lbar_{-g})``
-    with a sign-preservation guard ensuring ``beta * l1 * Lbar_{-g} < 1.0`` so reward sign can never flip.
+    Implements the unbiased product-rule gradient of ``U(theta) = J_R - beta * (l0 + l1 * J_S) * E[L]``:
+        ``A_g = (R_g - Rbar_{-g}) - eff_beta * l1 * Lbar_{-g} * (S_g - Sbar_{-g})
+        - eff_beta * (l0 + l1 * Sbar_{-g}) * (L_g - Lbar_{-g})``
+    with ``eff_beta`` clamped strictly against the fixed constant ``max_norm_length`` (never sample ``Lbar_{-g}``).
     """
     n = len(rewards)
     if len(lengths) != n or len(solved_flags) != n:
@@ -290,8 +294,15 @@ def compute_thm_e9_length_advantages(
     if n == 1:
         return [0.0], [0]
 
+    scale = float(length_scale)
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"length_scale must be finite and > 0.0, got {length_scale!r}.")
+    max_norm_len = float(max_norm_length)
+    if not math.isfinite(max_norm_len) or max_norm_len <= 0.0:
+        raise ValueError(f"max_norm_length must be finite and > 0.0, got {max_norm_length!r}.")
+
     r_vals = [float(r) for r in rewards]
-    l_vals = [max(0.0, float(x)) for x in lengths]
+    l_vals = [max(0.0, float(x)) / scale for x in lengths]
     s_vals = [1.0 if bool(f) else 0.0 for f in solved_flags]
 
     r_sum = sum(r_vals)
@@ -301,22 +312,21 @@ def compute_thm_e9_length_advantages(
     l0_f = max(0.0, float(l0))
     l1_f = max(0.0, float(l1))
     guard = min(0.999999, max(1e-6, float(max_beta_scale_guard)))
+    # Sample-independent constant clamp using only the fixed max_norm_length upper bound (preserves zero curl).
+    l1_bound = l1_f * max_norm_len
+    eff_beta = (guard / l1_bound) if (beta_f * l1_bound >= guard and l1_bound > 0.0) else beta_f
     denom = float(n - 1)
 
     advs: list[float] = []
     for r_g, l_g, s_g in zip(r_vals, l_vals, s_vals, strict=True):
-        b_g = (r_sum - r_g) / denom
-        p_minus_g = (s_sum - s_g) / denom
+        rbar_minus_g = (r_sum - r_g) / denom
+        sbar_minus_g = (s_sum - s_g) / denom
         lbar_minus_g = (l_sum - l_g) / denom
 
-        # Guard: guarantee beta * l1 * Lbar_{-g} < 1.0 so (1 - beta * l1 * Lbar_{-g}) > 0 (never flips reward sign).
-        l1_lbar = l1_f * lbar_minus_g
-        eff_beta = (guard / l1_lbar) if (beta_f * l1_lbar >= guard and l1_lbar > 0.0) else beta_f
-
-        reward_coeff = 1.0 - eff_beta * l1_lbar
-        length_coeff = eff_beta * (l0_f + l1_f * p_minus_g)
-        adv_g = reward_coeff * (r_g - b_g) - length_coeff * (l_g - lbar_minus_g)
-        advs.append(round(float(adv_g), 6))
+        solve_coupling = eff_beta * l1_f * lbar_minus_g
+        length_coeff = eff_beta * (l0_f + l1_f * sbar_minus_g)
+        adv_g = (r_g - rbar_minus_g) - solve_coupling * (s_g - sbar_minus_g) - length_coeff * (l_g - lbar_minus_g)
+        advs.append(float(adv_g))
 
     gates = [1 if a > 0.0 else 0 for a in advs]
     return advs, gates
@@ -330,14 +340,47 @@ def apply_sign_safe_eff_multiplier(r_refine: float, m_eff: float) -> float:
     return val
 
 
-def count_reference_ops(reference_code: str) -> int:
-    """Count arithmetic/tensor/module operations inside PyTorch ``Model.forward`` for ``N_ops(x)``."""
+def _parse_reference_ast(reference_code: str) -> ast.Module | None:
+    """Parse raw Python source or extract Python code blocks from Markdown prompt prose."""
     src = (reference_code or "").strip()
     if not src:
-        return 1
+        return None
     try:
-        tree = ast.parse(src)
+        return ast.parse(src)
     except SyntaxError:
+        pass
+
+    parsed_blocks: list[tuple[bool, bool, ast.Module]] = []
+    for raw_block in _FENCED_CODE_BLOCK_RE.findall(src):
+        cleaned = raw_block.strip()
+        if not cleaned:
+            continue
+        try:
+            cand_tree = ast.parse(cleaned)
+        except SyntaxError:
+            continue
+        has_model = any(isinstance(n, ast.ClassDef) and n.name == "Model" for n in cand_tree.body)
+        has_forward = any(
+            isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "forward"
+            for n in ast.walk(cand_tree)
+        )
+        parsed_blocks.append((has_model, has_forward, cand_tree))
+
+    for has_model, _, cand_tree in parsed_blocks:
+        if has_model:
+            return cand_tree
+    for _, has_forward, cand_tree in parsed_blocks:
+        if has_forward:
+            return cand_tree
+    if parsed_blocks:
+        return parsed_blocks[0][2]
+    return None
+
+
+def count_reference_ops(reference_code: str) -> int:
+    """Count arithmetic/tensor/module operations inside PyTorch ``Model.forward`` for ``N_ops(x)``."""
+    tree = _parse_reference_ast(reference_code)
+    if tree is None:
         return 1
 
     target_fn: ast.FunctionDef | ast.AsyncFunctionDef | None = None

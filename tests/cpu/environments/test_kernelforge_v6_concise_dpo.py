@@ -1391,9 +1391,19 @@ def test_replay_strict_30pct_cap_after_energy_is_and_adaptive_resume_used_ids(tm
     assert admitted_b == 1
     assert used_b == set()
 
-    # Verify 1.25x think-cap jitter auto-lifts coder_max_tokens to preserve full coder_code_cap=1728.
+    # Verify 1.25x think-cap jitter auto-lifts coder_max_tokens when jittered cap + coder_code_cap exceeds 2048.
     args_jitter = bakeoff_parse_args(
-        ["--train_dataset", "t.jsonl", "--num_plans", "3", "--training_think_cap", "--output_dir", "/tmp/o"]
+        [
+            "--train_dataset",
+            "t.jsonl",
+            "--num_plans",
+            "3",
+            "--training_think_cap",
+            "--coder_think_cap",
+            "288",
+            "--output_dir",
+            "/tmp/o",
+        ]
     )
     _, eff_c_max = _resolve_effective_role_max_tokens(args_jitter)
     assert eff_c_max is not None and eff_c_max >= int(args_jitter.coder_think_cap * 1.25) + args_jitter.coder_code_cap + 8

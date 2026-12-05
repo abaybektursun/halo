@@ -813,12 +813,12 @@ def test_build_coder_scoring_samples_uses_parent_coder_id_and_cli_defaults():
     assert b_args.turn1_coders_per_parent == 2
     assert b_args.prescriber_think_cap == 256
     assert b_args.prescriber_code_cap == 896
-    assert b_args.coder_think_cap == 288
+    assert b_args.coder_think_cap == 192
     assert b_args.coder_code_cap == 1728
 
-    # Without think-cap jitter, default caps fit cleanly under PRESCRIBER_GENERATION_PARAMS (1280) and
-    # CODER_GENERATION_PARAMS (2048); with default 1.25x jitter enabled, coder_max_tokens auto-lifts to
-    # int(288 * 1.25) + 1728 + 8 = 2096 so jitter never clips coder_code_cap!
+    # Default caps fit cleanly under PRESCRIBER_GENERATION_PARAMS (1280) and CODER_GENERATION_PARAMS (2048)
+    # even with default 1.25x think-cap jitter (int(192 * 1.25) + 1728 + 8 = 1976 <= 2048); raising
+    # --coder_think_cap to 288 with 1.25x jitter auto-lifts coder_max_tokens to int(288 * 1.25) + 1728 + 8 = 2096.
     b_cap_no_jitter = bakeoff_parse_args(
         [
             "--train_dataset",
@@ -835,7 +835,21 @@ def test_build_coder_scoring_samples_uses_parent_coder_id_and_cli_defaults():
     b_cap_default = bakeoff_parse_args(
         ["--train_dataset", "train.jsonl", "--num_plans", "3", "--training_think_cap", "--output_dir", "/tmp/out"]
     )
-    assert _resolve_effective_role_max_tokens(b_cap_default) == (None, int(288 * 1.25) + 1728 + 8)
+    assert _resolve_effective_role_max_tokens(b_cap_default) == (None, None)
+    b_cap_jitter_lift = bakeoff_parse_args(
+        [
+            "--train_dataset",
+            "train.jsonl",
+            "--num_plans",
+            "3",
+            "--training_think_cap",
+            "--coder_think_cap",
+            "288",
+            "--output_dir",
+            "/tmp/out",
+        ]
+    )
+    assert _resolve_effective_role_max_tokens(b_cap_jitter_lift) == (None, int(288 * 1.25) + 1728 + 8)
     b_cap_custom = bakeoff_parse_args(
         [
             "--train_dataset", "train.jsonl",

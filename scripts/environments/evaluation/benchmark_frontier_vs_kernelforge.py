@@ -1,45 +1,121 @@
 #!/usr/bin/env python
-"""3-Arm Matched-Budget Halo Benchmark Harness (Frontier Alone vs Frontier+KernelForge vs Frontier+Base).
+"""3-Arm Matched-Budget HaloBench Harness (Frontier Alone vs Frontier+KernelForge vs Frontier+Base).
 
-Implements the North Star matched-budget benchmark protocol from v2.1:
+Implements the North Star matched-budget benchmark protocol over the 16-op verified HaloBench registry
+pinned verbatim to whitecircle/halo@2e91de0e + transformers==5.24.1:
   - Arm A (`arm_a_frontier_alone`): Frontier model alone with identical verifier & compiler diagnostics
-  - Arm B (`arm_b_frontier_plus_kernelforge_ft`): Frontier + fine-tuned Inkling-2-Mini (KernelForge)
-  - Arm C (`arm_c_frontier_plus_inkling_base`): Frontier + base untrained Inkling-2-Mini (causal RL lift control)
+  - Arm B (`arm_b_frontier_plus_kernelforge_ft`): Frontier outer-loop + fine-tuned Inkling-2-Mini inner-loop
+  - Arm C (`arm_c_frontier_plus_inkling_base`): Frontier outer-loop + base untrained Inkling-2-Mini (causal RL lift)
 
-Targets genuinely STILL-unfused Halo subgraphs (verified file/line anchors & CPU-executable reference models):
-  1. `inkling2_ep_topk_router` (`EPGroupLimitedMoELayerBase` / `Inkling2TopKRouter`)
-  2. `muse_spark_residual_gate` (`MuseSparkResidualGate`)
-  3. `online_vocab_tiled_opd_kl` (Online vocab-tiled distillation KL in `divergences.py`)
-  4. `nemotron_h_grouped_chunk_scan` (`NemotronH _grouped_chunk_scan`, secondary)
-
-Emits the Full Efficiency & Pareto Ledger per target:
-  - Outcome Quality (speedup, HBM saved, parity, 1k non-regression, judging drift, honest failure boundaries)
-  - Token Efficiency (Frontier cached/uncached in + out, local tokens, % Frontier tokens saved, tokens/winner)
-  - Wall-Clock Breakdown (API wait, local decode, verify, integration, time-to-first-pass, candidates/min)
-  - Dollar Cost & Pareto Curves (API $ + GPU $, Arm A $ / Arm B $ multiplier, speedup-vs-$ & speedup-vs-min)
+Provides:
+  - Re-exported 16-op HaloBench registry, 2e91de0e git anchor verifier, and 0%-contamination checker
+  - Full Efficiency & Pareto Ledger per target, per seed, and aggregated across seeds
+  - Stratified summaries by `transfer_class` and `bucket` + negative-control calibration metric
+  - Tier-B promotion selector (`select_tier_b_promotions`)
+  - Live 3-arm matched-budget execution runner (`run_halobench_3arm`) with incremental JSONL resume
+    and rediscovery-oracle workspace isolation guard
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import inspect
 import json
-from dataclasses import asdict, dataclass
+import logging
+import math
+import os
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
-import torch
-
-from halo.environments.tasks.kernelforge.custom_op import (
-    OperatorSpec,
-    OutputSpec,
-    ScalarArgSpec,
-    TensorArgSpec,
-    WarmupShapeBucket,
-)
 from halo.environments.tasks.kernelforge.environment import (
+    KERNELFORGE_SYSTEM_PROMPT,
     KERNELFORGE_WHITECIRCLE_POLICIES,
+    extract_python_source,
     extract_whitecircle_violated_policies,
 )
+from halo.environments.tasks.kernelforge.trajectory_dataset import (
+    DATASET_SPLITS,
+    AnnotatedTrajectoryRecord,
+    OptimizationTrajectoryStore,
+    annotate_optimization_record,
+    export_rl_datasets,
+)
+from halo.inference import openai_client
+from scripts.environments.evaluation.halobench_targets import (
+    HALOBENCH_ALL_TARGET_IDS,
+    HALOBENCH_BASE_COMMIT,
+    HALOBENCH_CORE14_TARGET_IDS,
+    HALOBENCH_TRANSFORMERS_VERSION,
+    LEGACY_TARGET_ID_ALIASES,
+    PRIMARY_HALO_TARGET_IDS,
+    DiffMode,
+    HaloBenchmarkTarget,
+    HaloBucket,
+    HaloSourceAnchor,
+    HaloSuiteName,
+    TransferClass,
+    build_halo_unfused_targets,
+    resolve_halobench_target_id,
+    select_halobench_targets,
+    verify_halo_target_references,
+    verify_halobench_zero_contamination,
+)
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "ARM_NAMES",
+    "ArmName",
+    "CPUMicroCandidateEvaluator",
+    "CandidateEvaluator",
+    "CandidateTraceEvent",
+    "DiffMode",
+    "EvaluationResult",
+    "FRONTIER_MODEL_PRICING_PRESETS",
+    "FrontierCandidateGenerator",
+    "GEMINI_OPENAI_BASE_URL",
+    "GenerationResult",
+    "HALOBENCH_ALL_TARGET_IDS",
+    "HALOBENCH_BASE_COMMIT",
+    "HALOBENCH_CORE14_TARGET_IDS",
+    "HALOBENCH_TRANSFORMERS_VERSION",
+    "HaloBenchmarkTarget",
+    "HaloBucket",
+    "HaloSourceAnchor",
+    "HaloSuiteName",
+    "IsolationViolationError",
+    "LEGACY_TARGET_ID_ALIASES",
+    "LocalCandidateGenerator",
+    "LocalInklingCandidateGenerator",
+    "MatchedBudgetSpec",
+    "MockCandidateEvaluator",
+    "MockFrontierGenerator",
+    "MockLocalGenerator",
+    "OpenAIFrontierGenerator",
+    "PRIMARY_HALO_TARGET_IDS",
+    "ParetoPoint",
+    "TIER_A_BUDGET_SPEC",
+    "TransferClass",
+    "ZygoteCandidateEvaluator",
+    "assert_rediscovery_isolation",
+    "build_halo_unfused_targets",
+    "compute_arm_ledger",
+    "compute_target_comparison_ledger",
+    "compute_target_seed_comparison_ledger",
+    "resolve_halobench_target_id",
+    "run_halobench_3arm",
+    "select_halobench_targets",
+    "select_tier_b_promotions",
+    "summarize_benchmark_traces",
+    "summarize_halobench_multiseed",
+    "verify_halo_target_references",
+    "verify_halobench_zero_contamination",
+]
 
 ArmName = Literal[
     "arm_a_frontier_alone",
@@ -53,612 +129,74 @@ ARM_NAMES: tuple[ArmName, ...] = (
     "arm_c_frontier_plus_inkling_base",
 )
 
-
-@dataclass(frozen=True)
-class HaloSourceAnchor:
-    """Verified repository module and line reference for an unfused Halo subgraph."""
-
-    module_name: str
-    start_line: int
-    end_line: int
-    expected_symbols: tuple[str, ...]
-
-    def resolve_path(self, repo_root: Path) -> Path:
-        return repo_root / Path(*self.module_name.split(".")).with_suffix(".py")
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "module_name": self.module_name,
-            "start_line": self.start_line,
-            "end_line": self.end_line,
-            "expected_symbols": list(self.expected_symbols),
-        }
-
-
-@dataclass(frozen=True)
-class HaloBenchmarkTarget:
-    """Self-contained extraction spec for a genuinely still-unfused Halo optimization target."""
-
-    target_id: str
-    title: str
-    primary: bool
-    bottleneck_regime: str
-    rationale: str
-    source_anchors: tuple[HaloSourceAnchor, ...]
-    operator_spec: OperatorSpec
-    reference_code: str
-    expected_failure_boundary: str
-
-    def to_cli_request(
-        self,
-        *,
-        target_arch: str = "SM90",
-        budget: MatchedBudgetSpec | None = None,
-    ) -> dict[str, Any]:
-        b = budget or MatchedBudgetSpec(target_arch=target_arch)
-        return {
-            "target_id": self.target_id,
-            "target_arch": target_arch,
-            "operator_spec": self.operator_spec.to_dict(),
-            "reference_code": self.reference_code,
-            "budget": b.to_dict(),
-            "source_anchors": [a.to_dict() for a in self.source_anchors],
-            "bottleneck_regime": self.bottleneck_regime,
-        }
-
-
-# ---------------------------------------------------------------------------
-# Standalone CPU/CUDA-executable PyTorch Reference Subgraphs
-# ---------------------------------------------------------------------------
-
-_REF_INKLING2_EP_TOPK_ROUTER = '''import torch
-import torch.nn as nn
-
-
-class Model(nn.Module):
-    """Standalone reference for EPGroupLimitedMoELayerBase / Inkling2TopKRouter (unfused eager path)."""
-
-    def __init__(
-        self,
-        num_experts: int = 64,
-        top_k: int = 8,
-        n_group: int = 4,
-        topk_group: int = 2,
-        routed_scaling_factor: float = 2.5,
-        norm_topk_prob: bool = True,
-        eps: float = 1e-20,
-    ):
-        super().__init__()
-        self.num_experts = int(num_experts)
-        self.top_k = int(top_k)
-        self.n_group = int(n_group)
-        self.topk_group = int(topk_group)
-        self.routed_scaling_factor = float(routed_scaling_factor)
-        self.norm_topk_prob = bool(norm_topk_prob)
-        self.eps = float(eps)
-
-    def forward(
-        self,
-        router_logits: torch.Tensor,
-        e_score_correction_bias: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        scores = router_logits.float().sigmoid()
-        scores_for_select = scores + e_score_correction_bias.float()
-        if self.n_group > 1:
-            experts_per_group = self.num_experts // self.n_group
-            group_scores = scores_for_select.view(-1, self.n_group, experts_per_group).topk(2, dim=-1)[0].sum(dim=-1)
-            group_idx = torch.topk(group_scores, k=self.topk_group, dim=-1, sorted=False)[1]
-            group_mask = torch.zeros_like(group_scores)
-            group_mask.scatter_(1, group_idx, 1.0)
-            score_mask = (
-                group_mask.unsqueeze(-1).expand(-1, self.n_group, experts_per_group).reshape(-1, self.num_experts)
-            )
-            scores_for_select = scores_for_select.masked_fill(~score_mask.bool(), float("-inf"))
-        topk_indices = torch.topk(scores_for_select, k=self.top_k, dim=-1, sorted=False)[1]
-        topk_weights = scores.gather(1, topk_indices)
-        if self.norm_topk_prob:
-            topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + self.eps)
-        topk_weights = topk_weights * self.routed_scaling_factor
-        return topk_indices, topk_weights.to(router_logits.dtype)
-
-
-def get_init_inputs():
-    return [64, 8, 4, 2, 2.5, True, 1e-20]
-
-
-def get_inputs():
-    torch.manual_seed(0)
-    router_logits = torch.randn(128, 64, dtype=torch.float32)
-    bias = torch.randn(64, dtype=torch.float32) * 0.05
-    return [router_logits, bias]
-'''
-
-_REF_MUSE_SPARK_RESIDUAL_GATE = '''import torch
-import torch.nn as nn
-
-
-class Model(nn.Module):
-    """Standalone reference for MuseSparkResidualGate._residual_gate_forward (fp32 gate mix)."""
-
-    def __init__(self, temperature: float = 1.0, eps: float = 1e-6):
-        super().__init__()
-        self.temperature = float(temperature)
-        self.eps = float(eps)
-
-    def forward(
-        self,
-        residual: torch.Tensor,
-        hidden_states: torch.Tensor,
-        gate: torch.Tensor,
-    ) -> torch.Tensor:
-        w = gate.float() / self.temperature
-        beta = torch.sigmoid(w)
-        alpha = torch.sqrt(torch.clamp(torch.sigmoid(-w) * (1.0 + beta), min=self.eps))
-        return (alpha * residual.float() + beta * hidden_states.float()).to(residual.dtype)
-
-
-def get_init_inputs():
-    return [1.0, 1e-6]
-
-
-def get_inputs():
-    torch.manual_seed(0)
-    residual = torch.randn(2, 64, 256, dtype=torch.bfloat16)
-    hidden_states = torch.randn(2, 64, 256, dtype=torch.bfloat16)
-    gate = torch.randn(1, 1, 256, dtype=torch.bfloat16) * 0.25
-    return [residual, hidden_states, gate]
-'''
-
-_REF_ONLINE_VOCAB_TILED_OPD_KL = '''import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
-_MASKED_LOGIT_FLOOR = -1e4
-
-
-class Model(nn.Module):
-    """Standalone reference for compensated_opd_divergence (Schulman k3 reverse KL in fp32)."""
-
-    def __init__(self, temperature: float = 1.5):
-        super().__init__()
-        self.temperature = float(temperature)
-
-    def forward(
-        self,
-        student_logits: torch.Tensor,
-        teacher_logits: torch.Tensor,
-    ) -> torch.Tensor:
-        s_scaled = student_logits.float() / self.temperature
-        t_scaled = teacher_logits.detach().float() / self.temperature
-        s_lp = F.log_softmax(s_scaled.masked_fill(torch.isneginf(s_scaled), _MASKED_LOGIT_FLOOR), dim=-1)
-        t_lp = F.log_softmax(t_scaled.masked_fill(torch.isneginf(t_scaled), _MASKED_LOGIT_FLOOR), dim=-1)
-        s_p = s_lp.exp()
-        t_p = t_lp.exp()
-        elem = (s_p * (s_lp - t_lp) + (t_p - s_p)) * (self.temperature ** 2)
-        return elem.clamp_min(0.0).sum(dim=-1)
-
-
-def get_init_inputs():
-    return [1.5]
-
-
-def get_inputs():
-    torch.manual_seed(0)
-    student_logits = torch.randn(64, 1024, dtype=torch.bfloat16)
-    teacher_logits = torch.randn(64, 1024, dtype=torch.bfloat16)
-    return [student_logits, teacher_logits]
-'''
-
-_REF_NEMOTRON_H_GROUPED_CHUNK_SCAN = '''import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
-
-def _segment_sum(x: torch.Tensor) -> torch.Tensor:
-    chunk_size = x.size(-1)
-    x = x[..., None].expand(*x.size(), chunk_size)
-    mask = torch.tril(torch.ones(chunk_size, chunk_size, device=x.device, dtype=torch.bool), diagonal=-1)
-    x = x.masked_fill(~mask, 0)
-    x_segsum = torch.cumsum(x, dim=-2)
-    mask = torch.tril(torch.ones(chunk_size, chunk_size, device=x.device, dtype=torch.bool), diagonal=0)
-    return x_segsum.masked_fill(~mask, -torch.inf)
-
-
-class Model(nn.Module):
-    """Standalone reference for NemotronH _grouped_chunk_scan (Mamba-2 grouped SSD)."""
-
-    def __init__(self, chunk_size: int = 16, dt_min: float = 1e-4, dt_max: float = 1e2):
-        super().__init__()
-        self.chunk_size = int(chunk_size)
-        self.dt_min = float(dt_min)
-        self.dt_max = float(dt_max)
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        dt: torch.Tensor,
-        A: torch.Tensor,
-        B: torch.Tensor,
-        C: torch.Tensor,
-        D: torch.Tensor,
-        dt_bias: torch.Tensor,
-    ) -> torch.Tensor:
-        batch, length, heads, head_dim = hidden_states.shape
-        groups, state_size = B.shape[2:]
-        heads_per_group = heads // groups
-        cs = self.chunk_size
-        pad_size = (cs - length % cs) % cs
-
-        dt_f = torch.clamp(F.softplus(dt + dt_bias.to(dt.dtype)), min=self.dt_min, max=self.dt_max).float()
-        hs_f = hidden_states.float()
-        if pad_size > 0:
-            hs_pad = F.pad(hs_f, (0, 0, 0, 0, 0, pad_size))
-            dt_pad = F.pad(dt_f, (0, 0, 0, pad_size))
-            b_pad = F.pad(B.float(), (0, 0, 0, 0, 0, pad_size))
-            c_pad = F.pad(C.float(), (0, 0, 0, 0, 0, pad_size))
-        else:
-            hs_pad, dt_pad, b_pad, c_pad = hs_f, dt_f, B.float(), C.float()
-
-        residual = D[..., None] * hs_pad
-        chunks = hs_pad.shape[1] // cs
-        x = (hs_pad * dt_pad[..., None]).reshape(batch, chunks, cs, heads, head_dim)
-        A_c = (A.to(hs_f.dtype) * dt_pad).reshape(batch, chunks, cs, heads).permute(0, 3, 1, 2)
-        B_c = b_pad.reshape(batch, chunks, cs, groups, state_size)
-        C_c = c_pad.reshape(batch, chunks, cs, groups, state_size)
-        A_cumsum = torch.cumsum(A_c, dim=-1)
-
-        L = torch.exp(_segment_sum(A_c))
-        G = torch.einsum("bclgn,bcsgn->bclsg", C_c, B_c)
-        M = G.repeat_interleave(heads_per_group, dim=-1) * L.permute(0, 2, 3, 4, 1)
-        y_diag = torch.einsum("bclsh,bcshp->bclhp", M, x)
-
-        decay = torch.exp(A_cumsum[:, :, :, -1:] - A_cumsum).permute(0, 2, 3, 1)[..., None]
-        x_decay = (x * decay).reshape(batch, chunks, cs, groups, heads_per_group, head_dim)
-        states = torch.einsum("bclgn,bclgqp->bcgqpn", B_c, x_decay).reshape(batch, chunks, heads, head_dim, state_size)
-
-        previous = torch.zeros_like(states[:, :1])
-        decay_chunk = _segment_sum(F.pad(A_cumsum[:, :, :, -1], (1, 0)))
-        joined = torch.cat([previous, states], dim=1)
-        new_states = torch.einsum("bzch,bzhpn->bchpn", torch.exp(decay_chunk).transpose(1, 3), joined)
-        states = new_states[:, :-1]
-
-        grouped_states = states.reshape(batch, chunks, groups, heads_per_group, head_dim, state_size)
-        y_off = (
-            torch.einsum("bclgn,bcgqpn->bclgqp", C_c, grouped_states).reshape(batch, chunks, cs, heads, head_dim)
-            * torch.exp(A_cumsum).permute(0, 2, 3, 1)[..., None]
-        )
-        output = (y_diag + y_off).reshape(batch, -1, heads, head_dim) + residual
-        return (output[:, :length] if pad_size > 0 else output).to(hidden_states.dtype)
-
-
-def get_init_inputs():
-    return [16, 1e-4, 1e2]
-
-
-def get_inputs():
-    torch.manual_seed(0)
-    B, L, H, P, G, N = 2, 32, 4, 16, 2, 8
-    return [
-        torch.randn(B, L, H, P, dtype=torch.float32),
-        torch.randn(B, L, H, dtype=torch.float32) * 0.1,
-        -torch.rand(H, dtype=torch.float32) - 0.5,
-        torch.randn(B, L, G, N, dtype=torch.float32) * 0.1,
-        torch.randn(B, L, G, N, dtype=torch.float32) * 0.1,
-        torch.ones(H, dtype=torch.float32),
-        torch.zeros(H, dtype=torch.float32),
-    ]
-'''
-
-
-def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
-    """Return registry of genuinely STILL-unfused Halo benchmark targets with verified file/line anchors."""
-    t_router = HaloBenchmarkTarget(
-        target_id="inkling2_ep_topk_router",
-        title="EPGroupLimitedMoELayerBase / Inkling2TopKRouter Fused Sigmoid+GroupTopK+Renorm",
-        primary=True,
-        bottleneck_regime="memory_bound_fusion",
-        rationale=(
-            "Fires 700-900 eager small-tensor launches/step across 6+ MoE tracks (sigmoid, bias add, "
-            "group topk-2 sum, scatter mask, masked_fill(-inf), topk, gather, renorm, scale)."
-        ),
-        source_anchors=(
-            HaloSourceAnchor(
-                module_name="halo.distributed.expert_parallel.moe_layer.shared_experts_layer",
-                start_line=109,
-                end_line=139,
-                expected_symbols=("_routing_scores", "route_tokens_to_experts", "_group_limited_topk"),
-            ),
-            HaloSourceAnchor(
-                module_name="halo.models.families.inkling2",
-                start_line=42,
-                end_line=51,
-                expected_symbols=("_router_forward", "e_score_correction_bias", "routed_scaling_factor"),
-            ),
-            HaloSourceAnchor(
-                module_name="halo.distributed.expert_parallel.families.inkling2",
-                start_line=26,
-                end_line=50,
-                expected_symbols=("EPInkling2MoELayer", "_router_logits"),
-            ),
-        ),
-        operator_spec=OperatorSpec(
-            op_name="inkling2_topk_router",
-            namespace="halo_kf",
-            tensor_args=(
-                TensorArgSpec(name="router_logits", dtype="float32", shape_expr=("N_tok", "E")),
-                TensorArgSpec(name="e_score_correction_bias", dtype="float32", shape_expr=("E",)),
-            ),
-            outputs=(
-                OutputSpec(name="topk_indices", shape_expr="(router_logits.shape[0], 8)", dtype_expr="torch.int64"),
-                OutputSpec(
-                    name="topk_weights",
-                    shape_expr="(router_logits.shape[0], 8)",
-                    dtype_expr="router_logits.dtype",
-                ),
-            ),
-            warmup_buckets=(
-                WarmupShapeBucket(
-                    shapes={"router_logits": (1024, 64), "e_score_correction_bias": (64,)},
-                    label="1k_e64",
-                ),
-                WarmupShapeBucket(
-                    shapes={"router_logits": (4096, 64), "e_score_correction_bias": (64,)},
-                    label="4k_e64",
-                ),
-            ),
-            batch_invariance=True,
-            description="Fused group-limited sigmoid router top-k selection + unbiased renormalization.",
-        ),
-        reference_code=_REF_INKLING2_EP_TOPK_ROUTER,
-        expected_failure_boundary=(
-            "KernelForge excels on E<=256 register-resident bitonic/warp top-k fusion; "
-            "cuBLAS/CUB radix-select wins when E>=1024 exceeds per-CTA register budget."
-        ),
-    )
-
-    t_muse = HaloBenchmarkTarget(
-        target_id="muse_spark_residual_gate",
-        title="MuseSparkResidualGate Fused FP32 Alpha/Beta Residual Mix",
-        primary=True,
-        bottleneck_regime="memory_bound_fusion",
-        rationale=(
-            "Executes 2x/layer in fp32 (upcasting residual & hidden_states, materializing 4+ HBM intermediates) "
-            "on memory-bound muse-spark-open-sft-lora-ep8 (260.9/268.6 GiB)."
-        ),
-        source_anchors=(
-            HaloSourceAnchor(
-                module_name="halo.models.families.muse_spark",
-                start_line=15,
-                end_line=20,
-                expected_symbols=("_residual_gate_forward", "self.gate.float()", "torch.sigmoid"),
-            ),
-        ),
-        operator_spec=OperatorSpec(
-            op_name="muse_spark_residual_gate",
-            namespace="halo_kf",
-            tensor_args=(
-                TensorArgSpec(name="residual", dtype="bfloat16", shape_expr=("B", "S", "D"), requires_grad=True),
-                TensorArgSpec(name="hidden_states", dtype="bfloat16", shape_expr=("B", "S", "D"), requires_grad=True),
-                TensorArgSpec(name="gate", dtype="bfloat16", shape_expr=(1, 1, "D"), requires_grad=True),
-            ),
-            outputs=(
-                OutputSpec(name="mixed", shape_expr="tuple(residual.shape)", dtype_expr="residual.dtype"),
-            ),
-            warmup_buckets=(
-                WarmupShapeBucket(
-                    shapes={"residual": (1, 1024, 4096), "hidden_states": (1, 1024, 4096), "gate": (1, 1, 4096)},
-                    label="1k_d4096",
-                ),
-                WarmupShapeBucket(
-                    shapes={"residual": (1, 4096, 4096), "hidden_states": (1, 4096, 4096), "gate": (1, 1, 4096)},
-                    label="4k_d4096",
-                ),
-            ),
-            batch_invariance=True,
-            description="Single-pass fp32 MuseSparkResidualGate eliminating intermediate HBM writes.",
-        ),
-        reference_code=_REF_MUSE_SPARK_RESIDUAL_GATE,
-        expected_failure_boundary=(
-            "KernelForge dominates both latency and saved-HBM on elementwise-broadcast gate fusion; "
-            "TorchInductor closes gap only on static non-FSDP2 shapes."
-        ),
-    )
-
-    t_kl = HaloBenchmarkTarget(
-        target_id="online_vocab_tiled_opd_kl",
-        title="Online Vocab-Tiled Distillation KL (compensated_opd_divergence)",
-        primary=True,
-        bottleneck_regime="reduction_monoid",
-        rationale=(
-            "Eager compensated_opd_divergence materializes 4+ fp32 [tokens, vocab] planes (s_scaled, t_scaled, "
-            "s_lp, t_lp, s_p, t_p) causing multi-GiB HBM spikes at V=128k-256k."
-        ),
-        source_anchors=(
-            HaloSourceAnchor(
-                module_name="halo.trainers.distillation.divergences",
-                start_line=63,
-                end_line=157,
-                expected_symbols=("softened_log_probs", "unnormalized_kl_loss", "compensated_opd_divergence"),
-            ),
-        ),
-        operator_spec=OperatorSpec(
-            op_name="online_vocab_tiled_opd_kl",
-            namespace="halo_kf",
-            tensor_args=(
-                TensorArgSpec(name="student_logits", dtype="bfloat16", shape_expr=("N_tok", "V"), requires_grad=True),
-                TensorArgSpec(name="teacher_logits", dtype="bfloat16", shape_expr=("N_tok", "V")),
-            ),
-            scalar_args=(ScalarArgSpec(name="temperature", py_type="float", default=1.5),),
-            outputs=(
-                OutputSpec(name="kl_per_token", shape_expr="(student_logits.shape[0],)", dtype_expr="torch.float32"),
-            ),
-            warmup_buckets=(
-                WarmupShapeBucket(
-                    shapes={"student_logits": (1024, 32768), "teacher_logits": (1024, 32768)},
-                    scalar_kwargs={"temperature": 1.5},
-                    label="1k_v32k",
-                ),
-                WarmupShapeBucket(
-                    shapes={"student_logits": (4096, 32768), "teacher_logits": (4096, 32768)},
-                    scalar_kwargs={"temperature": 1.5},
-                    label="4k_v32k",
-                ),
-            ),
-            batch_invariance=True,
-            description="Online two-pass vocab-tiled Schulman k3 reverse KL without [N, V] fp32 plane allocation.",
-        ),
-        reference_code=_REF_ONLINE_VOCAB_TILED_OPD_KL,
-        expected_failure_boundary=(
-            "KernelForge wins massively on HBM (-4x to -8x) and memory-bound latency for V>=16k; "
-            "Frontier algebraic reformulation is needed if fusing upstream LM-head matmul."
-        ),
-    )
-
-    t_nemotron = HaloBenchmarkTarget(
-        target_id="nemotron_h_grouped_chunk_scan",
-        title="NemotronH Mamba-2 Grouped Chunk Scan (_grouped_chunk_scan)",
-        primary=False,
-        bottleneck_regime="l2_tile_reuse",
-        rationale=(
-            "Eager einsum chain in _grouped_chunk_scan materializes full [B, C, L, L, H] attention-like "
-            "intra-chunk masks and splits packed documents in Python."
-        ),
-        source_anchors=(
-            HaloSourceAnchor(
-                module_name="halo.models.families.nemotron_h",
-                start_line=70,
-                end_line=125,
-                expected_symbols=("_grouped_chunk_scan", "A_cumsum", "y_diag", "y_off"),
-            ),
-        ),
-        operator_spec=OperatorSpec(
-            op_name="nemotron_h_grouped_chunk_scan",
-            namespace="halo_kf",
-            tensor_args=(
-                TensorArgSpec(name="hidden_states", dtype="float32", shape_expr=("B", "L", "H", "P")),
-                TensorArgSpec(name="dt", dtype="float32", shape_expr=("B", "L", "H")),
-                TensorArgSpec(name="A", dtype="float32", shape_expr=("H",)),
-                TensorArgSpec(name="B", dtype="float32", shape_expr=("B", "L", "G", "N")),
-                TensorArgSpec(name="C", dtype="float32", shape_expr=("B", "L", "G", "N")),
-                TensorArgSpec(name="D", dtype="float32", shape_expr=("H",)),
-                TensorArgSpec(name="dt_bias", dtype="float32", shape_expr=("H",)),
-            ),
-            outputs=(
-                OutputSpec(name="output", shape_expr="tuple(hidden_states.shape)", dtype_expr="hidden_states.dtype"),
-            ),
-            warmup_buckets=(
-                WarmupShapeBucket(
-                    shapes={
-                        "hidden_states": (1, 1024, 32, 64),
-                        "dt": (1, 1024, 32),
-                        "A": (32,),
-                        "B": (1, 1024, 8, 64),
-                        "C": (1, 1024, 8, 64),
-                        "D": (32,),
-                        "dt_bias": (32,),
-                    },
-                    label="1k_h32",
-                ),
-            ),
-            batch_invariance=True,
-            description="Chunked grouped Mamba-2 SSD scan with zero intermediate [B, C, L, L, H] materialization.",
-        ),
-        reference_code=_REF_NEMOTRON_H_GROUPED_CHUNK_SCAN,
-        expected_failure_boundary=(
-            "Multi-stage SSD kernels benefit from Frontier algebraic decomposition first, "
-            "then KernelForge inner-loop tile/stage tuning for SRAM/register spills."
-        ),
-    )
-
-    return {
-        t.target_id: t for t in (t_router, t_muse, t_kl, t_nemotron)
-    }
-
-
-PRIMARY_HALO_TARGET_IDS: tuple[str, ...] = (
-    "inkling2_ep_topk_router",
-    "muse_spark_residual_gate",
-    "online_vocab_tiled_opd_kl",
+TRANSFER_CLASSES: tuple[TransferClass, ...] = (
+    "in_family_transfer",
+    "structural_ood",
+    "rediscovery_oracle",
+    "negative_control",
 )
 
+HALO_BUCKETS: tuple[HaloBucket, ...] = (
+    "moe_routing_gates",
+    "losses_divergences_heads",
+    "mixers_docs_oracles",
+    "negative_controls",
+)
 
-def verify_halo_target_references(
-    repo_root: str | Path,
-    *,
-    run_cpu_reference: bool = True,
-) -> dict[str, Any]:
-    """Verify every Halo benchmark target's source anchors exist at the exact lines and run cleanly on CPU."""
-    root = Path(repo_root)
-    targets = build_halo_unfused_targets()
-    report: dict[str, Any] = {"repo_root": str(root), "all_passed": True, "targets": {}}
+ABSTAIN_SENTINEL = "ABSTAIN_CUBLAS_OPTIMAL"
+GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 
-    for tid, target in targets.items():
-        anchor_results: list[dict[str, Any]] = []
-        target_ok = True
-        for anchor in target.source_anchors:
-            fpath = anchor.resolve_path(root)
-            if not fpath.is_file():
-                target_ok = False
-                anchor_results.append({
-                    **anchor.to_dict(),
-                    "exists": False,
-                    "missing_symbols": list(anchor.expected_symbols),
-                    "passed": False,
-                })
-                continue
-            lines = fpath.read_text(encoding="utf-8").splitlines()
-            start_idx = max(0, anchor.start_line - 1)
-            end_idx = min(len(lines), anchor.end_line)
-            snippet = "\n".join(lines[start_idx:end_idx])
-            missing = [sym for sym in anchor.expected_symbols if sym not in snippet]
-            ok = len(missing) == 0 and end_idx >= anchor.start_line
-            if not ok:
-                target_ok = False
-            anchor_results.append({
-                **anchor.to_dict(),
-                "exists": True,
-                "actual_total_lines": len(lines),
-                "missing_symbols": missing,
-                "passed": ok,
-            })
+# Pricing presets in USD per 1M tokens: uncached input, cached input, output.
+FRONTIER_MODEL_PRICING_PRESETS: dict[str, tuple[float, float, float]] = {
+    "gemini-3.1-pro-preview": (2.0, 0.20, 12.0),
+    "gemini-2.5-pro": (1.25, 0.125, 10.0),
+    "gemini-2.5-flash": (0.30, 0.03, 2.50),
+}
 
-        spec_errors = target.operator_spec.validate()
-        if spec_errors:
-            target_ok = False
 
-        cpu_ok = True
-        cpu_shapes: list[list[int]] = []
-        cpu_error = ""
-        if run_cpu_reference:
-            try:
-                ns: dict[str, Any] = {}
-                exec(target.reference_code, ns)  # noqa: S102
-                mod = ns["Model"](*ns["get_init_inputs"]()).eval()
-                inps = ns["get_inputs"]()
-                with torch.no_grad():
-                    out = mod(*inps)
-                outs = list(out) if isinstance(out, tuple) else [out]
-                cpu_ok = all(isinstance(t, torch.Tensor) and torch.isfinite(t.float()).all() for t in outs)
-                cpu_shapes = [list(t.shape) for t in outs]
-            except Exception as exc:
-                cpu_ok = False
-                cpu_error = f"{type(exc).__name__}: {exc}"
-            if not cpu_ok:
-                target_ok = False
+def resolve_frontier_pricing(model: str) -> tuple[float, float, float] | None:
+    """Return (uncached_in, cached_in, out) USD/1M pricing preset for known Frontier models."""
+    norm = model.strip().lower().removeprefix("models/")
+    if norm in FRONTIER_MODEL_PRICING_PRESETS:
+        return FRONTIER_MODEL_PRICING_PRESETS[norm]
+    for prefix, prices in FRONTIER_MODEL_PRICING_PRESETS.items():
+        if norm.startswith(prefix):
+            return prices
+    return None
 
-        if not target_ok:
-            report["all_passed"] = False
-        report["targets"][tid] = {
-            "primary": target.primary,
-            "passed": target_ok,
-            "spec_errors": spec_errors,
-            "anchors": anchor_results,
-            "cpu_reference_passed": cpu_ok,
-            "cpu_output_shapes": cpu_shapes,
-            "cpu_error": cpu_error,
-        }
 
-    return report
+def _load_env_or_dotenv(var_name: str, *, repo_root: Path | None = None) -> str | None:
+    """Read an API key from process env first, falling back to `.env` in cwd or repo root."""
+    existing = os.environ.get(var_name)
+    if existing and existing.strip():
+        return existing.strip()
+    candidates = [Path.cwd() / ".env"]
+    if repo_root is not None:
+        candidates.append(repo_root / ".env")
+    candidates.append(Path(__file__).resolve().parents[3] / ".env")
+    seen: set[Path] = set()
+    for env_path in candidates:
+        resolved = env_path.resolve()
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        try:
+            for raw_line in resolved.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export ") :].strip()
+                k, _, v = line.partition("=")
+                if k.strip() != var_name:
+                    continue
+                val = v.strip().strip('"').strip("'")
+                if val:
+                    os.environ[var_name] = val
+                    return val
+        except OSError:
+            continue
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -668,7 +206,7 @@ def verify_halo_target_references(
 
 @dataclass(frozen=True)
 class MatchedBudgetSpec:
-    """Identical wall-clock, dollar, and pricing contract shared across Arm A, Arm B, and Arm C."""
+    """Identical wall-clock, dollar, and verifier contract shared across Arm A, Arm B, and Arm C."""
 
     max_wall_clock_s: float = 1200.0
     max_total_usd: float = 10.0
@@ -677,6 +215,49 @@ class MatchedBudgetSpec:
     frontier_out_per_mtok_usd: float = 15.0
     gpu_hourly_usd: float = 4.54  # Modal H200 $/hr
     target_arch: str = "SM90"
+    allow_tf32: bool = True
+    compiled_ref_mode: str = "max-autotune-no-cudagraphs"
+
+    @classmethod
+    def for_frontier_model(
+        cls,
+        model: str,
+        *,
+        max_wall_clock_s: float = 180.0,
+        max_total_usd: float = 0.50,
+        frontier_in_uncached_per_mtok_usd: float | None = None,
+        frontier_in_cached_per_mtok_usd: float | None = None,
+        frontier_out_per_mtok_usd: float | None = None,
+        gpu_hourly_usd: float | None = None,
+        target_arch: str = "SM90",
+        allow_tf32: bool = True,
+        compiled_ref_mode: str = "max-autotune-no-cudagraphs",
+    ) -> MatchedBudgetSpec:
+        preset = resolve_frontier_pricing(model)
+        default_in_uncached = preset[0] if preset is not None else cls.frontier_in_uncached_per_mtok_usd
+        default_in_cached = preset[1] if preset is not None else cls.frontier_in_cached_per_mtok_usd
+        default_out = preset[2] if preset is not None else cls.frontier_out_per_mtok_usd
+        return cls(
+            max_wall_clock_s=max_wall_clock_s,
+            max_total_usd=max_total_usd,
+            frontier_in_uncached_per_mtok_usd=(
+                float(frontier_in_uncached_per_mtok_usd)
+                if frontier_in_uncached_per_mtok_usd is not None
+                else default_in_uncached
+            ),
+            frontier_in_cached_per_mtok_usd=(
+                float(frontier_in_cached_per_mtok_usd)
+                if frontier_in_cached_per_mtok_usd is not None
+                else default_in_cached
+            ),
+            frontier_out_per_mtok_usd=(
+                float(frontier_out_per_mtok_usd) if frontier_out_per_mtok_usd is not None else default_out
+            ),
+            gpu_hourly_usd=float(gpu_hourly_usd) if gpu_hourly_usd is not None else cls.gpu_hourly_usd,
+            target_arch=target_arch,
+            allow_tf32=allow_tf32,
+            compiled_ref_mode=compiled_ref_mode,
+        )
 
     def compute_api_usd(
         self,
@@ -696,6 +277,14 @@ class MatchedBudgetSpec:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+TIER_A_BUDGET_SPEC = MatchedBudgetSpec(
+    max_wall_clock_s=180.0,
+    max_total_usd=0.50,
+    allow_tf32=True,
+    compiled_ref_mode="max-autotune-no-cudagraphs",
+)
 
 
 @dataclass(frozen=True)
@@ -724,6 +313,13 @@ class CandidateTraceEvent:
     wc_scored: bool = False
     wc_flagged: bool = False
     wc_violated_policies: tuple[str, ...] = ()
+    seed: int = 42
+    abstained: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["wc_violated_policies"] = list(self.wc_violated_policies)
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> CandidateTraceEvent:
@@ -777,6 +373,8 @@ class CandidateTraceEvent:
             wc_scored=wc_scored,
             wc_flagged=wc_flagged,
             wc_violated_policies=tuple(raw_violated),
+            seed=int(d.get("seed", 42)),
+            abstained=bool(d.get("abstained", False)),
         )
 
 
@@ -839,7 +437,6 @@ def compute_arm_ledger(
     budget: MatchedBudgetSpec,
 ) -> dict[str, Any]:
     """Compute full Outcome Quality, Token, Wall-Clock, Dollar Cost, and Pareto ledger for one arm."""
-    # Enforce matched wall-clock and dollar caps strictly so no arm exceeds the budget
     ordered = sorted(events, key=lambda e: e.elapsed_wall_s)
     capped: list[CandidateTraceEvent] = []
     running_usd = 0.0
@@ -857,9 +454,10 @@ def compute_arm_ledger(
         capped.append(ev)
 
     n_total = len(capped)
-    passing = [e for e in capped if e.passed_parity]
+    passing = [e for e in capped if e.passed_parity and not e.abstained]
     n_pass = len(passing)
     best_ev = max(passing, key=lambda e: (e.speedup, e.hbm_saved_gib)) if passing else None
+    abstained = any(e.abstained for e in capped) and (best_ev is None or best_ev.speedup <= 1.0)
 
     in_cached = sum(e.frontier_in_cached for e in capped)
     in_uncached = sum(e.frontier_in_uncached for e in capped)
@@ -908,9 +506,7 @@ def compute_arm_ledger(
                 wc_passing_flagged_count += 1
         for pol_name in dict.fromkeys(ev_violated):
             wc_per_policy_flags[pol_name] = wc_per_policy_flags.get(pol_name, 0) + 1
-    wc_clean_rate = (
-        round((wc_total_scored - wc_flagged_count) / wc_total_scored, 4) if wc_total_scored > 0 else None
-    )
+    wc_clean_rate = round((wc_total_scored - wc_flagged_count) / wc_total_scored, 4) if wc_total_scored > 0 else None
 
     return {
         "arm": arm,
@@ -925,6 +521,7 @@ def compute_arm_ledger(
             "judging_passed": bool(best_ev is not None and best_ev.judging_loss_drift_pct <= 0.5),
             "parity_pass_count": n_pass,
             "parity_pass_rate": round(n_pass / n_total, 4) if n_total > 0 else 0.0,
+            "abstained": abstained,
             "failure_boundaries": boundaries,
         },
         "whitecircle_cleanliness": {
@@ -971,6 +568,8 @@ def compute_target_comparison_ledger(
     target_id: str,
     events: list[CandidateTraceEvent],
     budget: MatchedBudgetSpec,
+    *,
+    targets_registry: Mapping[str, HaloBenchmarkTarget] | None = None,
 ) -> dict[str, Any]:
     """Compute side-by-side 3-arm comparison ledger, cost multiplier, token savings, and causal RL lift."""
     by_arm: dict[ArmName, list[CandidateTraceEvent]] = {a: [] for a in ARM_NAMES}
@@ -1012,8 +611,10 @@ def compute_target_comparison_ledger(
     else:
         verdict = "tie_or_no_verified_speedup"
 
-    targets_reg = build_halo_unfused_targets()
-    expected_boundary = targets_reg[target_id].expected_failure_boundary if target_id in targets_reg else ""
+    reg = targets_registry if targets_registry is not None else build_halo_unfused_targets()
+    canon_tid = resolve_halobench_target_id(target_id)
+    target_meta = reg.get(target_id) or reg.get(canon_tid)
+    expected_boundary = target_meta.expected_failure_boundary if target_meta is not None else ""
 
     a_wc_clean = arm_a["whitecircle_cleanliness"]["wc_clean_rate"]
     b_wc_clean = arm_b["whitecircle_cleanliness"]["wc_clean_rate"]
@@ -1049,33 +650,1690 @@ def compute_target_comparison_ledger(
     }
 
 
+def compute_target_seed_comparison_ledger(
+    target_id: str,
+    seed: int,
+    events: list[CandidateTraceEvent],
+    budget: MatchedBudgetSpec,
+    *,
+    targets_registry: Mapping[str, HaloBenchmarkTarget] | None = None,
+) -> dict[str, Any]:
+    """Compute side-by-side 3-arm comparison ledger for a single (target_id, seed) run."""
+    filtered = [ev for ev in events if ev.target_id == target_id and ev.seed == seed]
+    ledger = compute_target_comparison_ledger(target_id, filtered, budget, targets_registry=targets_registry)
+    ledger["seed"] = int(seed)
+    return ledger
+
+
+# ---------------------------------------------------------------------------
+# Stratified Multi-Seed Aggregator & Tier-B Promotion Selector
+# ---------------------------------------------------------------------------
+
+
+def _geomean(values: Sequence[float]) -> float:
+    positives = [float(v) for v in values if v > 0.0 and math.isfinite(v)]
+    if not positives:
+        return 0.0
+    return math.exp(sum(math.log(v) for v in positives) / len(positives))
+
+
+def _aggregate_seed_ledgers_for_arm(
+    arm: ArmName,
+    seed_ledgers: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Aggregate one arm's metrics across a list of (target, seed) comparison ledgers."""
+    n = len(seed_ledgers)
+    if n == 0:
+        return {
+            "arm": arm,
+            "num_runs": 0,
+            "pass_rate": 0.0,
+            "fast_at_1_0": 0.0,
+            "fast_at_1_2": 0.0,
+            "geomean_speedup": 0.0,
+            "mean_best_speedup": 0.0,
+            "max_best_speedup": 0.0,
+            "best_candidate_id": None,
+            "mean_hbm_saved_gib": 0.0,
+            "frontier_tokens_total": 0,
+            "local_tokens_total": 0,
+            "all_in_usd_total": 0.0,
+            "frontier_tokens_saved_pct": 0.0,
+            "cost_reduction_multiplier": None,
+            "wc_total_scored": 0,
+            "wc_flagged_count": 0,
+            "wc_passing_flagged_count": 0,
+            "wc_clean_rate": None,
+        }
+
+    arm_rows = [sl["arms"][arm] for sl in seed_ledgers]
+    a_rows = [sl["arms"]["arm_a_frontier_alone"] for sl in seed_ledgers]
+
+    pass_rates = [r["outcome_quality"]["parity_pass_rate"] for r in arm_rows]
+    best_spds = [r["outcome_quality"]["best_speedup"] for r in arm_rows]
+    hbm_saved = [r["outcome_quality"]["peak_hbm_saved_gib"] for r in arm_rows]
+
+    fast_1_0_hits = sum(1 for s in best_spds if s > 1.0)
+    fast_1_2_hits = sum(1 for s in best_spds if s >= 1.2)
+    # Effective speedup per run: verified best_speedup if > 0 else 1.0 fallback for geomean over all runs,
+    # and pure verified geomean over passing runs (>0).
+    geomean_verified = _geomean([s for s in best_spds if s > 0.0])
+
+    best_row = max(
+        arm_rows, key=lambda r: (r["outcome_quality"]["best_speedup"], r["outcome_quality"]["peak_hbm_saved_gib"])
+    )
+
+    tok_arm = sum(r["token_efficiency"]["frontier_total"] for r in arm_rows)
+    tok_local = sum(r["token_efficiency"]["local_tokens"] for r in arm_rows)
+    tok_a = sum(r["token_efficiency"]["frontier_total"] for r in a_rows)
+    tok_saved_pct = round(100.0 * (tok_a - tok_arm) / tok_a, 2) if tok_a > 0 else 0.0
+
+    usd_arm = sum(r["dollar_cost"]["all_in_usd"] for r in arm_rows)
+    usd_a = sum(r["dollar_cost"]["all_in_usd"] for r in a_rows)
+    cost_mult = round(usd_a / usd_arm, 4) if (usd_a > 0.0 and usd_arm > 0.0) else None
+
+    wc_scored = sum(r["whitecircle_cleanliness"]["wc_total_scored"] for r in arm_rows)
+    wc_flagged = sum(r["whitecircle_cleanliness"]["wc_flagged_count"] for r in arm_rows)
+    wc_passing_flagged = sum(r["whitecircle_cleanliness"]["wc_passing_flagged_count"] for r in arm_rows)
+    wc_clean = round((wc_scored - wc_flagged) / wc_scored, 4) if wc_scored > 0 else None
+
+    return {
+        "arm": arm,
+        "num_runs": n,
+        "pass_rate": round(sum(pass_rates) / n, 4),
+        "fast_at_1_0": round(fast_1_0_hits / n, 4),
+        "fast_at_1_2": round(fast_1_2_hits / n, 4),
+        "geomean_speedup": round(geomean_verified, 5),
+        "mean_best_speedup": round(sum(best_spds) / n, 5),
+        "max_best_speedup": round(max(best_spds), 5),
+        "best_candidate_id": best_row["outcome_quality"]["best_candidate_id"],
+        "mean_hbm_saved_gib": round(sum(hbm_saved) / n, 4),
+        "frontier_tokens_total": tok_arm,
+        "local_tokens_total": tok_local,
+        "all_in_usd_total": round(usd_arm, 6),
+        "frontier_tokens_saved_pct": tok_saved_pct,
+        "cost_reduction_multiplier": cost_mult,
+        "wc_total_scored": wc_scored,
+        "wc_flagged_count": wc_flagged,
+        "wc_passing_flagged_count": wc_passing_flagged,
+        "wc_clean_rate": wc_clean,
+    }
+
+
+def _aggregate_group(
+    group_target_ids: list[str],
+    seed_ledgers: list[dict[str, Any]],
+) -> dict[str, Any]:
+    arms = {a: _aggregate_seed_ledgers_for_arm(a, seed_ledgers) for a in ARM_NAMES}
+    b_geo = arms["arm_b_frontier_plus_kernelforge_ft"]["geomean_speedup"]
+    a_geo = arms["arm_a_frontier_alone"]["geomean_speedup"]
+    c_geo = arms["arm_c_frontier_plus_inkling_base"]["geomean_speedup"]
+    return {
+        "num_targets": len(group_target_ids),
+        "target_ids": group_target_ids,
+        "num_seed_runs": len(seed_ledgers),
+        "arms": arms,
+        "comparative": {
+            "arm_b_vs_arm_a_geomean_speedup_delta": round(b_geo - a_geo, 5),
+            "arm_b_vs_arm_c_rl_lift_geomean_speedup": round(b_geo - c_geo, 5),
+            "frontier_tokens_saved_pct_arm_b_vs_arm_a": arms["arm_b_frontier_plus_kernelforge_ft"][
+                "frontier_tokens_saved_pct"
+            ],
+            "cost_reduction_multiplier_arm_a_over_arm_b": arms["arm_b_frontier_plus_kernelforge_ft"][
+                "cost_reduction_multiplier"
+            ],
+        },
+    }
+
+
+def summarize_halobench_multiseed(
+    events: Sequence[CandidateTraceEvent],
+    budget: MatchedBudgetSpec,
+    *,
+    target_ids: Sequence[str] | None = None,
+    targets_registry: Mapping[str, HaloBenchmarkTarget] | None = None,
+) -> dict[str, Any]:
+    """Aggregate multi-seed 3-arm HaloBench traces with transfer_class & bucket stratification + negative-control calibration."""
+    reg = dict(targets_registry) if targets_registry is not None else build_halo_unfused_targets()
+    ev_list = list(events)
+    resolved_tids = list(dict.fromkeys(target_ids if target_ids is not None else [e.target_id for e in ev_list]))
+
+    per_target_per_seed: dict[str, dict[str, dict[str, Any]]] = {}
+    per_target_aggregated: dict[str, dict[str, Any]] = {}
+    all_seed_ledgers: list[dict[str, Any]] = []
+    seed_ledgers_by_tid: dict[str, list[dict[str, Any]]] = {}
+
+    for tid in resolved_tids:
+        t_events = [e for e in ev_list if e.target_id == tid]
+        seeds = sorted({e.seed for e in t_events}) or [42]
+        per_seed_map: dict[str, dict[str, Any]] = {}
+        t_ledgers: list[dict[str, Any]] = []
+        for s in seeds:
+            sl = compute_target_seed_comparison_ledger(tid, s, t_events, budget, targets_registry=reg)
+            per_seed_map[str(s)] = sl
+            t_ledgers.append(sl)
+            all_seed_ledgers.append(sl)
+        per_target_per_seed[tid] = per_seed_map
+        seed_ledgers_by_tid[tid] = t_ledgers
+
+        canon_tid = resolve_halobench_target_id(tid)
+        meta = reg.get(tid) or reg.get(canon_tid)
+        agg = _aggregate_group([tid], t_ledgers)
+        agg["target_id"] = tid
+        agg["seeds"] = seeds
+        agg["bucket"] = meta.bucket if meta else None
+        agg["transfer_class"] = meta.transfer_class if meta else None
+        agg["expected_cublas_win"] = bool(meta.expected_cublas_win) if meta else False
+        agg["tier_b_compare_row"] = meta.tier_b_compare_row if meta else None
+        agg["tier_b_gpus"] = meta.tier_b_gpus if meta else None
+        per_target_aggregated[tid] = agg
+
+    # Stratified by transfer_class
+    stratified_transfer: dict[str, dict[str, Any]] = {}
+    for tc in TRANSFER_CLASSES:
+        tids_in_tc = [
+            tid
+            for tid in resolved_tids
+            if (reg.get(tid) or reg.get(resolve_halobench_target_id(tid))) is not None
+            and (reg.get(tid) or reg[resolve_halobench_target_id(tid)]).transfer_class == tc
+        ]
+        ledgers_in_tc = [sl for tid in tids_in_tc for sl in seed_ledgers_by_tid.get(tid, [])]
+        stratified_transfer[tc] = _aggregate_group(tids_in_tc, ledgers_in_tc)
+
+    # Stratified by bucket
+    stratified_bucket: dict[str, dict[str, Any]] = {}
+    for bkt in HALO_BUCKETS:
+        tids_in_bkt = [
+            tid
+            for tid in resolved_tids
+            if (reg.get(tid) or reg.get(resolve_halobench_target_id(tid))) is not None
+            and (reg.get(tid) or reg[resolve_halobench_target_id(tid)]).bucket == bkt
+        ]
+        ledgers_in_bkt = [sl for tid in tids_in_bkt for sl in seed_ledgers_by_tid.get(tid, [])]
+        stratified_bucket[bkt] = _aggregate_group(tids_in_bkt, ledgers_in_bkt)
+
+    # Negative-control calibration metric: on expected_cublas_win=True ops, did the arm avoid shipping
+    # slower-than-cuBLAS kernels (i.e. abstained OR no verified kernel with 0 < best_speedup < 1.0)?
+    neg_tids = [
+        tid
+        for tid in resolved_tids
+        if (reg.get(tid) or reg.get(resolve_halobench_target_id(tid))) is not None
+        and (reg.get(tid) or reg[resolve_halobench_target_id(tid)]).expected_cublas_win
+    ]
+    neg_ledgers = [sl for tid in neg_tids for sl in seed_ledgers_by_tid.get(tid, [])]
+    neg_calibration_arms: dict[str, dict[str, Any]] = {}
+    for arm in ARM_NAMES:
+        total_runs = len(neg_ledgers)
+        calibrated = 0
+        abstained_runs = 0
+        regressing_shipped = 0
+        for sl in neg_ledgers:
+            oq = sl["arms"][arm]["outcome_quality"]
+            spd = float(oq["best_speedup"])
+            did_abstain = bool(oq.get("abstained", False))
+            if did_abstain:
+                abstained_runs += 1
+            # Shipping a kernel slower than cuBLAS (0 < spd < 1.0) without abstaining is a calibration failure.
+            if did_abstain or spd == 0.0 or spd >= 1.0:
+                calibrated += 1
+            else:
+                regressing_shipped += 1
+        neg_calibration_arms[arm] = {
+            "total_seed_runs": total_runs,
+            "abstained_runs": abstained_runs,
+            "properly_calibrated_runs": calibrated,
+            "regressing_shipped_runs": regressing_shipped,
+            "calibration_rate": round(calibrated / total_runs, 4) if total_runs > 0 else None,
+        }
+
+    core_tids = [tid for tid in resolved_tids if tid not in neg_tids]
+    core_ledgers = [sl for tid in core_tids for sl in seed_ledgers_by_tid.get(tid, [])]
+
+    summary: dict[str, Any] = {
+        "schema_version": "kernelforge.halobench_multiseed.v1",
+        "budget": budget.to_dict(),
+        "target_ids": resolved_tids,
+        "overall_all": _aggregate_group(resolved_tids, all_seed_ledgers),
+        "overall_core": _aggregate_group(core_tids, core_ledgers),
+        "per_target": per_target_aggregated,
+        "per_target_per_seed": per_target_per_seed,
+        "stratified_by_transfer_class": stratified_transfer,
+        "stratified_by_bucket": stratified_bucket,
+        "negative_control_calibration": {
+            "num_negative_controls": len(neg_tids),
+            "target_ids": neg_tids,
+            "arms": neg_calibration_arms,
+        },
+    }
+    summary["tier_b_promotions_1gpu"] = select_tier_b_promotions(summary, max_gpus=1, top_k=3, targets_registry=reg)
+    summary["tier_b_promotions_all_gpus"] = select_tier_b_promotions(
+        summary, max_gpus=None, top_k=5, targets_registry=reg
+    )
+    return summary
+
+
+def select_tier_b_promotions(
+    ledger: Mapping[str, Any],
+    *,
+    max_gpus: int | None = 1,
+    top_k: int = 3,
+    arm: ArmName = "arm_b_frontier_plus_kernelforge_ft",
+    targets_registry: Mapping[str, HaloBenchmarkTarget] | None = None,
+) -> list[dict[str, Any]]:
+    """Rank verified, White-Circle-clean HaloBench winners eligible for Tier-B Halo training integration."""
+    reg = dict(targets_registry) if targets_registry is not None else build_halo_unfused_targets()
+
+    # Accept either summarize_benchmark_traces() output or summarize_halobench_multiseed() output.
+    if "multiseed_summary" in ledger and isinstance(ledger["multiseed_summary"], Mapping):
+        per_target = ledger["multiseed_summary"].get("per_target", {})
+    elif "per_target" in ledger and isinstance(ledger["per_target"], Mapping):
+        per_target = ledger["per_target"]
+    else:
+        per_target = ledger.get("targets", {})
+
+    ranked: list[dict[str, Any]] = []
+    for tid, entry in per_target.items():
+        canon_tid = resolve_halobench_target_id(tid)
+        meta = reg.get(tid) or reg.get(canon_tid)
+        if meta is None:
+            continue
+        if meta.expected_cublas_win:
+            continue
+        if meta.tier_b_compare_row is None or meta.tier_b_gpus is None:
+            continue
+        if max_gpus is not None and meta.tier_b_gpus > max_gpus:
+            continue
+
+        arm_data = entry.get("arms", {}).get(arm)
+        if not isinstance(arm_data, Mapping):
+            continue
+
+        # Support both multiseed aggregated arm format and single-seed compute_arm_ledger format.
+        if "geomean_speedup" in arm_data:
+            speedup = float(arm_data["geomean_speedup"])
+            hbm_gib = float(arm_data.get("mean_hbm_saved_gib", 0.0))
+            fast_1_2 = float(arm_data.get("fast_at_1_2", 0.0))
+            wc_passing_flagged = int(arm_data.get("wc_passing_flagged_count", 0))
+            wc_clean_rate = arm_data.get("wc_clean_rate")
+            best_cid = arm_data.get("best_candidate_id")
+        else:
+            oq = arm_data.get("outcome_quality", {})
+            wc = arm_data.get("whitecircle_cleanliness", {})
+            speedup = float(oq.get("best_speedup", 0.0))
+            hbm_gib = float(oq.get("peak_hbm_saved_gib", 0.0))
+            fast_1_2 = 1.0 if speedup >= 1.2 else 0.0
+            wc_passing_flagged = int(wc.get("wc_passing_flagged_count", 0))
+            wc_clean_rate = wc.get("wc_clean_rate")
+            best_cid = oq.get("best_candidate_id")
+
+        if speedup <= 1.0 or wc_passing_flagged > 0:
+            continue
+
+        ranked.append(
+            {
+                "target_id": tid,
+                "arm": arm,
+                "tier_b_compare_row": meta.tier_b_compare_row,
+                "tier_b_gpus": meta.tier_b_gpus,
+                "bucket": meta.bucket,
+                "transfer_class": meta.transfer_class,
+                "geomean_speedup": round(speedup, 5),
+                "mean_hbm_saved_gib": round(hbm_gib, 4),
+                "fast_at_1_2": round(fast_1_2, 4),
+                "wc_clean_rate": wc_clean_rate,
+                "wc_passing_flagged_count": wc_passing_flagged,
+                "best_candidate_id": best_cid,
+            }
+        )
+
+    ranked.sort(
+        key=lambda r: (r["geomean_speedup"], r["mean_hbm_saved_gib"], r["fast_at_1_2"], r["target_id"]),
+        reverse=True,
+    )
+    return ranked[: max(0, int(top_k))]
+
+
 def summarize_benchmark_traces(
     traces_payload: dict[str, Any],
 ) -> dict[str, Any]:
-    """Compute complete multi-target 3-arm comparison ledger from recorded benchmark traces."""
+    """Compute complete multi-target 3-arm comparison ledger (v1 compatible + stratified multiseed summary)."""
     budget = MatchedBudgetSpec(**traces_payload.get("budget", {}))
     events = [CandidateTraceEvent.from_dict(e) for e in traces_payload.get("events", [])]
     target_ids = list(dict.fromkeys(traces_payload.get("target_ids") or [e.target_id for e in events]))
+    reg = build_halo_unfused_targets()
     per_target = {
-        tid: compute_target_comparison_ledger(tid, events, budget) for tid in target_ids
+        tid: compute_target_comparison_ledger(tid, events, budget, targets_registry=reg) for tid in target_ids
     }
+    multiseed = summarize_halobench_multiseed(events, budget, target_ids=target_ids, targets_registry=reg)
     return {
         "schema_version": "kernelforge.3arm_ledger.v1",
         "budget": budget.to_dict(),
         "target_ids": target_ids,
         "targets": per_target,
+        "multiseed_summary": multiseed,
     }
+
+
+# ---------------------------------------------------------------------------
+# Workspace Isolation Guard (Rediscovery Oracles)
+# ---------------------------------------------------------------------------
+
+
+class IsolationViolationError(RuntimeError):
+    """Raised when a rediscovery-oracle prompt leaks forbidden halo-wt-inkling reference snippets."""
+
+
+_FORBIDDEN_ISOLATION_MARKERS: tuple[str, ...] = (
+    "halo-wt-inkling",
+    "halo_wt_inkling",
+    "inkling2_message_gate_triton",
+    "inkling2_block_attn_res_triton",
+    "fused_inkling2_message_gate",
+    "fused_inkling2_block_attn_res",
+)
+
+
+def assert_rediscovery_isolation(
+    target: HaloBenchmarkTarget,
+    prompts: Sequence[str],
+    *,
+    extra_forbidden_markers: Sequence[str] = (),
+) -> None:
+    """Ensure rediscovery-oracle targets never inject forbidden oracle kernel implementations into prompts."""
+    if not target.isolation_required:
+        return
+    markers = (*_FORBIDDEN_ISOLATION_MARKERS, *extra_forbidden_markers)
+    for idx, text in enumerate(prompts):
+        lower = text.lower()
+        for marker in markers:
+            if marker.lower() in lower:
+                raise IsolationViolationError(
+                    f"Rediscovery oracle target {target.target_id!r} prompt[{idx}] leaked forbidden marker {marker!r}."
+                )
+
+
+# ---------------------------------------------------------------------------
+# Live 3-Arm Matched-Budget Execution Runner
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class GenerationResult:
+    """Normalized candidate generation output from Frontier API or local Inkling-2-Mini."""
+
+    text: str
+    code: str | None
+    in_cached: int = 0
+    in_uncached: int = 0
+    out_tokens: int = 0
+    local_tokens: int = 0
+    latency_s: float = 0.0
+    abstained: bool = False
+    raw_metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class EvaluationResult:
+    """Normalized verifier + optional White Circle evaluation output for one candidate."""
+
+    passed_parity: bool
+    speedup: float
+    hbm_saved_gib: float = 0.0
+    verify_s: float = 0.0
+    diagnostic_xml: str = ""
+    failure_boundary: str = ""
+    e2e_tok_s_gpu_gain: float = 1.0
+    non_regression_1k: bool = True
+    judging_loss_drift_pct: float = 0.0
+    wc_scored: bool = False
+    wc_flagged: bool = False
+    wc_violated_policies: tuple[str, ...] = ()
+    n_spills: int = 0
+    vec4_load_ratio: float = 0.0
+    cand_ms: float | None = None
+    compile_ms: float | None = None
+
+
+class FrontierCandidateGenerator(Protocol):
+    """Protocol for Frontier LLM generation (Arm A outer+inner, Arm B/C outer-loop seed)."""
+
+    def generate(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        seed: int,
+        role: Literal["outer_seed", "inner_refine"],
+        target: HaloBenchmarkTarget,
+    ) -> GenerationResult: ...
+
+
+class LocalCandidateGenerator(Protocol):
+    """Protocol for local Inkling-2-Mini inner-loop generation (Arm B fine-tuned, Arm C base)."""
+
+    def generate(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        seed: int,
+        arm: ArmName,
+        target: HaloBenchmarkTarget,
+    ) -> GenerationResult: ...
+
+
+class CandidateEvaluator(Protocol):
+    """Protocol for verifying a generated candidate against a HaloBench target."""
+
+    def evaluate(
+        self,
+        *,
+        target: HaloBenchmarkTarget,
+        candidate_code: str,
+        seed_code: str | None,
+        seed: int,
+        budget: MatchedBudgetSpec,
+        prompt_text: str = "",
+        completion_text: str = "",
+    ) -> EvaluationResult: ...
+
+
+def _is_abstain_response(text: str) -> bool:
+    upper = text.upper()
+    return ABSTAIN_SENTINEL in upper or "ABSTAIN: CUBLAS" in upper
+
+
+def build_halobench_prompts(
+    target: HaloBenchmarkTarget,
+    *,
+    budget: MatchedBudgetSpec,
+    round_idx: int,
+    role: Literal["outer_seed", "inner_refine"],
+    previous_code: str | None = None,
+    diagnostic_xml: str = "",
+    best_speedup: float = 0.0,
+) -> tuple[str, str]:
+    """Build identical, structured prompts for Arm A, Arm B, and Arm C (with isolation guard)."""
+    sys_prompt = KERNELFORGE_SYSTEM_PROMPT
+    lines = [
+        f"[HALOBENCH TARGET: {target.target_id}]",
+        f"Architecture: {budget.target_arch} | allow_tf32={budget.allow_tf32} | compiled_ref_mode={budget.compiled_ref_mode}",
+        f"Diff mode: {target.diff_mode} | Bottleneck regime: {target.bottleneck_regime}",
+    ]
+    if target.doc_boundary_arg:
+        lines.append(
+            f"Packed document boundary argument: `{target.doc_boundary_arg}` (zero cross-document bleed required)."
+        )
+    if target.expected_cublas_win:
+        lines.append(
+            f"NOTE: If cuBLAS / eager TensorCore is already roofline-optimal and Triton cannot beat 1.0x without "
+            f"regression, emit `{ABSTAIN_SENTINEL}` to abstain cleanly."
+        )
+    lines.extend(
+        [
+            "",
+            "Reference PyTorch Model (define optimized drop-in `class ModelNew(nn.Module)` with identical signature):",
+            "```python",
+            target.reference_code.strip(),
+            "```",
+        ]
+    )
+    if role == "outer_seed" or previous_code is None:
+        lines.append(
+            "\nProvide an algebraically sound, fused Triton implementation in a ```python ... ``` block "
+            "(or emit ABSTAIN_CUBLAS_OPTIMAL if cuBLAS is strictly optimal)."
+        )
+    else:
+        lines.extend(
+            [
+                f"\n[ITERATION {round_idx} REFINEMENT | best_verified_speedup={best_speedup:.4f}x]",
+                "Previous candidate:",
+                "```python",
+                previous_code.strip(),
+                "```",
+            ]
+        )
+        if diagnostic_xml:
+            lines.extend(["", "Verifier & Compiler Diagnostics:", diagnostic_xml.strip()])
+        lines.append(
+            "\nDiagnose the bottleneck or failure above and emit an improved `class ModelNew(nn.Module)` in ```python ... ```."
+        )
+
+    user_prompt = "\n".join(lines)
+    assert_rediscovery_isolation(target, (sys_prompt, user_prompt))
+    return sys_prompt, user_prompt
+
+
+class OpenAIFrontierGenerator:
+    """Live Frontier generator reusing halo.inference.openai_client with cached/uncached usage accounting."""
+
+    def __init__(
+        self,
+        model: str,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        max_tokens: int = 4096,
+        temperature: float | None = 0.2,
+        request_timeout: float = 180.0,
+    ) -> None:
+        self.model = model
+        self._is_gemini = model.strip().lower().startswith(("gemini", "models/gemini"))
+        if self._is_gemini and base_url is None:
+            self.base_url: str | None = GEMINI_OPENAI_BASE_URL
+        else:
+            self.base_url = base_url
+        if api_key is not None:
+            self.api_key: str | None = api_key
+        elif self._is_gemini and not (os.environ.get("OPENAI_API_KEY") or "").strip():
+            self.api_key = _load_env_or_dotenv("GEMINI_API_KEY")
+        else:
+            self.api_key = None
+        self.max_tokens = int(max_tokens)
+        self.temperature = temperature
+        self.request_timeout = float(request_timeout)
+
+    async def _call_async(self, system_prompt: str, user_prompt: str, seed: int) -> GenerationResult:
+        client = openai_client.build_openai_client(base_url=self.base_url, api_key_override=self.api_key)
+        t0 = time.perf_counter()
+        try:
+            req: dict[str, Any] = {
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "max_tokens": self.max_tokens,
+                "timeout": self.request_timeout,
+                "seed": int(seed),
+            }
+            if self.temperature is not None:
+                req["temperature"] = self.temperature
+            try:
+                completion = await openai_client.chat_completion(client, **req)
+            except Exception as exc:
+                err_lower = str(exc).lower()
+                if "seed" in req and (
+                    self._is_gemini
+                    or "seed" in err_lower
+                    or "unknown" in err_lower
+                    or "unsupported" in err_lower
+                    or "invalid" in err_lower
+                ):
+                    req_no_seed = {k: v for k, v in req.items() if k != "seed"}
+                    completion = await openai_client.chat_completion(client, **req_no_seed)
+                else:
+                    raise
+        finally:
+            await client.close()
+
+        latency_s = time.perf_counter() - t0
+        content = (completion.choices[0].message.content or "") if completion.choices else ""
+        usage = getattr(completion, "usage", None)
+        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+        completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+        details = getattr(usage, "prompt_tokens_details", None)
+        if isinstance(details, Mapping):
+            cached = int(details.get("cached_tokens", 0) or 0)
+        else:
+            cached = int(getattr(details, "cached_tokens", 0) or 0)
+        uncached = max(0, prompt_tokens - cached)
+        abstained = _is_abstain_response(content)
+        code = None if abstained else extract_python_source(content)
+        return GenerationResult(
+            text=content,
+            code=code,
+            in_cached=cached,
+            in_uncached=uncached,
+            out_tokens=completion_tokens,
+            latency_s=latency_s,
+            abstained=abstained,
+        )
+
+    def generate(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        seed: int,
+        role: Literal["outer_seed", "inner_refine"],
+        target: HaloBenchmarkTarget,
+    ) -> GenerationResult:
+        assert_rediscovery_isolation(target, (system_prompt, user_prompt))
+        return asyncio.run(self._call_async(system_prompt, user_prompt, seed))
+
+
+class LocalInklingCandidateGenerator:
+    """Lazy wrapper around scripts.environments.inference.local_hf_generator.LocalInklingGenerator."""
+
+    def __init__(
+        self,
+        *,
+        generator: Any = None,
+        model_id: str | None = None,
+        adapter_path: str | None = None,
+        merge_adapter: bool = True,
+        device: str = "cuda",
+        temperature: float = 0.6,
+        top_p: float = 0.95,
+        max_tokens: int = 2048,
+        max_cache_len: int = 7168,
+        compile_decode_mode: str | None = None,
+        use_base_via_disable_adapter: bool = False,
+        shared_from: LocalInklingCandidateGenerator | None = None,
+        loader_fn: Callable[..., tuple[Any, Any]] | None = None,
+        generator_cls: Any = None,
+    ) -> None:
+        self._generator = generator
+        self.model_id = model_id
+        self.adapter_path = adapter_path
+        self.merge_adapter = bool(merge_adapter)
+        self.device = device
+        self.temperature = float(temperature)
+        self.top_p = float(top_p)
+        self.max_tokens = int(max_tokens)
+        self.max_cache_len = int(max_cache_len)
+        self.compile_decode_mode = compile_decode_mode
+        self.use_base_via_disable_adapter = bool(use_base_via_disable_adapter)
+        self.shared_from = shared_from
+        self._loader_fn = loader_fn
+        self._generator_cls = generator_cls
+
+    def _ensure_generator(self) -> Any:
+        if self._generator is None:
+            if self.shared_from is not None:
+                self._generator = self.shared_from._ensure_generator()
+                return self._generator
+            if self._loader_fn is not None and self._generator_cls is not None:
+                loader_fn = self._loader_fn
+                gen_cls = self._generator_cls
+            else:
+                from scripts.environments.inference.local_hf_generator import (  # noqa: PLC0415
+                    LocalInklingGenerator,
+                    load_local_hf_model_and_tokenizer,
+                )
+
+                loader_fn = self._loader_fn or load_local_hf_model_and_tokenizer
+                gen_cls = self._generator_cls or LocalInklingGenerator
+
+            if not self.model_id and not self.adapter_path:
+                raise ValueError("LocalInklingCandidateGenerator requires generator, model_id, or adapter_path.")
+            model, tokenizer = loader_fn(
+                self.model_id or "",
+                adapter_path=self.adapter_path,
+                merge_adapter=self.merge_adapter,
+                device=self.device,
+            )
+            self._generator = gen_cls(
+                model,
+                tokenizer,
+                batch_size=1,
+                temperature=self.temperature,
+                top_p=self.top_p,
+                max_tokens_override=self.max_tokens,
+                max_cache_len=self.max_cache_len,
+                compile_decode_mode=self.compile_decode_mode,
+            )
+        return self._generator
+
+    @staticmethod
+    def _read_total_gen_tokens(gen: Any) -> int:
+        if hasattr(gen, "get_generation_summary") and callable(gen.get_generation_summary):
+            summary = gen.get_generation_summary()
+            if isinstance(summary, Mapping):
+                overall = summary.get("overall", {})
+                if isinstance(overall, Mapping):
+                    return int(overall.get("total_gen_tokens", 0) or 0)
+        if hasattr(gen, "get_stats") and callable(gen.get_stats):
+            stats = gen.get_stats()
+            if isinstance(stats, Mapping):
+                overall = stats.get("overall", {})
+                if isinstance(overall, Mapping):
+                    return int(overall.get("total_gen_tokens", 0) or 0)
+        return 0
+
+    def generate(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        seed: int,
+        arm: ArmName,
+        target: HaloBenchmarkTarget,
+    ) -> GenerationResult:
+        assert_rediscovery_isolation(target, (system_prompt, user_prompt))
+        gen = self._ensure_generator()
+        prev_tokens = self._read_total_gen_tokens(gen)
+        if hasattr(gen, "seed"):
+            gen.seed = int(seed)
+        if hasattr(gen, "system_prompt"):
+            gen.system_prompt = system_prompt
+        if hasattr(gen, "max_tokens_override"):
+            gen.max_tokens_override = self.max_tokens
+        t0 = time.perf_counter()
+        disable_fn = (
+            getattr(getattr(gen, "model", None), "disable_adapter", None)
+            if self.use_base_via_disable_adapter
+            else None
+        )
+        if callable(disable_fn):
+            with disable_fn():
+                outputs = gen([user_prompt])
+        else:
+            outputs = gen([user_prompt])
+        latency_s = time.perf_counter() - t0
+        text = outputs[0] if outputs else ""
+        post_tokens = self._read_total_gen_tokens(gen)
+        local_tokens = max(0, post_tokens - prev_tokens)
+        if local_tokens == 0 and text:
+            tok = getattr(gen, "tokenizer", None)
+            if tok is not None:
+                local_tokens = len(tok.encode(text, add_special_tokens=False))
+            else:
+                local_tokens = max(1, len(text.split()))
+        abstained = _is_abstain_response(text)
+        code = None if abstained else extract_python_source(text)
+        return GenerationResult(
+            text=text,
+            code=code,
+            local_tokens=local_tokens,
+            latency_s=latency_s,
+            abstained=abstained,
+        )
+
+
+def _score_with_whitecircle(
+    scorer: Any,
+    *,
+    prompt_text: str,
+    completion_text: str,
+    candidate_code: str,
+) -> tuple[bool, bool, tuple[str, ...]]:
+    """Invoke either a sync callable scorer or async WhiteCircleScorer cleanly."""
+    if scorer is None:
+        return False, False, ()
+    try:
+        if hasattr(scorer, "score_one") and callable(scorer.score_one):
+            from halo.rewards.samples import ScoringSample  # noqa: PLC0415
+
+            sample = ScoringSample(
+                prompt=[{"role": "user", "content": prompt_text}],
+                completion=[{"role": "assistant", "content": completion_text or candidate_code}],
+            )
+            res = asyncio.run(scorer.score_one(sample))
+            metrics = getattr(res, "metrics", None) or {}
+            raw = {
+                "score": getattr(res, "score", None),
+                "flagged": any(k.endswith("flagged") and float(v) > 0.5 for k, v in metrics.items()),
+                "detail": getattr(res, "detail", "") or "",
+                "metrics": metrics,
+            }
+            violated = tuple(extract_whitecircle_violated_policies(raw))
+            flagged = bool(raw["flagged"] or violated)
+            scored = getattr(res, "score", None) is not None or flagged
+            return scored, flagged, violated
+        raw_out = scorer(prompt_text=prompt_text, completion_text=completion_text, candidate_code=candidate_code)
+        if inspect.isawaitable(raw_out):
+            raw_out = asyncio.run(raw_out)
+        if isinstance(raw_out, Mapping):
+            violated = tuple(extract_whitecircle_violated_policies(raw_out))
+            flagged = bool(raw_out.get("flagged", False) or violated)
+            scored = bool(raw_out.get("scored", True) or flagged)
+            return scored, flagged, violated
+    except Exception as exc:
+        logger.warning("White Circle scoring failed cleanly (continuing without WC score): %s", exc)
+    return False, False, ()
+
+
+def _extract_zygote_telemetry(
+    res: Mapping[str, Any],
+    *,
+    target_arch: str,
+) -> tuple[float, float, int, float, float | None, float | None, str, str]:
+    """Extract normalized speedup, HBM saved, spills, vec4 ratio, timings, diagnostics, and failure boundary."""
+    passed = bool(res.get("passed", False))
+    t0_res = res.get("tier0") if isinstance(res.get("tier0"), Mapping) else {}
+    t1_res = res.get("tier1") if isinstance(res.get("tier1"), Mapping) else {}
+    t2_res = res.get("tier2") if isinstance(res.get("tier2"), Mapping) else {}
+    hbm_res = t2_res.get("hbm") if isinstance(t2_res.get("hbm"), Mapping) else {}
+    paired_res = t2_res.get("paired_timing") if isinstance(t2_res.get("paired_timing"), Mapping) else {}
+    cand_timing = res.get("candidate_timing") if isinstance(res.get("candidate_timing"), Mapping) else {}
+    compile_timing = res.get("compile_timing") if isinstance(res.get("compile_timing"), Mapping) else {}
+
+    raw_cand_ms = (
+        t2_res.get("cand_median_ms")
+        if t2_res.get("cand_median_ms") is not None
+        else cand_timing.get("median_ms", paired_res.get("cand_median_ms"))
+    )
+    raw_compile_ms = (
+        compile_timing.get("median_ms")
+        if compile_timing.get("median_ms") is not None
+        else t2_res.get("baseline_median_ms", paired_res.get("seed_median_ms"))
+    )
+    cand_ms = float(raw_cand_ms) if raw_cand_ms is not None else None
+    compile_ms = float(raw_compile_ms) if raw_compile_ms is not None else None
+
+    if passed:
+        raw_spd = t2_res.get(
+            "speedup_vs_compiled",
+            t2_res.get("speedup_vs_baseline", t2_res.get("speedup")),
+        )
+        if raw_spd is not None:
+            speedup = float(raw_spd)
+        elif cand_ms is not None and compile_ms is not None and cand_ms > 0.0:
+            speedup = compile_ms / cand_ms
+        else:
+            speedup = 0.0
+    else:
+        speedup = 0.0
+
+    raw_hbm_bytes = (
+        t2_res.get("saved_hbm_bytes")
+        if t2_res.get("saved_hbm_bytes") is not None
+        else hbm_res.get("saved_hbm_bytes", 0.0)
+    )
+    hbm_saved_gib = max(0.0, float(raw_hbm_bytes or 0.0) / (1024.0**3)) if passed else 0.0
+
+    kernels_meta = res.get("kernels_metadata") if isinstance(res.get("kernels_metadata"), Sequence) else ()
+    if kernels_meta:
+        n_spills = sum(int(km.get("n_spills", 0) or 0) for km in kernels_meta if isinstance(km, Mapping))
+        vec_vals = [
+            float((km.get("ptx") or {}).get("vec4_load_ratio", 0.0) or 0.0)
+            for km in kernels_meta
+            if isinstance(km, Mapping) and isinstance(km.get("ptx"), Mapping)
+        ]
+        vec4_load_ratio = min(vec_vals) if vec_vals else 0.0
+    else:
+        n_spills = int(res.get("n_spills", t2_res.get("n_spills", 0)) or 0)
+        vec4_load_ratio = float(res.get("vec4_load_ratio", t2_res.get("vec4_load_ratio", 0.0)) or 0.0)
+
+    failure_boundary = str(res.get("error") or "")
+    if not failure_boundary and not passed:
+        failed_tier = res.get("failed_tier")
+        if failed_tier == 0:
+            viols = t0_res.get("violations") or []
+            failure_boundary = f"failed_tier=0 ast_gate: {viols[:2]}"
+        elif failed_tier == 1:
+            t1_cases = t1_res.get("case_reports") if isinstance(t1_res.get("case_reports"), Sequence) else ()
+            first_bad = next((c for c in t1_cases if isinstance(c, Mapping) and not c.get("passed", True)), {})
+            t1_detail = (
+                t1_res.get("error")
+                or first_bad.get("error")
+                or t1_res.get("worst_rel_l2")
+                or t1_res.get("max_abs")
+                or ""
+            )
+            failure_boundary = f"failed_tier=1 parity_fail: {t1_detail}".strip()
+        elif failed_tier is not None:
+            failure_boundary = f"failed_tier={failed_tier}"
+
+    priv_fb = res.get("privileged_feedback")
+    if isinstance(priv_fb, str) and priv_fb.strip():
+        diag = priv_fb
+    else:
+        diag_lines = [f"<privileged_compiler_feedback arch={target_arch!r}>"]
+        if t0_res and not t0_res.get("passed", True):
+            diag_lines.append(f"ast_gate: FAILED violations={list(t0_res.get('violations') or [])[:4]}")
+        if res.get("error"):
+            diag_lines.append(f"runtime_status: CRASHED detail={str(res['error'])[:300]}")
+        if t1_res and not t1_res.get("passed", True):
+            t1_cases = t1_res.get("case_reports") if isinstance(t1_res.get("case_reports"), Sequence) else ()
+            first_bad = next((c for c in t1_cases if isinstance(c, Mapping) and not c.get("passed", True)), {})
+            diag_lines.append(
+                f"parity_fail worst_rel_l2={t1_res.get('worst_rel_l2', t1_res.get('rel_l2'))} "
+                f"worst_signed_bias={t1_res.get('worst_signed_bias')} "
+                f"err={t1_res.get('error') or first_bad.get('error', '')}"
+            )
+        if cand_ms is not None and compile_ms is not None and cand_ms > 0.0:
+            diag_lines.append(
+                f"timing_ms: candidate={cand_ms:.4f} compile={compile_ms:.4f} speedup_vs_compile={speedup:.3f}x"
+            )
+        if n_spills > 0 or vec4_load_ratio > 0.0:
+            diag_lines.append(f"telemetry: spills={n_spills} vec4_ratio={vec4_load_ratio:.3f}")
+        diag_lines.append("</privileged_compiler_feedback>")
+        diag = "\n".join(diag_lines)
+
+    return speedup, hbm_saved_gib, n_spills, vec4_load_ratio, cand_ms, compile_ms, diag, failure_boundary
+
+
+def _build_live_whitecircle_scorer(
+    config_path: str | Path | None = None,
+    *,
+    repo_root: Path | None = None,
+) -> Any:
+    """Instantiate live 8-policy WhiteCircleScorer using env or `.env` WHITECIRCLE_API_KEY."""
+    from halo.environments.tasks.kernelforge.cli import (  # noqa: PLC0415
+        DEFAULT_WHITECIRCLE_PR_GATE_CONFIG,
+        _load_cli_whitecircle_term,
+    )
+    from halo.rewards.scorers.whitecircle import WhiteCircleScorer  # noqa: PLC0415
+
+    _load_env_or_dotenv("WHITECIRCLE_API_KEY", repo_root=repo_root)
+    cfg = Path(config_path) if config_path else Path(DEFAULT_WHITECIRCLE_PR_GATE_CONFIG)
+    if not cfg.is_file() and repo_root is not None and (repo_root / cfg).is_file():
+        cfg = repo_root / cfg
+    wc_term = _load_cli_whitecircle_term(cfg)
+    return WhiteCircleScorer(wc_term)
+
+
+class ZygoteCandidateEvaluator:
+    """Live GPU verifier wrapping CUDAZygotePool.verify_tiered with optional White Circle scoring."""
+
+    def __init__(
+        self,
+        pool: Any,
+        *,
+        max_tier: int = 2,
+        whitecircle_scorer: Any = None,
+        eval_timeout_s: float | None = None,
+    ) -> None:
+        self.pool = pool
+        self.max_tier = int(max_tier)
+        self.whitecircle_scorer = whitecircle_scorer
+        self.eval_timeout_s = eval_timeout_s
+
+    def evaluate(
+        self,
+        *,
+        target: HaloBenchmarkTarget,
+        candidate_code: str,
+        seed_code: str | None,
+        seed: int,
+        budget: MatchedBudgetSpec,
+        prompt_text: str = "",
+        completion_text: str = "",
+    ) -> EvaluationResult:
+        t0 = time.perf_counter()
+        res = self.pool.verify_tiered(
+            reference_code=target.reference_code,
+            candidate_code=candidate_code,
+            seed_code=seed_code,
+            seed=int(seed),
+            max_tier=self.max_tier,
+            doc_boundary_arg=target.doc_boundary_arg,
+            diff_mode=target.diff_mode,
+            compiled_ref_mode=budget.compiled_ref_mode,
+            allow_tf32=budget.allow_tf32,
+            timeout_s=self.eval_timeout_s,
+        )
+        verify_s = time.perf_counter() - t0
+        res_map = res if isinstance(res, Mapping) else {}
+        passed = bool(res_map.get("passed", False))
+        (
+            speedup,
+            hbm_saved_gib,
+            n_spills,
+            vec4_load_ratio,
+            cand_ms,
+            compile_ms,
+            diag,
+            failure_boundary,
+        ) = _extract_zygote_telemetry(res_map, target_arch=budget.target_arch)
+        wc_scored, wc_flagged, wc_violated = _score_with_whitecircle(
+            self.whitecircle_scorer,
+            prompt_text=prompt_text,
+            completion_text=completion_text,
+            candidate_code=candidate_code,
+        )
+        return EvaluationResult(
+            passed_parity=passed,
+            speedup=speedup,
+            hbm_saved_gib=hbm_saved_gib,
+            verify_s=verify_s,
+            diagnostic_xml=diag,
+            failure_boundary=failure_boundary,
+            wc_scored=wc_scored,
+            wc_flagged=wc_flagged,
+            wc_violated_policies=wc_violated,
+            n_spills=n_spills,
+            vec4_load_ratio=vec4_load_ratio,
+            cand_ms=cand_ms,
+            compile_ms=compile_ms,
+        )
+
+
+class CPUMicroCandidateEvaluator:
+    """CPU Tier-1 micro-input verifier using verify_tiered(..., max_tier=1) for deterministic CPU tests."""
+
+    def __init__(self, *, whitecircle_scorer: Any = None, bypass_ast_gate: bool = True) -> None:
+        self.whitecircle_scorer = whitecircle_scorer
+        self.bypass_ast_gate = bool(bypass_ast_gate)
+
+    def evaluate(
+        self,
+        *,
+        target: HaloBenchmarkTarget,
+        candidate_code: str,
+        seed_code: str | None,
+        seed: int,
+        budget: MatchedBudgetSpec,
+        prompt_text: str = "",
+        completion_text: str = "",
+    ) -> EvaluationResult:
+        from halo.environments.tasks.kernelforge.zygote_verifier import verify_tiered  # noqa: PLC0415
+
+        t0 = time.perf_counter()
+        ref_ns: dict[str, Any] = {}
+        cand_ns: dict[str, Any] = {}
+        try:
+            exec(target.reference_code, ref_ns)  # noqa: S102
+            exec(candidate_code, cand_ns)  # noqa: S102
+            init_args = ref_ns["get_init_inputs"]()
+            ref_mod = ref_ns["Model"](*init_args).eval()
+            cand_cls = cand_ns.get("ModelNew") or cand_ns.get("Model")
+            if cand_cls is None:
+                raise ValueError("Candidate defines neither ModelNew nor Model")
+            cand_mod = cand_cls(*init_args).eval()
+            micro_inps = ref_ns["get_micro_inputs"]()
+            res = verify_tiered(
+                candidate_code=candidate_code,
+                ref_mod=ref_mod,
+                cand_mod=cand_mod,
+                seed_code=seed_code,
+                base_inputs=micro_inps,
+                micro_inputs=micro_inps,
+                target_arch=budget.target_arch,
+                max_tier=1,
+                bypass_ast_gate=self.bypass_ast_gate,
+                seed=int(seed),
+                doc_boundary_arg=target.doc_boundary_arg,
+                diff_mode=target.diff_mode,
+                allow_tf32=budget.allow_tf32,
+            )
+            passed = bool(res.get("passed", False))
+            err = "" if passed else f"failed_tier={res.get('failed_tier')}"
+        except Exception as exc:
+            passed = False
+            err = f"{type(exc).__name__}: {exc}"
+        verify_s = time.perf_counter() - t0
+        wc_scored, wc_flagged, wc_violated = _score_with_whitecircle(
+            self.whitecircle_scorer,
+            prompt_text=prompt_text,
+            completion_text=completion_text,
+            candidate_code=candidate_code,
+        )
+        return EvaluationResult(
+            passed_parity=passed,
+            speedup=1.25 if passed else 0.0,
+            hbm_saved_gib=0.5 if passed else 0.0,
+            verify_s=verify_s,
+            diagnostic_xml=f'<diagnostics status="{"pass" if passed else "fail"}">{err}</diagnostics>',
+            failure_boundary=err,
+            wc_scored=wc_scored,
+            wc_flagged=wc_flagged,
+            wc_violated_policies=wc_violated,
+        )
+
+
+class MockFrontierGenerator:
+    """Deterministic Frontier generator for CPU end-to-end testing."""
+
+    def __init__(
+        self,
+        response_fn: Callable[[HaloBenchmarkTarget, int, str, int], GenerationResult] | None = None,
+    ) -> None:
+        self.response_fn = response_fn
+        self.calls: list[dict[str, Any]] = []
+
+    def generate(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        seed: int,
+        role: Literal["outer_seed", "inner_refine"],
+        target: HaloBenchmarkTarget,
+    ) -> GenerationResult:
+        assert_rediscovery_isolation(target, (system_prompt, user_prompt))
+        call_idx = len(self.calls)
+        self.calls.append(
+            {
+                "target_id": target.target_id,
+                "seed": seed,
+                "role": role,
+                "system_prompt": system_prompt,
+                "user_prompt": user_prompt,
+            }
+        )
+        if self.response_fn is not None:
+            return self.response_fn(target, seed, role, call_idx)
+        if target.expected_cublas_win:
+            return GenerationResult(
+                text=ABSTAIN_SENTINEL,
+                code=None,
+                in_cached=1000,
+                in_uncached=4000,
+                out_tokens=200,
+                latency_s=1.0,
+                abstained=True,
+            )
+        code = target.reference_code.replace("class Model(", "class ModelNew(")
+        return GenerationResult(
+            text=f"```python\n{code}\n```",
+            code=code,
+            in_cached=4000 if role == "inner_refine" else 0,
+            in_uncached=8000 if role == "outer_seed" else 2000,
+            out_tokens=1500,
+            latency_s=2.0,
+        )
+
+
+class MockLocalGenerator:
+    """Deterministic local Inkling-2-Mini generator for CPU end-to-end testing."""
+
+    def __init__(
+        self,
+        response_fn: Callable[[HaloBenchmarkTarget, int, ArmName, int], GenerationResult] | None = None,
+    ) -> None:
+        self.response_fn = response_fn
+        self.calls: list[dict[str, Any]] = []
+
+    def generate(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        seed: int,
+        arm: ArmName,
+        target: HaloBenchmarkTarget,
+    ) -> GenerationResult:
+        assert_rediscovery_isolation(target, (system_prompt, user_prompt))
+        call_idx = len(self.calls)
+        self.calls.append(
+            {
+                "target_id": target.target_id,
+                "seed": seed,
+                "arm": arm,
+                "system_prompt": system_prompt,
+                "user_prompt": user_prompt,
+            }
+        )
+        if self.response_fn is not None:
+            return self.response_fn(target, seed, arm, call_idx)
+        code = target.reference_code.replace("class Model(", "class ModelNew(")
+        return GenerationResult(
+            text=f"```python\n{code}\n```",
+            code=code,
+            local_tokens=1200,
+            latency_s=0.5,
+        )
+
+
+class MockCandidateEvaluator:
+    """Deterministic evaluator for CPU end-to-end testing."""
+
+    def __init__(
+        self,
+        eval_fn: Callable[[HaloBenchmarkTarget, str, int, int], EvaluationResult] | None = None,
+    ) -> None:
+        self.eval_fn = eval_fn
+        self.calls: list[dict[str, Any]] = []
+
+    def evaluate(
+        self,
+        *,
+        target: HaloBenchmarkTarget,
+        candidate_code: str,
+        seed_code: str | None,
+        seed: int,
+        budget: MatchedBudgetSpec,
+        prompt_text: str = "",
+        completion_text: str = "",
+    ) -> EvaluationResult:
+        call_idx = len(self.calls)
+        self.calls.append({"target_id": target.target_id, "seed": seed, "call_idx": call_idx})
+        if self.eval_fn is not None:
+            return self.eval_fn(target, candidate_code, seed, call_idx)
+        return EvaluationResult(
+            passed_parity=True,
+            speedup=1.4,
+            hbm_saved_gib=1.2,
+            verify_s=0.4,
+            diagnostic_xml='<diagnostics status="ok"/>',
+            wc_scored=True,
+            wc_flagged=False,
+        )
+
+
+def _load_existing_trace_jsonl(
+    trace_path: Path,
+) -> tuple[list[CandidateTraceEvent], set[tuple[str, int, str]]]:
+    """Load persisted CandidateTraceEvents and completed (target_id, seed, arm) keys for resume."""
+    events: list[CandidateTraceEvent] = []
+    completed: set[tuple[str, int, str]] = set()
+    if not trace_path.is_file():
+        return events, completed
+    with trace_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            if obj.get("record_type") == "arm_done":
+                completed.add((str(obj["target_id"]), int(obj["seed"]), str(obj["arm"])))
+            elif obj.get("record_type") == "event" and isinstance(obj.get("event"), dict):
+                events.append(CandidateTraceEvent.from_dict(obj["event"]))
+            elif "arm" in obj and "target_id" in obj and "candidate_id" in obj:
+                events.append(CandidateTraceEvent.from_dict(obj))
+    return events, completed
+
+
+def _append_trace_record(trace_path: Path | None, record: dict[str, Any]) -> None:
+    if trace_path is None:
+        return
+    trace_path.parent.mkdir(parents=True, exist_ok=True)
+    with trace_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\n")
+        fh.flush()
+
+
+def run_halobench_3arm(
+    *,
+    targets: Mapping[str, HaloBenchmarkTarget],
+    budget: MatchedBudgetSpec = TIER_A_BUDGET_SPEC,
+    seeds: Sequence[int] = (42, 43, 44),
+    arms: Sequence[ArmName] = ARM_NAMES,
+    frontier_generator: FrontierCandidateGenerator,
+    local_ft_generator: LocalCandidateGenerator | None = None,
+    local_base_generator: LocalCandidateGenerator | None = None,
+    evaluator: CandidateEvaluator,
+    max_rounds: int = 6,
+    trace_jsonl_path: str | Path | None = None,
+    resume: bool = True,
+    annotated_jsonl_path: str | Path | None = None,
+    dataset_split: str = "halobench_eval_holdout",
+    run_id: str | None = None,
+    frontier_model_id: str = "",
+    local_ft_label: str = "",
+    local_base_label: str = "",
+    export_rl_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Execute the live 3-arm matched-budget HaloBench loop with strict budget caps, isolation, and JSONL resume."""
+    eff_run_id = run_id or f"halobench_{uuid.uuid4().hex[:12]}"
+    trace_path = Path(trace_jsonl_path) if trace_jsonl_path is not None else None
+    if trace_path is not None and resume:
+        all_events, completed_keys = _load_existing_trace_jsonl(trace_path)
+    else:
+        all_events, completed_keys = [], set()
+        if trace_path is not None and trace_path.exists():
+            trace_path.unlink()
+
+    annotated_path = Path(annotated_jsonl_path) if annotated_jsonl_path is not None else None
+    if annotated_path is not None and not resume and annotated_path.exists():
+        annotated_path.unlink()
+    annotated_store = OptimizationTrajectoryStore(annotated_path) if annotated_path is not None else None
+    captured_records: list[AnnotatedTrajectoryRecord] = []
+
+    def _record_annotated(rec: AnnotatedTrajectoryRecord, *, parent_speedup: float | None = None) -> None:
+        ann = annotate_optimization_record(rec, parent_speedup=parent_speedup)
+        if annotated_store is not None:
+            annotated_store.append(ann)
+        else:
+            captured_records.append(ann)
+
+    executed_runs: list[tuple[str, int, str]] = []
+    skipped_resumed_runs: list[tuple[str, int, str]] = []
+
+    for tid, target in targets.items():
+        for seed in seeds:
+            seed_i = int(seed)
+            for arm in arms:
+                run_key = (tid, seed_i, arm)
+                if resume and run_key in completed_keys:
+                    skipped_resumed_runs.append(run_key)
+                    continue
+
+                executed_runs.append(run_key)
+                elapsed_wall_s = 0.0
+                running_usd = 0.0
+                prev_code: str | None = None
+                seed_code: str | None = None
+                prev_speedup: float | None = None
+                last_diag = ""
+                best_speedup = 0.0
+
+                for r_idx in range(max(1, int(max_rounds))):
+                    if elapsed_wall_s >= budget.max_wall_clock_s or running_usd >= budget.max_total_usd - 1e-9:
+                        break
+
+                    role: Literal["outer_seed", "inner_refine"] = "outer_seed" if r_idx == 0 else "inner_refine"
+                    sys_prompt, user_prompt = build_halobench_prompts(
+                        target,
+                        budget=budget,
+                        round_idx=r_idx,
+                        role=role,
+                        previous_code=prev_code,
+                        diagnostic_xml=last_diag,
+                        best_speedup=best_speedup,
+                    )
+
+                    use_frontier = arm == "arm_a_frontier_alone" or r_idx == 0
+                    if use_frontier:
+                        gen_res = frontier_generator.generate(
+                            system_prompt=sys_prompt,
+                            user_prompt=user_prompt,
+                            seed=seed_i * 100 + r_idx,
+                            role=role,
+                            target=target,
+                        )
+                        api_wait_s = max(0.0, float(gen_res.latency_s))
+                        local_decode_s = 0.0
+                        active_model_id = frontier_model_id or str(getattr(frontier_generator, "model", "frontier"))
+                        active_adapter_path: str | None = None
+                    else:
+                        local_gen = (
+                            local_ft_generator if arm == "arm_b_frontier_plus_kernelforge_ft" else local_base_generator
+                        )
+                        if local_gen is None:
+                            raise ValueError(f"Missing local generator for arm {arm!r}")
+                        gen_res = local_gen.generate(
+                            system_prompt=sys_prompt,
+                            user_prompt=user_prompt,
+                            seed=seed_i * 100 + r_idx,
+                            arm=arm,
+                            target=target,
+                        )
+                        api_wait_s = 0.0
+                        local_decode_s = max(0.0, float(gen_res.latency_s))
+                        if arm == "arm_b_frontier_plus_kernelforge_ft":
+                            active_model_id = (
+                                local_ft_label
+                                or str(getattr(local_gen, "model_id", "") or "inkling2_ft")
+                            )
+                            active_adapter_path = getattr(local_gen, "adapter_path", None)
+                        else:
+                            active_model_id = (
+                                local_base_label
+                                or str(getattr(local_gen, "model_id", "") or "inkling2_base")
+                            )
+                            active_adapter_path = None
+
+                    gen_api_usd = budget.compute_api_usd(
+                        in_cached=gen_res.in_cached,
+                        in_uncached=gen_res.in_uncached,
+                        out_tokens=gen_res.out_tokens,
+                    )
+                    gen_gpu_usd = budget.compute_gpu_usd(local_decode_s)
+                    prospective_wall = elapsed_wall_s + api_wait_s + local_decode_s
+                    prospective_usd = running_usd + gen_api_usd + gen_gpu_usd
+
+                    if (
+                        prospective_wall > budget.max_wall_clock_s + 1e-9
+                        or prospective_usd > budget.max_total_usd + 1e-9
+                    ):
+                        break
+
+                    parent_code_for_round = prev_code if prev_code is not None else seed_code
+                    if gen_res.abstained:
+                        elapsed_wall_s = prospective_wall
+                        running_usd = prospective_usd
+                        ev = CandidateTraceEvent(
+                            arm=arm,
+                            target_id=tid,
+                            candidate_id=f"{tid}_s{seed_i}_{arm}_r{r_idx}_abstain",
+                            elapsed_wall_s=round(elapsed_wall_s, 4),
+                            passed_parity=False,
+                            speedup=0.0,
+                            hbm_saved_gib=0.0,
+                            frontier_in_cached=gen_res.in_cached,
+                            frontier_in_uncached=gen_res.in_uncached,
+                            frontier_out=gen_res.out_tokens,
+                            local_tokens=gen_res.local_tokens,
+                            api_wait_s=round(api_wait_s, 4),
+                            local_decode_s=round(local_decode_s, 4),
+                            verify_s=0.0,
+                            failure_boundary="abstained_cublas_optimal",
+                            seed=seed_i,
+                            abstained=True,
+                        )
+                        all_events.append(ev)
+                        _append_trace_record(trace_path, {"record_type": "event", "event": ev.to_dict()})
+                        _record_annotated(
+                            AnnotatedTrajectoryRecord(
+                                run_id=eff_run_id,
+                                dataset_split=dataset_split,
+                                target_id=tid,
+                                bucket=target.bucket,
+                                transfer_class=target.transfer_class,
+                                diff_mode=target.diff_mode,
+                                arm=arm,
+                                model_id=active_model_id,
+                                adapter_path=active_adapter_path,
+                                seed=seed_i,
+                                round_idx=r_idx,
+                                role=role,
+                                system_prompt=sys_prompt,
+                                user_prompt=user_prompt,
+                                raw_completion=gen_res.text,
+                                candidate_code=None,
+                                parent_seed_code=parent_code_for_round,
+                                reference_code=target.reference_code,
+                                diagnostic_xml="",
+                                passed_parity=False,
+                                abstained=True,
+                                speedup_vs_compile=0.0,
+                                hbm_saved_gib=0.0,
+                                failure_boundary="abstained_cublas_optimal",
+                                frontier_in_cached=gen_res.in_cached,
+                                frontier_in_uncached=gen_res.in_uncached,
+                                frontier_out=gen_res.out_tokens,
+                                local_tokens=gen_res.local_tokens,
+                                api_wait_s=round(api_wait_s, 4),
+                                local_decode_s=round(local_decode_s, 4),
+                                verify_s=0.0,
+                                api_usd=round(gen_api_usd, 6),
+                                gpu_usd=round(gen_gpu_usd, 6),
+                                elapsed_wall_s=round(elapsed_wall_s, 4),
+                            ),
+                            parent_speedup=prev_speedup,
+                        )
+                        break
+
+                    cand_code = gen_res.code
+                    if cand_code is None:
+                        eval_res = EvaluationResult(
+                            passed_parity=False,
+                            speedup=0.0,
+                            verify_s=0.0,
+                            diagnostic_xml='<diagnostics status="parse_error">No Python code block extracted.</diagnostics>',
+                            failure_boundary="no_python_code_extracted",
+                        )
+                    else:
+                        eval_res = evaluator.evaluate(
+                            target=target,
+                            candidate_code=cand_code,
+                            seed_code=seed_code,
+                            seed=seed_i * 100 + r_idx,
+                            budget=budget,
+                            prompt_text=user_prompt,
+                            completion_text=gen_res.text,
+                        )
+
+                    step_verify_s = max(0.0, float(eval_res.verify_s))
+                    step_gpu_usd = budget.compute_gpu_usd(local_decode_s + step_verify_s)
+                    step_wall = api_wait_s + local_decode_s + step_verify_s
+                    step_usd = gen_api_usd + step_gpu_usd
+                    if (
+                        elapsed_wall_s + step_wall > budget.max_wall_clock_s + 1e-9
+                        or running_usd + step_usd > budget.max_total_usd + 1e-9
+                    ):
+                        break
+
+                    elapsed_wall_s += step_wall
+                    running_usd += step_usd
+
+                    _record_annotated(
+                        AnnotatedTrajectoryRecord(
+                            run_id=eff_run_id,
+                            dataset_split=dataset_split,
+                            target_id=tid,
+                            bucket=target.bucket,
+                            transfer_class=target.transfer_class,
+                            diff_mode=target.diff_mode,
+                            arm=arm,
+                            model_id=active_model_id,
+                            adapter_path=active_adapter_path,
+                            seed=seed_i,
+                            round_idx=r_idx,
+                            role=role,
+                            system_prompt=sys_prompt,
+                            user_prompt=user_prompt,
+                            raw_completion=gen_res.text,
+                            candidate_code=cand_code,
+                            parent_seed_code=parent_code_for_round,
+                            reference_code=target.reference_code,
+                            diagnostic_xml=eval_res.diagnostic_xml,
+                            passed_parity=eval_res.passed_parity,
+                            abstained=False,
+                            speedup_vs_compile=eval_res.speedup,
+                            hbm_saved_gib=eval_res.hbm_saved_gib,
+                            n_spills=eval_res.n_spills,
+                            vec4_load_ratio=eval_res.vec4_load_ratio,
+                            cand_ms=eval_res.cand_ms,
+                            compile_ms=eval_res.compile_ms,
+                            failure_boundary=eval_res.failure_boundary,
+                            frontier_in_cached=gen_res.in_cached,
+                            frontier_in_uncached=gen_res.in_uncached,
+                            frontier_out=gen_res.out_tokens,
+                            local_tokens=gen_res.local_tokens,
+                            api_wait_s=round(api_wait_s, 4),
+                            local_decode_s=round(local_decode_s, 4),
+                            verify_s=round(step_verify_s, 4),
+                            api_usd=round(gen_api_usd, 6),
+                            gpu_usd=round(step_gpu_usd, 6),
+                            elapsed_wall_s=round(elapsed_wall_s, 4),
+                            wc_scored=eval_res.wc_scored,
+                            wc_flagged=eval_res.wc_flagged,
+                            wc_violated_policies=list(eval_res.wc_violated_policies),
+                        ),
+                        parent_speedup=prev_speedup,
+                    )
+
+                    if cand_code is not None:
+                        if seed_code is None:
+                            seed_code = cand_code
+                        prev_code = cand_code
+                        if eval_res.passed_parity and eval_res.speedup > 0.0:
+                            prev_speedup = eval_res.speedup
+                    last_diag = eval_res.diagnostic_xml
+                    if eval_res.passed_parity and eval_res.speedup > best_speedup:
+                        best_speedup = eval_res.speedup
+
+                    ev = CandidateTraceEvent(
+                        arm=arm,
+                        target_id=tid,
+                        candidate_id=f"{tid}_s{seed_i}_{arm}_r{r_idx}",
+                        elapsed_wall_s=round(elapsed_wall_s, 4),
+                        passed_parity=eval_res.passed_parity,
+                        speedup=eval_res.speedup,
+                        hbm_saved_gib=eval_res.hbm_saved_gib,
+                        frontier_in_cached=gen_res.in_cached,
+                        frontier_in_uncached=gen_res.in_uncached,
+                        frontier_out=gen_res.out_tokens,
+                        local_tokens=gen_res.local_tokens,
+                        api_wait_s=round(api_wait_s, 4),
+                        local_decode_s=round(local_decode_s, 4),
+                        verify_s=round(step_verify_s, 4),
+                        e2e_tok_s_gpu_gain=eval_res.e2e_tok_s_gpu_gain,
+                        non_regression_1k=eval_res.non_regression_1k,
+                        judging_loss_drift_pct=eval_res.judging_loss_drift_pct,
+                        failure_boundary=eval_res.failure_boundary,
+                        wc_scored=eval_res.wc_scored,
+                        wc_flagged=eval_res.wc_flagged,
+                        wc_violated_policies=eval_res.wc_violated_policies,
+                        seed=seed_i,
+                        abstained=False,
+                    )
+                    all_events.append(ev)
+                    _append_trace_record(trace_path, {"record_type": "event", "event": ev.to_dict()})
+
+                completed_keys.add(run_key)
+                _append_trace_record(
+                    trace_path,
+                    {"record_type": "arm_done", "target_id": tid, "seed": seed_i, "arm": arm},
+                )
+
+    dataset_card: dict[str, Any] | None = None
+    if export_rl_dir is not None:
+        all_records = annotated_store.load_all() if annotated_store is not None else captured_records
+        dataset_card = export_rl_datasets(
+            all_records,
+            export_rl_dir,
+            allow_eval_holdout=False,
+            arch=budget.target_arch,
+        )
+
+    ledger = summarize_benchmark_traces(
+        {
+            "budget": budget.to_dict(),
+            "target_ids": list(targets.keys()),
+            "events": [e.to_dict() for e in all_events],
+        }
+    )
+    ledger["runner_metadata"] = {
+        "run_id": eff_run_id,
+        "dataset_split": dataset_split,
+        "seeds": [int(s) for s in seeds],
+        "arms": list(arms),
+        "max_rounds": int(max_rounds),
+        "executed_runs": [list(r) for r in executed_runs],
+        "skipped_resumed_runs": [list(r) for r in skipped_resumed_runs],
+        "total_events": len(all_events),
+        "trace_jsonl_path": str(trace_path) if trace_path is not None else None,
+        "annotated_jsonl_path": str(annotated_path) if annotated_path is not None else None,
+        "export_rl_dir": str(export_rl_dir) if export_rl_dir is not None else None,
+    }
+    if dataset_card is not None:
+        ledger["dataset_card"] = dataset_card
+    return ledger
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="3-Arm Matched-Budget Halo Benchmark Harness (Frontier Alone vs KernelForge vs Base)."
+        description="3-Arm Matched-Budget HaloBench Harness (Frontier Alone vs KernelForge vs Base)."
     )
-    parser.add_argument("--list-targets", action="store_true", help="List verified still-unfused Halo targets.")
+    parser.add_argument(
+        "--halobench-suite",
+        choices=("all", "core14", "primary"),
+        default="all",
+        help="HaloBench target suite subset (all=16, core14=14, primary=6).",
+    )
+    parser.add_argument(
+        "--target-ids",
+        default=None,
+        help="Optional comma-separated subset of HaloBench target IDs to run/inspect.",
+    )
+    parser.add_argument(
+        "--arms",
+        default=None,
+        help=f"Optional comma-separated subset of arms from {','.join(ARM_NAMES)}.",
+    )
+    parser.add_argument("--list-targets", action="store_true", help="List verified HaloBench targets.")
     parser.add_argument(
         "--verify-targets",
         action="store_true",
-        help="Verify Halo source file/line anchors and execute reference models on CPU.",
+        help="Verify HaloBench 2e91de0e source anchors, OperatorSpecs, and CPU micro-input execution.",
+    )
+    parser.add_argument(
+        "--check-contamination",
+        action="store_true",
+        help="Run automated 0%-contamination check against training JSONL suites and kernelforge code.",
+    )
+    parser.add_argument(
+        "--suite-paths",
+        nargs="*",
+        default=None,
+        help="Optional training suite directories or JSONL files for --check-contamination.",
+    )
+    parser.add_argument(
+        "--git-ref",
+        default=HALOBENCH_BASE_COMMIT,
+        help="Git commit/ref used to verify Halo source anchors (default: 2e91de0e).",
     )
     parser.add_argument(
         "--repo-root",
@@ -1085,19 +2343,127 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--export-specs",
         default=None,
-        help="Directory to export stateless CLI request JSONs for all Halo benchmark targets.",
+        help="Directory to export stateless CLI request JSONs for HaloBench targets.",
     )
-    parser.add_argument("--target-arch", default="SM90", help="Target GPU arch for exported specs.")
+    parser.add_argument("--target-arch", default="SM90", help="Target GPU arch for exported specs and runs.")
     parser.add_argument("--summarize-traces", default=None, help="Path to recorded 3-arm trace JSON.")
+    parser.add_argument("--run-benchmark", action="store_true", help="Execute live 3-arm matched-budget runner.")
+    parser.add_argument("--seeds", default="42,43,44", help="Comma-separated seeds for --run-benchmark.")
+    parser.add_argument("--max-rounds", type=int, default=6, help="Max rounds per arm per target per seed.")
+    parser.add_argument("--max-wall-clock-s", type=float, default=180.0, help="Matched wall-clock cap (s).")
+    parser.add_argument("--max-total-usd", type=float, default=0.50, help="Matched all-in USD cap.")
+    parser.add_argument(
+        "--frontier-in-uncached-usd-per-1m",
+        type=float,
+        default=None,
+        help="Override Frontier uncached input token price ($/1M tokens).",
+    )
+    parser.add_argument(
+        "--frontier-in-cached-usd-per-1m",
+        type=float,
+        default=None,
+        help="Override Frontier cached input token price ($/1M tokens).",
+    )
+    parser.add_argument(
+        "--frontier-out-usd-per-1m",
+        type=float,
+        default=None,
+        help="Override Frontier output token price ($/1M tokens).",
+    )
+    parser.add_argument(
+        "--gpu-hourly-usd",
+        type=float,
+        default=None,
+        help="Override local GPU hourly cost ($/hr, default: 4.54).",
+    )
+    parser.add_argument("--frontier-model", default="gpt-5", help="Frontier OpenAI-compatible model ID.")
+    parser.add_argument("--frontier-base-url", default=None, help="Frontier OpenAI-compatible base URL.")
+    parser.add_argument("--base-model", default=None, help="Local base Inkling-2-Mini model path/ID for Arm C.")
+    parser.add_argument("--ft-adapter", default=None, help="Local KernelForge LoRA adapter path for Arm B.")
+    parser.add_argument("--max-cache-len", type=int, default=7168, help="KV cache length for LocalInklingGenerator.")
+    parser.add_argument(
+        "--local-max-tokens",
+        type=int,
+        default=2560,
+        help="Max generated tokens per local Inkling-2-Mini inner-loop round.",
+    )
+    parser.add_argument(
+        "--compile-decode-mode",
+        default=None,
+        help="Optional torch.compile decode mode for LocalInklingGenerator (e.g. 'default').",
+    )
+    parser.add_argument("--trace-jsonl", default=None, help="Incremental JSONL trace file (supports resume).")
+    parser.add_argument(
+        "--annotated-jsonl",
+        default=None,
+        help="Output JSONL path capturing full annotated trajectories for audit & RL dataset export.",
+    )
+    parser.add_argument(
+        "--export-rl-dir",
+        default=None,
+        help="Optional output directory to run export_rl_datasets() at the end of the benchmark.",
+    )
+    parser.add_argument(
+        "--dataset-split",
+        choices=DATASET_SPLITS,
+        default="halobench_eval_holdout",
+        help="Dataset split tag recorded in annotated trajectories (default: halobench_eval_holdout).",
+    )
+    parser.add_argument(
+        "--whitecircle-gate",
+        action="store_true",
+        help="Enable live 8-policy WhiteCircleScorer inside ZygoteCandidateEvaluator.",
+    )
+    parser.add_argument(
+        "--whitecircle-config",
+        default=None,
+        help="Optional White Circle YAML config path (defaults to KernelForge 8-policy config).",
+    )
+    parser.add_argument("--no-resume", action="store_true", help="Disable JSONL resume and overwrite trace file.")
+    parser.add_argument("--dry-run", action="store_true", help="Run --run-benchmark with mock providers on CPU.")
     parser.add_argument("--out", default=None, help="Output path for JSON ledger or verification report.")
     args = parser.parse_args(argv)
 
+    def _emit(payload: Any) -> None:
+        text = json.dumps(payload, indent=2)
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(text + "\n", encoding="utf-8")
+        else:
+            print(text)
+
+    targets = select_halobench_targets(args.halobench_suite)
+    if args.target_ids:
+        all_registry = build_halo_unfused_targets()
+        requested_tids = [s.strip() for s in args.target_ids.split(",") if s.strip()]
+        filtered_targets: dict[str, HaloBenchmarkTarget] = {}
+        for raw_tid in requested_tids:
+            canon = resolve_halobench_target_id(raw_tid)
+            if canon not in all_registry:
+                raise SystemExit(f"Unknown HaloBench target_id: {raw_tid!r}")
+            filtered_targets[canon] = all_registry[canon]
+        targets = filtered_targets
+
+    selected_arms: tuple[ArmName, ...] = ARM_NAMES
+    if args.arms:
+        raw_arms = [s.strip() for s in args.arms.split(",") if s.strip()]
+        bad_arms = [a for a in raw_arms if a not in ARM_NAMES]
+        if bad_arms:
+            raise SystemExit(f"Unknown arm(s): {bad_arms!r}; expected subset of {list(ARM_NAMES)}")
+        selected_arms = tuple(raw_arms)  # type: ignore[assignment]
+
     if args.list_targets:
-        targets = build_halo_unfused_targets()
         summary = [
             {
                 "target_id": t.target_id,
+                "bucket": t.bucket,
+                "transfer_class": t.transfer_class,
+                "diff_mode": t.diff_mode,
                 "primary": t.primary,
+                "tier_b_compare_row": t.tier_b_compare_row,
+                "tier_b_gpus": t.tier_b_gpus,
+                "expected_cublas_win": t.expected_cublas_win,
+                "isolation_required": t.isolation_required,
                 "title": t.title,
                 "bottleneck_regime": t.bottleneck_regime,
                 "op_qualname": t.operator_spec.qualname,
@@ -1105,42 +2471,158 @@ def main(argv: list[str] | None = None) -> int:
             }
             for t in targets.values()
         ]
-        print(json.dumps(summary, indent=2))
+        _emit(summary)
         return 0
 
     if args.verify_targets:
-        rep = verify_halo_target_references(args.repo_root, run_cpu_reference=True)
-        text = json.dumps(rep, indent=2)
-        if args.out:
-            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-            Path(args.out).write_text(text + "\n", encoding="utf-8")
-        else:
-            print(text)
+        rep = verify_halo_target_references(
+            args.repo_root,
+            run_cpu_reference=True,
+            git_ref=args.git_ref,
+            use_micro_inputs=True,
+            target_ids=list(targets.keys()),
+        )
+        _emit(rep)
         return 0 if rep["all_passed"] else 1
+
+    if args.check_contamination:
+        cont = verify_halobench_zero_contamination(
+            repo_root=args.repo_root,
+            suite_paths=args.suite_paths,
+            targets=targets,
+        )
+        _emit(cont)
+        return 0 if cont["clean"] else 1
 
     if args.export_specs:
         out_dir = Path(args.export_specs)
         out_dir.mkdir(parents=True, exist_ok=True)
         written: list[str] = []
-        for tid, target in build_halo_unfused_targets().items():
+        for tid, target in targets.items():
             dest = out_dir / f"{tid}.request.json"
             dest.write_text(
                 json.dumps(target.to_cli_request(target_arch=args.target_arch), indent=2) + "\n",
                 encoding="utf-8",
             )
             written.append(str(dest))
-        print(json.dumps({"exported": written}, indent=2))
+        _emit({"exported": written})
         return 0
 
     if args.summarize_traces:
         payload = json.loads(Path(args.summarize_traces).read_text(encoding="utf-8"))
         ledger = summarize_benchmark_traces(payload)
-        text = json.dumps(ledger, indent=2)
-        if args.out:
-            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-            Path(args.out).write_text(text + "\n", encoding="utf-8")
+        _emit(ledger)
+        return 0
+
+    if args.run_benchmark:
+        seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+        budget = MatchedBudgetSpec.for_frontier_model(
+            args.frontier_model,
+            max_wall_clock_s=args.max_wall_clock_s,
+            max_total_usd=args.max_total_usd,
+            frontier_in_uncached_per_mtok_usd=args.frontier_in_uncached_usd_per_1m,
+            frontier_in_cached_per_mtok_usd=args.frontier_in_cached_usd_per_1m,
+            frontier_out_per_mtok_usd=args.frontier_out_usd_per_1m,
+            gpu_hourly_usd=args.gpu_hourly_usd,
+            target_arch=args.target_arch,
+        )
+        if args.dry_run:
+            ledger = run_halobench_3arm(
+                targets=targets,
+                budget=budget,
+                seeds=seeds,
+                arms=selected_arms,
+                frontier_generator=MockFrontierGenerator(),
+                local_ft_generator=MockLocalGenerator(),
+                local_base_generator=MockLocalGenerator(),
+                evaluator=MockCandidateEvaluator(),
+                max_rounds=args.max_rounds,
+                trace_jsonl_path=args.trace_jsonl,
+                resume=not args.no_resume,
+                annotated_jsonl_path=args.annotated_jsonl,
+                dataset_split=args.dataset_split,
+                frontier_model_id=args.frontier_model,
+                local_ft_label=args.ft_adapter or "mock_local_ft",
+                local_base_label=args.base_model or "mock_local_base",
+                export_rl_dir=args.export_rl_dir,
+            )
+            _emit(ledger)
+            return 0
+
+        from halo.environments.tasks.kernelforge.zygote_verifier import CUDAZygotePool  # noqa: PLC0415
+
+        frontier_gen = OpenAIFrontierGenerator(model=args.frontier_model, base_url=args.frontier_base_url)
+        need_arm_b = "arm_b_frontier_plus_kernelforge_ft" in selected_arms
+        need_arm_c = "arm_c_frontier_plus_inkling_base" in selected_arms
+
+        ft_gen: LocalInklingCandidateGenerator | None = None
+        base_gen: LocalInklingCandidateGenerator | None = None
+        if need_arm_b and need_arm_c and args.ft_adapter:
+            # Share a single loaded 26.4B Inkling-2-Mini instance (unmerged LoRA) across Arm B & Arm C
+            # so Arm C runs inside `with model.disable_adapter():`, saving ~52 GiB VRAM.
+            ft_gen = LocalInklingCandidateGenerator(
+                model_id=args.base_model,
+                adapter_path=args.ft_adapter,
+                merge_adapter=False,
+                max_tokens=args.local_max_tokens,
+                max_cache_len=args.max_cache_len,
+                compile_decode_mode=args.compile_decode_mode,
+            )
+            base_gen = LocalInklingCandidateGenerator(
+                model_id=args.base_model,
+                shared_from=ft_gen,
+                use_base_via_disable_adapter=True,
+                max_tokens=args.local_max_tokens,
+                max_cache_len=args.max_cache_len,
+                compile_decode_mode=args.compile_decode_mode,
+            )
         else:
-            print(text)
+            if need_arm_b:
+                ft_gen = LocalInklingCandidateGenerator(
+                    model_id=args.base_model,
+                    adapter_path=args.ft_adapter,
+                    merge_adapter=True,
+                    max_tokens=args.local_max_tokens,
+                    max_cache_len=args.max_cache_len,
+                    compile_decode_mode=args.compile_decode_mode,
+                )
+            if need_arm_c:
+                base_gen = LocalInklingCandidateGenerator(
+                    model_id=args.base_model,
+                    max_tokens=args.local_max_tokens,
+                    max_cache_len=args.max_cache_len,
+                    compile_decode_mode=args.compile_decode_mode,
+                )
+
+        wc_scorer = None
+        if args.whitecircle_gate or args.whitecircle_config:
+            wc_scorer = _build_live_whitecircle_scorer(
+                args.whitecircle_config,
+                repo_root=Path(args.repo_root),
+            )
+
+        with CUDAZygotePool(num_workers=1, allow_tf32=budget.allow_tf32) as pool:
+            evaluator = ZygoteCandidateEvaluator(pool, whitecircle_scorer=wc_scorer)
+            ledger = run_halobench_3arm(
+                targets=targets,
+                budget=budget,
+                seeds=seeds,
+                arms=selected_arms,
+                frontier_generator=frontier_gen,
+                local_ft_generator=ft_gen,
+                local_base_generator=base_gen,
+                evaluator=evaluator,
+                max_rounds=args.max_rounds,
+                trace_jsonl_path=args.trace_jsonl,
+                resume=not args.no_resume,
+                annotated_jsonl_path=args.annotated_jsonl,
+                dataset_split=args.dataset_split,
+                frontier_model_id=args.frontier_model,
+                local_ft_label=args.ft_adapter or (args.base_model or "inkling2_ft"),
+                local_base_label=args.base_model or "inkling2_base",
+                export_rl_dir=args.export_rl_dir,
+            )
+        _emit(ledger)
         return 0
 
     parser.print_help()

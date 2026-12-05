@@ -66,12 +66,14 @@ from halo.environments.tasks.kernelforge.zygote_verifier import (
     verify_tiered,
 )
 from scripts.environments.evaluation.benchmark_frontier_vs_kernelforge import (
-    PRIMARY_HALO_TARGET_IDS,
     CandidateTraceEvent,
     MatchedBudgetSpec,
-    build_halo_unfused_targets,
     compute_target_comparison_ledger,
     summarize_benchmark_traces,
+)
+from scripts.environments.evaluation.halobench_targets import (
+    PRIMARY_HALO_TARGET_IDS,
+    build_halo_unfused_targets,
     verify_halo_target_references,
 )
 

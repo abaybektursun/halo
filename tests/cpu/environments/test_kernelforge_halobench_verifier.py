@@ -1,0 +1,716 @@
+#!/usr/bin/env python
+"""CPU unit tests for HaloBench verifier hardening in zygote_verifier and cli.
+
+Covers all 6 hardening fixes:
+1. None-safe output flattening & optional tuple parity
+2. Exact integer/bool output parity without float metric distortion
+3. Domain-preserving perturbations (-inf, non-positive, positive), ref-NaN rescue, dim-1 slicing, get_micro_inputs()
+4. All 4 packed-document boundary conventions (seq_idx, position_ids, starts, cu_seqlens) + positional arg replacement
+5. Tier-3 diff_mode (differentiable_fb / forward_only / bwd_kernel), tuple outputs, and batch-invariance fallback
+6. Compiled baseline fallback, TF32 context, CUDAZygotePool.verify_tiered caching, and cli.py integration
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+import torch.nn as nn
+
+from halo.environments.tasks.kernelforge import cli as kf_cli
+from halo.environments.tasks.kernelforge import zygote_verifier as zv
+from halo.environments.tasks.kernelforge.cli import main as cli_main
+from halo.environments.tasks.kernelforge.cli import run_optimize_request
+from halo.environments.tasks.kernelforge.custom_op import (
+    OperatorSpec,
+    OutputSpec,
+    TensorArgSpec,
+    WarmupShapeBucket,
+)
+from halo.environments.tasks.kernelforge.zygote_verifier import (
+    CUDAZygotePool,
+    PersistentBaselineCache,
+    _check_fp64_parity_and_signed_bias,
+    _flatten_outputs,
+    _flatten_outputs_with_optional,
+    _perturb_tensor_for_case,
+    _slice_micro_inputs,
+    _tf32_context,
+    _WorkerSlot,
+    check_tensor_parity,
+    compile_reference_module,
+    run_5step_adamw_drift_check,
+    run_batch_invariance_probe,
+    run_tier1_doc_bleed_check,
+    run_tier1_micro_fp64_parity,
+    run_tier3_promotion_checks,
+    verify_tiered,
+)
+
+# ---------------------------------------------------------------------------
+# 1. None-Safe Output Flattening & Optional Tuple Parity
+# ---------------------------------------------------------------------------
+
+
+def test_none_safe_flatten_and_optional_tuple_parity() -> None:
+    dq = torch.randn(4, 8, dtype=torch.float32)
+    dk = torch.randn(4, 8, dtype=torch.float32)
+    dg = torch.randn(4, 8, dtype=torch.float32)
+
+    opt_flat = _flatten_outputs_with_optional((dq, dk, None, dg))
+    assert len(opt_flat) == 4 and opt_flat[2] is None
+    concrete_flat = _flatten_outputs((dq, dk, None, dg))
+    assert len(concrete_flat) == 3
+
+    with pytest.raises(TypeError, match="Unexpected None"):
+        _flatten_outputs((dq, None), allow_none=False)
+
+    # Matching None positions pass cleanly in both check_tensor_parity and fp64 parity
+    ok, max_abs, rel_l2, nan_inf, err = check_tensor_parity((dq, dk, None, dg), (dq.clone(), dk.clone(), None, dg.clone()))
+    assert ok is True and max_abs == 0.0 and rel_l2 == 0.0 and nan_inf is False and err == ""
+
+    fp64_ok = _check_fp64_parity_and_signed_bias(
+        (dq, dk, None, dg),
+        (dq.double(), dk.double(), None, dg.double()),
+    )
+    assert fp64_ok["passed"] is True and fp64_ok["error"] == ""
+
+    # Mismatched None vs Tensor fails loudly in both parity checkers
+    ok_mis, _, _, _, err_mis = check_tensor_parity((dq, dk, torch.zeros_like(dq), dg), (dq, dk, None, dg))
+    assert ok_mis is False and "Optional output mismatch" in err_mis
+
+    fp64_mis = _check_fp64_parity_and_signed_bias((dq, None, None, dg), (dq.double(), dk.double(), None, dg.double()))
+    assert fp64_mis["passed"] is False and "Optional output mismatch" in fp64_mis["error"]
+
+    # End-to-end Tier 0->3 verification for a bwd kernel returning (dq, dk, None, dg)
+    class _ChunkBwdOp(nn.Module):
+        def forward(self, q: torch.Tensor, k: torch.Tensor, g: torch.Tensor):
+            return q * 0.5, k * 0.25, None, g * 0.1
+
+    base_in = [
+        torch.randn(2, 16, 8, dtype=torch.float32),
+        torch.randn(2, 16, 8, dtype=torch.float32),
+        -torch.abs(torch.randn(2, 16, 8, dtype=torch.float32)) - 1e-2,
+    ]
+    res = verify_tiered(
+        candidate_code="class ModelNew: pass",
+        ref_mod=_ChunkBwdOp(),
+        cand_mod=_ChunkBwdOp(),
+        base_inputs=base_in,
+        target_arch="SM90",
+        max_tier=3,
+        bypass_ast_gate=True,
+        diff_mode="bwd_kernel",
+        warmup_iters=1,
+        bench_iters=2,
+        require_cuda_hbm=False,
+    )
+    assert res["passed"] is True
+    assert res["highest_tier_passed"] == 3
+    assert res["tier3"]["adamw_5step"]["skipped"] is True
+    assert res["tier3"]["autocast_checkpoint"]["skipped_backward"] is True
+
+
+# ---------------------------------------------------------------------------
+# 2. Exact Integer / Bool Output Parity
+# ---------------------------------------------------------------------------
+
+
+def test_exact_integer_and_bool_output_parity() -> None:
+    idx_ref = torch.tensor([[3, 1, 7, 2], [5, 0, 6, 4]], dtype=torch.int64)
+    w_ref = torch.tensor([[0.4, 0.3, 0.2, 0.1], [0.5, 0.2, 0.2, 0.1]], dtype=torch.float32)
+    mask_ref = torch.tensor([[True, False, True, False], [False, True, True, True]], dtype=torch.bool)
+
+    # Exact match passes with zero float metric distortion (even across compatible int32/int64)
+    ok, max_abs, rel_l2, nan_inf, err = check_tensor_parity(
+        (idx_ref.to(torch.int32), w_ref.clone(), mask_ref.clone()),
+        (idx_ref, w_ref, mask_ref),
+    )
+    assert ok is True and max_abs == 0.0 and rel_l2 == 0.0 and nan_inf is False and err == ""
+
+    fp64_ok = _check_fp64_parity_and_signed_bias(
+        (idx_ref.clone(), w_ref.clone(), mask_ref.clone()),
+        (idx_ref.clone(), w_ref.double(), mask_ref.clone()),
+    )
+    assert fp64_ok["passed"] is True
+    assert fp64_ok["rel_l2"] == 0.0
+    assert fp64_ok["signed_bias"] == 0.0
+
+    # Single element mismatch in topk_indices fails cleanly with count & mismatch rate
+    idx_bad = idx_ref.clone()
+    idx_bad[0, 2] = 0
+    ok_bad, _, rate_bad, _, err_bad = check_tensor_parity((idx_bad, w_ref), (idx_ref, w_ref))
+    assert ok_bad is False
+    assert rate_bad == pytest.approx(1.0 / 8.0)
+    assert "1/8" in err_bad
+
+    fp64_bad = _check_fp64_parity_and_signed_bias((idx_bad, w_ref), (idx_ref, w_ref.double()))
+    assert fp64_bad["passed"] is False
+    assert "1/8" in fp64_bad["error"]
+
+    # Bool mismatch fails cleanly
+    mask_bad = mask_ref.clone()
+    mask_bad[1, 0] = True
+    ok_mb, _, _, _, err_mb = check_tensor_parity(mask_bad, mask_ref)
+    assert ok_mb is False and "1/8" in err_mb
+
+    # Incompatible dtype family (bool vs int64, int64 vs float32) fails loudly
+    ok_fam1, _, _, _, err_fam1 = check_tensor_parity(mask_ref, idx_ref.bool().to(torch.int64))
+    assert ok_fam1 is False and "Dtype mismatch" in err_fam1
+
+    fp64_fam2 = _check_fp64_parity_and_signed_bias(idx_ref, idx_ref.double())
+    assert fp64_fam2["passed"] is False and "Dtype mismatch" in fp64_fam2["error"]
+
+    # Baseline-relative calibration: bf16 matmul->softmax amplification passes when matching ref_native, fails on bug
+    class _Bf16RouterLike(nn.Module):
+        def __init__(self, scale_bug: float = 1.0) -> None:
+            super().__init__()
+            self.scale_bug = scale_bug
+
+        def forward(self, x: torch.Tensor, w: torch.Tensor):
+            logits = torch.nn.functional.linear(x, w)
+            probs = torch.softmax(logits.float() * self.scale_bug, dim=-1)
+            _, idx = torch.topk(probs, k=2, dim=-1)
+            return logits, probs, idx
+
+    rx = torch.randn(16, 64, dtype=torch.bfloat16)
+    rw = torch.randn(8, 64, dtype=torch.bfloat16) * 0.02
+    assert run_tier1_micro_fp64_parity(_Bf16RouterLike(1.0), _Bf16RouterLike(1.0), [rx, rw], seed=0)["passed"] is True
+    assert run_tier1_micro_fp64_parity(_Bf16RouterLike(1.0), _Bf16RouterLike(3.0), [rx, rw], seed=0)["passed"] is False
+
+
+# ---------------------------------------------------------------------------
+# 3. Domain-Preserving Perturbations, -inf Preservation, Dim-1 Slice & get_micro_inputs()
+# ---------------------------------------------------------------------------
+
+
+def test_domain_preserving_perturbations_neginf_ref_nan_rescue_and_micro_inputs() -> None:
+    torch.manual_seed(0)
+    # Strictly non-positive log-decay (A < 0, g <= 0)
+    neg_log_decay = -torch.abs(torch.randn(2, 16, 8, dtype=torch.float32)) - 1e-2
+    for case_idx in (2, 3, 4):
+        p = _perturb_tensor_for_case(neg_log_decay, case_idx, seed=7)
+        assert bool((p <= 0).all().item()), f"case {case_idx} violated non-positive domain"
+        assert torch.isfinite(torch.exp(p)).all(), f"case {case_idx} caused exp overflow"
+
+    # Strictly positive dt > 0 and unit-bounded beta in (0, 1)
+    dt_pos = torch.nn.functional.softplus(torch.randn(2, 16, 8, dtype=torch.float32)) + 0.1
+    beta_unit = torch.sigmoid(torch.randn(2, 16, 8, dtype=torch.float32))
+    for case_idx in (2, 3, 4):
+        p_dt = _perturb_tensor_for_case(dt_pos, case_idx, seed=7)
+        p_beta = _perturb_tensor_for_case(beta_unit, case_idx, seed=7)
+        assert bool((p_dt > 0).all().item()), f"case {case_idx} violated positive dt domain"
+        assert bool((p_beta > 0).all().item()) and bool((p_beta <= 1.0).all().item())
+
+    # Distillation logits with -inf masked token locations preserved across all perturbations
+    logits = torch.randn(4, 16, dtype=torch.float32)
+    logits[:, 0] = float("-inf")
+    logits[2, 5] = float("-inf")
+    orig_neginf = torch.isneginf(logits)
+    for case_idx in (2, 3, 4):
+        p_log = _perturb_tensor_for_case(logits, case_idx, seed=11)
+        assert torch.equal(torch.isneginf(p_log), orig_neginf), f"case {case_idx} lost -inf mask"
+
+    # Ref-NaN/Inf on synthetic heavy-tail perturbation (while canonical is finite) does NOT falsely blame candidate
+    class _SensitiveExpOp(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            # Finite for |x| < 1, overflows fp64 for |x| > 10 (e.g., 12x heavy_tail spike -> exp(1000)=inf)
+            return torch.exp(x * 100.0)
+
+    small_x = [torch.randn(4, 8, dtype=torch.float32) * 0.05]
+    t1_res = run_tier1_micro_fp64_parity(_SensitiveExpOp(), _SensitiveExpOp(), small_x, seed=0)
+    assert t1_res["passed"] is True
+
+    # Buggy candidate producing NaN when ref is finite MUST still fail loudly
+    class _NanCandOp(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.full_like(x, float("nan"))
+
+    t1_nan = run_tier1_micro_fp64_parity(nn.Identity(), _NanCandOp(), small_x, seed=0)
+    assert t1_nan["passed"] is False and t1_nan["case_reports"][0]["has_nan_inf"] is True
+
+    # Fallback _slice_micro_inputs slices dim 1 when dim 0 <= max_micro_n and dim 1 > max_micro_n
+    big_seq = torch.randn(1, 2048, 16, dtype=torch.float32)
+    pos_1d = torch.arange(2048, dtype=torch.int64)
+    weight_1d = torch.randn(16, dtype=torch.float32)
+    sliced = _slice_micro_inputs([big_seq, pos_1d, weight_1d], max_micro_n=256)
+    assert tuple(sliced[0].shape) == (1, 256, 16)
+    assert tuple(sliced[1].shape) == (256,)
+    assert tuple(sliced[2].shape) == (16,)
+
+    # Explicit micro_inputs bypasses heuristic slicing and preserves domain-valid shapes
+    seen_shapes: list[tuple[int, ...]] = []
+
+    class _ShapeRecordingOp(nn.Module):
+        def forward(self, x: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor:
+            seen_shapes.append(tuple(x.shape))
+            assert int(cu_seqlens[-1].item()) == int(x.shape[0])
+            return x * 1.5
+
+    prod_in = [torch.randn(1024, 8), torch.tensor([0, 512, 1024], dtype=torch.int64)]
+    micro_in = [torch.randn(32, 8), torch.tensor([0, 16, 32], dtype=torch.int64)]
+    t1_micro = run_tier1_micro_fp64_parity(
+        _ShapeRecordingOp(),
+        _ShapeRecordingOp(),
+        prod_in,
+        micro_inputs=micro_in,
+    )
+    assert t1_micro["passed"] is True
+    assert t1_micro["used_explicit_micro_inputs"] is True
+    assert all(s == (32, 8) for s in seen_shapes)
+
+
+# ---------------------------------------------------------------------------
+# 4. Packed-Document Bleed: All 4 Conventions, Positional Replacement & Multi-Output
+# ---------------------------------------------------------------------------
+
+
+def test_doc_bleed_all_four_conventions_positional_and_multi_output() -> None:
+    torch.manual_seed(42)
+
+    # 1. Positional position_ids (B, S) restarting at 0 at doc boundary
+    class _PosIdsIsolated(nn.Module):
+        def forward(self, x: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+            out = x.clone()
+            not_start = position_ids[:, 1:] > 0
+            out[:, 1:] = out[:, 1:] + torch.where(not_start.unsqueeze(-1), 0.5 * x[:, :-1], torch.zeros_like(x[:, :-1]))
+            return out
+
+    class _PosIdsLeaky(nn.Module):
+        def forward(self, x: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+            out = x.clone()
+            out[:, 1:] = out[:, 1:] + 0.5 * x[:, :-1]
+            return out
+
+    x_bs = torch.randn(2, 16, 8)
+    pos_in = [x_bs, torch.arange(16, dtype=torch.int64).unsqueeze(0).expand(2, 16).clone()]
+    rep_pos_ok = run_tier1_doc_bleed_check(_PosIdsIsolated(), pos_in, doc_boundary_arg="position_ids", seq_dim=1)
+    assert rep_pos_ok["passed"] is True and rep_pos_ok["positional_arg_idx"] == 1
+    rep_pos_bad = run_tier1_doc_bleed_check(_PosIdsLeaky(), pos_in, doc_boundary_arg="position_ids", seq_dim=1)
+    assert rep_pos_bad["passed"] is False and rep_pos_bad["forward_bleed_max_abs"] > 0.1
+
+    # 2. Positional starts (B, S) with 0 on [:mid] and mid on [mid:]
+    class _StartsIsolated(nn.Module):
+        def forward(self, x: torch.Tensor, starts: torch.Tensor) -> torch.Tensor:
+            out = x.clone()
+            same_doc = starts[:, 1:] == starts[:, :-1]
+            out[:, 1:] = out[:, 1:] + torch.where(same_doc.unsqueeze(-1), 0.5 * x[:, :-1], torch.zeros_like(x[:, :-1]))
+            return out
+
+    starts_in = [x_bs, torch.zeros((2, 16), dtype=torch.int64)]
+    rep_starts_ok = run_tier1_doc_bleed_check(_StartsIsolated(), starts_in, doc_boundary_arg="starts", seq_dim=1)
+    assert rep_starts_ok["passed"] is True and rep_starts_ok["positional_arg_idx"] == 1
+
+    # 3. Positional cu_seqlens (int64 dtype preserved) on packed 1D varlen layout (T, D)
+    class _CuSeqlensIsolated(nn.Module):
+        def forward(self, x: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor:
+            assert cu_seqlens.dtype == torch.int64
+            out = x.clone()
+            for i in range(cu_seqlens.numel() - 1):
+                s, e = int(cu_seqlens[i].item()), int(cu_seqlens[i + 1].item())
+                if e - s > 1:
+                    out[s + 1 : e] = out[s + 1 : e] + 0.5 * x[s : e - 1]
+            return out
+
+    x_varlen = torch.randn(16, 8)
+    cu_in = [x_varlen, torch.tensor([0, 16], dtype=torch.int64)]
+    rep_cu_ok = run_tier1_doc_bleed_check(_CuSeqlensIsolated(), cu_in, doc_boundary_arg="cu_seqlens", seq_dim=0)
+    assert rep_cu_ok["passed"] is True and rep_cu_ok["positional_arg_idx"] == 1
+
+    # 4. Multi-output (clean_out, None, leaky_out) must catch bleed in leaky_out!
+    class _MultiOutLeakySecond(nn.Module):
+        def forward(self, x: torch.Tensor, seq_idx: torch.Tensor):
+            clean = x.clone()
+            leaky = x.clone()
+            leaky[:, 1:] = leaky[:, 1:] + 0.5 * x[:, :-1]
+            return clean, None, leaky
+
+    seq_in = [x_bs, torch.zeros((2, 16), dtype=torch.int32)]
+    rep_multi = run_tier1_doc_bleed_check(_MultiOutLeakySecond(), seq_in, doc_boundary_arg="seq_idx", seq_dim=1)
+    assert rep_multi["passed"] is False
+    assert rep_multi["checked_outputs"] == 2
+    assert rep_multi["forward_bleed_max_abs"] > 0.1
+
+
+# ---------------------------------------------------------------------------
+# 5. Tier-3 diff_mode, Router Tuple Outputs, Non-Differentiable Guard & Batch-Invariance Fallback
+# ---------------------------------------------------------------------------
+
+
+def test_tier3_diff_mode_tuple_outputs_and_batch_invariance_fallback() -> None:
+    torch.manual_seed(0)
+
+    # Router tuple output: (int64 topk_indices, float32 topk_weights)
+    class _RouterOp(nn.Module):
+        def forward(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            probs = torch.sigmoid(logits)
+            vals, idx = torch.topk(probs, k=4, dim=-1)
+            return idx, vals
+
+    logits_in = [torch.randn(8, 16, dtype=torch.float32)]
+    adamw_router = run_5step_adamw_drift_check(_RouterOp(), _RouterOp(), logits_in, steps=3)
+    assert adamw_router["passed"] is True and adamw_router["skipped"] is False
+
+    t3_router = run_tier3_promotion_checks(
+        _RouterOp(),
+        _RouterOp(),
+        {"canonical": logits_in},
+        adamw_steps=3,
+        mad_runs=1,
+    )
+    assert t3_router["passed"] is True
+    assert t3_router["adamw_5step"]["passed"] is True
+    assert t3_router["autocast_checkpoint"]["passed"] is True
+
+    # Non-differentiable candidate in differentiable_fb mode returns structured error (no uncaught RuntimeError)
+    class _RefDiff(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * 2.0
+
+    class _CandDetached(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return (x * 2.0).detach()
+
+    x_in = [torch.randn(8, 16, dtype=torch.float32)]
+    adamw_nodiff = run_5step_adamw_drift_check(_RefDiff(), _CandDetached(), x_in, steps=3)
+    assert adamw_nodiff["passed"] is False
+    assert adamw_nodiff["error"] == "candidate_output_not_differentiable"
+
+    # Same non-differentiable candidate passes cleanly when diff_mode="forward_only"
+    t3_fwd = run_tier3_promotion_checks(
+        _RefDiff(),
+        _CandDetached(),
+        {"canonical": x_in},
+        diff_mode="forward_only",
+        mad_runs=1,
+    )
+    assert t3_fwd["passed"] is True
+    assert t3_fwd["adamw_5step"]["skipped"] is True
+    assert t3_fwd["adamw_5step"]["reason"] == "diff_mode=forward_only"
+    assert t3_fwd["autocast_checkpoint"]["passed"] is True
+    assert t3_fwd["autocast_checkpoint"]["skipped_backward"] is True
+
+    # Batch-invariance probe: ignores 0D scalars/non-batch tensors, checks int exact equality, and falls back on bf16-only
+    class _Bf16OnlyTupleOp(nn.Module):
+        def forward(self, x: torch.Tensor):
+            if x.dtype != torch.bfloat16:
+                raise TypeError("Kernel requires bfloat16 input")
+            idx = torch.argmax(x, dim=-1)
+            scalar = x.sum()
+            return idx, x * 2.0, None, scalar
+
+    row0_bf16 = torch.randn(1, 8, dtype=torch.bfloat16)
+    bi_inputs = {
+        1: [row0_bf16.clone()],
+        4: [torch.cat([row0_bf16, torch.randn(3, 8, dtype=torch.bfloat16)], dim=0)],
+    }
+    bi_res = run_batch_invariance_probe(_Bf16OnlyTupleOp(), bi_inputs, tol=1e-4)
+    assert bi_res["passed"] is True
+    assert bi_res["fallback_native_dtype"] is True
+    assert bi_res["probe_dtype"] == "native"
+    assert "fp32_probe_error" in bi_res
+
+    # Batch-invariance probe catches integer output non-invariance
+    def _bad_int_batch_op(x: torch.Tensor):
+        idx = torch.zeros((x.shape[0], 2), dtype=torch.int64)
+        if x.shape[0] > 2:
+            idx[0, 0] = 1
+        return idx, x * 2.0
+
+    bi_int_bad = run_batch_invariance_probe(
+        _bad_int_batch_op,
+        {1: [torch.ones(1, 4)], 4: [torch.ones(4, 4)]},
+        tol=1e-4,
+    )
+    assert bi_int_bad["passed"] is False and bi_int_bad["int_mismatches"] == 1
+
+    # Tier-3 sub-check exception isolation: crashing batch probe does NOT crash Tier-3 receipt
+    def _crashing_bi_probe(_x: torch.Tensor) -> torch.Tensor:
+        raise RuntimeError("simulated probe failure")
+
+    t3_isolated = run_tier3_promotion_checks(
+        _RefDiff(),
+        _RefDiff(),
+        {"canonical": x_in},
+        batch_invariance_inputs={1: [torch.ones(1, 16)], 4: [torch.ones(4, 16)]},
+        overflow_32k_check_fn=lambda: (_ for _ in ()).throw(RuntimeError("32k boom")),
+        mad_runs=1,
+    )
+    assert t3_isolated["passed"] is False
+    assert "32k boom" in t3_isolated["overflow_32k"]["error"]
+    assert t3_isolated["adamw_5step"]["passed"] is True
+    assert t3_isolated["batch_invariance"]["passed"] is True
+
+    # Verify crashing cand_mod during batch_invariance_probe is caught inside run_tier3_promotion_checks
+    class _CrashOnBatch4(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if x.shape[0] == 4:
+                raise RuntimeError("batch4_boom")
+            return x * 2.0
+
+    t3_bi_err = run_tier3_promotion_checks(
+        _RefDiff(),
+        _CrashOnBatch4(),
+        {"canonical": x_in},
+        diff_mode="forward_only",
+        batch_invariance_inputs={1: [torch.ones(1, 16)], 4: [torch.ones(4, 16)]},
+        mad_runs=1,
+    )
+    assert t3_bi_err["passed"] is False
+    assert "batch4_boom" in t3_bi_err["batch_invariance"]["error"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Compiled Baseline Fallback, TF32 Context, Pool TIERED_EVAL Caching & CLI Integration
+# ---------------------------------------------------------------------------
+
+
+def test_compiled_ref_tf32_pool_tiered_cache_and_cli_integration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. _tf32_context sets and restores flags cleanly even on exception
+    orig_mm = torch.backends.cuda.matmul.allow_tf32
+    orig_cudnn = torch.backends.cudnn.allow_tf32
+    with _tf32_context(True):
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+        assert torch.backends.cudnn.allow_tf32 is True
+    assert torch.backends.cuda.matmul.allow_tf32 == orig_mm
+    assert torch.backends.cudnn.allow_tf32 == orig_cudnn
+
+    with pytest.raises(RuntimeError, match="boom"), _tf32_context(False):
+        assert torch.backends.cuda.matmul.allow_tf32 is False
+        raise RuntimeError("boom")
+    assert torch.backends.cuda.matmul.allow_tf32 == orig_mm
+    assert torch.backends.cudnn.allow_tf32 == orig_cudnn
+
+    # 2. compile_reference_module tries max-autotune-no-cudagraphs -> default -> eager under allow_tf32
+    tried_modes: list[tuple[str, bool]] = []
+
+    def _fake_compile_fail_first(mod: nn.Module, *, mode: str = "default"):
+        tried_modes.append((mode, bool(torch.backends.cuda.matmul.allow_tf32)))
+        if mode == "max-autotune-no-cudagraphs":
+            raise RuntimeError("autotune unsupported")
+        return mod
+
+    monkeypatch.setattr(torch, "compile", _fake_compile_fail_first)
+    ref_m = nn.Linear(4, 4)
+    _, eff_mode = compile_reference_module(ref_m, [torch.randn(2, 4)], mode="max-autotune-no-cudagraphs", allow_tf32=True)
+    assert eff_mode == "default"
+    assert tried_modes == [("max-autotune-no-cudagraphs", True), ("default", True)]
+
+    monkeypatch.undo()
+
+    # 3. CUDAZygotePool.verify_tiered payload, baseline cache reuse, and persistent cache update
+    sig = inspect.signature(CUDAZygotePool.verify_tiered)
+    for param in ("allow_tf32", "compiled_ref_mode", "diff_mode", "doc_boundary_arg"):
+        assert param in sig.parameters
+
+    sent_payloads: list[dict[str, Any]] = []
+    cache_file = tmp_path / "tiered_baselines.json"
+    pool = object.__new__(CUDAZygotePool)
+    pool._closed = False
+    pool.allow_tf32 = True
+    pool.l2_flush_mb = 160
+    pool.eval_timeout_s = 30.0
+    pool.max_evals_per_worker = 128
+    pool._gpu_timing_lock_path = str(tmp_path / "gpu_timing.lock")
+    pool._lock = threading.Lock()
+    pool._persistent_cache = PersistentBaselineCache(cache_file)
+    pool._baseline_cache = {}
+    pool.workers_recycled = 0
+    slot = _WorkerSlot(
+        worker_id=0,
+        pid=12345,
+        conn=object(),  # type: ignore[arg-type]
+        cuda_init_ms=10.0,
+        gpu_name="FakeGPU",
+        arch_key="SM90",
+        eval_count=0,
+    )
+    pool._active = [slot]
+    pool._checkout_slot = lambda timeout_s=None: slot  # type: ignore[method-assign]
+    pool._checkin_slot = lambda s: None  # type: ignore[method-assign]
+
+    def _fake_send(_conn: Any, payload: dict[str, Any]) -> None:
+        sent_payloads.append(payload)
+
+    def _fake_recv(_conn: Any, timeout: float | None = None) -> dict[str, Any]:
+        last = sent_payloads[-1]
+        is_cached = last.get("cached_baseline") is not None
+        return {
+            "passed": True,
+            "highest_tier_passed": 2,
+            "failed_tier": None,
+            "baseline_cached": is_cached,
+            "eager_timing": {"median_ms": 2.0},
+            "compile_timing": {"median_ms": 0.9, "mode": last["compiled_ref_mode"]},
+            "allow_tf32": last["allow_tf32"],
+            "compiled_ref_mode": last["compiled_ref_mode"],
+            "diff_mode": last["diff_mode"],
+        }
+
+    monkeypatch.setattr(zv, "_send_msg", _fake_send)
+    monkeypatch.setattr(zv, "_recv_msg", _fake_recv)
+
+    res1 = pool.verify_tiered(
+        reference_code="class Model: pass",
+        candidate_code="class ModelNew: pass",
+        bypass_ast_gate=True,
+        max_tier=2,
+        diff_mode="forward_only",
+        compiled_ref_mode="max-autotune-no-cudagraphs",
+        doc_boundary_arg="position_ids",
+    )
+    assert res1["passed"] is True
+    assert sent_payloads[0]["cached_baseline"] is None
+    assert sent_payloads[0]["allow_tf32"] is True
+    assert sent_payloads[0]["compiled_ref_mode"] == "max-autotune-no-cudagraphs"
+    assert sent_payloads[0]["diff_mode"] == "forward_only"
+    assert sent_payloads[0]["gpu_timing_lock_path"] == str(tmp_path / "gpu_timing.lock")
+    assert cache_file.is_file()
+
+    # Second call with same reference hits _baseline_cache automatically!
+    res2 = pool.verify_tiered(
+        reference_code="class Model: pass",
+        candidate_code="class ModelNew: pass",
+        bypass_ast_gate=True,
+        max_tier=2,
+        diff_mode="forward_only",
+    )
+    assert res2["passed"] is True
+    assert sent_payloads[1]["cached_baseline"] is not None
+    assert sent_payloads[1]["cached_baseline"]["compile_timing"]["median_ms"] == pytest.approx(0.9)
+
+    monkeypatch.undo()
+
+    # 4. cli.py end-to-end: get_micro_inputs() + diff_mode + allow_tf32 + compiled_ref_mode in receipt
+    spec = OperatorSpec(
+        op_name="halobench_cli_micro",
+        namespace="halo_kf_hb",
+        tensor_args=(TensorArgSpec(name="x", dtype="float32", shape_expr=("B", "D")),),
+        outputs=(OutputSpec(name="out", shape_expr="tuple(x.shape)", dtype_expr="x.dtype"),),
+        warmup_buckets=(WarmupShapeBucket(shapes={"x": (4, 8)}, label="b4"),),
+    )
+    ref_code = """import torch
+import torch.nn as nn
+
+class Model(nn.Module):
+    def forward(self, x):
+        return x * 1.25
+
+def get_inputs():
+    return [torch.randn(16, 8, dtype=torch.float32)]
+
+def get_micro_inputs():
+    return [torch.randn(4, 8, dtype=torch.float32)]
+"""
+    cand_code = """import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    def forward(self, x):
+        return (x * 1.25).detach()
+"""
+    req_payload = {
+        "target_arch": "SM90",
+        "operator_spec": spec.to_dict(),
+        "reference_code": ref_code,
+        "bypass_ast_gate": True,
+        "max_tier": 3,
+        "allow_tf32": True,
+        "compiled_ref_mode": "max-autotune-no-cudagraphs",
+        "diff_mode": "forward_only",
+        "cached_baseline_ms": 0.4,
+        "candidates": [{"candidate_id": "c0", "layout_family": "tiled", "code": cand_code}],
+    }
+    receipt = run_optimize_request(req_payload, device_str="cpu")
+    assert receipt["status"] == "verified"
+    assert receipt["allow_tf32"] is True
+    assert receipt["compiled_ref_mode"] == "max-autotune-no-cudagraphs"
+    assert receipt["diff_mode"] == "forward_only"
+    assert receipt["candidates"][0]["verification"]["tier1"]["used_explicit_micro_inputs"] is True
+    assert receipt["winner"]["tier_verdicts"]["tier3"]["adamw_5step"]["skipped"] is True
+
+    # Verify CUDA path in cli.py invokes compile_reference_module when cached_baseline_ms is None
+    compile_calls: list[tuple[str, bool]] = []
+
+    def _spy_compile_ref(mod: nn.Module, sample_inputs: Any, *, mode: str = "max-autotune-no-cudagraphs", allow_tf32: bool = True):
+        compile_calls.append((mode, allow_tf32))
+        return mod, mode
+
+    monkeypatch.setattr(kf_cli, "compile_reference_module", _spy_compile_ref)
+    monkeypatch.setattr(kf_cli, "_resolve_device", lambda _d: type("_FakeDev", (), {"type": "cuda", "__str__": lambda self: "cuda"})())
+    monkeypatch.setattr(kf_cli, "_move_inputs", lambda items, _dev: list(items) if isinstance(items, (list, tuple)) else [items])
+    monkeypatch.setattr(nn.Module, "to", lambda self, *a, **kw: self)
+
+    req_cuda = dict(req_payload)
+    req_cuda.pop("cached_baseline_ms")
+    req_cuda["max_tier"] = 2
+    # Mock verify_tiered inside cli so we don't require real CUDA HBM on CPU machine
+    orig_vt = kf_cli.verify_tiered
+    monkeypatch.setattr(
+        kf_cli,
+        "verify_tiered",
+        lambda **kw: orig_vt(**{**kw, "require_cuda_hbm": False}),
+    )
+    cuda_receipt = run_optimize_request(req_cuda, device_str="cuda")
+    assert cuda_receipt["status"] == "verified"
+    assert compile_calls == [("max-autotune-no-cudagraphs", True)]
+
+    monkeypatch.undo()
+
+    # Verify CLI flags (--no-allow-tf32, --diff-mode, --compiled-ref-mode) work in dry-run
+    req_path = tmp_path / "hb_req.json"
+    out_path = tmp_path / "hb_out.json"
+    req_path.write_text(json.dumps(req_payload), encoding="utf-8")
+    rc = cli_main([
+        "optimize",
+        "--request",
+        str(req_path),
+        "--out",
+        str(out_path),
+        "--device",
+        "cpu",
+        "--no-allow-tf32",
+        "--diff-mode",
+        "bwd_kernel",
+        "--compiled-ref-mode",
+        "default",
+        "--dry-run",
+    ])
+    assert rc == 0
+    dry_rcpt = json.loads(out_path.read_text(encoding="utf-8"))
+    assert dry_rcpt["allow_tf32"] is False
+    assert dry_rcpt["diff_mode"] == "bwd_kernel"
+    assert dry_rcpt["compiled_ref_mode"] == "default"
+
+    # Budget-nested allow_tf32 / compiled_ref_mode must also be honored when omitted at top level
+    req_budget_only = dict(req_payload)
+    req_budget_only.pop("allow_tf32", None)
+    req_budget_only.pop("compiled_ref_mode", None)
+    req_budget_only["budget"] = {"allow_tf32": False, "compiled_ref_mode": "reduce-overhead"}
+    budget_dry = run_optimize_request(req_budget_only, dry_run=True)
+    assert budget_dry["allow_tf32"] is False
+    assert budget_dry["compiled_ref_mode"] == "reduce-overhead"
+
+    # Baseline cache keys must differentiate compiled_ref_mode without breaking default key
+    k_default_implicit = zv.make_persistent_baseline_key(reference_code=ref_code, target_arch="SM90")
+    k_default_explicit = zv.make_persistent_baseline_key(
+        reference_code=ref_code,
+        target_arch="SM90",
+        compiled_ref_mode="max-autotune-no-cudagraphs",
+    )
+    k_other_mode = zv.make_persistent_baseline_key(
+        reference_code=ref_code,
+        target_arch="SM90",
+        compiled_ref_mode="default",
+    )
+    assert k_default_implicit == k_default_explicit
+    assert k_other_mode != k_default_explicit
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

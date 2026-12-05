@@ -9,11 +9,13 @@ import types
 from pathlib import Path
 from typing import Any
 
+import datasets
 import pytest
 import torch
 import torch.nn as nn
 from peft import LoraConfig, get_peft_model
 
+from halo.data.collators.self_distill import _checked_confidences
 from halo.environments.tasks.kernelforge.environment import (
     CODER_LOSS_WEIGHT,
     CoderOutcome,
@@ -385,10 +387,15 @@ def test_per_mode_confidence_normalization_prevents_mode_starvation() -> None:
         {"id": "l1", "task_mode": "mode_c", "confidence": 0.0, "sft_weight": 0.0},
     ]
     normalize_confidence_per_mode(rows)
+    active_confs = [r["confidence"] for r in rows if r["sft_weight"] > 0.0]
+    assert all(0.0 < c <= 1.0 for c in active_confs)
+    checked = _checked_confidences(datasets.Dataset.from_list(rows), "confidence")
+    assert checked.numel() == len(rows)
     mean_a = sum(r["confidence"] for r in rows if r["task_mode"] == "mode_a") / 2.0
     mean_c = sum(r["confidence"] for r in rows if r["task_mode"] == "mode_c" and r["sft_weight"] > 0.0) / 2.0
-    assert math.isclose(mean_a, 1.0, abs_tol=1e-5)
-    assert math.isclose(mean_c, 1.0, abs_tol=1e-5)
+    assert math.isclose(mean_a, mean_c, abs_tol=1e-5)
+    assert math.isclose(rows[1]["confidence"] / rows[0]["confidence"], 3.0, rel_tol=1e-4)
+    assert math.isclose(rows[3]["confidence"] / rows[2]["confidence"], 3.0, rel_tol=1e-4)
     assert rows[-1]["confidence"] == 0.0
 
 

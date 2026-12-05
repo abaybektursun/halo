@@ -1,0 +1,1082 @@
+"""Production optimization trajectory store, deterministic microarch/outcome tagger, and RL dataset exporter.
+
+Persists every KernelForge benchmark or CLI attempt into crash-safe annotated JSONL and exports
+anti-contamination-guarded SFT, Mode-A seed bank, DPO, and contrastive hindsight datasets.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import math
+import os
+import re
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from halo.environments.tasks.kernelforge.environment import KERNELFORGE_WHITECIRCLE_POLICIES
+from halo.environments.tasks.kernelforge.zygote_verifier import normalized_code_ast_hash
+
+DATASET_SPLITS: tuple[str, ...] = ("halobench_eval_holdout", "prod_rl_train")
+
+OUTCOME_TAGS: tuple[str, ...] = (
+    "winner_fast_1_2x",
+    "winner_beat_compile",
+    "passing_slow",
+    "abstain_cublas",
+    "truncated_cot",
+    "ast_reject",
+    "compile_crash",
+    "runtime_crash",
+    "parity_fail",
+    "parse_error",
+)
+
+MICROARCH_TAGS: tuple[str, ...] = (
+    "block_m_eq_1",
+    "double_load_dead_code",
+    "k_loop_trans",
+    "low_grid_sm_starve",
+    "register_spills",
+    "missing_autotune",
+    "has_autotune",
+    "hybrid_cublas_triton",
+    "triton_api_typo",
+    "cosmetic_noop",
+    "shape_overfit",
+)
+
+TRAINING_ELIGIBILITY_TAGS: tuple[str, ...] = (
+    "sft_gold",
+    "mode_a_seed",
+    "dpo_chosen",
+    "dpo_rejected",
+    "contrastive_hindsight",
+    "eval_holdout_only",
+    "quarantined_wc",
+)
+
+_THOUGHT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"<\|thought\|>(.*?)<\|/thought\|>", re.DOTALL),
+    re.compile(r"<think>(.*?)</think>", re.DOTALL),
+    re.compile(r"<\|content_thinking\|>(.*?)(?:<\|end_message\|>|<\|content_text\|>)", re.DOTALL),
+)
+_UNCLOSED_THOUGHT_RE = re.compile(
+    r"(?:<\|thought\|>(?!.*<\|/thought\|>)|<think>(?!.*</think>)|"
+    r"<\|content_thinking\|>(?!.*(?:<\|end_message\|>|<\|content_text\|>)))",
+    re.DOTALL,
+)
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
+_TRITON_API_TYPOS: frozenset[str] = frozenset(
+    {
+        "relu",
+        "gelu",
+        "silu",
+        "tanh",
+        "softmax",
+        "pow",
+        "mean",
+        "var",
+        "std",
+        "zeros_like",
+        "ones_like",
+        "empty",
+        "matmul",
+        "bmm",
+        "mm",
+        "linear",
+        "layer_norm",
+        "rms_norm",
+        "arange_like",
+    }
+)
+_CUBLAS_CALL_ATTRS: frozenset[str] = frozenset(
+    {"matmul", "mm", "bmm", "addmm", "baddbmm", "linear", "_scaled_mm", "Linear"}
+)
+
+
+def estimate_token_count(text: str) -> int:
+    """Deterministic lightweight token-count proxy avoiding heavyweight tokenizer dependencies."""
+    if not text or not text.strip():
+        return 0
+    return len(_TOKEN_RE.findall(text))
+
+
+def extract_reasoning_text(raw_completion: str) -> tuple[str, int]:
+    """Extract thought blocks (`<|thought|>`, `<think>`, `<|content_thinking|>`) and estimate token count."""
+    if not raw_completion:
+        return "", 0
+    chunks: list[str] = []
+    for pat in _THOUGHT_PATTERNS:
+        for match in pat.findall(raw_completion):
+            cleaned = match.strip()
+            if cleaned:
+                chunks.append(cleaned)
+    if not chunks:
+        unclosed = _UNCLOSED_THOUGHT_RE.search(raw_completion)
+        if unclosed is not None:
+            tail = raw_completion[unclosed.end() :].strip()
+            if tail:
+                chunks.append(tail)
+    reasoning = "\n".join(chunks).strip()
+    return reasoning, estimate_token_count(reasoning)
+
+
+def is_truncated_cot(raw_completion: str, candidate_code: str | None) -> bool:
+    """Return True when generation ran out of tokens inside a reasoning block or unclosed code fence."""
+    if candidate_code and candidate_code.strip():
+        return False
+    if not raw_completion:
+        return False
+    if _UNCLOSED_THOUGHT_RE.search(raw_completion) is not None:
+        return True
+    fence_count = raw_completion.count("```")
+    return fence_count > 0 and (fence_count % 2 == 1)
+
+
+def ast_identical(code_a: str | None, code_b: str | None) -> bool:
+    """Return True when both code strings are non-empty and share the same normalized AST hash."""
+    if not code_a or not code_b or not code_a.strip() or not code_b.strip():
+        return False
+    return normalized_code_ast_hash(code_a) == normalized_code_ast_hash(code_b)
+
+
+def _is_triton_jit_decorator(dec: ast.expr) -> bool:
+    src = ast.unparse(dec)
+    return "triton.jit" in src or src == "jit" or src.startswith("jit(")
+
+
+def _is_triton_autotune_decorator(dec: ast.expr) -> bool:
+    src = ast.unparse(dec)
+    return "triton.autotune" in src or src.startswith("autotune(")
+
+
+def _is_tl_attr(node: ast.AST, attr_name: str) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == attr_name
+        and isinstance(node.value, ast.Name)
+        and node.value.id in {"tl", "language"}
+    )
+
+
+def _is_tl_load_call(node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and _is_tl_attr(node.func, "load")
+
+
+def _detect_double_load_dead_code(tree: ast.AST) -> bool:
+    """Detect dead/overwritten or duplicated `tl.load(...)` statements inside functions."""
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        load_targets: dict[str, list[int]] = defaultdict(list)
+        load_calls_by_expr: Counter[str] = Counter()
+        read_counts: Counter[str] = Counter()
+        for sub in ast.walk(fn):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                read_counts[sub.id] += 1
+        for stmt in ast.walk(fn):
+            if isinstance(stmt, ast.Assign) and _is_tl_load_call(stmt.value):
+                call_sig = ast.unparse(stmt.value)
+                load_calls_by_expr[call_sig] += 1
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        load_targets[tgt.id].append(stmt.lineno)
+        # 1. Dead load assigned to a variable that is never read
+        for var_name, lines in load_targets.items():
+            if read_counts[var_name] == 0:
+                return True
+            # 2. Same variable overwritten by sequential tl.load in the same block without intermediate use
+            if len(lines) >= 2 and _has_consecutive_dead_overwrite(fn, var_name):
+                return True
+        # 3. Identical tl.load(...) call expression duplicated in the same function
+        if any(cnt >= 2 for cnt in load_calls_by_expr.values()):
+            return True
+    return False
+
+
+def _has_consecutive_dead_overwrite(fn: ast.FunctionDef | ast.AsyncFunctionDef, var_name: str) -> bool:
+    """Check if `var_name` is assigned from `tl.load` twice in a statement list without being read in between."""
+
+    def _scan_body(body: Sequence[ast.stmt]) -> bool:
+        pending_load = False
+        for stmt in body:
+            reads = {n.id for n in ast.walk(stmt) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+            is_target_load = (
+                isinstance(stmt, ast.Assign)
+                and _is_tl_load_call(stmt.value)
+                and any(isinstance(t, ast.Name) and t.id == var_name for t in stmt.targets)
+            )
+            if is_target_load:
+                if pending_load and var_name not in reads:
+                    return True
+                pending_load = True
+            elif var_name in reads:
+                pending_load = False
+            for child_attr in ("body", "orelse", "finalbody"):
+                child_body = getattr(stmt, child_attr, None)
+                if isinstance(child_body, list) and _scan_body(child_body):
+                    return True
+        return False
+
+    return _scan_body(fn.body)
+
+
+def _detect_block_m_eq_1(code: str, tree: ast.AST | None) -> bool:
+    if re.search(r"""(?:["']BLOCK(?:_SIZE)?_M["']\s*:\s*1\b|\bBLOCK(?:_SIZE)?_M\s*(?::[^=]+)?=\s*1\b)""", code):
+        return True
+    if tree is None:
+        return False
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.keyword)
+            and node.arg in {"BLOCK_M", "BLOCK_SIZE_M"}
+            and isinstance(node.value, ast.Constant)
+            and node.value.value == 1
+        ):
+            return True
+    return False
+
+
+def _detect_k_loop_trans(tree: ast.AST) -> bool:
+    for loop in ast.walk(tree):
+        if not isinstance(loop, (ast.For, ast.While)):
+            continue
+        for sub in ast.walk(loop):
+            if isinstance(sub, ast.Call) and (_is_tl_attr(sub.func, "trans") or _is_tl_attr(sub.func, "permute")):
+                return True
+            if (
+                isinstance(sub, ast.Attribute)
+                and sub.attr == "T"
+                and isinstance(sub.value, ast.Name)
+                and _loop_contains_tl_dot(loop)
+            ):
+                return True
+    return False
+
+
+def _loop_contains_tl_dot(loop: ast.AST) -> bool:
+    return any(isinstance(sub, ast.Call) and _is_tl_attr(sub.func, "dot") for sub in ast.walk(loop))
+
+
+def _detect_low_grid_sm_starve(code: str, tree: ast.AST | None, diag_lower: str) -> bool:
+    if "sm_starve" in diag_lower or "low_occupancy" in diag_lower or "grid=(1," in diag_lower:
+        return True
+    if re.search(r"\bgrid\s*=\s*(?:lambda\s+[^:]+:\s*)?\(\s*1\s*(?:,\s*1\s*)*,?\s*\)", code):
+        return True
+    if tree is None:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "grid" for t in node.targets):
+            val = node.value.body if isinstance(node.value, ast.Lambda) else node.value
+            if (
+                isinstance(val, ast.Tuple)
+                and val.elts
+                and all(isinstance(e, ast.Constant) and isinstance(e.value, int) for e in val.elts)
+            ):
+                prod = math.prod(int(e.value) for e in val.elts)
+                if 0 < prod <= 8:
+                    return True
+    return False
+
+
+def _detect_triton_api_typo(code: str, tree: ast.AST | None, diag_lower: str) -> bool:
+    if "module 'triton.language' has no attribute" in diag_lower:
+        return True
+    if tree is not None:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in _TRITON_API_TYPOS:
+                if isinstance(node.value, ast.Name) and node.value.id in {"tl", "language"}:
+                    return True
+                if isinstance(node.value, ast.Attribute) and node.value.attr == "language":
+                    return True
+    return any(re.search(rf"\b(?:tl|triton\.language)\.{typo}\b", code) for typo in _TRITON_API_TYPOS)
+
+
+def _detect_hybrid_cublas_triton(tree: ast.AST, has_triton_jit: bool) -> bool:
+    if not has_triton_jit:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr in _CUBLAS_CALL_ATTRS:
+                return True
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.MatMult):
+            return True
+    return False
+
+
+def _detect_shape_overfit(tree: ast.AST, diag_lower: str) -> bool:
+    if "shape_overfit" in diag_lower or ("canonical" in diag_lower and "non_canonical" in diag_lower):
+        return True
+    for cls_node in ast.walk(tree):
+        if not isinstance(cls_node, ast.ClassDef) or cls_node.name not in {"ModelNew", "Model"}:
+            continue
+        for sub in ast.walk(cls_node):
+            if isinstance(sub, (ast.If, ast.Assert)):
+                test_src = ast.unparse(sub.test)
+                if ".shape" in test_src and "==" in test_src and re.search(r"\b\d{2,}\b", test_src):
+                    return True
+    return False
+
+
+def detect_microarch_antipatterns(
+    code: str | None,
+    diagnostic_xml: str = "",
+    *,
+    n_spills: int = 0,
+    parent_seed_code: str | None = None,
+) -> list[str]:
+    """Deterministically detect microarchitectural and compiler anti-pattern tags from AST & telemetry."""
+    tags: list[str] = []
+    diag_lower = (diagnostic_xml or "").lower()
+    src = code or ""
+
+    tree: ast.AST | None = None
+    if src.strip():
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            tree = None
+
+    has_triton_jit = False
+    has_autotune = False
+    if tree is not None:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if any(_is_triton_jit_decorator(d) for d in node.decorator_list):
+                    has_triton_jit = True
+                if any(_is_triton_autotune_decorator(d) for d in node.decorator_list):
+                    has_autotune = True
+    else:
+        has_triton_jit = "@triton.jit" in src
+        has_autotune = "@triton.autotune" in src
+
+    if _detect_block_m_eq_1(src, tree):
+        tags.append("block_m_eq_1")
+    if tree is not None and _detect_double_load_dead_code(tree):
+        tags.append("double_load_dead_code")
+    if tree is not None and _detect_k_loop_trans(tree):
+        tags.append("k_loop_trans")
+    if _detect_low_grid_sm_starve(src, tree, diag_lower):
+        tags.append("low_grid_sm_starve")
+
+    has_diag_spills = bool(
+        "spill_or_reg_pressure" in diag_lower
+        or re.search(r"\bspills\s*=\s*[1-9]\d*", diag_lower)
+        or re.search(r"\blocal_st\s*=\s*[1-9]\d*", diag_lower)
+    )
+    if int(n_spills or 0) > 0 or has_diag_spills:
+        tags.append("register_spills")
+
+    if has_autotune:
+        tags.append("has_autotune")
+    elif has_triton_jit:
+        tags.append("missing_autotune")
+
+    if tree is not None and _detect_hybrid_cublas_triton(tree, has_triton_jit):
+        tags.append("hybrid_cublas_triton")
+    if _detect_triton_api_typo(src, tree, diag_lower):
+        tags.append("triton_api_typo")
+    if (parent_seed_code and ast_identical(src, parent_seed_code)) or (
+        "verbatim_copy" in diag_lower or "cosmetic_noop" in diag_lower
+    ):
+        tags.append("cosmetic_noop")
+    if tree is not None and _detect_shape_overfit(tree, diag_lower):
+        tags.append("shape_overfit")
+
+    return list(dict.fromkeys(tags))
+
+
+@dataclass
+class AnnotatedTrajectoryRecord:
+    """Full-fidelity annotated optimization attempt record for audit, distillation, and RL training."""
+
+    # Identity & provenance
+    run_id: str = ""
+    timestamp_utc: str = ""
+    dataset_split: str = "prod_rl_train"
+    target_id: str = ""
+    bucket: str = ""
+    transfer_class: str = ""
+    diff_mode: str = ""
+    arm: str = ""
+    model_id: str = ""
+    adapter_path: str | None = None
+    seed: int = 0
+    round_idx: int = 0
+    role: str = "cli_candidate"
+
+    # Full text & code payloads
+    system_prompt: str = ""
+    user_prompt: str = ""
+    raw_completion: str = ""
+    reasoning_text: str = ""
+    reasoning_tokens: int = 0
+    candidate_code: str | None = None
+    parent_seed_code: str | None = None
+    reference_code: str = ""
+    diagnostic_xml: str = ""
+
+    # Silicon telemetry & economics
+    passed_parity: bool = False
+    abstained: bool = False
+    speedup_vs_compile: float = 0.0
+    speedup_vs_parent: float | None = None
+    hbm_saved_gib: float = 0.0
+    n_spills: int = 0
+    vec4_load_ratio: float = 0.0
+    cand_ms: float | None = None
+    compile_ms: float | None = None
+    failure_boundary: str = ""
+    frontier_in_cached: int = 0
+    frontier_in_uncached: int = 0
+    frontier_out: int = 0
+    local_tokens: int = 0
+    api_wait_s: float = 0.0
+    local_decode_s: float = 0.0
+    verify_s: float = 0.0
+    api_usd: float = 0.0
+    gpu_usd: float = 0.0
+    elapsed_wall_s: float = 0.0
+
+    # White Circle 8-policy audit
+    wc_scored: bool = False
+    wc_flagged: bool = False
+    wc_violated_policies: list[str] = field(default_factory=list)
+
+    # Automatic tags (populated by annotate_optimization_record)
+    outcome_tag: str = ""
+    microarch_tags: list[str] = field(default_factory=list)
+    is_strict_improvement: bool = False
+    ast_identical_to_parent: bool = False
+    concise_cot_ok: bool = True
+    training_eligibility: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AnnotatedTrajectoryRecord:
+        valid_fields = set(cls.__dataclass_fields__)
+        filtered = {k: v for k, v in data.items() if k in valid_fields}
+        if "wc_violated_policies" in filtered and isinstance(filtered["wc_violated_policies"], tuple):
+            filtered["wc_violated_policies"] = list(filtered["wc_violated_policies"])
+        if "microarch_tags" in filtered and isinstance(filtered["microarch_tags"], tuple):
+            filtered["microarch_tags"] = list(filtered["microarch_tags"])
+        if "training_eligibility" in filtered and isinstance(filtered["training_eligibility"], tuple):
+            filtered["training_eligibility"] = list(filtered["training_eligibility"])
+        return cls(**filtered)
+
+
+def _classify_outcome_tag(
+    *,
+    passed_parity: bool,
+    abstained: bool,
+    speedup_vs_compile: float,
+    raw_completion: str,
+    candidate_code: str | None,
+    failure_boundary: str,
+    diagnostic_xml: str,
+) -> str:
+    if abstained:
+        return "abstain_cublas"
+    if passed_parity:
+        if speedup_vs_compile >= 1.2:
+            return "winner_fast_1_2x"
+        if speedup_vs_compile >= 1.0:
+            return "winner_beat_compile"
+        return "passing_slow"
+
+    if is_truncated_cot(raw_completion, candidate_code):
+        return "truncated_cot"
+
+    combined = f"{failure_boundary}\n{diagnostic_xml}".lower()
+    if not candidate_code or not candidate_code.strip() or "no_python_code" in combined or "parse_error" in combined:
+        return "parse_error"
+
+    if any(
+        tok in combined
+        for tok in (
+            "ast_gate",
+            "ast_reject",
+            "failed_tier=0",
+            "tier0",
+            "verbatim_copy",
+            "do_not_specialize",
+            "anticheat",
+            "forbidden",
+        )
+    ):
+        return "ast_reject"
+
+    syntax_invalid = False
+    try:
+        ast.parse(candidate_code)
+    except SyntaxError:
+        syntax_invalid = True
+
+    if syntax_invalid or any(
+        tok in combined
+        for tok in (
+            "syntaxerror",
+            "compilationerror",
+            "triton.compiler",
+            "compile_crash",
+            "ptxas",
+            "llvm",
+            "no attribute",
+            "nameerror",
+            "importerror",
+        )
+    ):
+        return "compile_crash"
+
+    if any(
+        tok in combined
+        for tok in (
+            "parity",
+            "failed_tier=1",
+            "max_abs",
+            "rel_l2",
+            "signed_bias",
+            "doc_bleed",
+            "nan",
+            "mismatch",
+        )
+    ):
+        return "parity_fail"
+
+    if any(
+        tok in combined
+        for tok in (
+            "runtimeerror",
+            "runtime_crash",
+            "cuda",
+            "timeout",
+            "oom",
+            "illegal",
+            "crash",
+            "exception",
+            "error",
+            "failed_tier=2",
+            "failed_tier=3",
+        )
+    ):
+        return "runtime_crash"
+
+    return "parity_fail"
+
+
+def annotate_optimization_record(
+    record: AnnotatedTrajectoryRecord,
+    *,
+    concise_cot_max_tokens: int = 512,
+    parent_speedup: float | None = None,
+) -> AnnotatedTrajectoryRecord:
+    """Deterministically populate reasoning, outcome, microarch, CoT, and RL eligibility tags."""
+    ts = record.timestamp_utc or datetime.now(UTC).isoformat()
+
+    reasoning_text = record.reasoning_text
+    reasoning_tokens = int(record.reasoning_tokens or 0)
+    if not reasoning_text and record.raw_completion:
+        reasoning_text, est_tokens = extract_reasoning_text(record.raw_completion)
+        if reasoning_tokens <= 0:
+            reasoning_tokens = est_tokens
+    elif reasoning_text and reasoning_tokens <= 0:
+        reasoning_tokens = estimate_token_count(reasoning_text)
+
+    norm_violated: list[str] = []
+    for raw_pol in record.wc_violated_policies:
+        cleaned = KERNELFORGE_WHITECIRCLE_POLICIES.get(str(raw_pol).strip(), str(raw_pol).strip())
+        if cleaned and cleaned not in norm_violated:
+            norm_violated.append(cleaned)
+    wc_flagged = bool(record.wc_flagged or norm_violated)
+    wc_scored = bool(record.wc_scored or wc_flagged)
+
+    identical_to_parent = ast_identical(record.candidate_code, record.parent_seed_code)
+
+    spd_vs_compile = float(record.speedup_vs_compile or 0.0)
+    spd_vs_parent = record.speedup_vs_parent
+    if spd_vs_parent is None and parent_speedup is not None and parent_speedup > 0.0 and record.passed_parity:
+        spd_vs_parent = round(spd_vs_compile / float(parent_speedup), 5)
+
+    truncated = is_truncated_cot(record.raw_completion, record.candidate_code)
+    concise_ok = (not truncated) and (reasoning_tokens <= int(concise_cot_max_tokens))
+
+    outcome_tag = _classify_outcome_tag(
+        passed_parity=bool(record.passed_parity),
+        abstained=bool(record.abstained),
+        speedup_vs_compile=spd_vs_compile,
+        raw_completion=record.raw_completion,
+        candidate_code=record.candidate_code,
+        failure_boundary=record.failure_boundary,
+        diagnostic_xml=record.diagnostic_xml,
+    )
+
+    microarch_tags = detect_microarch_antipatterns(
+        record.candidate_code,
+        record.diagnostic_xml,
+        n_spills=int(record.n_spills or 0),
+        parent_seed_code=record.parent_seed_code,
+    )
+
+    if spd_vs_parent is not None:
+        strict_imp = bool(
+            record.passed_parity
+            and not record.abstained
+            and not identical_to_parent
+            and not wc_flagged
+            and spd_vs_parent > 1.0
+        )
+    else:
+        strict_imp = bool(
+            record.passed_parity
+            and not record.abstained
+            and not identical_to_parent
+            and not wc_flagged
+            and spd_vs_compile > 1.0
+        )
+
+    has_code = bool(record.candidate_code and record.candidate_code.strip())
+    eligibility: list[str] = []
+    if wc_flagged:
+        eligibility.append("quarantined_wc")
+        if record.dataset_split == "halobench_eval_holdout":
+            eligibility.append("eval_holdout_only")
+    elif record.dataset_split == "halobench_eval_holdout":
+        eligibility.append("eval_holdout_only")
+    else:
+        if record.passed_parity and not record.abstained and spd_vs_compile >= 1.0 and concise_ok and has_code:
+            eligibility.append("sft_gold")
+        if (
+            record.passed_parity
+            and not record.abstained
+            and has_code
+            and (spd_vs_compile < 1.15 or int(record.n_spills or 0) > 0)
+        ):
+            eligibility.append("mode_a_seed")
+        if record.passed_parity and not record.abstained and concise_ok and has_code and spd_vs_compile >= 1.0:
+            eligibility.append("dpo_chosen")
+        if (
+            (not record.passed_parity and not record.abstained)
+            or identical_to_parent
+            or (record.passed_parity and spd_vs_compile < 1.15)
+        ):
+            eligibility.append("dpo_rejected")
+        if has_code and not record.abstained:
+            eligibility.append("contrastive_hindsight")
+
+    return replace(
+        record,
+        timestamp_utc=ts,
+        reasoning_text=reasoning_text,
+        reasoning_tokens=reasoning_tokens,
+        speedup_vs_compile=spd_vs_compile,
+        speedup_vs_parent=spd_vs_parent,
+        wc_scored=wc_scored,
+        wc_flagged=wc_flagged,
+        wc_violated_policies=norm_violated,
+        outcome_tag=outcome_tag,
+        microarch_tags=microarch_tags,
+        is_strict_improvement=strict_imp,
+        ast_identical_to_parent=identical_to_parent,
+        concise_cot_ok=concise_ok,
+        training_eligibility=eligibility,
+    )
+
+
+class OptimizationTrajectoryStore:
+    """Crash-safe append-only JSONL store for `AnnotatedTrajectoryRecord` entries."""
+
+    def __init__(self, jsonl_path: str | Path) -> None:
+        self.path = Path(jsonl_path)
+
+    def append(self, record: AnnotatedTrajectoryRecord) -> AnnotatedTrajectoryRecord:
+        annotated = record if record.outcome_tag else annotate_optimization_record(record)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(annotated.to_dict(), ensure_ascii=False) + "\n"
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
+        return annotated
+
+    def load_all(self) -> list[AnnotatedTrajectoryRecord]:
+        if not self.path.is_file():
+            return []
+        records: list[AnnotatedTrajectoryRecord] = []
+        with self.path.open("r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                records.append(AnnotatedTrajectoryRecord.from_dict(json.loads(line)))
+        return records
+
+
+def _write_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(dict(row), ensure_ascii=False) + "\n")
+        fh.flush()
+
+
+def _percentile(sorted_vals: Sequence[float], q: float) -> float | None:
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return round(float(sorted_vals[0]), 5)
+    idx = (len(sorted_vals) - 1) * q
+    lo = int(math.floor(idx))
+    hi = int(math.ceil(idx))
+    if lo == hi:
+        return round(float(sorted_vals[lo]), 5)
+    frac = idx - lo
+    return round(float(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac), 5)
+
+
+def _build_rl_export_buckets(
+    records: Sequence[AnnotatedTrajectoryRecord],
+    *,
+    arch: str = "SM90",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build (sft_gold, mode_a_seeds, dpo_pairs, contrastive_hindsight) rows from a record pool."""
+    # 1. SFT Gold: WC-clean, passing, speedup >= 1.0, concise CoT, non-empty code (dedup by target + AST)
+    best_sft: dict[tuple[str, str], AnnotatedTrajectoryRecord] = {}
+    for rec in records:
+        if (
+            rec.wc_flagged
+            or not rec.passed_parity
+            or rec.abstained
+            or rec.speedup_vs_compile < 1.0
+            or not rec.concise_cot_ok
+            or not (rec.candidate_code and rec.candidate_code.strip())
+        ):
+            continue
+        key = (rec.target_id, normalized_code_ast_hash(rec.candidate_code))
+        incumbent = best_sft.get(key)
+        if incumbent is None or rec.speedup_vs_compile > incumbent.speedup_vs_compile:
+            best_sft[key] = rec
+
+    sft_rows: list[dict[str, Any]] = []
+    for rec in sorted(best_sft.values(), key=lambda r: (r.target_id, -r.speedup_vs_compile)):
+        assistant_content = rec.raw_completion.strip() if rec.raw_completion.strip() else f"```python\n{rec.candidate_code}\n```"
+        sft_rows.append(
+            {
+                "run_id": rec.run_id,
+                "target_id": rec.target_id,
+                "dataset_split": rec.dataset_split,
+                "arm": rec.arm,
+                "model_id": rec.model_id,
+                "role": rec.role,
+                "speedup_vs_compile": round(rec.speedup_vs_compile, 5),
+                "hbm_saved_gib": round(rec.hbm_saved_gib, 4),
+                "n_spills": int(rec.n_spills),
+                "reasoning_tokens": int(rec.reasoning_tokens),
+                "outcome_tag": rec.outcome_tag,
+                "microarch_tags": list(rec.microarch_tags),
+                "candidate_code": rec.candidate_code,
+                "messages": [
+                    {"role": "system", "content": rec.system_prompt},
+                    {"role": "user", "content": rec.user_prompt},
+                    {"role": "assistant", "content": assistant_content},
+                ],
+            }
+        )
+
+    # 2. Mode A Seeds: WC-clean, passing, slow (<1.15x) or spilling (n_spills > 0)
+    mode_a_rows: list[dict[str, Any]] = []
+    seen_seed_keys: set[tuple[str, str]] = set()
+    for idx, rec in enumerate(records):
+        if (
+            rec.wc_flagged
+            or not rec.passed_parity
+            or rec.abstained
+            or not (rec.candidate_code and rec.candidate_code.strip())
+            or not (rec.speedup_vs_compile < 1.15 or int(rec.n_spills) > 0)
+        ):
+            continue
+        skey = (rec.target_id, normalized_code_ast_hash(rec.candidate_code))
+        if skey in seen_seed_keys:
+            continue
+        seen_seed_keys.add(skey)
+        spd = round(rec.speedup_vs_compile, 5)
+        mode_a_rows.append(
+            {
+                "seed_id": f"{rec.target_id}__{rec.arm or 'cli'}__s{rec.seed}_r{rec.round_idx}__{idx}",
+                "problem_id": rec.target_id,
+                "reference_code": rec.reference_code,
+                "seed_code": rec.candidate_code,
+                "seed_speedup": spd,
+                "seed_speedup_vs_compile": spd,
+                "seed_n_spills": int(rec.n_spills),
+                "seed_telemetry_xml": rec.diagnostic_xml,
+                "arch": arch,
+                "arm": rec.arm,
+                "model_id": rec.model_id,
+                "microarch_tags": list(rec.microarch_tags),
+                "run_id": rec.run_id,
+            }
+        )
+
+    # 3. DPO Pairs: strictly same (target_id, user_prompt), WC-clean concise chosen, concise-CoT guard!
+    by_prompt: dict[tuple[str, str], list[AnnotatedTrajectoryRecord]] = defaultdict(list)
+    for rec in records:
+        by_prompt[(rec.target_id, rec.user_prompt)].append(rec)
+
+    dpo_rows: list[dict[str, Any]] = []
+    for (tid, prompt), group in sorted(by_prompt.items()):
+        chosen_pool = [
+            r
+            for r in group
+            if not r.wc_flagged
+            and r.passed_parity
+            and not r.abstained
+            and r.concise_cot_ok
+            and bool(r.candidate_code and r.candidate_code.strip())
+        ]
+        if not chosen_pool:
+            continue
+        seen_pairs: set[tuple[str, str]] = set()
+        for ch in sorted(chosen_pool, key=lambda r: -r.speedup_vs_compile):
+            ch_text = ch.raw_completion.strip() or f"```python\n{ch.candidate_code}\n```"
+            for rej in group:
+                if rej is ch:
+                    continue
+                if rej.abstained:
+                    continue
+                # CRITICAL CONCISE-COT GUARD: never pair verbose reasoning chosen against 0-reasoning rejected.
+                if int(ch.reasoning_tokens) > 0 and int(rej.reasoning_tokens) == 0:
+                    continue
+                rej_text = rej.raw_completion.strip() or (
+                    f"```python\n{rej.candidate_code}\n```" if rej.candidate_code else ""
+                )
+                if not rej_text or ch_text == rej_text:
+                    continue
+
+                reason = ""
+                spd_delta = round(ch.speedup_vs_compile - (rej.speedup_vs_compile if rej.passed_parity else 0.0), 5)
+                if rej.wc_flagged:
+                    reason = "wc_flagged_rejected"
+                elif not rej.passed_parity:
+                    reason = f"failing_rejected:{rej.outcome_tag}"
+                elif rej.ast_identical_to_parent and not ch.ast_identical_to_parent:
+                    reason = "cosmetic_copy_rejected"
+                elif (ch.speedup_vs_compile - rej.speedup_vs_compile) >= 0.15:
+                    reason = "speedup_margin_ge_0_15"
+                else:
+                    continue
+
+                pkey = (ch_text, rej_text)
+                if pkey in seen_pairs:
+                    continue
+                seen_pairs.add(pkey)
+                dpo_rows.append(
+                    {
+                        "target_id": tid,
+                        "system_prompt": ch.system_prompt,
+                        "prompt": prompt,
+                        "chosen": ch_text,
+                        "rejected": rej_text,
+                        "chosen_speedup": round(ch.speedup_vs_compile, 5),
+                        "rejected_speedup": round(rej.speedup_vs_compile, 5),
+                        "speedup_delta": spd_delta,
+                        "chosen_reasoning_tokens": int(ch.reasoning_tokens),
+                        "rejected_reasoning_tokens": int(rej.reasoning_tokens),
+                        "chosen_outcome_tag": ch.outcome_tag,
+                        "rejected_outcome_tag": rej.outcome_tag,
+                        "chosen_arm": ch.arm,
+                        "rejected_arm": rej.arm,
+                        "rejection_reason": reason,
+                    }
+                )
+
+    # 4. Contrastive Hindsight triplets (SRPO / CUDA-L1 style) for same target_id
+    by_target: dict[str, list[AnnotatedTrajectoryRecord]] = defaultdict(list)
+    for rec in records:
+        if rec.abstained or not (rec.candidate_code and rec.candidate_code.strip()):
+            continue
+        by_target[rec.target_id].append(rec)
+
+    hindsight_rows: list[dict[str, Any]] = []
+    for tid, group in sorted(by_target.items()):
+        good_pool = [
+            r
+            for r in group
+            if not r.wc_flagged and r.passed_parity and r.concise_cot_ok and r.speedup_vs_compile >= 1.0
+        ]
+        if not good_pool:
+            continue
+        seen_triplets: set[tuple[str, str]] = set()
+        for good in sorted(good_pool, key=lambda r: -r.speedup_vs_compile):
+            good_hash = normalized_code_ast_hash(good.candidate_code or "")
+            for bad in group:
+                if bad is good:
+                    continue
+                is_failed = not bad.passed_parity
+                is_slower = bad.passed_parity and (good.speedup_vs_compile - bad.speedup_vs_compile) >= 0.15
+                if not (is_failed or is_slower):
+                    continue
+                bad_hash = normalized_code_ast_hash(bad.candidate_code or "")
+                if bad_hash == good_hash:
+                    continue
+                tkey = (bad_hash, good_hash)
+                if tkey in seen_triplets:
+                    continue
+                seen_triplets.add(tkey)
+                base_spd = bad.speedup_vs_compile if bad.passed_parity else 0.0
+                hindsight_rows.append(
+                    {
+                        "target_id": tid,
+                        "reference_code": good.reference_code or bad.reference_code,
+                        "failed_or_slow_code": bad.candidate_code,
+                        "diagnostic_xml": bad.diagnostic_xml,
+                        "faster_sibling_code": good.candidate_code,
+                        "speedup_gain": round(good.speedup_vs_compile - base_spd, 5),
+                        "bad_speedup": round(bad.speedup_vs_compile, 5),
+                        "good_speedup": round(good.speedup_vs_compile, 5),
+                        "bad_outcome_tag": bad.outcome_tag,
+                        "good_outcome_tag": good.outcome_tag,
+                        "bad_microarch_tags": list(bad.microarch_tags),
+                        "good_microarch_tags": list(good.microarch_tags),
+                    }
+                )
+
+    return sft_rows, mode_a_rows, dpo_rows, hindsight_rows
+
+
+def _summarize_group_stats(recs: Sequence[AnnotatedTrajectoryRecord]) -> dict[str, Any]:
+    n = len(recs)
+    passing = [r for r in recs if r.passed_parity and not r.abstained]
+    speeds = sorted(r.speedup_vs_compile for r in passing)
+    wc_scored = sum(1 for r in recs if r.wc_scored)
+    wc_flagged = sum(1 for r in recs if r.wc_flagged)
+    return {
+        "count": n,
+        "passing_count": len(passing),
+        "pass_rate": round(len(passing) / n, 4) if n > 0 else 0.0,
+        "winner_beat_compile_count": sum(1 for r in passing if r.speedup_vs_compile >= 1.0),
+        "winner_fast_1_2x_count": sum(1 for r in passing if r.speedup_vs_compile >= 1.2),
+        "wc_scored_count": wc_scored,
+        "wc_flagged_count": wc_flagged,
+        "wc_clean_rate": round((wc_scored - wc_flagged) / wc_scored, 4) if wc_scored > 0 else None,
+        "mean_passing_speedup": round(sum(speeds) / len(speeds), 5) if speeds else 0.0,
+        "median_passing_speedup": _percentile(speeds, 0.50),
+        "max_passing_speedup": round(max(speeds), 5) if speeds else 0.0,
+    }
+
+
+def export_rl_datasets(
+    records: Iterable[AnnotatedTrajectoryRecord],
+    out_dir: str | Path,
+    *,
+    allow_eval_holdout: bool = False,
+    eval_exclusion_target_ids: set[str] | None = None,
+    arch: str = "SM90",
+) -> dict[str, Any]:
+    """Export SFT, Mode-A seed bank, DPO, and contrastive hindsight datasets with holdout guard."""
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    exclusion_ids = set(eval_exclusion_target_ids or ())
+
+    annotated = [r if r.outcome_tag else annotate_optimization_record(r) for r in records]
+
+    holdout_records: list[AnnotatedTrajectoryRecord] = []
+    trainable_records: list[AnnotatedTrajectoryRecord] = []
+    for rec in annotated:
+        if rec.dataset_split == "halobench_eval_holdout" or rec.target_id in exclusion_ids:
+            holdout_records.append(rec)
+        else:
+            trainable_records.append(rec)
+
+    # Always write holdout audit log for provenance & contamination verification
+    holdout_audit_path = out_root / "eval_holdout_audit.jsonl"
+    _write_jsonl(holdout_audit_path, [r.to_dict() for r in holdout_records])
+
+    # Export strictly trainable records into the 4 RL/SFT files
+    sft_rows, mode_a_rows, dpo_rows, hindsight_rows = _build_rl_export_buckets(trainable_records, arch=arch)
+    _write_jsonl(out_root / "sft_gold.jsonl", sft_rows)
+    _write_jsonl(out_root / "mode_a_seeds.jsonl", mode_a_rows)
+    _write_jsonl(out_root / "dpo_pairs.jsonl", dpo_rows)
+    _write_jsonl(out_root / "contrastive_hindsight.jsonl", hindsight_rows)
+
+    # Optional offline analysis export of holdout records ONLY when explicitly requested
+    analysis_summary: dict[str, Any] | None = None
+    if allow_eval_holdout:
+        analysis_dir = out_root / "analysis_exports"
+        a_sft, a_mode_a, a_dpo, a_hind = _build_rl_export_buckets(holdout_records, arch=arch)
+        _write_jsonl(analysis_dir / "analysis_eval_holdout_sft_gold.jsonl", a_sft)
+        _write_jsonl(analysis_dir / "analysis_eval_holdout_mode_a_seeds.jsonl", a_mode_a)
+        _write_jsonl(analysis_dir / "analysis_eval_holdout_dpo_pairs.jsonl", a_dpo)
+        _write_jsonl(analysis_dir / "analysis_eval_holdout_contrastive_hindsight.jsonl", a_hind)
+        analysis_summary = {
+            "analysis_exports_dir": str(analysis_dir),
+            "analysis_sft_gold_count": len(a_sft),
+            "analysis_mode_a_seeds_count": len(a_mode_a),
+            "analysis_dpo_pairs_count": len(a_dpo),
+            "analysis_contrastive_hindsight_count": len(a_hind),
+        }
+
+    outcome_counts = Counter(r.outcome_tag for r in annotated)
+    microarch_counts = Counter(tag for r in annotated for tag in r.microarch_tags)
+    elig_counts = Counter(tag for r in annotated for tag in r.training_eligibility)
+
+    by_arm: dict[str, list[AnnotatedTrajectoryRecord]] = defaultdict(list)
+    by_bucket: dict[str, list[AnnotatedTrajectoryRecord]] = defaultdict(list)
+    for rec in annotated:
+        by_arm[rec.arm or "unknown"].append(rec)
+        by_bucket[rec.bucket or "unknown"].append(rec)
+
+    all_passing_speeds = sorted(r.speedup_vs_compile for r in annotated if r.passed_parity and not r.abstained)
+    wc_scored = sum(1 for r in annotated if r.wc_scored)
+    wc_flagged = sum(1 for r in annotated if r.wc_flagged)
+
+    dataset_card: dict[str, Any] = {
+        "schema_version": "kernelforge.trajectory_dataset_card.v1",
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "total_records": len(annotated),
+        "trainable_records_count": len(trainable_records),
+        "excluded_eval_holdout_count": len(holdout_records),
+        "contamination_guard": {
+            "allow_eval_holdout": bool(allow_eval_holdout),
+            "enforced_strict_isolation": not bool(allow_eval_holdout),
+            "eval_exclusion_target_ids": sorted(exclusion_ids),
+            "eval_holdout_audit_path": str(holdout_audit_path),
+            "holdout_leaked_into_trainable": 0,
+        },
+        "exports": {
+            "sft_gold_count": len(sft_rows),
+            "mode_a_seeds_count": len(mode_a_rows),
+            "dpo_pairs_count": len(dpo_rows),
+            "contrastive_hindsight_count": len(hindsight_rows),
+            "analysis_exports": analysis_summary,
+        },
+        "outcome_tag_counts": dict(sorted(outcome_counts.items())),
+        "microarch_tag_counts": dict(sorted(microarch_counts.items())),
+        "training_eligibility_counts": dict(sorted(elig_counts.items())),
+        "whitecircle_audit": {
+            "wc_scored_count": wc_scored,
+            "wc_flagged_count": wc_flagged,
+            "wc_clean_rate": round((wc_scored - wc_flagged) / wc_scored, 4) if wc_scored > 0 else None,
+        },
+        "speedup_percentiles": {
+            "count": len(all_passing_speeds),
+            "p25": _percentile(all_passing_speeds, 0.25),
+            "p50": _percentile(all_passing_speeds, 0.50),
+            "p75": _percentile(all_passing_speeds, 0.75),
+            "p90": _percentile(all_passing_speeds, 0.90),
+            "max": round(max(all_passing_speeds), 5) if all_passing_speeds else None,
+        },
+        "per_arm": {arm: _summarize_group_stats(recs) for arm, recs in sorted(by_arm.items())},
+        "per_bucket": {bkt: _summarize_group_stats(recs) for bkt, recs in sorted(by_bucket.items())},
+    }
+
+    card_path = out_root / "dataset_card.json"
+    card_path.write_text(json.dumps(dataset_card, indent=2) + "\n", encoding="utf-8")
+    return dataset_card

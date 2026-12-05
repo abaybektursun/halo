@@ -106,6 +106,24 @@ logger = logging.getLogger(__name__)
 INKLING2_ATTENTION_LORA_REGEX = (
     r".*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear"
 )
+INKLING2_LOOPED_CORE_LORA_REGEX = (
+    r".*language_model\.layers\.\d+\.("
+    r"self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear|"
+    r"self_attn\.o_proj\.gate_proj|"
+    r"self_attn\.(q_proj|k_proj|v_proj)\.sconv\.weight_proj|"
+    r"(q_message_gate|k_message_gate|v_message_gate|mlp_message_gate)\.(down_proj|forget_gate_proj|message_gate_proj)"
+    r")"
+)
+
+
+def resolve_inkling_lora_target_regex(scope: str = "attention") -> str:
+    """Resolve PEFT ``target_modules`` regex for Inkling-2 ``--inkling_lora_scope``."""
+    norm = str(scope or "attention").strip().lower()
+    if norm == "attention":
+        return INKLING2_ATTENTION_LORA_REGEX
+    if norm == "looped_core":
+        return INKLING2_LOOPED_CORE_LORA_REGEX
+    raise ValueError(f"Unsupported inkling_lora_scope {scope!r}; expected 'attention' or 'looped_core'")
 SDPG_KERNELFORGE_HINT_TEMPLATE = (
     "\n[Privileged KernelForge Teacher Context]\n"
     "Oracle contract: {answer}\n"
@@ -315,11 +333,14 @@ def collect_mode_a_batches(
 
         entries: list[dict[str, Any]] = []
         extracted_codes = [extract_python_source(comp) or comp for comp in comps]
-        verifications = (
-            env.verify_batch_for_specs([(spec, code) for code in extracted_codes])
-            if hasattr(env, "verify_batch_for_specs")
-            else [env.verify_source_for_spec(spec, code) for code in extracted_codes]
-        )
+        if hasattr(env, "verify_tiered_batch_for_specs"):
+            verifications = env.verify_tiered_batch_for_specs(
+                [(spec, code, seed_code) for code in extracted_codes]
+            )
+        elif hasattr(env, "verify_batch_for_specs"):
+            verifications = env.verify_batch_for_specs([(spec, code) for code in extracted_codes])
+        else:
+            verifications = [env.verify_source_for_spec(spec, code) for code in extracted_codes]
         for j, (comp, code, ver) in enumerate(zip(comps, extracted_codes, verifications, strict=True)):
             rb = dict(env._compute_breakdown_from_result(spec, ver))
             _, flags = _worker_telemetry_flags(ver, arch)
@@ -530,9 +551,10 @@ def normalize_confidence_per_mode(
     *,
     mode_weights: dict[str, float] | None = None,
 ) -> list[dict[str, Any]]:
-    """Normalize active positive ``confidence`` independently per ``task_mode`` to mean ``1.0`` before mode weights.
+    """Equalize active positive ``confidence`` weighted means per ``task_mode`` and rescale into ``(0, 1.0]``.
 
-    Prevents Mode A / Mode B from being starved 4x-16x under a shared global ``confidence_normalizer`` (v2.1 §3.2).
+    Prevents Mode A / Mode B from being starved 4x-16x under a shared global ``confidence_normalizer`` (v2.1 §3.2)
+    while keeping every active value strictly in ``(0, 1.0]`` for ``_checked_confidences``.
     """
     by_mode: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
@@ -542,13 +564,22 @@ def normalize_confidence_per_mode(
         by_mode.setdefault(mode, []).append(r)
 
     weights = mode_weights or {}
+    scaled_rows: list[tuple[dict[str, Any], float]] = []
+    max_conf = 0.0
     for mode, m_rows in by_mode.items():
         mean_c = sum(float(r["confidence"]) for r in m_rows) / max(1, len(m_rows))
         if mean_c <= 0.0:
             continue
         scale = float(weights.get(mode, 1.0)) / mean_c
         for r in m_rows:
-            r["confidence"] = round(float(r["confidence"]) * scale, 6)
+            val = float(r["confidence"]) * scale
+            scaled_rows.append((r, val))
+            if val > max_conf:
+                max_conf = val
+
+    global_div = max(1.0, max_conf)
+    for r, val in scaled_rows:
+        r["confidence"] = max(1e-6, round(min(1.0, val / global_div), 6))
     return rows
 
 
@@ -1355,7 +1386,7 @@ def _compute_role_confidence(
         raise ValueError(f"confidence_power must be > 0, got {confidence_power}")
     eff_weight = max(1e-4, float(role_weight) * max(1e-4, float(tier_multiplier)))
     norm_weight = min(1.0, max(1e-4, eff_weight / _CONFIDENCE_WEIGHT_CEILING))
-    adv_factor = 0.70 + 0.30 * min(1.0, max(0.0, float(advantage)))
+    adv_factor = 0.25 + 0.75 * min(1.0, max(0.0, float(advantage)))
     # Pre-apply (1/power) root to norm_weight so collator's (conf ** power) yields exact linear ratios!
     role_base = norm_weight ** (1.0 / power)
     return round(min(1.0, max(1e-4, role_base * adv_factor)), 6)
@@ -1416,6 +1447,8 @@ class VerifiedReplayBuffer:
             if max_reasoning_chars is None
             else (int(max_reasoning_chars) if int(max_reasoning_chars) > 0 else None)
         )
+        if eff_rc_cap is not None and str(row.get("task_mode") or "").strip().lower() == "mode_a":
+            eff_rc_cap = max(eff_rc_cap, 1400)
         if eff_rc_cap is not None and _extract_row_reasoning_chars(row) > eff_rc_cap:
             return False
 
@@ -1981,6 +2014,31 @@ class _KernelForgeSelfDistillCollator(SelfDistillTextCollator):
         return batch
 
 
+def resolve_constant_token_scale(
+    constant_token_norm: bool,
+    constant_token_scale: float | None,
+    train_micro_batch_size: int,
+    target_tokens: int,
+) -> float | None:
+    """Resolve a strictly fixed KILL-E1 constant token denominator.
+
+    Returns an explicit positive ``constant_token_scale`` if provided (> 0), else auto-derives the
+    fixed constant ``max(1, train_micro_batch_size) * max(1, target_tokens)`` whenever
+    ``constant_token_norm`` is True. Returns ``None`` only when both are disabled.
+    """
+    if constant_token_scale is not None:
+        scale_f = float(constant_token_scale)
+        if not math.isfinite(scale_f):
+            raise ValueError(f"constant_token_scale must be finite, got {constant_token_scale!r}.")
+        if scale_f < 0.0:
+            raise ValueError(f"constant_token_scale must be >= 0.0, got {constant_token_scale!r}.")
+        if scale_f > 0.0:
+            return scale_f
+    if constant_token_norm:
+        return float(max(1, int(train_micro_batch_size)) * max(1, int(target_tokens)))
+    return None
+
+
 def weighted_pooled_token_mean(
     per_token_loss: torch.Tensor,
     response_mask: torch.Tensor,
@@ -2041,7 +2099,11 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         self.dpo_gamma = float(dpo_gamma)
         self.cache_ref_hidden = bool(cache_ref_hidden)
         self.constant_token_norm = bool(constant_token_norm)
-        self.constant_token_scale = float(constant_token_scale) if constant_token_scale is not None else None
+        self.constant_token_scale = (
+            float(constant_token_scale)
+            if (constant_token_scale is not None and float(constant_token_scale) > 0.0)
+            else None
+        )
         self.use_compensated_opd = bool(use_compensated_opd)
         self._ref_rows_cache: dict[bytes, tuple[torch.Tensor, ...]] = {}
         self._ref_rows_cache_bytes = 0
@@ -2099,14 +2161,21 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         response_mask: torch.Tensor,
         sample_weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if self.constant_token_norm:
-            if sample_weights is None and self.constant_token_scale is None:
-                return pooled_token_mean(per_token_loss, response_mask)
+        if self.constant_token_scale is not None and self.constant_token_scale > 0.0:
             return weighted_pooled_token_mean(
                 per_token_loss,
                 response_mask,
                 sample_weights,
                 token_scale=self.constant_token_scale,
+            )
+        if self.constant_token_norm:
+            if sample_weights is None:
+                return pooled_token_mean(per_token_loss, response_mask)
+            return weighted_pooled_token_mean(
+                per_token_loss,
+                response_mask,
+                sample_weights,
+                token_scale=None,
             )
         return masked_token_mean(per_token_loss, response_mask, sample_weights)
 
@@ -2901,7 +2970,13 @@ def batches_to_self_distill_rows(
 
         batch_native_coder_winners: list[tuple[dict[str, Any], Any, float, int, str, str, bool]] = []
         batch_dpo_loser_candidates: list[tuple[Any, float, int, bool, bool, str, str, str]] = []
+        batch_mode_a_dpo_candidates: list[tuple[Any, float, float, int, bool, bool, bool, float, str, str, str]] = []
         batch_concise_dpo_candidates: list[tuple[Any, float, int, bool, bool, str, str, str]] = []
+
+        batch_ref_code = str(getattr(b, "reference_code", "") or "").strip()
+        if not batch_ref_code:
+            raw_prefix = str(getattr(b, "shared_prefix", "") or "")
+            batch_ref_code = extract_python_source(raw_prefix) or raw_prefix
 
         # Optional THM-E9 Theorem LP exact solve-rate-adaptive LOO advantages per turn for non-Mode-A coders
         # (Mode A coders already compute THM-E9 LP advantages directly inside collect_mode_a_batches).
@@ -2910,7 +2985,7 @@ def batches_to_self_distill_rows(
             coders_by_turn: dict[int, list[Any]] = {}
             for co in b.coders:
                 coders_by_turn.setdefault(int(co.turn), []).append(co)
-            n_ops_b = count_reference_ops(str(getattr(b, "shared_prefix", "") or ""))
+            n_ops_b = count_reference_ops(batch_ref_code)
             l_target_b = compute_complexity_target_tokens(n_ops_b, mode=mode_letter)
             for t_coders in coders_by_turn.values():
                 t_rewards = [float(co.reward) for co in t_coders]
@@ -3001,6 +3076,30 @@ def batches_to_self_distill_rows(
             if not final_text.strip():
                 if (
                     enable_dpo_pairs
+                    and task_mode == "mode_a"
+                    and not (is_wc_flagged and whitecircle_filter)
+                    and reasoning.strip()
+                    and len(reasoning) <= _MAX_DPO_LOSER_COMPLETION_CHARS
+                ):
+                    g_rel_empty = float(c.reward_breakdown.get("g_rel", 0.0) or 0.0)
+                    is_copy_empty = bool(c.reward_breakdown.get("is_ast_copy", False))
+                    batch_mode_a_dpo_candidates.append(
+                        (
+                            c,
+                            adj_reward,
+                            speedup_c,
+                            n_spills,
+                            ast_ok,
+                            corr_ok,
+                            is_copy_empty,
+                            g_rel_empty,
+                            reasoning,
+                            "",
+                            slot_key,
+                        )
+                    )
+                if (
+                    enable_dpo_pairs
                     and eff_concise_dpo
                     and not (is_wc_flagged and whitecircle_filter)
                     and reasoning.strip()
@@ -3071,6 +3170,30 @@ def batches_to_self_distill_rows(
                 }
             )
 
+            # Track Mode A sibling candidates (slower, AST-copy, regressed, incorrect, crashing, or spilling).
+            if (
+                enable_dpo_pairs
+                and task_mode == "mode_a"
+                and not (is_wc_flagged and whitecircle_filter)
+                and (reasoning.strip() or loser_content.strip())
+                and (len(reasoning) + len(loser_content)) <= _MAX_DPO_LOSER_COMPLETION_CHARS
+            ):
+                batch_mode_a_dpo_candidates.append(
+                    (
+                        c,
+                        adj_reward,
+                        speedup_c,
+                        n_spills,
+                        ast_ok,
+                        corr_ok,
+                        is_ast_copy_c,
+                        g_rel_c,
+                        reasoning,
+                        loser_content,
+                        slot_key,
+                    )
+                )
+
             # Track eligible DPO loser candidates (slow-correct < 0.95x OR AST-passed spilling).
             if (
                 enable_dpo_pairs
@@ -3109,7 +3232,7 @@ def batches_to_self_distill_rows(
                 n_ops_c = int(
                     c.reward_breakdown.get("n_ops")
                     or (getattr(c, "summary_flags", None) or {}).get("n_ops")
-                    or count_reference_ops(str(getattr(b, "shared_prefix", "") or ""))
+                    or count_reference_ops(batch_ref_code)
                 )
                 think_toks_c = int(
                     c.reward_breakdown.get("think_tokens")
@@ -3318,7 +3441,144 @@ def batches_to_self_distill_rows(
         # sharing the EXACT same ``student_prompt`` (x_w == x_l so log Z(x) cancels identically).
         problem_has_dpo_pair = False
         paired_coder_ids: set[str] = set()
-        if enable_dpo_pairs and batch_native_coder_winners and batch_dpo_loser_candidates:
+        if (
+            enable_dpo_pairs
+            and task_mode == "mode_a"
+            and batch_native_coder_winners
+            and batch_mode_a_dpo_candidates
+        ):
+            mode_a_winners = sorted(
+                (
+                    w
+                    for w in batch_native_coder_winners
+                    if int(w[0].get("sdpg_gate", 0)) == 1
+                    and float(w[0].get("g_rel", (w[1].reward_breakdown or {}).get("g_rel", 0.0)) or 0.0) > 0.0
+                    and int(w[0].get("pair_role", 0)) == 0
+                ),
+                key=lambda item: (0 if item[3] == 0 else 1, -float(item[0].get("reward", item[1].reward)), -item[2], len(item[4])),
+            )
+            chosen_mode_a_pair: tuple[dict[str, Any], Any, tuple[Any, ...]] | None = None
+            for w_item in mode_a_winners:
+                row_w, c_w, _, _, reas_w, text_w, _ = w_item
+                r_w = float(row_w.get("reward", c_w.reward))
+                w_text_stripped = text_w.strip()
+                w_reas_stripped = reas_w.strip()
+                len_w = len(reas_w)
+                qualified_ma_losers = []
+                for lc in batch_mode_a_dpo_candidates:
+                    (
+                        c_cand,
+                        r_cand,
+                        _sp_cand,
+                        _spills_cand,
+                        _ast_cand,
+                        _corr_cand,
+                        _is_copy_cand,
+                        _g_rel_cand,
+                        reas_cand,
+                        text_cand,
+                        _slot_cand,
+                    ) = lc
+                    if str(c_cand.coder_id) == str(c_w.coder_id):
+                        continue
+                    if c_cand.student_prompt != c_w.student_prompt:
+                        continue
+                    if text_cand.strip() == w_text_stripped and reas_cand.strip() == w_reas_stripped:
+                        continue
+                    margin = r_w - float(r_cand)
+                    if margin < 0.15 - 1e-9:
+                        continue
+                    # Strict concise-CoT guard: never pair a verbose winner against a zero-reasoning loser,
+                    # or against a loser when winner reasoning is >2x longer unless r_w - r_l >= 0.50.
+                    len_l = len(reas_cand)
+                    if len_w > 0 and len_l == 0:
+                        continue
+                    if len_l > 0 and len_w > 2 * len_l and margin < 0.50 - 1e-9:
+                        continue
+                    qualified_ma_losers.append(lc)
+                if qualified_ma_losers:
+                    best_ma_loser = min(
+                        qualified_ma_losers,
+                        key=lambda item: (float(item[1]), -int(item[3]), float(item[2])),
+                    )
+                    chosen_mode_a_pair = (row_w, c_w, best_ma_loser)
+                    break
+            if chosen_mode_a_pair is not None:
+                row_w, c_w, best_ma_loser = chosen_mode_a_pair
+                (
+                    c_l,
+                    r_l,
+                    sp_l,
+                    spills_l,
+                    ast_l,
+                    corr_l,
+                    is_copy_l,
+                    g_rel_l,
+                    reas_l,
+                    text_l,
+                    slot_l,
+                ) = best_ma_loser
+                pair_id = f"{b.problem_id}_dpo0"
+                row_w["pair_role"] = 1
+                row_w["dpo_pair_id"] = pair_id
+                row_w["dpo_pair_type"] = "mode_a_refine"
+                loser_row = _format_sd_row(
+                    row_id=f"{b.problem_id}_{c_l.coder_id}_dpo_l",
+                    problem_id=b.problem_id,
+                    role="coder",
+                    turn=c_l.turn,
+                    effort=coder_effort,
+                    student_prompt=c_l.student_prompt,
+                    teacher_xml=_extract_privileged_xml(c_l.teacher_prompt, "coder"),
+                    reasoning=reas_l,
+                    content=text_l,
+                    confidence=0.0,
+                    answer_obj={
+                        "problem_id": b.problem_id,
+                        "role": "coder",
+                        "turn": c_l.turn,
+                        "task_mode": task_mode,
+                        "r_compile": b.compile_baseline_reward,
+                        "reward": float(r_l),
+                        "speedup_vs_compile": sp_l,
+                    },
+                    meta={
+                        "task_mode": task_mode,
+                        "sdpg_gate": 0,
+                        "advantage": float(c_l.advantage),
+                        "reward": float(r_l),
+                        "loss_weight": 0.0,
+                        "speed_tier_multiplier": 0.0,
+                        "reasoning_chars": len(reas_l),
+                        "g_rel": float(g_rel_l),
+                        "is_ast_copy": bool(is_copy_l),
+                        "n_spills": int(spills_l),
+                        "speedup_vs_compile": float(sp_l),
+                        "correctness_passed": bool(corr_l),
+                        "ast_passed": bool(ast_l),
+                        "slot_id": slot_l,
+                        "whitecircle_flagged": False,
+                        "opd_weight": 0.0,
+                        "sft_weight": 0.0,
+                        "pair_role": -1,
+                        "dpo_pair_id": pair_id,
+                        "dpo_pair_type": "mode_a_refine",
+                        "is_plan_to_1shot": False,
+                    },
+                )
+                _strip_loser_positive_rows_and_insert(b.problem_id, row_w, str(c_l.coder_id), loser_row)
+                dpo_pairs_created += 1
+                problem_has_dpo_pair = True
+                paired_coder_ids.add(str(c_w.coder_id))
+                paired_coder_ids.add(str(c_l.coder_id))
+
+        if (
+            enable_dpo_pairs
+            and task_mode != "mode_a"
+            and (not problem_has_dpo_pair)
+            and batch_native_coder_winners
+            and batch_dpo_loser_candidates
+        ):
             zero_spill_winners = sorted(
                 (w for w in batch_native_coder_winners if w[3] == 0),
                 key=lambda item: (item[2], float(item[1].reward)),
@@ -4244,6 +4504,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--lora_r", type=int, default=16)
     p.add_argument("--lora_alpha", type=int, default=32)
+    p.add_argument(
+        "--inkling_lora_scope",
+        default="attention",
+        choices=("attention", "looped_core"),
+        help="Inkling-2 LoRA target module scope: 'attention' (default, V7 R7 compatible) or 'looped_core' (+o_proj.gate_proj, MessageGates, sconv.weight_proj).",
+    )
     p.add_argument("--max_length", type=int, default=8192)
     p.add_argument("--sdpg_beta_base", type=float, default=1.0)
     p.add_argument("--reference_kl_coef", type=float, default=0.02, help="Frozen base-model KL anchor coefficient (0 disables).")
@@ -4283,7 +4549,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--prescriber_think_cap", type=int, default=256)
     p.add_argument("--prescriber_code_cap", type=int, default=896)
-    p.add_argument("--coder_think_cap", type=int, default=288)
+    p.add_argument("--coder_think_cap", type=int, default=192)
     p.add_argument("--coder_code_cap", type=int, default=1728)
     p.add_argument("--compile_decode", default=None, help="Optional transformers CompileConfig mode for StaticCache decode.")
     p.add_argument(
@@ -4380,6 +4646,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Use constant-denominator pooled token norm on SFT/OPD/Ref-KL eliminating KILL-E1 own-length tilt (default: True when --v7_refine_reward, else False).",
     )
     p.add_argument(
+        "--constant_token_scale",
+        type=float,
+        default=0.0,
+        help="Fixed KILL-E1 constant token denominator (0.0 auto-derives train_micro_batch_size * target_response_tokens when --constant_token_norm is active; >0 overrides explicitly).",
+    )
+    p.add_argument(
         "--length_reg_mode",
         default="m_eff",
         choices=["m_eff", "thm_e9_lp", "none"],
@@ -4403,7 +4675,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.plan_to_1shot is None:
         args.plan_to_1shot = bool(args.num_plans > 0)
     if args.constant_token_norm is None:
-        args.constant_token_norm = bool(args.v7_refine_reward)
+        args.constant_token_norm = bool(args.v7_refine_reward or float(args.constant_token_scale) > 0.0)
     if args.v7_refine_reward:
         # Locked v2.1 §3.2: fixed-char concise DPO & concise_rc_bonus MUST be OFF when v7 complexity m_eff is active.
         args.concise_dpo = False
@@ -4434,7 +4706,7 @@ def main() -> None:
             r=args.lora_r,
             lora_alpha=args.lora_alpha,
             lora_dropout=0.0,
-            target_modules=INKLING2_ATTENTION_LORA_REGEX,
+            target_modules=resolve_inkling_lora_target_regex(args.inkling_lora_scope),
             bias="none",
             task_type="CAUSAL_LM",
         )
@@ -4520,6 +4792,25 @@ def main() -> None:
     collector = PrescriberCoderCollector(env, **collector_kwargs)
 
     eff_prescriber_max_tokens, eff_coder_max_tokens = _resolve_effective_role_max_tokens(args)
+    eff_target_response_tokens = int(
+        args.max_tokens_override or eff_coder_max_tokens or CODER_GENERATION_PARAMS["max_new_tokens"]
+    )
+    eff_constant_token_scale = resolve_constant_token_scale(
+        bool(args.constant_token_norm),
+        args.constant_token_scale,
+        int(args.train_micro_batch_size),
+        eff_target_response_tokens,
+    )
+    eff_constant_token_norm = bool(args.constant_token_norm or (eff_constant_token_scale is not None))
+    if eff_constant_token_scale is not None:
+        logger.info(
+            "Enabled KILL-E1 fixed constant token denominator: constant_token_norm=%s constant_token_scale=%.1f "
+            "(micro_bs=%d, target_tokens=%d).",
+            eff_constant_token_norm,
+            eff_constant_token_scale,
+            int(args.train_micro_batch_size),
+            eff_target_response_tokens,
+        )
     compile_bucket_sizes = (
         tuple(int(x.strip()) for x in str(args.compile_buckets).split(",") if x.strip())
         if args.compile_buckets
@@ -4688,6 +4979,8 @@ def main() -> None:
                     optimizers=(cold_opt, cold_sched),
                     problem_grouped_sampling=True,
                     sampler_seed=args.seed - 1,
+                    constant_token_norm=eff_constant_token_norm,
+                    constant_token_scale=eff_constant_token_scale,
                 )
                 if use_gc and gc_every_n > 1:
                     with contextlib.suppress(RuntimeError):
@@ -5036,7 +5329,8 @@ def main() -> None:
                     optimizers=(optimizer, scheduler),
                     problem_grouped_sampling=True,
                     sampler_seed=args.seed + r_idx,
-                    constant_token_norm=bool(args.constant_token_norm),
+                    constant_token_norm=eff_constant_token_norm,
+                    constant_token_scale=eff_constant_token_scale,
                     use_compensated_opd=True,
                     **sdpg_extra_kwargs,
                 )
@@ -5111,7 +5405,8 @@ def main() -> None:
                 "concise_dpo": bool(args.concise_dpo),
                 "concise_rc_bonus": float(args.concise_rc_bonus),
                 "v7_refine_reward": bool(args.v7_refine_reward),
-                "constant_token_norm": bool(args.constant_token_norm),
+                "constant_token_norm": bool(eff_constant_token_norm),
+                "constant_token_scale": eff_constant_token_scale,
                 "length_reg_mode": str(args.length_reg_mode),
                 "thm_e9_beta": float(args.thm_e9_beta),
                 "thm_e9_l0": float(args.thm_e9_l0),
@@ -5146,6 +5441,7 @@ def main() -> None:
                 "prescriber_code_cap": args.prescriber_code_cap,
                 "coder_think_cap": args.coder_think_cap,
                 "coder_code_cap": args.coder_code_cap,
+                "inkling_lora_scope": args.inkling_lora_scope,
                 "sst_protect_rank": args.sst_protect_rank,
                 "sst_num_prompts": args.sst_num_prompts,
                 "adaptive_family_sampling": bool(args.adaptive_family_sampling),

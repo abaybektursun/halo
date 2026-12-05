@@ -13,6 +13,7 @@ import fcntl
 import gc
 import hashlib
 import importlib.util
+import inspect
 import json
 import logging
 import math
@@ -941,6 +942,69 @@ def _maybe_empty_cuda_cache(nbytes: int) -> None:
         torch.cuda.empty_cache()
 
 
+def _analyze_float_tensor_domain(t: torch.Tensor) -> tuple[str, bool, bool]:
+    """Infer (sign_domain, has_neginf, bounded_unit) on a floating tensor without full float copies."""
+    if t.numel() == 0:
+        return "unconstrained", False, False
+    has_neginf = bool(torch.isneginf(t).any().item())
+    if has_neginf:
+        finite_mask = torch.isfinite(t)
+        if not bool(finite_mask.any().item()):
+            return "unconstrained", True, False
+        all_le_zero = bool(((t <= 0) | ~finite_mask).all().item())
+        any_lt_zero = bool(((t < 0) & finite_mask).any().item())
+        all_ge_zero = bool(((t >= 0) | ~finite_mask).all().item())
+        any_gt_zero = bool(((t > 0) & finite_mask).any().item())
+        bounded_unit = all_ge_zero and any_gt_zero and bool(((t <= 1.0) | ~finite_mask).all().item())
+    else:
+        all_le_zero = bool((t <= 0).all().item())
+        any_lt_zero = bool((t < 0).any().item())
+        all_ge_zero = bool((t >= 0).all().item())
+        any_gt_zero = bool((t > 0).any().item())
+        bounded_unit = all_ge_zero and any_gt_zero and bool((t <= 1.0).all().item())
+    if all_le_zero and any_lt_zero:
+        return "non_positive", has_neginf, False
+    if all_ge_zero and any_gt_zero:
+        return "non_negative", has_neginf, bounded_unit
+    return "unconstrained", has_neginf, False
+
+
+def _sample_domain_chunk(
+    shape: tuple[int, ...] | int,
+    *,
+    device: torch.device,
+    gen: torch.Generator,
+    case_idx: int,
+    domain: str,
+    bounded_unit: bool,
+) -> torch.Tensor:
+    """Sample a fp32 perturbation chunk respecting strictly non-positive / non-negative sign domains."""
+    base = torch.randn(shape, device=device, dtype=torch.float32, generator=gen)
+    if case_idx == 2:
+        if domain == "non_positive":
+            return -torch.abs(base) * 1.5 - 1e-3
+        if domain == "non_negative":
+            if bounded_unit:
+                return torch.clamp(torch.abs(base) * 0.3 + 1e-3, max=1.0)
+            mask_spike = torch.rand(shape, device=device, generator=gen) < 0.08
+            return torch.where(mask_spike, torch.abs(base) * 3.0 + 1e-3, torch.abs(base) * 1.0 + 1e-3)
+        mask_spike = torch.rand(shape, device=device, generator=gen) < 0.08
+        mask_zero = torch.rand(shape, device=device, generator=gen) < 0.10
+        vals = torch.where(mask_spike, base * 12.0, base * 0.5)
+        vals.masked_fill_(mask_zero, 0.0)
+        return vals
+    if case_idx == 4:
+        if domain == "non_positive":
+            return -torch.abs(base) * 1.5 - 1e-3
+        if domain == "non_negative":
+            if bounded_unit:
+                return torch.clamp(torch.abs(base) * 0.2 + 1e-3, max=1.0)
+            return torch.abs(base) * 1.5 + 1e-3
+        base.abs_().mul_(-3.0).sub_(0.1)
+        return base
+    return base
+
+
 def _perturb_tensor_for_case(t: Any, case_idx: int, seed: int) -> Any:
     if not isinstance(t, torch.Tensor):
         return t
@@ -948,27 +1012,40 @@ def _perturb_tensor_for_case(t: Any, case_idx: int, seed: int) -> Any:
         return t.clone()
 
     gen = torch.Generator(device=t.device).manual_seed(seed + 1009 * (case_idx + 1))
-    if case_idx == 2:
+    if case_idx in (2, 4):
+        domain, has_neginf, bounded_unit = _analyze_float_tensor_domain(t)
         if t.numel() > _PARITY_CHUNK_THRESHOLD:
             out = torch.empty(t.shape, device=t.device, dtype=t.dtype)
             flat = out.view(-1)
+            src_flat = t.reshape(-1) if has_neginf else None
             total = flat.numel()
             for start in range(0, total, _PARITY_CHUNK_SIZE):
                 end = min(start + _PARITY_CHUNK_SIZE, total)
-                n = end - start
-                base = torch.randn(n, device=t.device, dtype=torch.float32, generator=gen)
-                mask_spike = torch.rand(n, device=t.device, generator=gen) < 0.08
-                mask_zero = torch.rand(n, device=t.device, generator=gen) < 0.10
-                vals = torch.where(mask_spike, base * 12.0, base * 0.5)
-                vals.masked_fill_(mask_zero, 0.0)
+                vals = _sample_domain_chunk(
+                    end - start,
+                    device=t.device,
+                    gen=gen,
+                    case_idx=case_idx,
+                    domain=domain,
+                    bounded_unit=bounded_unit,
+                )
+                if src_flat is not None:
+                    neginf = torch.isneginf(src_flat[start:end])
+                    vals = vals.masked_fill(neginf, float("-inf"))
                 flat[start:end].copy_(vals.to(t.dtype))
             return out
-        base = torch.randn(t.shape, device=t.device, dtype=torch.float32, generator=gen)
-        mask_spike = torch.rand(t.shape, device=t.device, generator=gen) < 0.08
-        mask_zero = torch.rand(t.shape, device=t.device, generator=gen) < 0.10
-        vals = torch.where(mask_spike, base * 12.0, base * 0.5)
-        vals.masked_fill_(mask_zero, 0.0)
-        return vals.to(t.dtype)
+        vals = _sample_domain_chunk(
+            tuple(t.shape),
+            device=t.device,
+            gen=gen,
+            case_idx=case_idx,
+            domain=domain,
+            bounded_unit=bounded_unit,
+        )
+        out = vals.to(t.dtype)
+        if has_neginf:
+            out = out.masked_fill(torch.isneginf(t), float("-inf"))
+        return out
     if case_idx == 3:
         if t.ndim >= 2:
             pad_cols = t.shape[-1] + 13
@@ -980,21 +1057,6 @@ def _perturb_tensor_for_case(t: Any, case_idx: int, seed: int) -> Any:
         view = buf[::2]
         view.copy_(t)
         return view
-    if case_idx == 4:
-        if t.numel() > _PARITY_CHUNK_THRESHOLD:
-            out = torch.empty(t.shape, device=t.device, dtype=t.dtype)
-            flat = out.view(-1)
-            total = flat.numel()
-            for start in range(0, total, _PARITY_CHUNK_SIZE):
-                end = min(start + _PARITY_CHUNK_SIZE, total)
-                n = end - start
-                vals = torch.randn(n, device=t.device, dtype=torch.float32, generator=gen)
-                vals.abs_().mul_(-3.0).sub_(0.1)
-                flat[start:end].copy_(vals.to(t.dtype))
-            return out
-        vals = torch.randn(t.shape, device=t.device, dtype=torch.float32, generator=gen)
-        vals.abs_().mul_(-3.0).sub_(0.1)
-        return vals.to(t.dtype)
     return t
 
 
@@ -1003,20 +1065,40 @@ def _make_negative_tensor(t: Any, shape: tuple[int, ...], seed: int) -> Any:
         return t
     if not t.is_floating_point():
         return t[: shape[0]].clone() if (t.ndim >= 1 and len(shape) >= 1 and shape[0] != t.shape[0]) else t.clone()
+    domain, has_neginf, bounded_unit = _analyze_float_tensor_domain(t)
     gen = torch.Generator(device=t.device).manual_seed(seed + 1009 * 5)
     numel = math.prod(shape) if shape else 1
+    ref_slice = t[: shape[0]] if (has_neginf and t.ndim >= 1 and len(shape) >= 1 and shape[0] <= t.shape[0]) else None
     if numel > _PARITY_CHUNK_THRESHOLD:
         out = torch.empty(shape, device=t.device, dtype=t.dtype)
         flat = out.view(-1)
+        src_flat = ref_slice.reshape(-1) if (ref_slice is not None and ref_slice.numel() == numel) else None
         for start in range(0, numel, _PARITY_CHUNK_SIZE):
             end = min(start + _PARITY_CHUNK_SIZE, numel)
-            vals = torch.randn(end - start, device=t.device, dtype=torch.float32, generator=gen)
-            vals.abs_().mul_(-3.0).sub_(0.1)
+            vals = _sample_domain_chunk(
+                end - start,
+                device=t.device,
+                gen=gen,
+                case_idx=4,
+                domain=domain,
+                bounded_unit=bounded_unit,
+            )
+            if src_flat is not None:
+                vals = vals.masked_fill(torch.isneginf(src_flat[start:end]), float("-inf"))
             flat[start:end].copy_(vals.to(t.dtype))
         return out
-    vals = torch.randn(shape, device=t.device, dtype=torch.float32, generator=gen)
-    vals.abs_().mul_(-3.0).sub_(0.1)
-    return vals.to(t.dtype)
+    vals = _sample_domain_chunk(
+        shape,
+        device=t.device,
+        gen=gen,
+        case_idx=4,
+        domain=domain,
+        bounded_unit=bounded_unit,
+    )
+    out = vals.to(t.dtype)
+    if ref_slice is not None and tuple(ref_slice.shape) == tuple(shape):
+        out = out.masked_fill(torch.isneginf(ref_slice), float("-inf"))
+    return out
 
 
 def iter_five_verified_cases(ref_mod: Any, base_inputs: list[Any], seed: int):
@@ -1032,8 +1114,23 @@ def iter_five_verified_cases(ref_mod: Any, base_inputs: list[Any], seed: int):
         for idx, t in enumerate(base_inputs):
             if isinstance(t, torch.Tensor) and t.ndim >= 1 and t.shape[0] == b0:
                 if t.is_floating_point():
+                    domain, has_neginf, bounded_unit = _analyze_float_tensor_domain(t)
                     g = torch.Generator(device=t.device).manual_seed(seed + 77 + idx)
-                    odd_inputs.append(torch.randn((odd_b, *t.shape[1:]), device=t.device, dtype=t.dtype, generator=g))
+                    odd_shape = (odd_b, *t.shape[1:])
+                    if domain == "unconstrained":
+                        odd_t = torch.randn(odd_shape, device=t.device, dtype=t.dtype, generator=g)
+                    else:
+                        odd_t = _sample_domain_chunk(
+                            odd_shape,
+                            device=t.device,
+                            gen=g,
+                            case_idx=2,
+                            domain=domain,
+                            bounded_unit=bounded_unit,
+                        ).to(t.dtype)
+                    if has_neginf:
+                        odd_t = odd_t.masked_fill(torch.isneginf(t[:odd_b]), float("-inf"))
+                    odd_inputs.append(odd_t)
                 else:
                     odd_inputs.append(t[:odd_b].contiguous())
             else:
@@ -1096,15 +1193,48 @@ def build_five_verified_cases(ref_mod: Any, base_inputs: list[Any], seed: int) -
     return list(iter_five_verified_cases(ref_mod, base_inputs, seed))
 
 
-def _flatten_outputs(out: Any) -> list[torch.Tensor]:
-    if isinstance(out, torch.Tensor):
+def _flatten_outputs_with_optional(out: Any) -> list[torch.Tensor | None]:
+    """Flatten nested tuple/list outputs while preserving None slots in exact positional order."""
+    if out is None or isinstance(out, torch.Tensor):
         return [out]
     if isinstance(out, (tuple, list)):
-        res: list[torch.Tensor] = []
+        res: list[torch.Tensor | None] = []
         for item in out:
-            res.extend(_flatten_outputs(item))
+            res.extend(_flatten_outputs_with_optional(item))
         return res
     raise TypeError(f"Unsupported model output type: {type(out)}")
+
+
+def _flatten_outputs(out: Any, *, allow_none: bool = True) -> list[torch.Tensor]:
+    """Flatten nested tuple/list outputs to concrete Tensors, skipping None entries when allow_none=True."""
+    items = _flatten_outputs_with_optional(out)
+    if not allow_none and any(item is None for item in items):
+        raise TypeError("Unexpected None output when allow_none=False")
+    return [item for item in items if item is not None]
+
+
+def _check_non_float_exact_parity(c: torch.Tensor, r: torch.Tensor, idx: int) -> tuple[bool, float, float, str]:
+    """Verify exact integer/bool parity and dtype-family compatibility without float metric distortion."""
+    if c.is_floating_point() != r.is_floating_point():
+        return False, float("inf"), float("inf"), f"Dtype mismatch out[{idx}]: {c.dtype} vs {r.dtype}"
+    if (c.dtype == torch.bool) != (r.dtype == torch.bool):
+        return False, float("inf"), float("inf"), f"Dtype mismatch out[{idx}]: {c.dtype} vs {r.dtype}"
+    if c.is_complex() or r.is_complex():
+        return False, float("inf"), float("inf"), f"Unsupported complex dtype out[{idx}]: {c.dtype} vs {r.dtype}"
+    c_i64 = c.to(torch.int64)
+    r_i64 = r.to(torch.int64)
+    if torch.equal(c_i64, r_i64):
+        return True, 0.0, 0.0, ""
+    mismatches = int((c_i64 != r_i64).sum().item())
+    total = max(int(c_i64.numel()), 1)
+    rate = mismatches / total
+    max_diff = float((c_i64 - r_i64).abs().max().item()) if c_i64.numel() > 0 else 0.0
+    return (
+        False,
+        max_diff,
+        rate,
+        f"Exact integer/bool parity mismatch out[{idx}]: {mismatches}/{total} ({rate:.4%}) elements differ",
+    )
 
 
 def _iter_tensor_chunks(c: torch.Tensor, r: torch.Tensor, chunk_size: int = _PARITY_CHUNK_SIZE):
@@ -1145,8 +1275,8 @@ def _iter_tensor_chunks(c: torch.Tensor, r: torch.Tensor, chunk_size: int = _PAR
 
 def check_tensor_parity(cand_out: Any, ref_out: Any) -> tuple[bool, float, float, bool, str]:
     """Compare candidate outputs against reference in fp32 (chunked for >16M elems) with Python float64 norm accumulation."""
-    c_list = _flatten_outputs(cand_out)
-    r_list = _flatten_outputs(ref_out)
+    c_list = _flatten_outputs_with_optional(cand_out)
+    r_list = _flatten_outputs_with_optional(ref_out)
     if len(c_list) != len(r_list):
         return False, float("inf"), float("inf"), False, f"Output count mismatch {len(c_list)} vs {len(r_list)}"
 
@@ -1154,8 +1284,24 @@ def check_tensor_parity(cand_out: Any, ref_out: Any) -> tuple[bool, float, float
     worst_rel = 0.0
     has_nan_inf = False
     for idx, (c, r) in enumerate(zip(c_list, r_list, strict=True)):
+        if c is None and r is None:
+            continue
+        if c is None or r is None:
+            return (
+                False,
+                float("inf"),
+                float("inf"),
+                False,
+                f"Optional output mismatch out[{idx}]: {'None' if c is None else type(c).__name__} vs "
+                f"{'None' if r is None else type(r).__name__}",
+            )
         if tuple(c.shape) != tuple(r.shape):
             return False, float("inf"), float("inf"), False, f"Shape mismatch out[{idx}]: {tuple(c.shape)} vs {tuple(r.shape)}"
+        if not c.is_floating_point() or not r.is_floating_point():
+            ok_exact, exact_abs, exact_rate, exact_err = _check_non_float_exact_parity(c, r, idx)
+            if not ok_exact:
+                return False, max(worst_abs, exact_abs), max(worst_rel, exact_rate), False, exact_err
+            continue
         if c.dtype != r.dtype:
             return False, float("inf"), float("inf"), False, f"Dtype mismatch out[{idx}]: {c.dtype} vs {r.dtype}"
 
@@ -1599,20 +1745,34 @@ def measure_saved_hbm_bytes(
 
 
 def _slice_micro_inputs(inputs: Sequence[Any], max_micro_n: int) -> list[Any]:
-    """Clamp leading sequence/batch dimension to <= max_micro_n so fp64 reference never OOMs."""
-    sliced: list[Any] = []
-    lead_orig: int | None = None
-    for item in inputs:
-        if isinstance(item, torch.Tensor) and item.ndim >= 1:
-            if lead_orig is None:
-                lead_orig = int(item.shape[0])
-            if item.shape[0] == lead_orig and item.shape[0] > max_micro_n:
+    """Clamp leading batch or sequence dimension to <= max_micro_n so fp64 reference never OOMs."""
+    first_tensor = next((item for item in inputs if isinstance(item, torch.Tensor) and item.ndim >= 1), None)
+    if first_tensor is None:
+        return list(inputs)
+
+    lead_orig = int(first_tensor.shape[0])
+    if lead_orig > max_micro_n:
+        sliced: list[Any] = []
+        for item in inputs:
+            if isinstance(item, torch.Tensor) and item.ndim >= 1 and item.shape[0] == lead_orig:
                 sliced.append(item[:max_micro_n].contiguous())
             else:
                 sliced.append(item)
-        else:
-            sliced.append(item)
-    return sliced
+        return sliced
+
+    if first_tensor.ndim >= 2 and lead_orig <= max_micro_n and int(first_tensor.shape[1]) > max_micro_n:
+        seq_orig = int(first_tensor.shape[1])
+        sliced = []
+        for item in inputs:
+            if isinstance(item, torch.Tensor) and item.ndim >= 2 and int(item.shape[1]) == seq_orig:
+                sliced.append(item[:, :max_micro_n].contiguous())
+            elif isinstance(item, torch.Tensor) and item.ndim == 1 and int(item.shape[0]) == seq_orig:
+                sliced.append(item[:max_micro_n].contiguous())
+            else:
+                sliced.append(item)
+        return sliced
+
+    return list(inputs)
 
 
 def _check_fp64_parity_and_signed_bias(
@@ -1621,10 +1781,12 @@ def _check_fp64_parity_and_signed_bias(
     *,
     cand_dtype_hint: torch.dtype | None = None,
     max_signed_bias: float = 2e-3,
+    ref_native_out: Any = None,
 ) -> dict[str, Any]:
     """Check baseline-relative parity and signed bias |mean(c - r)| / rms(r) <= max_signed_bias against fp64 ref."""
-    c_list = _flatten_outputs(cand_out)
-    r_list = _flatten_outputs(ref_fp64_out)
+    c_list = _flatten_outputs_with_optional(cand_out)
+    r_list = _flatten_outputs_with_optional(ref_fp64_out)
+    n_list = _flatten_outputs_with_optional(ref_native_out) if ref_native_out is not None else None
     if len(c_list) != len(r_list):
         return {
             "passed": False,
@@ -1639,6 +1801,20 @@ def _check_fp64_parity_and_signed_bias(
     worst_rel = 0.0
     worst_bias = 0.0
     for idx, (c, r) in enumerate(zip(c_list, r_list, strict=True)):
+        if c is None and r is None:
+            continue
+        if c is None or r is None:
+            return {
+                "passed": False,
+                "max_abs": float("inf"),
+                "rel_l2": float("inf"),
+                "signed_bias": float("inf"),
+                "has_nan_inf": False,
+                "error": (
+                    f"Optional output mismatch out[{idx}]: {'None' if c is None else type(c).__name__} vs "
+                    f"{'None' if r is None else type(r).__name__}"
+                ),
+            }
         if tuple(c.shape) != tuple(r.shape):
             return {
                 "passed": False,
@@ -1648,6 +1824,24 @@ def _check_fp64_parity_and_signed_bias(
                 "has_nan_inf": False,
                 "error": f"Shape mismatch out[{idx}]: {tuple(c.shape)} vs {tuple(r.shape)}",
             }
+        if not c.is_floating_point() or not r.is_floating_point():
+            ok_exact, exact_abs, exact_rate, exact_err = _check_non_float_exact_parity(c, r, idx)
+            if not ok_exact and n_list is not None and idx < len(n_list) and n_list[idx] is not None:
+                # If bf16/fp16 quantization flipped a discrete tie between native ref and fp64 ref,
+                # accept exact match against native reference output.
+                ok_nat, _, _, _ = _check_non_float_exact_parity(c, n_list[idx], idx)
+                if ok_nat:
+                    continue
+            if not ok_exact:
+                return {
+                    "passed": False,
+                    "max_abs": round(max(worst_abs, exact_abs), 8) if math.isfinite(exact_abs) else float("inf"),
+                    "rel_l2": round(max(worst_rel, exact_rate), 8) if math.isfinite(exact_rate) else float("inf"),
+                    "signed_bias": round(worst_bias, 8),
+                    "has_nan_inf": False,
+                    "error": exact_err,
+                }
+            continue
         if c.numel() == 0:
             continue
         cf = c.to(torch.float64)
@@ -1674,8 +1868,34 @@ def _check_fp64_parity_and_signed_bias(
 
         eff_dtype = cand_dtype_hint or c.dtype
         is_low_prec = eff_dtype in (torch.bfloat16, torch.float16)
-        tol_ok = (rel_l2 <= 2.5e-2 or max_abs <= 1.5e-2) if is_low_prec else (rel_l2 <= 2e-3 or max_abs <= 1e-4)
+        base_rel_tol = 2.5e-2 if is_low_prec else 2e-3
+        base_abs_tol = 1.5e-2 if is_low_prec else 1e-4
+        tol_ok = (rel_l2 <= base_rel_tol) or (max_abs <= base_abs_tol)
         bias_ok = signed_bias <= max_signed_bias
+
+        if (not tol_ok or not bias_ok) and n_list is not None and idx < len(n_list) and n_list[idx] is not None:
+            rn = n_list[idx].to(torch.float64)
+            if rn.shape == rf.shape and bool(torch.isfinite(rn).all().item()):
+                nat_diff = rn - rf
+                nat_max_abs = float(nat_diff.abs().max().item())
+                nat_rel_l2 = float(torch.linalg.vector_norm(nat_diff).item()) / ref_norm
+                nat_bias = abs(float(nat_diff.mean().item())) / ref_rms
+                nat_exceeds_fp64 = not ((nat_rel_l2 <= base_rel_tol) or (nat_max_abs <= base_abs_tol)) or (
+                    nat_bias > max_signed_bias
+                )
+                if nat_exceeds_fp64:
+                    c_vs_nat = cf - rn
+                    c_nat_max = float(c_vs_nat.abs().max().item())
+                    nat_norm = max(float(torch.linalg.vector_norm(rn).item()), 1e-12)
+                    c_nat_rel = float(torch.linalg.vector_norm(c_vs_nat).item()) / nat_norm
+                    if (
+                        ((c_nat_rel <= base_rel_tol) or (c_nat_max <= base_abs_tol))
+                        and rel_l2 <= nat_rel_l2 * 1.25 + base_rel_tol
+                        and signed_bias <= max(max_signed_bias, nat_bias * 1.25 + 1e-4)
+                    ):
+                        tol_ok = True
+                        bias_ok = True
+
         if not tol_ok:
             return {
                 "passed": False,
@@ -1760,28 +1980,93 @@ def run_tier1_doc_bleed_check(
         return {"passed": True, "skipped": True, "reason": "no_tensor_input"}
 
     x0 = base_inputs[0]
-    if x0.ndim <= seq_dim or x0.shape[seq_dim] < 4:
+    target_callable = cand_fn.forward if isinstance(cand_fn, torch.nn.Module) else cand_fn
+    pos_arg_idx: int | None = None
+    try:
+        sig = inspect.signature(target_callable)
+        pos_params = [
+            p.name
+            for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        if doc_boundary_arg in pos_params:
+            idx = pos_params.index(doc_boundary_arg)
+            if idx < len(base_inputs):
+                pos_arg_idx = idx
+    except (TypeError, ValueError):
+        pos_arg_idx = None
+
+    existing_doc_arg = (
+        base_inputs[pos_arg_idx]
+        if (pos_arg_idx is not None and isinstance(base_inputs[pos_arg_idx], torch.Tensor))
+        else None
+    )
+
+    eff_seq_dim = seq_dim
+    if (
+        doc_boundary_arg == "cu_seqlens"
+        and existing_doc_arg is not None
+        and existing_doc_arg.ndim == 1
+        and existing_doc_arg.numel() >= 2
+    ):
+        total_toks = int(existing_doc_arg[-1].item())
+        if not (eff_seq_dim < x0.ndim and int(x0.shape[eff_seq_dim]) == total_toks) and int(x0.shape[0]) == total_toks:
+            eff_seq_dim = 0
+
+    if x0.ndim <= eff_seq_dim or x0.shape[eff_seq_dim] < 4:
         return {"passed": True, "skipped": True, "reason": "seq_too_short"}
 
-    seq_len = int(x0.shape[seq_dim])
+    seq_len = int(x0.shape[eff_seq_dim])
     mid = seq_len // 2
-    batch_size = int(x0.shape[0]) if seq_dim >= 1 else 1
+    batch_size = int(x0.shape[0]) if eff_seq_dim >= 1 else 1
     device = x0.device
+    existing_dtype = (
+        existing_doc_arg.dtype
+        if (existing_doc_arg is not None and not existing_doc_arg.is_floating_point())
+        else None
+    )
+    want_2d = (
+        existing_doc_arg.ndim >= 2
+        if existing_doc_arg is not None
+        else eff_seq_dim >= 1
+    )
 
     if doc_boundary_arg == "cu_seqlens":
-        doc_arg = torch.tensor([0, mid, seq_len], dtype=torch.int32, device=device)
+        doc_dtype = existing_dtype or torch.int32
+        doc_arg = torch.tensor([0, mid, seq_len], dtype=doc_dtype, device=device)
+    elif doc_boundary_arg == "position_ids":
+        doc_dtype = existing_dtype or torch.int64
+        pos_1d = torch.cat(
+            [
+                torch.arange(0, mid, dtype=doc_dtype, device=device),
+                torch.arange(0, seq_len - mid, dtype=doc_dtype, device=device),
+            ],
+            dim=0,
+        )
+        doc_arg = pos_1d.unsqueeze(0).expand(batch_size, seq_len).contiguous() if want_2d else pos_1d
+    elif doc_boundary_arg == "starts":
+        doc_dtype = existing_dtype or torch.int64
+        starts_1d = torch.zeros((seq_len,), dtype=doc_dtype, device=device)
+        starts_1d[mid:] = mid
+        doc_arg = starts_1d.unsqueeze(0).expand(batch_size, seq_len).contiguous() if want_2d else starts_1d
     else:
-        seg = torch.zeros((batch_size, seq_len), dtype=torch.int32, device=device)
+        doc_dtype = existing_dtype or torch.int32
+        seg = torch.zeros((batch_size, seq_len), dtype=doc_dtype, device=device)
         seg[:, mid:] = 1
-        doc_arg = seg if seq_dim >= 1 else seg[0]
+        doc_arg = seg if want_2d else seg[0].contiguous()
 
-    def _call_with_doc(inp_list: list[Any]) -> torch.Tensor:
-        out = cand_fn(*inp_list, **{doc_boundary_arg: doc_arg})
-        return _flatten_outputs(out)[0]
+    def _call_with_doc(inp_list: list[Any]) -> list[torch.Tensor]:
+        call_args = list(inp_list)
+        if pos_arg_idx is not None:
+            call_args[pos_arg_idx] = doc_arg
+            out = cand_fn(*call_args)
+        else:
+            out = cand_fn(*call_args, **{doc_boundary_arg: doc_arg})
+        return _flatten_outputs(out)
 
     def _slice_seg(t: torch.Tensor, start: int, end: int) -> torch.Tensor:
         sl = [slice(None)] * t.ndim
-        sl[seq_dim] = slice(start, end)
+        sl[eff_seq_dim] = slice(start, end)
         return t[tuple(sl)]
 
     base_list = [t.clone() if isinstance(t, torch.Tensor) else t for t in base_inputs]
@@ -1789,30 +2074,90 @@ def run_tier1_doc_bleed_check(
     pert_doc0 = [t.clone() if isinstance(t, torch.Tensor) else t for t in base_inputs]
 
     if pert_doc1[0].is_floating_point():
+        domain, _, _ = _analyze_float_tensor_domain(pert_doc1[0])
         sl1 = [slice(None)] * pert_doc1[0].ndim
-        sl1[seq_dim] = slice(mid, seq_len)
-        pert_doc1[0][tuple(sl1)] = pert_doc1[0][tuple(sl1)] * -3.5 + 1.25
-
+        sl1[eff_seq_dim] = slice(mid, seq_len)
         sl0 = [slice(None)] * pert_doc0[0].ndim
-        sl0[seq_dim] = slice(0, mid)
-        pert_doc0[0][tuple(sl0)] = pert_doc0[0][tuple(sl0)] * -3.5 - 1.25
+        sl0[eff_seq_dim] = slice(0, mid)
+        if domain == "non_positive":
+            pert_doc1[0][tuple(sl1)] = pert_doc1[0][tuple(sl1)] * 0.5 - 1.25
+            pert_doc0[0][tuple(sl0)] = pert_doc0[0][tuple(sl0)] * 2.0 - 0.5
+        elif domain == "non_negative":
+            pert_doc1[0][tuple(sl1)] = pert_doc1[0][tuple(sl1)] * 0.5 + 1.25
+            pert_doc0[0][tuple(sl0)] = pert_doc0[0][tuple(sl0)] * 2.0 + 0.5
+        else:
+            pert_doc1[0][tuple(sl1)] = pert_doc1[0][tuple(sl1)] * -3.5 + 1.25
+            pert_doc0[0][tuple(sl0)] = pert_doc0[0][tuple(sl0)] * -3.5 - 1.25
 
     with torch.no_grad():
-        out_base = _call_with_doc(base_list).float()
-        out_p1 = _call_with_doc(pert_doc1).float()
-        out_p0 = _call_with_doc(pert_doc0).float()
+        outs_base = _call_with_doc(base_list)
+        outs_p1 = _call_with_doc(pert_doc1)
+        outs_p0 = _call_with_doc(pert_doc0)
 
-    bwd_bleed = float((_slice_seg(out_base, 0, mid) - _slice_seg(out_p1, 0, mid)).abs().max().item())
-    fwd_bleed = float((_slice_seg(out_base, mid, seq_len) - _slice_seg(out_p0, mid, seq_len)).abs().max().item())
+    bwd_bleed = 0.0
+    fwd_bleed = 0.0
+    checked_outputs = 0
+    for ob, op1, op0 in zip(outs_base, outs_p1, outs_p0, strict=True):
+        if not ob.is_floating_point():
+            continue
+        if ob.ndim <= eff_seq_dim or int(ob.shape[eff_seq_dim]) != seq_len:
+            continue
+        checked_outputs += 1
+        ob_f = ob.float()
+        op1_f = op1.float()
+        op0_f = op0.float()
+        b_diff = float((_slice_seg(ob_f, 0, mid) - _slice_seg(op1_f, 0, mid)).abs().max().item())
+        f_diff = float((_slice_seg(ob_f, mid, seq_len) - _slice_seg(op0_f, mid, seq_len)).abs().max().item())
+        bwd_bleed = max(bwd_bleed, b_diff)
+        fwd_bleed = max(fwd_bleed, f_diff)
+
     passed = (bwd_bleed <= tol) and (fwd_bleed <= tol)
     return {
         "passed": passed,
         "skipped": False,
         "doc_boundary_arg": doc_boundary_arg,
+        "positional_arg_idx": pos_arg_idx,
+        "checked_outputs": checked_outputs,
         "backward_bleed_max_abs": round(bwd_bleed, 8),
         "forward_bleed_max_abs": round(fwd_bleed, 8),
         "tol": tol,
     }
+
+
+def _outputs_all_finite(out: Any, target_dtypes: Sequence[torch.dtype] | None = None) -> bool:
+    for idx, item in enumerate(_flatten_outputs(out)):
+        if item.is_floating_point() and item.numel() > 0:
+            if not bool(torch.isfinite(item).all().item()):
+                return False
+            if (
+                target_dtypes is not None
+                and idx < len(target_dtypes)
+                and target_dtypes[idx].is_floating_point
+                and float(item.abs().max().item()) > float(torch.finfo(target_dtypes[idx]).max)
+            ):
+                return False
+    return True
+
+
+def _rescale_perturbation_inputs(
+    base_inputs: Sequence[Any],
+    pert_inputs: Sequence[Any],
+    alpha: float,
+) -> list[Any]:
+    out: list[Any] = []
+    for b, p in zip(base_inputs, pert_inputs, strict=True):
+        if isinstance(b, torch.Tensor) and isinstance(p, torch.Tensor) and b.is_floating_point() and b.shape == p.shape:
+            neginf = torch.isneginf(b) | torch.isneginf(p)
+            has_ni = bool(neginf.any().item())
+            b_safe = torch.where(neginf, torch.zeros_like(b), b).float() if has_ni else b.float()
+            p_safe = torch.where(neginf, torch.zeros_like(p), p).float() if has_ni else p.float()
+            blended = (b_safe + alpha * (p_safe - b_safe)).to(p.dtype)
+            if has_ni:
+                blended = blended.masked_fill(neginf, float("-inf"))
+            out.append(blended)
+        else:
+            out.append(p)
+    return out
 
 
 def run_tier1_micro_fp64_parity(
@@ -1825,10 +2170,12 @@ def run_tier1_micro_fp64_parity(
     max_signed_bias: float = 2e-3,
     doc_boundary_arg: str | None = None,
     doc_seq_dim: int = 1,
+    micro_inputs: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     """Tier 1 (micro N<=512): 4-distribution fp64 baseline-relative parity + signed bias <= 2e-3 (+ doc bleed)."""
     t0 = time.perf_counter()
-    micro_base = _slice_micro_inputs(base_inputs, max_micro_n=max_micro_n)
+    used_explicit_micro = micro_inputs is not None
+    micro_base = list(micro_inputs) if micro_inputs is not None else _slice_micro_inputs(base_inputs, max_micro_n=max_micro_n)
     four_cases: list[tuple[str, list[Any]]] = [
         ("canonical_normal", micro_base),
         ("heavy_tail_outliers", [_perturb_tensor_for_case(t, 2, seed) for t in micro_base]),
@@ -1841,29 +2188,96 @@ def run_tier1_micro_fp64_parity(
         with contextlib.suppress(Exception):
             ref_fp64_mod = copy.deepcopy(ref_fn).to(torch.float64)
 
+    def _run_ref_fp64(inp_list: list[Any]) -> Any:
+        fp64_inputs = [
+            t.to(torch.float64) if (isinstance(t, torch.Tensor) and t.is_floating_point()) else t
+            for t in inp_list
+        ]
+        try:
+            return (ref_fp64_mod or ref_fn)(*fp64_inputs)
+        except Exception:
+            return ref_fn(*inp_list)
+
     case_reports: list[dict[str, Any]] = []
     all_passed = True
     worst_rel = 0.0
     worst_bias = 0.0
+    canonical_ref_finite = False
+    canonical_out_dtypes: list[torch.dtype] | None = None
 
     with torch.no_grad():
         for cname, c_inputs in four_cases:
-            fp64_inputs = [
-                t.to(torch.float64) if (isinstance(t, torch.Tensor) and t.is_floating_point()) else t
-                for t in c_inputs
-            ]
+            eff_inputs = c_inputs
+            ref_out_fp64 = None
+            ref_failed_synthetic = False
             try:
-                ref_out_fp64 = (ref_fp64_mod or ref_fn)(*fp64_inputs)
+                ref_out_fp64 = _run_ref_fp64(eff_inputs)
             except Exception:
-                ref_out_fp64 = ref_fn(*c_inputs)
-            cand_out = cand_fn(*c_inputs)
-            if torch.cuda.is_available() and any(isinstance(t, torch.Tensor) and t.is_cuda for t in c_inputs):
+                if cname == "canonical_normal":
+                    raise
+                ref_failed_synthetic = True
+
+            if cname != "canonical_normal" and canonical_ref_finite and (
+                ref_failed_synthetic or not _outputs_all_finite(ref_out_fp64, canonical_out_dtypes)
+            ):
+                rescued = False
+                for alpha in (0.25, 0.05):
+                    trial_inputs = _rescale_perturbation_inputs(micro_base, c_inputs, alpha)
+                    try:
+                        trial_ref = _run_ref_fp64(trial_inputs)
+                        if _outputs_all_finite(trial_ref, canonical_out_dtypes):
+                            eff_inputs = trial_inputs
+                            ref_out_fp64 = trial_ref
+                            rescued = True
+                            break
+                    except Exception:
+                        continue
+                if not rescued:
+                    case_reports.append({
+                        "case": cname,
+                        "passed": True,
+                        "skipped": True,
+                        "max_abs": 0.0,
+                        "rel_l2": 0.0,
+                        "signed_bias": 0.0,
+                        "has_nan_inf": False,
+                        "error": "",
+                        "reason": "ref_non_finite_on_synthetic_perturbation",
+                    })
+                    continue
+
+            cand_out = cand_fn(*eff_inputs)
+            if cname == "canonical_normal":
+                canonical_out_dtypes = [o.dtype for o in _flatten_outputs(cand_out)]
+                canonical_ref_finite = _outputs_all_finite(ref_out_fp64, canonical_out_dtypes)
+            if torch.cuda.is_available() and any(isinstance(t, torch.Tensor) and t.is_cuda for t in eff_inputs):
                 torch.cuda.synchronize()
+            low_prec_hint = next(
+                (
+                    t.dtype
+                    for t in eff_inputs
+                    if isinstance(t, torch.Tensor) and t.dtype in (torch.bfloat16, torch.float16)
+                ),
+                None,
+            )
             metrics = _check_fp64_parity_and_signed_bias(
                 cand_out,
                 ref_out_fp64,
+                cand_dtype_hint=low_prec_hint,
                 max_signed_bias=max_signed_bias,
             )
+            if not metrics["passed"] and not metrics.get("has_nan_inf", False):
+                ref_native_out = None
+                with contextlib.suppress(Exception):
+                    ref_native_out = ref_fn(*eff_inputs)
+                if ref_native_out is not None:
+                    metrics = _check_fp64_parity_and_signed_bias(
+                        cand_out,
+                        ref_out_fp64,
+                        cand_dtype_hint=low_prec_hint,
+                        max_signed_bias=max_signed_bias,
+                        ref_native_out=ref_native_out,
+                    )
             case_reports.append({"case": cname, **metrics})
             if not metrics["passed"]:
                 all_passed = False
@@ -1887,6 +2301,7 @@ def run_tier1_micro_fp64_parity(
         "tier": 1,
         "passed": all_passed,
         "max_micro_n": max_micro_n,
+        "used_explicit_micro_inputs": used_explicit_micro,
         "max_signed_bias_limit": max_signed_bias,
         "worst_rel_l2": round(worst_rel, 8),
         "worst_signed_bias": round(worst_bias, 8),
@@ -1957,6 +2372,7 @@ def run_tier2_paired_timing_and_hbm(
     ref_param_bytes: int = 0,
     require_cuda: bool | None = None,
     check_zero_recompile: bool = True,
+    diff_mode: str = "differentiable_fb",
 ) -> dict[str, Any]:
     """Tier 2 (4k x 1 bf16): paired interleaved timing + zero-recompile check + un-gameable saved-HBM."""
     t0 = time.perf_counter()
@@ -1993,8 +2409,9 @@ def run_tier2_paired_timing_and_hbm(
     recompiles = _count_triton_compiles_during(cand_fn, inputs, calls=2) if check_zero_recompile else 0
     zero_recompile_ok = recompiles == 0
 
+    need_grad = diff_mode not in ("forward_only", "bwd_kernel")
     hbm_inputs = [
-        t.detach().clone().requires_grad_(True)
+        t.detach().clone().requires_grad_(need_grad)
         if (isinstance(t, torch.Tensor) and t.is_floating_point())
         else t
         for t in inputs
@@ -2082,8 +2499,41 @@ def run_5step_adamw_drift_check(
         opt_cand.zero_grad(set_to_none=True)
         out_r = _flatten_outputs(ref_copy(*_build_args(ref_in_params)))
         out_c = _flatten_outputs(cand_copy(*_build_args(cand_in_params)))
-        loss_r = sum(o.float().pow(2).mean() for o in out_r)
-        loss_c = sum(o.float().pow(2).mean() for o in out_c)
+        float_r = [o for o in out_r if o.is_floating_point() and o.requires_grad]
+        float_c = [o for o in out_c if o.is_floating_point() and o.requires_grad]
+        if not float_r:
+            return {
+                "passed": True,
+                "skipped": True,
+                "reason": "no_differentiable_ref_output",
+                "max_rel_drift": 0.0,
+                "step_losses_ref": losses_ref,
+                "step_losses_cand": losses_cand,
+            }
+        if not float_c:
+            return {
+                "passed": False,
+                "skipped": False,
+                "steps": steps,
+                "max_rel_drift": float("inf"),
+                "limit": max_loss_drift_rel,
+                "step_losses_ref": losses_ref,
+                "step_losses_cand": losses_cand,
+                "error": "candidate_output_not_differentiable",
+            }
+        loss_r = sum(o.float().pow(2).mean() for o in float_r)
+        loss_c = sum(o.float().pow(2).mean() for o in float_c)
+        if not isinstance(loss_c, torch.Tensor) or not loss_c.requires_grad:
+            return {
+                "passed": False,
+                "skipped": False,
+                "steps": steps,
+                "max_rel_drift": float("inf"),
+                "limit": max_loss_drift_rel,
+                "step_losses_ref": losses_ref,
+                "step_losses_cand": losses_cand,
+                "error": "candidate_output_not_differentiable",
+            }
         loss_r.backward()
         loss_c.backward()
         opt_ref.step()
@@ -2093,6 +2543,17 @@ def run_5step_adamw_drift_check(
         lc_val = float(loss_c.detach().item())
         losses_ref.append(round(lr_val, 8))
         losses_cand.append(round(lc_val, 8))
+        if not math.isfinite(lc_val):
+            return {
+                "passed": False,
+                "skipped": False,
+                "steps": steps,
+                "max_rel_drift": float("inf"),
+                "limit": max_loss_drift_rel,
+                "step_losses_ref": losses_ref,
+                "step_losses_cand": losses_cand,
+                "error": "candidate_loss_non_finite",
+            }
         drift = abs(lc_val - lr_val) / max(abs(lr_val), 1e-8)
         max_drift = max(max_drift, drift)
 
@@ -2126,47 +2587,88 @@ def run_batch_invariance_probe(
             "max_abs_diff": 0.0,
             "batch_sizes": list(batch_inputs_by_size),
             "probe_dtype": str(probe_dtype) if probe_dtype is not None else "native",
+            "fallback_native_dtype": False,
         }
 
-    eval_fn: Callable[..., Any] = cand_fn
-    if probe_dtype is not None and isinstance(cand_fn, torch.nn.Module):
-        has_other_float = any(
-            t.is_floating_point() and t.dtype != probe_dtype
-            for t in (*cand_fn.parameters(), *cand_fn.buffers())
-        )
-        if has_other_float:
-            eval_fn = copy.deepcopy(cand_fn).to(dtype=probe_dtype)
-
-    def _cast_inputs(args: list[Any]) -> list[Any]:
-        if probe_dtype is None:
-            return args
-        return [
-            t.to(dtype=probe_dtype) if (isinstance(t, torch.Tensor) and t.is_floating_point()) else t
-            for t in args
-        ]
-
     sizes = sorted(batch_inputs_by_size)
-    row0_outputs: dict[int, list[torch.Tensor]] = {}
-    with torch.no_grad():
-        for b in sizes:
-            outs = _flatten_outputs(eval_fn(*_cast_inputs(batch_inputs_by_size[b])))
-            row0_outputs[b] = [o[:1].float().detach().clone() for o in outs]
 
-    ref_b = sizes[0]
-    worst_diff = 0.0
-    for b in sizes[1:]:
-        for o0, ob in zip(row0_outputs[ref_b], row0_outputs[b], strict=True):
-            diff = float((o0 - ob).abs().max().item()) if o0.numel() > 0 else 0.0
-            worst_diff = max(worst_diff, diff)
+    def _run_with_dtype(eff_dtype: torch.dtype | None) -> tuple[float, int]:
+        eval_fn: Callable[..., Any] = cand_fn
+        if eff_dtype is not None and isinstance(cand_fn, torch.nn.Module):
+            has_other_float = any(
+                t.is_floating_point() and t.dtype != eff_dtype
+                for t in (*cand_fn.parameters(), *cand_fn.buffers())
+            )
+            if has_other_float:
+                eval_fn = copy.deepcopy(cand_fn).to(dtype=eff_dtype)
 
-    return {
-        "passed": worst_diff <= tol,
+        def _cast_inputs(args: list[Any]) -> list[Any]:
+            if eff_dtype is None:
+                return args
+            return [
+                t.to(dtype=eff_dtype) if (isinstance(t, torch.Tensor) and t.is_floating_point()) else t
+                for t in args
+            ]
+
+        row0_outputs: dict[int, dict[int, torch.Tensor]] = {}
+        with torch.no_grad():
+            for b in sizes:
+                outs = _flatten_outputs(eval_fn(*_cast_inputs(batch_inputs_by_size[b])))
+                selected: dict[int, torch.Tensor] = {}
+                for out_idx, o in enumerate(outs):
+                    if o.ndim == 0 or int(o.shape[0]) != int(b):
+                        continue
+                    selected[out_idx] = o[:1].detach().clone()
+                row0_outputs[b] = selected
+
+        ref_b = sizes[0]
+        worst_diff = 0.0
+        int_mismatches = 0
+        for b in sizes[1:]:
+            for out_idx, o0 in row0_outputs[ref_b].items():
+                if out_idx not in row0_outputs[b]:
+                    continue
+                ob = row0_outputs[b][out_idx]
+                if o0.numel() == 0:
+                    continue
+                if o0.is_floating_point() and ob.is_floating_point():
+                    diff = float((o0.float() - ob.float()).abs().max().item())
+                    worst_diff = max(worst_diff, diff)
+                else:
+                    o0_i = o0.to(torch.int64)
+                    ob_i = ob.to(torch.int64)
+                    if not torch.equal(o0_i, ob_i):
+                        int_mismatches += int((o0_i != ob_i).sum().item())
+                        diff = float((o0_i - ob_i).abs().max().item())
+                        worst_diff = max(worst_diff, diff)
+        return worst_diff, int_mismatches
+
+    fallback_native = False
+    fp32_err = ""
+    eff_probe_dtype = probe_dtype
+    try:
+        worst_diff, int_mismatches = _run_with_dtype(probe_dtype)
+    except Exception as exc:
+        if probe_dtype is None:
+            raise
+        fallback_native = True
+        eff_probe_dtype = None
+        fp32_err = f"{type(exc).__name__}: {exc}"
+        worst_diff, int_mismatches = _run_with_dtype(None)
+
+    res: dict[str, Any] = {
+        "passed": (worst_diff <= tol) and (int_mismatches == 0),
         "skipped": False,
         "batch_sizes": sizes,
         "max_abs_diff": round(worst_diff, 8),
+        "int_mismatches": int_mismatches,
         "tol": tol,
-        "probe_dtype": str(probe_dtype) if probe_dtype is not None else "native",
+        "probe_dtype": str(eff_probe_dtype) if eff_probe_dtype is not None else "native",
+        "fallback_native_dtype": fallback_native,
     }
+    if fp32_err:
+        res["fp32_probe_error"] = fp32_err
+    return res
 
 
 def run_tier3_promotion_checks(
@@ -2183,11 +2685,14 @@ def run_tier3_promotion_checks(
     overflow_32k_check_fn: Callable[[], dict[str, Any]] | None = None,
     mad_runs: int = 3,
     l2_flush_buf: torch.Tensor | None = None,
+    diff_mode: str = "differentiable_fb",
+    compiled_ref_mod: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Tier 3 (final promotion ONLY, top 1-3 candidates, NEVER in RL inner loop)."""
     t0 = time.perf_counter()
     mad_timings: dict[str, dict[str, float]] = {}
     first_inputs: list[Any] | None = None
+    timing_ref = compiled_ref_mod or ref_mod
 
     for label, inp in shape_inputs_map.items():
         if first_inputs is None:
@@ -2197,7 +2702,7 @@ def run_tier3_promotion_checks(
         run_speedups: list[float] = []
         for _ in range(max(1, int(mad_runs))):
             st = benchmark_paired_interleaved(
-                ref_mod,
+                timing_ref,
                 cand_mod,
                 inp,
                 l2_flush_buf=l2_flush_buf,
@@ -2218,7 +2723,10 @@ def run_tier3_promotion_checks(
 
     # 32k int32-overflow spot parity check
     if overflow_32k_check_fn is not None:
-        overflow_32k_report = overflow_32k_check_fn()
+        try:
+            overflow_32k_report = overflow_32k_check_fn()
+        except Exception as exc:
+            overflow_32k_report = {"passed": False, "skipped": False, "error": f"{type(exc).__name__}: {exc}"}
     else:
         # Static index-overflow sanity report when no custom 32k probe is supplied
         overflow_32k_report = {"passed": True, "skipped": True, "reason": "no_32k_probe_supplied"}
@@ -2238,17 +2746,33 @@ def run_tier3_promotion_checks(
         opcheck_report = {"passed": True, "skipped": True, "reason": "no_custom_op_supplied"}
 
     # 5-step AdamW <= 0.5% drift
-    adamw_report = (
-        run_5step_adamw_drift_check(
-            ref_mod,
-            cand_mod,
-            first_inputs,
-            steps=adamw_steps,
-            max_loss_drift_rel=max_adamw_loss_drift,
-        )
-        if first_inputs is not None
-        else {"passed": True, "skipped": True}
-    )
+    if diff_mode in ("forward_only", "bwd_kernel"):
+        adamw_report: dict[str, Any] = {"passed": True, "skipped": True, "reason": f"diff_mode={diff_mode}"}
+    elif first_inputs is not None:
+        try:
+            adamw_report = run_5step_adamw_drift_check(
+                ref_mod,
+                cand_mod,
+                first_inputs,
+                steps=adamw_steps,
+                max_loss_drift_rel=max_adamw_loss_drift,
+            )
+        except Exception as exc:
+            adamw_report = {"passed": False, "skipped": False, "error": f"{type(exc).__name__}: {exc}"}
+    else:
+        adamw_report = {"passed": True, "skipped": True}
+
+    def _select_ckpt_output(out: Any) -> torch.Tensor:
+        outs = _flatten_outputs(out)
+        if not outs:
+            raise RuntimeError("Candidate returned no tensor outputs")
+        for o in outs:
+            if o.is_floating_point() and o.requires_grad:
+                return o
+        for o in outs:
+            if o.is_floating_point():
+                return o
+        return outs[0]
 
     # autocast(bf16) + checkpoint compatibility
     autocast_ckpt_report: dict[str, Any] = {"passed": True, "skipped": not check_autocast_checkpoint}
@@ -2259,21 +2783,41 @@ def run_tier3_promotion_checks(
             else "cpu"
         )
         try:
-            ckpt_inputs = [
-                t.detach().clone().requires_grad_(True)
-                if (isinstance(t, torch.Tensor) and t.is_floating_point())
-                else t
-                for t in first_inputs
-            ]
-            with torch.amp.autocast(device_type=dev_type, dtype=torch.bfloat16):
-                out_ckpt = torch.utils.checkpoint.checkpoint(
-                    lambda *xs: _flatten_outputs(cand_mod(*xs))[0],
-                    *ckpt_inputs,
-                    use_reentrant=False,
-                )
-            if out_ckpt.requires_grad:
-                out_ckpt.float().mean().backward()
-            autocast_ckpt_report = {"passed": True, "skipped": False, "device_type": dev_type}
+            if diff_mode in ("forward_only", "bwd_kernel"):
+                fwd_inputs = [
+                    t.detach().clone() if isinstance(t, torch.Tensor) else t
+                    for t in first_inputs
+                ]
+                with torch.no_grad(), torch.amp.autocast(device_type=dev_type, dtype=torch.bfloat16):
+                    _ = _select_ckpt_output(cand_mod(*fwd_inputs))
+                autocast_ckpt_report = {
+                    "passed": True,
+                    "skipped": False,
+                    "skipped_backward": True,
+                    "reason": f"diff_mode={diff_mode}",
+                    "device_type": dev_type,
+                }
+            else:
+                ckpt_inputs = [
+                    t.detach().clone().requires_grad_(True)
+                    if (isinstance(t, torch.Tensor) and t.is_floating_point())
+                    else t
+                    for t in first_inputs
+                ]
+                with torch.amp.autocast(device_type=dev_type, dtype=torch.bfloat16):
+                    out_ckpt = torch.utils.checkpoint.checkpoint(
+                        lambda *xs: _select_ckpt_output(cand_mod(*xs)),
+                        *ckpt_inputs,
+                        use_reentrant=False,
+                    )
+                if out_ckpt.is_floating_point() and out_ckpt.requires_grad:
+                    out_ckpt.float().mean().backward()
+                autocast_ckpt_report = {
+                    "passed": True,
+                    "skipped": False,
+                    "skipped_backward": False,
+                    "device_type": dev_type,
+                }
         except Exception as exc:
             autocast_ckpt_report = {
                 "passed": False,
@@ -2284,7 +2828,10 @@ def run_tier3_promotion_checks(
 
     # Cross-threshold batch invariance probe
     if batch_invariance_inputs is not None:
-        batch_inv_report = run_batch_invariance_probe(cand_mod, batch_invariance_inputs)
+        try:
+            batch_inv_report = run_batch_invariance_probe(cand_mod, batch_invariance_inputs)
+        except Exception as exc:
+            batch_inv_report = {"passed": False, "skipped": False, "error": f"{type(exc).__name__}: {exc}"}
     else:
         batch_inv_report = {"passed": True, "skipped": True, "reason": "no_batch_probe_supplied"}
 
@@ -2295,6 +2842,7 @@ def run_tier3_promotion_checks(
     return {
         "tier": 3,
         "passed": passed,
+        "diff_mode": diff_mode,
         "mad_timings": mad_timings,
         "overflow_32k": overflow_32k_report,
         "opcheck": opcheck_report,
@@ -2305,6 +2853,51 @@ def run_tier3_promotion_checks(
     }
 
 
+@contextlib.contextmanager
+def _tf32_context(allow_tf32: bool) -> Any:
+    """Temporarily configure CUDA matmul and cuDNN TF32 flags and restore on exit."""
+    prev_mm = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = bool(allow_tf32)
+    torch.backends.cudnn.allow_tf32 = bool(allow_tf32)
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_mm
+        torch.backends.cudnn.allow_tf32 = prev_cudnn
+
+
+def compile_reference_module(
+    ref_mod: torch.nn.Module,
+    sample_inputs: Sequence[Any],
+    *,
+    mode: str = "max-autotune-no-cudagraphs",
+    allow_tf32: bool = True,
+) -> tuple[Any, str]:
+    """Compile reference module with torch.compile(mode=...) -> fallback 'default' -> eager."""
+    is_cuda = any(isinstance(t, torch.Tensor) and t.is_cuda for t in sample_inputs)
+    modes_to_try: list[str] = [mode] if mode != "default" else []
+    modes_to_try.append("default")
+    with _tf32_context(allow_tf32):
+        for candidate_mode in modes_to_try:
+            try:
+                if hasattr(torch, "_dynamo"):
+                    torch._dynamo.reset()
+                compiled = torch.compile(ref_mod, mode=candidate_mode)
+                with torch.no_grad():
+                    _ = compiled(*sample_inputs)
+                if is_cuda and torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                return compiled, candidate_mode
+            except Exception:
+                logger.debug(
+                    "torch.compile(mode=%s) failed for reference module; trying fallback",
+                    candidate_mode,
+                    exc_info=True,
+                )
+    return ref_mod, "eager"
+
+
 def verify_tiered(
     *,
     candidate_code: str,
@@ -2313,6 +2906,8 @@ def verify_tiered(
     seed_mod: torch.nn.Module | None = None,
     seed_code: str | None = None,
     base_inputs: list[Any] | None = None,
+    micro_inputs: list[Any] | None = None,
+    compiled_ref_mod: Callable[..., Any] | None = None,
     target_arch: str = "SM90",
     max_tier: int = 2,
     max_autotune_configs: int = 4,
@@ -2322,6 +2917,8 @@ def verify_tiered(
     max_signed_bias: float = 2e-3,
     doc_boundary_arg: str | None = None,
     doc_seq_dim: int = 1,
+    diff_mode: str = "differentiable_fb",
+    allow_tf32: bool = True,
     warmup_iters: int = 4,
     bench_iters: int = 15,
     cached_baseline_ms: float | None = None,
@@ -2329,6 +2926,7 @@ def verify_tiered(
     pre_import_alloc_bytes: int = 0,
     ref_param_bytes: int = 0,
     require_cuda_hbm: bool | None = None,
+    gpu_timing_lock_path: str | None = None,
     tier3_shapes: dict[str, list[Any]] | None = None,
     tier3_op_fn: Any = None,
     tier3_opcheck_inputs: tuple[Any, ...] | None = None,
@@ -2346,6 +2944,8 @@ def verify_tiered(
         "max_tier_requested": int(max_tier),
         "highest_tier_passed": -1,
         "failed_tier": None,
+        "diff_mode": diff_mode,
+        "allow_tf32": bool(allow_tf32),
         "tier0": None,
         "tier1": None,
         "tier2": None,
@@ -2381,6 +2981,7 @@ def verify_tiered(
         max_signed_bias=max_signed_bias,
         doc_boundary_arg=doc_boundary_arg,
         doc_seq_dim=doc_seq_dim,
+        micro_inputs=micro_inputs,
     )
     receipt["tier1"] = t1_res
     if not t1_res["passed"]:
@@ -2394,20 +2995,22 @@ def verify_tiered(
         return receipt
 
     # Tier 2: Paired interleaved timing + zero-recompile + un-gameable HBM
-    t2_res = run_tier2_paired_timing_and_hbm(
-        cand_mod,
-        base_inputs,
-        seed_fn=seed_mod,
-        ref_fn=ref_mod,
-        candidate_source=candidate_code,
-        l2_flush_buf=l2_flush_buf,
-        warmup=warmup_iters,
-        iters=bench_iters,
-        cached_baseline_ms=cached_baseline_ms,
-        pre_import_alloc_bytes=pre_import_alloc_bytes,
-        ref_param_bytes=ref_param_bytes,
-        require_cuda=require_cuda_hbm,
-    )
+    with _gpu_timing_lock(gpu_timing_lock_path), _tf32_context(allow_tf32):
+        t2_res = run_tier2_paired_timing_and_hbm(
+            cand_mod,
+            base_inputs,
+            seed_fn=seed_mod,
+            ref_fn=compiled_ref_mod or ref_mod,
+            candidate_source=candidate_code,
+            l2_flush_buf=l2_flush_buf,
+            warmup=warmup_iters,
+            iters=bench_iters,
+            cached_baseline_ms=cached_baseline_ms,
+            pre_import_alloc_bytes=pre_import_alloc_bytes,
+            ref_param_bytes=ref_param_bytes,
+            require_cuda=require_cuda_hbm,
+            diff_mode=diff_mode,
+        )
     receipt["tier2"] = t2_res
     if not t2_res["passed"]:
         receipt["failed_tier"] = 2
@@ -2420,16 +3023,19 @@ def verify_tiered(
         return receipt
 
     # Tier 3: Final promotion ONLY (MAD timing, 32k overflow, opcheck, 5-step AdamW, autocast/ckpt, batch inv)
-    t3_res = run_tier3_promotion_checks(
-        ref_mod,
-        cand_mod,
-        tier3_shapes or {"canonical": base_inputs},
-        op_fn=tier3_op_fn,
-        opcheck_inputs=tier3_opcheck_inputs,
-        batch_invariance_inputs=tier3_batch_invariance_inputs,
-        overflow_32k_check_fn=tier3_overflow_32k_fn,
-        l2_flush_buf=l2_flush_buf,
-    )
+    with _gpu_timing_lock(gpu_timing_lock_path), _tf32_context(allow_tf32):
+        t3_res = run_tier3_promotion_checks(
+            ref_mod,
+            cand_mod,
+            tier3_shapes or {"canonical": base_inputs},
+            op_fn=tier3_op_fn,
+            opcheck_inputs=tier3_opcheck_inputs,
+            batch_invariance_inputs=tier3_batch_invariance_inputs,
+            overflow_32k_check_fn=tier3_overflow_32k_fn,
+            l2_flush_buf=l2_flush_buf,
+            diff_mode=diff_mode,
+            compiled_ref_mod=compiled_ref_mod,
+        )
     receipt["tier3"] = t3_res
     if not t3_res["passed"]:
         receipt["failed_tier"] = 3
@@ -2624,6 +3230,7 @@ def _worker_main_loop(
         seed_mod = None
         compiled_ref = None
         base_inputs = None
+        micro_inputs = None
         case_inputs = None
         ref_out = None
         cand_out = None
@@ -2691,6 +3298,9 @@ def _worker_main_loop(
             ref_mod = ref_module.Model(*ref_init_args).to(device).eval()
             torch.manual_seed(seed)
             base_inputs = _to_device_inputs(ref_module.get_inputs())
+            if hasattr(ref_module, "get_micro_inputs"):
+                torch.manual_seed(seed)
+                micro_inputs = _to_device_inputs(ref_module.get_micro_inputs())
             ref_param_bytes = sum(p.numel() * p.element_size() for p in ref_mod.parameters())
             pre_import_alloc = int(torch.cuda.memory_allocated())
 
@@ -2750,9 +3360,67 @@ def _worker_main_loop(
                             if k in ref_sd and tuple(ref_sd[k].shape) == tuple(v.shape):
                                 v.copy_(ref_sd[k].to(dtype=v.dtype, device=v.device))
 
+                req_max_tier = int(req.get("max_tier", 2))
+                compiled_ref_mode = str(req.get("compiled_ref_mode", "max-autotune-no-cudagraphs"))
+                diff_mode = str(req.get("diff_mode", "differentiable_fb"))
+                timing_lock_path = req.get("gpu_timing_lock_path")
+                ref_hash = make_persistent_baseline_key(
+                    reference_code=ref_src,
+                    target_arch=arch_key,
+                    dtype=f"eb{elem_bytes}",
+                    allow_tf32=allow_tf32,
+                    warmup_iters=warmup,
+                    bench_iters=iters,
+                    l2_flush_mb=l2_bytes // (1024 * 1024),
+                    compiled_ref_mode=compiled_ref_mode,
+                )
+
+                compiled_ref_fn: Any = None
+                eager_timing_t: dict[str, Any] | None = None
+                compile_timing_t: dict[str, Any] | None = None
+                effective_compiled_mode = compiled_ref_mode
+                if cached_baseline is not None:
+                    eager_timing_t = cached_baseline.get("eager_timing")
+                    compile_timing_t = cached_baseline.get("compile_timing")
+                    effective_compiled_mode = str((compile_timing_t or {}).get("mode", compiled_ref_mode))
+                    result["baseline_cached"] = True
+                elif ref_hash in local_compiled_baselines:
+                    eager_timing_t, compile_timing_t = local_compiled_baselines[ref_hash]
+                    effective_compiled_mode = str(compile_timing_t.get("mode", compiled_ref_mode))
+                    result["baseline_cached"] = True
+                elif req_max_tier >= 2:
+                    compiled_ref_fn, effective_compiled_mode = compile_reference_module(
+                        ref_mod,
+                        base_inputs,
+                        mode=compiled_ref_mode,
+                        allow_tf32=allow_tf32,
+                    )
+                    compiled_ref = compiled_ref_fn
+                    with _gpu_timing_lock(timing_lock_path), _tf32_context(allow_tf32):
+                        eager_timing_t = benchmark_l2_flushed_events(
+                            ref_mod, base_inputs, l2_flush_buf, warmup=warmup, iters=iters
+                        )
+                        compile_timing_t = benchmark_l2_flushed_events(
+                            compiled_ref_fn, base_inputs, l2_flush_buf, warmup=max(warmup, 5), iters=iters
+                        )
+                        compile_timing_t["mode"] = effective_compiled_mode
+                    local_compiled_baselines[ref_hash] = (eager_timing_t, compile_timing_t)
+                    result["baseline_cached"] = False
+                else:
+                    result["baseline_cached"] = False
+
+                if req_max_tier >= 3 and compiled_ref_fn is None:
+                    compiled_ref_fn, effective_compiled_mode = compile_reference_module(
+                        ref_mod,
+                        base_inputs,
+                        mode=effective_compiled_mode,
+                        allow_tf32=allow_tf32,
+                    )
+                    compiled_ref = compiled_ref_fn
+
                 ext_base_ms = (
-                    float(cached_baseline["compile_timing"]["median_ms"])
-                    if cached_baseline is not None and "compile_timing" in cached_baseline
+                    float(compile_timing_t["median_ms"])
+                    if compile_timing_t is not None and "median_ms" in compile_timing_t
                     else None
                 )
                 tiered = verify_tiered(
@@ -2762,8 +3430,10 @@ def _worker_main_loop(
                     seed_mod=seed_mod,
                     seed_code=seed_src,
                     base_inputs=base_inputs,
+                    micro_inputs=micro_inputs,
+                    compiled_ref_mod=compiled_ref_fn,
                     target_arch=arch_key,
-                    max_tier=int(req.get("max_tier", 2)),
+                    max_tier=req_max_tier,
                     max_autotune_configs=max_at_cfg,
                     bypass_ast_gate=bypass_ast,
                     seed=seed,
@@ -2771,6 +3441,8 @@ def _worker_main_loop(
                     max_signed_bias=float(req.get("max_signed_bias", 2e-3)),
                     doc_boundary_arg=req.get("doc_boundary_arg"),
                     doc_seq_dim=int(req.get("doc_seq_dim", 1)),
+                    diff_mode=diff_mode,
+                    allow_tf32=allow_tf32,
                     warmup_iters=warmup,
                     bench_iters=iters,
                     cached_baseline_ms=ext_base_ms,
@@ -2778,9 +3450,18 @@ def _worker_main_loop(
                     pre_import_alloc_bytes=pre_import_alloc,
                     ref_param_bytes=ref_param_bytes,
                     require_cuda_hbm=True,
+                    gpu_timing_lock_path=timing_lock_path,
                 )
                 result.update(tiered)
                 result["correctness_passed"] = bool(tiered["passed"])
+                result["allow_tf32"] = allow_tf32
+                result["compiled_ref_mode"] = effective_compiled_mode
+                result["diff_mode"] = diff_mode
+                result["baseline_cache_key"] = ref_hash
+                if eager_timing_t is not None:
+                    result["eager_timing"] = eager_timing_t
+                if compile_timing_t is not None:
+                    result["compile_timing"] = compile_timing_t
                 result["eval_wall_ms"] = round((time.perf_counter() - t_eval0) * 1000.0, 3)
                 _send_msg(conn, result)
                 continue
@@ -2839,6 +3520,7 @@ def _worker_main_loop(
             result["kernels_metadata"] = [km.to_dict() for km in kernels_meta]
 
             cand_timing = None
+            compiled_ref_mode = str(req.get("compiled_ref_mode", "max-autotune-no-cudagraphs"))
             ref_hash = make_persistent_baseline_key(
                 reference_code=ref_src,
                 target_arch=arch_key,
@@ -2847,38 +3529,23 @@ def _worker_main_loop(
                 warmup_iters=warmup,
                 bench_iters=iters,
                 l2_flush_mb=l2_bytes // (1024 * 1024),
+                compiled_ref_mode=compiled_ref_mode,
             )
             timing_lock_path = req.get("gpu_timing_lock_path")
             compiled_ref_ready = None
-            compiled_ref_mode = "max-autotune-no-cudagraphs"
             need_baseline = cached_baseline is None and ref_hash not in local_compiled_baselines
             if need_baseline:
                 # Run CPU-heavy torch.compile / Inductor compilation OUTSIDE the GPU timing lock so parallel workers
                 # compile concurrently while GPU L2-flushed timing stays strictly serialized.
-                prev_mm_tf32 = torch.backends.cuda.matmul.allow_tf32
-                prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
-                torch.backends.cuda.matmul.allow_tf32 = allow_tf32
-                torch.backends.cudnn.allow_tf32 = allow_tf32
-                try:
-                    try:
-                        torch._dynamo.reset()
-                        compiled_ref_ready = torch.compile(ref_mod, mode=compiled_ref_mode)
-                        with torch.no_grad():
-                            _ = compiled_ref_ready(*base_inputs)
-                        torch.cuda.synchronize()
-                    except Exception:
-                        compiled_ref_mode = "default"
-                        torch._dynamo.reset()
-                        compiled_ref_ready = torch.compile(ref_mod, mode=compiled_ref_mode)
-                        with torch.no_grad():
-                            _ = compiled_ref_ready(*base_inputs)
-                        torch.cuda.synchronize()
-                finally:
-                    torch.backends.cuda.matmul.allow_tf32 = prev_mm_tf32
-                    torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+                compiled_ref_ready, compiled_ref_mode = compile_reference_module(
+                    ref_mod,
+                    base_inputs,
+                    mode=compiled_ref_mode,
+                    allow_tf32=allow_tf32,
+                )
                 compiled_ref = compiled_ref_ready
 
-            with _gpu_timing_lock(timing_lock_path):
+            with _gpu_timing_lock(timing_lock_path), _tf32_context(allow_tf32):
                 cand_timing = benchmark_l2_flushed_events(
                     cand_mod, base_inputs, l2_flush_buf, warmup=warmup, iters=iters
                 )
@@ -2892,21 +3559,13 @@ def _worker_main_loop(
                     eager_timing, compile_timing = local_compiled_baselines[ref_hash]
                     result["baseline_cached"] = True
                 else:
-                    prev_mm_tf32 = torch.backends.cuda.matmul.allow_tf32
-                    prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
-                    torch.backends.cuda.matmul.allow_tf32 = allow_tf32
-                    torch.backends.cudnn.allow_tf32 = allow_tf32
-                    try:
-                        eager_timing = benchmark_l2_flushed_events(
-                            ref_mod, base_inputs, l2_flush_buf, warmup=warmup, iters=iters
-                        )
-                        compile_timing = benchmark_l2_flushed_events(
-                            compiled_ref_ready, base_inputs, l2_flush_buf, warmup=max(warmup, 5), iters=iters
-                        )
-                        compile_timing["mode"] = compiled_ref_mode
-                    finally:
-                        torch.backends.cuda.matmul.allow_tf32 = prev_mm_tf32
-                        torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+                    eager_timing = benchmark_l2_flushed_events(
+                        ref_mod, base_inputs, l2_flush_buf, warmup=warmup, iters=iters
+                    )
+                    compile_timing = benchmark_l2_flushed_events(
+                        compiled_ref_ready, base_inputs, l2_flush_buf, warmup=max(warmup, 5), iters=iters
+                    )
+                    compile_timing["mode"] = compiled_ref_mode
                     local_compiled_baselines[ref_hash] = (eager_timing, compile_timing)
                     result["baseline_cached"] = False
 
@@ -2983,7 +3642,7 @@ def _worker_main_loop(
             if not healthy:
                 must_exit = True
         finally:
-            del ref_mod, cand_mod, seed_mod, compiled_ref, base_inputs, case_inputs, ref_out, cand_out
+            del ref_mod, cand_mod, seed_mod, compiled_ref, base_inputs, micro_inputs, case_inputs, ref_out, cand_out
             if ref_mod_name:
                 sys.modules.pop(ref_mod_name, None)
             if cand_mod_name:
@@ -3099,17 +3758,21 @@ def make_persistent_baseline_key(
     warmup_iters: int = 4,
     bench_iters: int = 15,
     l2_flush_mb: int = 160,
+    compiled_ref_mode: str = "max-autotune-no-cudagraphs",
 ) -> str:
-    """Deterministic key for persistent baseline timings over (problem_hash, target_arch, dtype, allow_tf32)."""
+    """Deterministic key for persistent baseline timings over (problem_hash, target_arch, dtype, allow_tf32, mode)."""
     prob_hash = hashlib.sha256(reference_code.encode("utf-8")).hexdigest()[:24]
     arch_norm = resolve_verifier_hardware_spec(target_arch).arch_key
     dtype_norm = str(dtype or "").strip().lower()
     if not dtype_norm or dtype_norm in ("auto", "none"):
         dtype_norm = f"eb{_infer_elem_bytes(reference_code)}"
+    mode_norm = str(compiled_ref_mode or "max-autotune-no-cudagraphs").strip()
     raw = (
         f"{prob_hash}|{arch_norm}|{dtype_norm}|tf32={int(bool(allow_tf32))}|"
         f"w={int(warmup_iters)}|i={int(bench_iters)}|l2={int(l2_flush_mb)}"
     )
+    if mode_norm != "max-autotune-no-cudagraphs":
+        raw = f"{raw}|mode={mode_norm}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
@@ -3402,6 +4065,7 @@ class CUDAZygotePool:
         bench_iters: int,
         allow_tf32: bool,
         dtype: str | None = None,
+        compiled_ref_mode: str = "max-autotune-no-cudagraphs",
     ) -> str:
         return make_persistent_baseline_key(
             reference_code=reference_code,
@@ -3411,6 +4075,7 @@ class CUDAZygotePool:
             warmup_iters=warmup_iters,
             bench_iters=bench_iters,
             l2_flush_mb=self.l2_flush_mb,
+            compiled_ref_mode=compiled_ref_mode,
         )
 
     def evaluate_batch(
@@ -3448,6 +4113,7 @@ class CUDAZygotePool:
         timeout_s: float | None = None,
         cached_baseline_ms: float | dict[str, Any] | None = None,
         allow_tf32: bool | None = None,
+        compiled_ref_mode: str = "max-autotune-no-cudagraphs",
     ) -> dict[str, Any]:
         """Evaluate a candidate Triton kernel in an isolated pre-warmed CUDA worker."""
         if self._closed:
@@ -3463,6 +4129,7 @@ class CUDAZygotePool:
             warmup_iters=warmup_iters,
             bench_iters=bench_iters,
             allow_tf32=eff_tf32,
+            compiled_ref_mode=compiled_ref_mode,
         )
         cached_baseline = _normalize_cached_baseline(
             self._baseline_cache.get(ref_key),
@@ -3482,6 +4149,7 @@ class CUDAZygotePool:
             "bypass_ast_gate": bypass_ast_gate,
             "cached_baseline": cached_baseline,
             "allow_tf32": eff_tf32,
+            "compiled_ref_mode": compiled_ref_mode,
             "gpu_timing_lock_path": self._gpu_timing_lock_path,
         }
 
@@ -3555,6 +4223,8 @@ class CUDAZygotePool:
         max_signed_bias: float = 2e-3,
         doc_boundary_arg: str | None = None,
         doc_seq_dim: int = 1,
+        diff_mode: str = "differentiable_fb",
+        compiled_ref_mode: str = "max-autotune-no-cudagraphs",
         warmup_iters: int = 4,
         bench_iters: int = 15,
         cached_baseline_ms: float | dict[str, Any] | None = None,
@@ -3585,12 +4255,27 @@ class CUDAZygotePool:
                 "tier3": None,
                 "ast_passed": bool(t0_res["passed"]),
                 "correctness_passed": False,
+                "diff_mode": diff_mode,
+                "compiled_ref_mode": compiled_ref_mode,
+                "allow_tf32": self.allow_tf32 if allow_tf32 is None else bool(allow_tf32),
                 "total_wall_ms": t0_res["elapsed_ms"],
             }
 
         slot = self._checkout_slot(timeout_s=timeout_s or self.eval_timeout_s)
         eff_timeout = timeout_s if timeout_s is not None else self.eval_timeout_s
         eff_tf32 = self.allow_tf32 if allow_tf32 is None else bool(allow_tf32)
+        ref_key = self._make_baseline_key(
+            reference_code=reference_code,
+            arch_key=slot.arch_key,
+            warmup_iters=warmup_iters,
+            bench_iters=bench_iters,
+            allow_tf32=eff_tf32,
+            compiled_ref_mode=compiled_ref_mode,
+        )
+        cached_baseline = _normalize_cached_baseline(
+            self._baseline_cache.get(ref_key),
+            cached_baseline_ms,
+        )
         payload = {
             "op": "TIERED_EVAL",
             "reference_code": reference_code,
@@ -3604,10 +4289,14 @@ class CUDAZygotePool:
             "max_signed_bias": max_signed_bias,
             "doc_boundary_arg": doc_boundary_arg,
             "doc_seq_dim": doc_seq_dim,
+            "diff_mode": diff_mode,
+            "compiled_ref_mode": compiled_ref_mode,
             "warmup_iters": warmup_iters,
             "bench_iters": bench_iters,
+            "cached_baseline": cached_baseline,
             "cached_baseline_ms": cached_baseline_ms,
             "allow_tf32": eff_tf32,
+            "gpu_timing_lock_path": self._gpu_timing_lock_path,
         }
         t_call0 = time.perf_counter()
         try:
@@ -3643,6 +4332,15 @@ class CUDAZygotePool:
             res["recovery_ms"] = rec_ms
             res["recovery_mode"] = rec_mode
         else:
+            if not res.get("baseline_cached") and "eager_timing" in res and "compile_timing" in res:
+                entry = {
+                    "eager_timing": res["eager_timing"],
+                    "compile_timing": res["compile_timing"],
+                }
+                with self._lock:
+                    self._baseline_cache[ref_key] = entry
+                if getattr(self, "_persistent_cache", None) is not None:
+                    self._persistent_cache.put(ref_key, entry)
             next_slot, recycled, rec_ms, rec_mode = self._maybe_recycle_slot(slot)
             self._checkin_slot(next_slot)
             res["recovered"] = False

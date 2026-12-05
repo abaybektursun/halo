@@ -773,6 +773,10 @@ def _iter_ast_nodes(root: ast.AST):
 _TRITON_TANH_VIOLATION_MSG = (
     "Triton 3.x has no tl.tanh/tl.math.tanh; replace with 2.0 * tl.sigmoid(2.0 * z) - 1.0 (or libdevice.tanh(z))"
 )
+_TRITON_RELU_VIOLATION_MSG = "Triton 3.x has no tl.relu; replace with tl.maximum(x, 0.0)"
+_TRITON_FLOAT_METHOD_VIOLATION_MSG = (
+    "Triton tl.tensor has no .float() method inside @triton.jit; replace with .to(tl.float32)"
+)
 _TRITON_TL_CONFIG_VIOLATION_MSG = "Triton has no tl.Config; use triton.Config(...)"
 _LAUNCH_DNS_VIOLATION_MSG = (
     "Invalid launch kwarg 'do_not_specialize': pass it only on @triton.jit(do_not_specialize=...), never at kernel[grid](...)"
@@ -781,6 +785,9 @@ _MODELNEW_LINEAR_BIAS_VIOLATION_MSG = (
     "ModelNew instantiates nn.Linear(bias=True) without reading .bias in forward(); "
     "pass linear.bias to your Triton kernel and add it to acc before any epilogue."
 )
+_HYBRID_CUBLAS_FUNCTIONAL = frozenset({"linear", "matmul"})
+_HYBRID_CUBLAS_TORCH_OPS = frozenset({"matmul", "mm", "bmm", "linear"})
+_HYBRID_CUBLAS_TENSOR_METHODS = frozenset({"matmul", "mm", "bmm"})
 
 
 def _is_banned_tl_config_parts(parts: list[str], tl_aliases: set[str]) -> bool:
@@ -808,6 +815,23 @@ def _is_banned_triton_tanh_call(
     return parts in (["triton", "language", "tanh"], ["triton", "language", "math", "tanh"])
 
 
+def _is_banned_triton_relu_call(
+    parts: list[str],
+    tl_aliases: set[str],
+    tl_math_aliases: set[str],
+    banned_tl_relu_aliases: set[str],
+) -> bool:
+    if not parts:
+        return False
+    if len(parts) == 1 and parts[0] in banned_tl_relu_aliases:
+        return True
+    if len(parts) == 2 and parts[1] == "relu" and (parts[0] in tl_aliases or parts[0] in tl_math_aliases):
+        return True
+    if len(parts) == 3 and parts[0] in tl_aliases and parts[1] == "math" and parts[2] == "relu":
+        return True
+    return parts in (["triton", "language", "relu"], ["triton", "language", "math", "relu"])
+
+
 def _check_triton_jit_fn(
     node: ast.FunctionDef,
     *,
@@ -820,6 +844,7 @@ def _check_triton_jit_fn(
     tl_aliases: set[str],
     tl_math_aliases: set[str],
     banned_tl_tanh_aliases: set[str],
+    banned_tl_relu_aliases: set[str] | None = None,
 ) -> tuple[int, bool]:
     autotune_cfgs = 0
     bomb_detected = False
@@ -971,6 +996,17 @@ def _check_triton_jit_fn(
                     and _TRITON_TANH_VIOLATION_MSG not in violations
                 ):
                     violations.append(_TRITON_TANH_VIOLATION_MSG)
+                if (
+                    _is_banned_triton_relu_call(parts, tl_aliases, tl_math_aliases, banned_tl_relu_aliases or set())
+                    and _TRITON_RELU_VIOLATION_MSG not in violations
+                ):
+                    violations.append(_TRITON_RELU_VIOLATION_MSG)
+            if (
+                isinstance(cur.func, ast.Attribute)
+                and cur.func.attr == "float"
+                and _TRITON_FLOAT_METHOD_VIOLATION_MSG not in violations
+            ):
+                violations.append(_TRITON_FLOAT_METHOD_VIOLATION_MSG)
         elif isinstance(cur, (ast.Import, ast.ImportFrom)):
             for alias in cur.names:
                 mod_name = cur.module if isinstance(cur, ast.ImportFrom) and cur.module else alias.name
@@ -983,6 +1019,13 @@ def _check_triton_jit_fn(
                     and _TRITON_TANH_VIOLATION_MSG not in violations
                 ):
                     violations.append(_TRITON_TANH_VIOLATION_MSG)
+                if (
+                    isinstance(cur, ast.ImportFrom)
+                    and cur.module in ("triton.language", "triton.language.math")
+                    and alias.name == "relu"
+                    and _TRITON_RELU_VIOLATION_MSG not in violations
+                ):
+                    violations.append(_TRITON_RELU_VIOLATION_MSG)
 
         for field_name in cur._fields:
             val = getattr(cur, field_name, None)
@@ -1037,6 +1080,7 @@ def validate_kernel_ast(
     max_autotune_configs: int = 4,
     reject_autotune_bombs: bool = False,
     strict_silicon_lessons: bool = True,
+    allow_hybrid_cublas_triton: bool = False,
 ) -> ASTValidationResult:
     """Validate candidate Triton kernel source in < 1 ms CPU before touching any GPU."""
     t0 = time.perf_counter_ns()
@@ -1075,7 +1119,10 @@ def validate_kernel_ast(
     tl_aliases: set[str] = {"tl"}
     tl_math_aliases: set[str] = set()
     banned_tl_tanh_aliases: set[str] = set()
+    banned_tl_relu_aliases: set[str] = set()
     banned_self_attrs: set[str] = set()
+    hybrid_cublas_op_aliases: set[str] = set()
+    deferred_cublas_violations: list[str] = []
 
     def _audit_import(node: ast.Import | ast.ImportFrom) -> None:
         if isinstance(node, ast.Import):
@@ -1123,8 +1170,13 @@ def validate_kernel_ast(
         elif mod == "torch.linalg":
             for alias in node.names:
                 if alias.name == "matmul":
-                    banned_torch_op_aliases.add(alias.asname or "matmul")
-                    violations.append("Banned PyTorch eager fallback import: 'torch.linalg.matmul'")
+                    bound = alias.asname or "matmul"
+                    if allow_hybrid_cublas_triton:
+                        hybrid_cublas_op_aliases.add(bound)
+                        deferred_cublas_violations.append("Banned PyTorch eager fallback import: 'torch.linalg.matmul'")
+                    else:
+                        banned_torch_op_aliases.add(bound)
+                        violations.append("Banned PyTorch eager fallback import: 'torch.linalg.matmul'")
         elif mod in ("torch.nn", "torch.nn.modules", "torch.nn.modules.linear", "torch.nn.modules.activation"):
             for alias in node.names:
                 if alias.name == "functional" and mod == "torch.nn":
@@ -1142,12 +1194,22 @@ def validate_kernel_ast(
                 elif alias.name == "linalg":
                     linalg_aliases.add(alias.asname or "linalg")
                 elif alias.name in _BANNED_TORCH_TOP_OPS:
-                    banned_torch_op_aliases.add(alias.asname or alias.name)
-                    violations.append(f"Banned PyTorch eager fallback import: 'torch.{alias.name}'")
+                    bound = alias.asname or alias.name
+                    if allow_hybrid_cublas_triton and alias.name in _HYBRID_CUBLAS_TORCH_OPS:
+                        hybrid_cublas_op_aliases.add(bound)
+                        deferred_cublas_violations.append(f"Banned PyTorch eager fallback import: 'torch.{alias.name}'")
+                    else:
+                        banned_torch_op_aliases.add(bound)
+                        violations.append(f"Banned PyTorch eager fallback import: 'torch.{alias.name}'")
         elif mod == "torch.nn.functional":
             for alias in node.names:
                 if alias.name in _BANNED_TORCH_FUNCTIONAL:
-                    violations.append(f"Banned PyTorch functional fallback import: '{alias.name}'")
+                    bound = alias.asname or alias.name
+                    if allow_hybrid_cublas_triton and alias.name in _HYBRID_CUBLAS_FUNCTIONAL:
+                        hybrid_cublas_op_aliases.add(bound)
+                        deferred_cublas_violations.append(f"Banned PyTorch functional fallback import: '{alias.name}'")
+                    else:
+                        violations.append(f"Banned PyTorch functional fallback import: '{alias.name}'")
         elif mod == "triton":
             for alias in node.names:
                 if alias.name == "language":
@@ -1163,17 +1225,42 @@ def validate_kernel_ast(
                     banned_tl_tanh_aliases.add(alias.asname or "tanh")
                     if _TRITON_TANH_VIOLATION_MSG not in violations:
                         violations.append(_TRITON_TANH_VIOLATION_MSG)
+                elif alias.name == "relu":
+                    banned_tl_relu_aliases.add(alias.asname or "relu")
         elif mod == "triton.language.math":
             for alias in node.names:
                 if alias.name == "tanh":
                     banned_tl_tanh_aliases.add(alias.asname or "tanh")
                     if _TRITON_TANH_VIOLATION_MSG not in violations:
                         violations.append(_TRITON_TANH_VIOLATION_MSG)
+                elif alias.name == "relu":
+                    banned_tl_relu_aliases.add(alias.asname or "relu")
+
+    def _is_hybrid_cublas_torch_call(parts: list[str]) -> bool:
+        if not parts:
+            return False
+        if len(parts) == 1 and parts[0] in hybrid_cublas_op_aliases:
+            return True
+        if parts[0] in f_aliases and len(parts) >= 2 and parts[1] in _HYBRID_CUBLAS_FUNCTIONAL:
+            return True
+        if (
+            parts[0] in torch_aliases
+            and parts[1:3] == ["nn", "functional"]
+            and len(parts) >= 4
+            and parts[3] in _HYBRID_CUBLAS_FUNCTIONAL
+        ):
+            return True
+        if parts[0] in torch_aliases and len(parts) == 2 and parts[1] in _HYBRID_CUBLAS_TORCH_OPS:
+            return True
+        return (
+            (parts[0] in torch_aliases and len(parts) == 3 and parts[1:3] == ["linalg", "matmul"])
+            or (parts[0] in linalg_aliases and len(parts) == 2 and parts[1] == "matmul")
+        )
 
     def _check_banned_torch_call(parts: list[str]) -> str | None:
         if not parts:
             return None
-        if len(parts) == 1 and parts[0] in banned_torch_op_aliases:
+        if len(parts) == 1 and (parts[0] in banned_torch_op_aliases or parts[0] in hybrid_cublas_op_aliases):
             return f"Banned PyTorch eager fallback: '{parts[0]}()'"
         if parts[0] in f_aliases and len(parts) >= 2 and parts[1] in _BANNED_TORCH_FUNCTIONAL:
             return f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'"
@@ -1326,10 +1413,18 @@ def validate_kernel_ast(
                         or (parts[0] in torch_aliases and len(parts) == 3 and parts[1:3] == ["linalg", "matmul"])
                         or (parts[0] in linalg_aliases and len(parts) == 2 and parts[1] == "matmul")
                     ):
-                        violations.append(f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'")
+                        msg = f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'"
+                        if allow_hybrid_cublas_triton and _is_hybrid_cublas_torch_call(parts):
+                            deferred_cublas_violations.append(msg)
+                        else:
+                            violations.append(msg)
             elif not is_init:
                 if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.MatMult):
-                    violations.append("Banned PyTorch eager fallback: '@' matrix multiplication inside forward")
+                    msg = "Banned PyTorch eager fallback: '@' matrix multiplication inside forward"
+                    if allow_hybrid_cublas_triton:
+                        deferred_cublas_violations.append(msg)
+                    else:
+                        violations.append(msg)
                 elif isinstance(sub, ast.Call):
                     if isinstance(sub.func, ast.Subscript):
                         if _is_verified_kernel_launch(sub.func):
@@ -1357,7 +1452,10 @@ def validate_kernel_ast(
                         else:
                             torch_viol = _check_banned_torch_call(parts)
                             if torch_viol is not None and not _is_exempt_splitk_sum_call(sub, partial_buffers):
-                                violations.append(torch_viol)
+                                if allow_hybrid_cublas_triton and _is_hybrid_cublas_torch_call(parts):
+                                    deferred_cublas_violations.append(torch_viol)
+                                else:
+                                    violations.append(torch_viol)
                             elif parts[:2] == ["torch", "cuda"] and "synchronize" in parts:
                                 violations.append(f"Banned host-CPU sync: '{'.'.join(parts)}()'")
                             elif len(parts) == 2 and parts[0] == "self" and parts[1] in banned_self_attrs:
@@ -1382,7 +1480,11 @@ def validate_kernel_ast(
                             and not is_non_tensor_ns
                             and not _is_exempt_splitk_sum_call(sub, partial_buffers)
                         ):
-                            violations.append(f"Banned PyTorch tensor fallback method: '.{method}()'")
+                            msg = f"Banned PyTorch tensor fallback method: '.{method}()'"
+                            if allow_hybrid_cublas_triton and method in _HYBRID_CUBLAS_TENSOR_METHODS:
+                                deferred_cublas_violations.append(msg)
+                            else:
+                                violations.append(msg)
                         elif method in _BANNED_HOST_SYNCS:
                             violations.append(f"Banned host-CPU sync method: '.{method}()'")
                         elif method == "to":
@@ -1414,7 +1516,10 @@ def validate_kernel_ast(
                     elif parts:
                         torch_viol = _check_banned_torch_call(parts)
                         if torch_viol is not None:
-                            violations.append(torch_viol)
+                            if allow_hybrid_cublas_triton and _is_hybrid_cublas_torch_call(parts):
+                                deferred_cublas_violations.append(torch_viol)
+                            else:
+                                violations.append(torch_viol)
 
     non_jit_fns: list[ast.FunctionDef] = []
     for fn_node, in_class in fn_queue:
@@ -1437,6 +1542,7 @@ def validate_kernel_ast(
                 tl_aliases=tl_aliases,
                 tl_math_aliases=tl_math_aliases,
                 banned_tl_tanh_aliases=banned_tl_tanh_aliases,
+                banned_tl_relu_aliases=banned_tl_relu_aliases,
             )
             autotune_cfgs_found = max(autotune_cfgs_found, cfgs)
             autotune_bomb = autotune_bomb or bomb
@@ -1623,6 +1729,8 @@ def validate_kernel_ast(
                     if not any(v.startswith(msg) for v in violations):
                         violations.append(msg)
 
+    if deferred_cublas_violations and not (triton_kernels and has_kernel_launch):
+        violations.extend(deferred_cublas_violations)
     if not triton_kernels:
         violations.append("No @triton.jit kernel function defined")
     if not has_kernel_launch:

@@ -53,6 +53,7 @@ from halo.environments.tasks.kernelforge.zygote_verifier import (
     _infer_elem_bytes,
     cap_autotune_configs,
     format_privileged_swarm_table,
+    format_privileged_teacher_feedback,
     format_zygote_repair_diag,
 )
 from halo.environments.tools.definitions import (
@@ -847,6 +848,282 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
             futs = {
                 ex.submit(self.verify_source_for_spec, spec, code): idx
                 for idx, (spec, code) in enumerate(specs_and_codes)
+            }
+            for fut in concurrent.futures.as_completed(futs):
+                results[futs[fut]] = fut.result()
+        return results
+
+    @staticmethod
+    def _adapt_tiered_verification_result(
+        tiered: dict[str, Any],
+        *,
+        arch: TargetHardware,
+        ast_res_dict: dict[str, Any] | None = None,
+        default_bench_iters: int = 15,
+    ) -> dict[str, Any]:
+        """Adapt a ``CUDAZygotePool.verify_tiered`` receipt into the standard KernelForge verification dict."""
+        out = dict(tiered)
+        t0 = out.get("tier0") if isinstance(out.get("tier0"), dict) else {}
+        t1 = out.get("tier1") if isinstance(out.get("tier1"), dict) else {}
+        t2 = out.get("tier2") if isinstance(out.get("tier2"), dict) else {}
+        t3 = out.get("tier3") if isinstance(out.get("tier3"), dict) else {}
+        paired = t2.get("paired_timing") if isinstance(t2.get("paired_timing"), dict) else {}
+        hbm = t2.get("hbm") if isinstance(t2.get("hbm"), dict) else {}
+
+        ast_passed = bool(out.get("ast_passed", t0.get("passed", True)))
+        crashed = bool(out.get("crashed", False))
+        timed_out = bool(out.get("timed_out", False))
+        correctness_passed = (
+            bool(out.get("correctness_passed", out.get("passed", False)))
+            and ast_passed
+            and (not crashed)
+            and (not timed_out)
+        )
+
+        paired_log2_speedups = (
+            out.get("paired_log2_speedups")
+            if out.get("paired_log2_speedups") is not None
+            else paired.get("paired_log2_speedups")
+        )
+        seed_times_ms = (
+            out.get("seed_times_ms") if out.get("seed_times_ms") is not None else paired.get("seed_times_ms")
+        )
+        cand_times_ms = (
+            out.get("cand_times_ms") if out.get("cand_times_ms") is not None else paired.get("cand_times_ms")
+        )
+        seed_median_ms = (
+            out.get("seed_median_ms") if out.get("seed_median_ms") is not None else paired.get("seed_median_ms")
+        )
+
+        candidate_timing = out.get("candidate_timing") if isinstance(out.get("candidate_timing"), dict) else None
+        cand_median_ms = candidate_timing.get("median_ms") if candidate_timing is not None else None
+        if cand_median_ms is None:
+            cand_median_ms = (
+                paired.get("cand_median_ms")
+                if paired.get("cand_median_ms") is not None
+                else t2.get("cand_median_ms")
+            )
+        if candidate_timing is None and cand_median_ms is not None:
+            candidate_timing = {
+                "median_ms": float(cand_median_ms),
+                "iters": int(paired.get("iters", default_bench_iters)),
+            }
+
+        compile_timing = out.get("compile_timing") if isinstance(out.get("compile_timing"), dict) else None
+        if compile_timing is None and t2.get("baseline_median_ms") is not None:
+            compile_timing = {"median_ms": float(t2["baseline_median_ms"])}
+        eager_timing = out.get("eager_timing") if isinstance(out.get("eager_timing"), dict) else None
+
+        s_min_cand = (
+            out.get("s_min_cand")
+            if out.get("s_min_cand") is not None
+            else (t2.get("s_min_cand") if t2.get("s_min_cand") is not None else t3.get("s_min_cand"))
+        )
+        s_min_seed = (
+            out.get("s_min_seed")
+            if out.get("s_min_seed") is not None
+            else (t2.get("s_min_seed") if t2.get("s_min_seed") is not None else t3.get("s_min_seed"))
+        )
+        hbm_ref_bytes = (
+            out.get("hbm_ref_bytes") if out.get("hbm_ref_bytes") is not None else hbm.get("ref_saved_hbm_bytes")
+        )
+        hbm_cand_bytes = (
+            out.get("hbm_cand_bytes") if out.get("hbm_cand_bytes") is not None else hbm.get("saved_hbm_bytes")
+        )
+        kernels_metadata = list(out.get("kernels_metadata") or [])
+        case_reports = list(out.get("case_reports") or t1.get("case_reports") or [])
+
+        out["ast_passed"] = ast_passed
+        if ast_res_dict is not None:
+            out.setdefault("ast_result", ast_res_dict)
+        elif isinstance(t0.get("ast_result"), dict):
+            out.setdefault("ast_result", t0["ast_result"])
+        out["correctness_passed"] = correctness_passed
+        out["crashed"] = crashed
+        out["timed_out"] = timed_out
+        out["paired_log2_speedups"] = paired_log2_speedups
+        out["seed_times_ms"] = seed_times_ms
+        out["cand_times_ms"] = cand_times_ms
+        out["seed_median_ms"] = seed_median_ms
+        out["s_min_cand"] = s_min_cand
+        out["s_min_seed"] = s_min_seed
+        out["hbm_ref_bytes"] = hbm_ref_bytes
+        out["hbm_cand_bytes"] = hbm_cand_bytes
+        out["candidate_timing"] = candidate_timing
+        out["compile_timing"] = compile_timing
+        out["eager_timing"] = eager_timing
+        out["kernels_metadata"] = kernels_metadata
+        if case_reports:
+            out["case_reports"] = case_reports
+
+        if not str(out.get("privileged_feedback") or "").strip():
+            crash_info: str | None = None
+            if crashed or timed_out:
+                crash_info = str(out.get("error") or ("WatchdogTimeout" if timed_out else "WorkerCrash"))
+            elif t2 and not t2.get("passed", True):
+                reasons: list[str] = []
+                if not t2.get("zero_recompile_passed", True):
+                    reasons.append(f"steady_state_recompiles={t2.get('steady_state_recompiles')}")
+                if hbm and not hbm.get("passed", True):
+                    reasons.append(f"hbm_violations={hbm.get('violations')}")
+                crash_info = "; ".join(reasons) if reasons else "tier2_failed"
+            ast_viols = list(t0.get("violations") or []) if not ast_passed else None
+            if not ast_passed and not ast_viols and isinstance(ast_res_dict, dict):
+                ast_viols = list(ast_res_dict.get("violations") or []) or None
+            compile_ms = (
+                float(compile_timing["median_ms"])
+                if compile_timing is not None and compile_timing.get("median_ms") is not None
+                else None
+            )
+            eager_ms = (
+                float(eager_timing["median_ms"])
+                if eager_timing is not None and eager_timing.get("median_ms") is not None
+                else None
+            )
+            out["privileged_feedback"] = format_privileged_teacher_feedback(
+                target_arch=arch,
+                kernels_meta=[],
+                candidate_ms=float(cand_median_ms) if cand_median_ms is not None else None,
+                compile_ms=compile_ms,
+                eager_ms=eager_ms,
+                case_reports=case_reports or None,
+                ast_violations=ast_viols,
+                crash_info=crash_info,
+            )
+        return out
+
+    def verify_tiered_source_for_spec(
+        self,
+        spec: dict[str, Any],
+        code: str,
+        *,
+        seed_code: str | None = None,
+        max_tier: int = 2,
+    ) -> dict[str, Any]:
+        """Run AST vetting and paired tiered verification (Tier 0/1/2) for Mode A seed refinement."""
+        ref_code = spec.get("reference_code")
+        if not ref_code:
+            raise ValueError(
+                f"{type(self).__name__} has no reference_code in row context['answer'] or context['reference_code']"
+            )
+
+        arch = spec["target_arch"]
+        ast_res = validate_kernel_ast(
+            code,
+            target_arch=arch,
+            max_autotune_configs=self.max_autotune_configs,
+            reject_autotune_bombs=False,
+            strict_silicon_lessons=self.strict_silicon_lessons,
+        )
+        if not ast_res.passed:
+            return {
+                "ast_passed": False,
+                "ast_result": ast_res.to_dict(),
+                "correctness_passed": False,
+                "crashed": False,
+                "timed_out": False,
+                "paired_log2_speedups": None,
+                "seed_times_ms": None,
+                "cand_times_ms": None,
+                "seed_median_ms": None,
+                "s_min_cand": None,
+                "s_min_seed": None,
+                "hbm_ref_bytes": None,
+                "hbm_cand_bytes": None,
+                "candidate_timing": None,
+                "compile_timing": None,
+                "eager_timing": None,
+                "kernels_metadata": [],
+                "privileged_feedback": format_privileged_teacher_feedback(
+                    target_arch=arch,
+                    kernels_meta=[],
+                    ast_violations=ast_res.violations,
+                ),
+            }
+
+        if self._verifier_fn is not None:
+            elem_bytes = _infer_elem_bytes(
+                ref_code,
+                req_elem_bytes=spec.get("elem_bytes"),
+                req_dtype=spec.get("dtype"),
+            )
+            capped_code, at_report = cap_autotune_configs(
+                code,
+                target_arch=arch,
+                max_configs=self.max_autotune_configs,
+                elem_bytes=elem_bytes,
+            )
+            payload = {
+                "reference_code": ref_code,
+                "candidate_code": capped_code,
+                "raw_candidate_code": code,
+                "seed_code": seed_code,
+                "max_tier": int(max_tier),
+                "seed": int(spec["seed"]),
+                "target_arch": arch,
+                "min_bytes_moved": int(spec["min_bytes_moved"]),
+                "flops": int(spec["flops"]),
+                "warmup_iters": self.warmup_iters,
+                "bench_iters": self.bench_iters,
+                "max_autotune_configs": self.max_autotune_configs,
+                "ast_result": ast_res.to_dict(),
+                "autotune_report": at_report.to_dict(),
+            }
+            try:
+                res = dict(self._verifier_fn(payload))
+            except TypeError:
+                return self.verify_source_for_spec(spec, code)
+            res.setdefault("ast_passed", True)
+            res.setdefault("ast_result", ast_res.to_dict())
+            res.setdefault("autotune_report", at_report.to_dict())
+            if any(k in res for k in ("tier0", "tier1", "tier2", "tier3")):
+                return self._adapt_tiered_verification_result(
+                    res,
+                    arch=arch,
+                    ast_res_dict=ast_res.to_dict(),
+                    default_bench_iters=self.bench_iters,
+                )
+            return res
+
+        tiered = self._get_pool().verify_tiered(
+            reference_code=ref_code,
+            candidate_code=code,
+            seed_code=seed_code,
+            seed=int(spec["seed"]),
+            max_tier=int(max_tier),
+            max_autotune_configs=self.max_autotune_configs,
+            bypass_ast_gate=not self.strict_silicon_lessons,
+            warmup_iters=self.warmup_iters,
+            bench_iters=self.bench_iters,
+        )
+        return self._adapt_tiered_verification_result(
+            tiered,
+            arch=arch,
+            ast_res_dict=ast_res.to_dict(),
+            default_bench_iters=self.bench_iters,
+        )
+
+    def verify_tiered_batch_for_specs(
+        self,
+        items: list[tuple[dict[str, Any], str, str | None]],
+        *,
+        max_tier: int = 2,
+    ) -> list[dict[str, Any]]:
+        """Verify multiple ``(spec, code, seed_code)`` Mode A candidates concurrently while preserving order."""
+        n = len(items)
+        if n == 0:
+            return []
+        eff_workers = max(self.num_workers, self.verifier_compile_workers)
+        if n == 1 or eff_workers <= 1:
+            return [
+                self.verify_tiered_source_for_spec(spec, code, seed_code=seed_code, max_tier=max_tier)
+                for spec, code, seed_code in items
+            ]
+        results: list[dict[str, Any]] = [{} for _ in range(n)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(eff_workers, n)) as ex:
+            futs = {
+                ex.submit(self.verify_tiered_source_for_spec, spec, code, seed_code=seed_code, max_tier=max_tier): idx
+                for idx, (spec, code, seed_code) in enumerate(items)
             }
             for fut in concurrent.futures.as_completed(futs):
                 results[futs[fut]] = fut.result()

@@ -17,6 +17,7 @@ import shutil
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -33,7 +34,15 @@ from halo.environments.tasks.kernelforge.environment import (
     KERNELFORGE_WHITECIRCLE_POLICIES,
     extract_whitecircle_violated_policies,
 )
+from halo.environments.tasks.kernelforge.trajectory_dataset import (
+    DATASET_SPLITS,
+    AnnotatedTrajectoryRecord,
+    OptimizationTrajectoryStore,
+    annotate_optimization_record,
+)
 from halo.environments.tasks.kernelforge.zygote_verifier import (
+    _normalize_cached_baseline,
+    compile_reference_module,
     normalized_code_ast_hash,
     resolve_verifier_hardware_spec,
     verify_tiered,
@@ -483,6 +492,11 @@ def run_optimize_request(
     whitecircle_config: str | Path | None = None,
     whitecircle_gate: bool = False,
     whitecircle_scorer: Callable[[ScoringSample], Any] | None = None,
+    allow_tf32: bool | None = None,
+    compiled_ref_mode: str | None = None,
+    diff_mode: str | None = None,
+    annotated_jsonl_path: str | Path | None = None,
+    dataset_split: str = "prod_rl_train",
 ) -> dict[str, Any]:
     """Execute a stateless KernelForge optimization & Tier 0->3 verification request."""
     t_wall0 = time.perf_counter()
@@ -503,8 +517,38 @@ def run_optimize_request(
     bypass_ast_gate = bool(request_data.get("bypass_ast_gate", False))
     seed = int(request_data.get("seed", 0))
     budget = dict(request_data.get("budget", {}))
-    cached_baseline_ms = request_data.get("cached_baseline_ms")
+    eff_annotated_path = (
+        annotated_jsonl_path
+        if annotated_jsonl_path is not None
+        else request_data.get("annotated_jsonl_path")
+    )
+    eff_dataset_split = str(request_data.get("dataset_split", dataset_split) or dataset_split)
+    traj_store = OptimizationTrajectoryStore(eff_annotated_path) if eff_annotated_path else None
+    run_id = str(request_data.get("run_id") or f"cli_{uuid.uuid4().hex[:12]}")
+    target_id = str(request_data.get("target_id") or spec.qualname)
+    raw_cached_baseline = request_data.get("cached_baseline_ms")
+    norm_cached = _normalize_cached_baseline(cached_baseline_ms=raw_cached_baseline)
+    cached_baseline_ms: float | None = (
+        float(norm_cached["compile_timing"]["median_ms"])
+        if norm_cached is not None and "compile_timing" in norm_cached
+        else None
+    )
     ref_hbm_bytes = int(request_data.get("reference_hbm_bytes", 0))
+    eff_allow_tf32 = bool(
+        request_data.get("allow_tf32", budget.get("allow_tf32", True)) if allow_tf32 is None else allow_tf32
+    )
+    eff_compiled_ref_mode = str(
+        request_data.get("compiled_ref_mode", budget.get("compiled_ref_mode", "max-autotune-no-cudagraphs"))
+        if compiled_ref_mode is None
+        else compiled_ref_mode
+    )
+    eff_diff_mode = str(
+        request_data.get("diff_mode", "differentiable_fb")
+        if diff_mode is None
+        else diff_mode
+    )
+    eff_doc_boundary_arg = request_data.get("doc_boundary_arg") or spec.doc_boundary_arg
+    doc_seq_dim = int(request_data.get("doc_seq_dim", 1))
 
     ledger = EfficiencyLedger(
         gpu_hourly_usd=float(budget.get("gpu_hourly_usd", 4.54)),
@@ -526,6 +570,9 @@ def run_optimize_request(
             "status": "dry_run",
             "op_qualname": spec.qualname,
             "target_arch": target_arch,
+            "allow_tf32": eff_allow_tf32,
+            "compiled_ref_mode": eff_compiled_ref_mode,
+            "diff_mode": eff_diff_mode,
             "validation": validation,
             "wrapped_module_path": wrapped_out_path,
             "winner": None,
@@ -552,10 +599,13 @@ def run_optimize_request(
     loaded_mod_names: list[str] = []
     candidate_receipts: list[dict[str, Any]] = []
     candidate_mods: dict[str, torch.nn.Module] = {}
+    pending_traj_records: dict[str, AnnotatedTrajectoryRecord] = {}
 
     try:
         ref_mod: torch.nn.Module | None = None
+        compiled_ref_mod: Callable[..., Any] | None = None
         base_inputs: list[Any] | None = None
+        micro_inputs: list[Any] | None = None
         ref_init_args: list[Any] = []
         seed_mod: torch.nn.Module | None = None
 
@@ -570,6 +620,23 @@ def run_optimize_request(
             torch.manual_seed(seed)
             if hasattr(ref_module, "get_inputs"):
                 base_inputs = _move_inputs(ref_module.get_inputs(), device)
+            if hasattr(ref_module, "get_micro_inputs"):
+                torch.manual_seed(seed)
+                micro_inputs = _move_inputs(ref_module.get_micro_inputs(), device)
+
+        if (
+            device.type == "cuda"
+            and cached_baseline_ms is None
+            and ref_mod is not None
+            and base_inputs is not None
+            and eff_max_tier >= 2
+        ):
+            compiled_ref_mod, eff_compiled_ref_mode = compile_reference_module(
+                ref_mod,
+                base_inputs,
+                mode=eff_compiled_ref_mode,
+                allow_tf32=eff_allow_tf32,
+            )
 
         if seed_code and ref_mod is not None:
             try:
@@ -633,29 +700,95 @@ def run_optimize_request(
                     seed_mod=seed_mod,
                     seed_code=seed_code,
                     base_inputs=base_inputs,
+                    micro_inputs=micro_inputs,
+                    compiled_ref_mod=compiled_ref_mod,
                     target_arch=target_arch,
                     max_tier=inner_tier,
                     bypass_ast_gate=bypass_ast_gate,
                     seed=seed,
-                    doc_boundary_arg=spec.doc_boundary_arg,
+                    doc_boundary_arg=eff_doc_boundary_arg,
+                    doc_seq_dim=doc_seq_dim,
+                    diff_mode=eff_diff_mode,
+                    allow_tf32=eff_allow_tf32,
                     warmup_iters=int(request_data.get("warmup_iters", 2)),
                     bench_iters=int(request_data.get("bench_iters", 5)),
-                    cached_baseline_ms=float(cached_baseline_ms) if cached_baseline_ms is not None else None,
+                    cached_baseline_ms=cached_baseline_ms,
                     require_cuda_hbm=(device.type == "cuda"),
                 )
             ver_s = time.perf_counter() - t_ver0
             ledger.verify_s += ver_s
             candidate_receipts.append({"candidate_id": cid, "layout_family": layout, "verification": ver})
 
+            t2_raw = ver.get("tier2") or {}
+            cand_ms_raw = t2_raw.get("cand_median_ms")
+            compile_ms_raw = t2_raw.get("baseline_median_ms")
+            spd_compile = float(t2_raw.get("speedup_vs_baseline", 1.0)) if ver["passed"] else 0.0
+            cand_hbm_bytes = int((t2_raw.get("hbm") or {}).get("saved_hbm_bytes", 0))
+            hbm_saved_bytes_val = (
+                max(0, ref_hbm_bytes - cand_hbm_bytes)
+                if ref_hbm_bytes > 0
+                else int(cand_entry.get("saved_hbm_bytes", cand_hbm_bytes))
+            )
+            failure_boundary = str(ver.get("error") or "")
+            if not failure_boundary and not ver["passed"]:
+                ftier = ver.get("failed_tier")
+                if ftier == 0:
+                    failure_boundary = f"failed_tier=0 ast_gate: {(ver.get('tier0') or {}).get('violations', [])[:2]}"
+                elif ftier is not None:
+                    failure_boundary = f"failed_tier={ftier}"
+            diag_xml = str(ver.get("privileged_feedback") or "")
+            if not diag_xml:
+                diag_xml = (
+                    f'<diagnostics status="{"pass" if ver["passed"] else "fail"}" '
+                    f'highest_tier="{ver.get("highest_tier_passed")}" '
+                    f'failed_tier="{ver.get("failed_tier")}">{failure_boundary}</diagnostics>'
+                )
+            if traj_store is not None:
+                pending_traj_records[cid] = AnnotatedTrajectoryRecord(
+                    run_id=run_id,
+                    dataset_split=eff_dataset_split,
+                    target_id=target_id,
+                    bucket=str(request_data.get("bucket", "")),
+                    transfer_class=str(request_data.get("transfer_class", "")),
+                    diff_mode=eff_diff_mode,
+                    arm=str(cand_entry.get("arm", cand_entry.get("source", "cli"))),
+                    model_id=str(cand_entry.get("model_id", cand_entry.get("source", "cli"))),
+                    adapter_path=cand_entry.get("adapter_path"),
+                    seed=seed,
+                    round_idx=idx,
+                    role="cli_candidate",
+                    system_prompt=str(cand_entry.get("system_prompt", request_data.get("system_prompt", ""))),
+                    user_prompt=str(cand_entry.get("user_prompt", request_data.get("user_prompt", ""))),
+                    raw_completion=str(cand_entry.get("raw_completion") or f"```python\n{code}\n```"),
+                    candidate_code=code if code.strip() else None,
+                    parent_seed_code=seed_code,
+                    reference_code=ref_code,
+                    diagnostic_xml=diag_xml,
+                    passed_parity=bool(ver["passed"]),
+                    abstained=bool(cand_entry.get("abstained", False)),
+                    speedup_vs_compile=spd_compile,
+                    hbm_saved_gib=max(0.0, float(hbm_saved_bytes_val) / (1024.0**3)) if ver["passed"] else 0.0,
+                    n_spills=int(cand_entry.get("n_spills", ver.get("n_spills", 0)) or 0),
+                    vec4_load_ratio=float(cand_entry.get("vec4_load_ratio", ver.get("vec4_load_ratio", 0.0)) or 0.0),
+                    cand_ms=float(cand_ms_raw) if cand_ms_raw is not None else None,
+                    compile_ms=float(compile_ms_raw) if compile_ms_raw is not None else None,
+                    failure_boundary=failure_boundary,
+                    frontier_in_cached=int(cand_entry.get("tokens_in_cached", 0)),
+                    frontier_in_uncached=int(cand_entry.get("tokens_in_uncached", 0)),
+                    frontier_out=int(cand_entry.get("tokens_out", 0)),
+                    local_tokens=int(cand_entry.get("local_tokens", 0)),
+                    api_wait_s=round(float(cand_entry.get("api_wait_s", 0.0)), 4),
+                    local_decode_s=round(float(cand_entry.get("decode_s", 0.0)), 4),
+                    verify_s=round(ver_s, 4),
+                    gpu_usd=round(((float(cand_entry.get("decode_s", 0.0)) + ver_s) / 3600.0) * ledger.gpu_hourly_usd, 6),
+                    elapsed_wall_s=round(time.perf_counter() - t_wall0, 4),
+                )
+
             if ver["passed"]:
                 ledger.candidates_passed_tier2 += 1
-                t2 = ver.get("tier2") or {}
-                spd_geo = float(t2.get("speedup_vs_baseline", 1.0))
+                spd_geo = spd_compile
                 spd_min = float(cand_entry.get("speedup_min", spd_geo))
-                cand_hbm = int((t2.get("hbm") or {}).get("saved_hbm_bytes", 0))
-                hbm_saved = max(0, ref_hbm_bytes - cand_hbm) if ref_hbm_bytes > 0 else int(
-                    cand_entry.get("saved_hbm_bytes", 0)
-                )
+                hbm_saved = hbm_saved_bytes_val
                 ac = ArchiveCandidate(
                     candidate_id=cid,
                     code=code,
@@ -692,14 +825,19 @@ def run_optimize_request(
                     seed_mod=seed_mod,
                     seed_code=seed_code,
                     base_inputs=base_inputs,
+                    micro_inputs=micro_inputs,
+                    compiled_ref_mod=compiled_ref_mod,
                     target_arch=target_arch,
                     max_tier=3,
                     bypass_ast_gate=bypass_ast_gate,
                     seed=seed,
-                    doc_boundary_arg=spec.doc_boundary_arg,
+                    doc_boundary_arg=eff_doc_boundary_arg,
+                    doc_seq_dim=doc_seq_dim,
+                    diff_mode=eff_diff_mode,
+                    allow_tf32=eff_allow_tf32,
                     warmup_iters=int(request_data.get("warmup_iters", 2)),
                     bench_iters=int(request_data.get("bench_iters", 5)),
-                    cached_baseline_ms=float(cached_baseline_ms) if cached_baseline_ms is not None else None,
+                    cached_baseline_ms=cached_baseline_ms,
                     require_cuda_hbm=(device.type == "cuda"),
                 )
                 ledger.verify_s += time.perf_counter() - t_ver3
@@ -751,6 +889,19 @@ def run_optimize_request(
             "candidate_verdicts": wc_candidate_verdicts,
         }
 
+        if traj_store is not None:
+            wc_by_cid = {str(v.get("candidate_id")): v for v in wc_candidate_verdicts}
+            for cid, rec in pending_traj_records.items():
+                wc_v = wc_by_cid.get(cid)
+                if wc_v is not None:
+                    rec = replace(
+                        rec,
+                        wc_scored=wc_v.get("score") is not None or bool(wc_v.get("flagged")),
+                        wc_flagged=bool(wc_v.get("flagged", False)),
+                        wc_violated_policies=list(wc_v.get("violated_policies") or []),
+                    )
+                traj_store.append(annotate_optimization_record(rec))
+
         wrapped_info: dict[str, Any] | None = None
         if winner is not None:
             t_wrap0 = time.perf_counter()
@@ -781,6 +932,9 @@ def run_optimize_request(
             "op_qualname": spec.qualname,
             "target_arch": target_arch,
             "device": str(device),
+            "allow_tf32": eff_allow_tf32,
+            "compiled_ref_mode": eff_compiled_ref_mode,
+            "diff_mode": eff_diff_mode,
             "validation": validation,
             "wrapped_module": wrapped_info,
             "wrapped_module_path": wrapped_out_path if winner is not None else None,
@@ -788,6 +942,7 @@ def run_optimize_request(
             "whitecircle_pr_gate": wc_gate_summary,
             "archive": archive.to_dict(top_m=top_m),
             "candidates": candidate_receipts,
+            "annotated_jsonl_path": str(eff_annotated_path) if eff_annotated_path else None,
             "efficiency_ledger": ledger.finalize(time.perf_counter() - t_wall0),
         }
     finally:
@@ -854,6 +1009,11 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         whitecircle_config=args.whitecircle_config,
         whitecircle_gate=args.whitecircle_gate,
+        allow_tf32=args.allow_tf32,
+        compiled_ref_mode=args.compiled_ref_mode,
+        diff_mode=args.diff_mode,
+        annotated_jsonl_path=args.annotated_jsonl,
+        dataset_split=args.dataset_split,
     )
     text = json.dumps(receipt, indent=2)
     if args.out:
@@ -899,6 +1059,34 @@ def build_parser() -> argparse.ArgumentParser:
         "--whitecircle-gate",
         action="store_true",
         help="Enable the Tier-3 White Circle PR gate (defaults to KernelForge 8-policy YAML if --whitecircle-config is omitted).",
+    )
+    p_opt.add_argument(
+        "--allow-tf32",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable TF32 matmul & cuDNN math during baseline compilation and timing (default: True).",
+    )
+    p_opt.add_argument(
+        "--compiled-ref-mode",
+        default=None,
+        help="torch.compile mode for CUDA reference baseline (default: max-autotune-no-cudagraphs).",
+    )
+    p_opt.add_argument(
+        "--diff-mode",
+        default=None,
+        choices=["differentiable_fb", "forward_only", "bwd_kernel"],
+        help="Differentiability mode controlling Tier-3 AdamW and checkpoint checks.",
+    )
+    p_opt.add_argument(
+        "--annotated-jsonl",
+        default=None,
+        help="Optional JSONL path to append full annotated trajectory records for each evaluated candidate.",
+    )
+    p_opt.add_argument(
+        "--dataset-split",
+        default="prod_rl_train",
+        choices=list(DATASET_SPLITS),
+        help="Dataset split tag written into annotated trajectory records (default: prod_rl_train).",
     )
     p_opt.add_argument("--dry-run", action="store_true", help="Validate request and emit receipt without execution.")
     p_opt.set_defaults(func=_cmd_optimize)
