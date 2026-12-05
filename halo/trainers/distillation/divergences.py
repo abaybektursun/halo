@@ -36,6 +36,7 @@ class ProjectedTarget:
     rows: Sequence[torch.Tensor]
     width: int | None = None
     gates: bool = False
+    returns_cross_entropy: bool = False
 
 
 def logits_forward_inputs(inputs: Mapping[str, Any]) -> dict[str, Any]:
@@ -414,6 +415,8 @@ def projected_distillation_terms(
             terms.append(_vocab_summed_divergence(target.loss_fn, compared, target_logits, temperature, labels))
             if target.gates:
                 terms.append(_hard_labels_gate(compared, target_logits, labels))
+            if target.returns_cross_entropy:
+                terms.append(_token_cross_entropy(target_logits, labels))
         dtype = functools.reduce(torch.promote_types, (term.dtype for term in terms))
         return torch.stack([term.to(dtype) for term in terms], dim=-1)
 

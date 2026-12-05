@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import contextlib
 import functools
+import hashlib
 import inspect
 import json
 import logging
@@ -19,6 +20,7 @@ import os
 import random
 import re
 import time
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -89,6 +91,7 @@ from scripts.environments.inference.local_hf_generator import (
     LocalInklingGenerator,
     load_jsonl_rows,
     load_local_hf_model_and_tokenizer,
+    merged_lora_for_rollout,
 )
 
 logger = logging.getLogger(__name__)
@@ -300,9 +303,13 @@ def collect_mode_a_batches(
         prompt = st["prompt"]
 
         entries: list[dict[str, Any]] = []
-        for j, comp in enumerate(comps):
-            code = extract_python_source(comp) or comp
-            ver = env.verify_source_for_spec(spec, code)
+        extracted_codes = [extract_python_source(comp) or comp for comp in comps]
+        verifications = (
+            env.verify_batch_for_specs([(spec, code) for code in extracted_codes])
+            if hasattr(env, "verify_batch_for_specs")
+            else [env.verify_source_for_spec(spec, code) for code in extracted_codes]
+        )
+        for j, (comp, code, ver) in enumerate(zip(comps, extracted_codes, verifications, strict=True)):
             rb = dict(env._compute_breakdown_from_result(spec, ver))
             _, flags = _worker_telemetry_flags(ver, arch)
 
@@ -1411,7 +1418,7 @@ class VerifiedReplayBuffer:
 def role_stratified_energy_is_subsample(
     rows: list[dict[str, Any]],
     *,
-    keep_frac: float = 0.5,
+    keep_frac: float = 1.0,
     min_rows_per_role: int = 2,
     min_total_rows: int = 4,
     min_rows_to_subsample: int = 16,
@@ -1546,7 +1553,7 @@ def assemble_round_training_rows(
     round_rows: list[dict[str, Any]],
     replay_buffer: VerifiedReplayBuffer,
     *,
-    energy_is_keep_frac: float = 0.5,
+    energy_is_keep_frac: float = 1.0,
     max_replay_fraction: float = 0.30,
     seed: int = 0,
     stratify_by_mode: bool = False,
@@ -1866,6 +1873,7 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         dpo_margin_coef: float = 0.0,
         dpo_beta: float = 2.0,
         dpo_gamma: float = 0.10,
+        cache_ref_hidden: bool = True,
         **kwargs,
     ):
         model = kwargs.get("model") if "model" in kwargs else (args[0] if args else None)
@@ -1878,6 +1886,12 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         self.dpo_margin_coef = float(dpo_margin_coef)
         self.dpo_beta = float(dpo_beta)
         self.dpo_gamma = float(dpo_gamma)
+        self.cache_ref_hidden = bool(cache_ref_hidden)
+        self._ref_rows_cache: dict[bytes, tuple[torch.Tensor, ...]] = {}
+        self._ref_rows_cache_bytes = 0
+        self._ref_rows_cache_max_bytes = 512 * 1024 * 1024
+        self._ref_forwards_executed = 0
+        self._ref_forwards_cached = 0
         self._teacher_forwards_skipped = 0
         self._teacher_forwards_executed = 0
         super().__init__(
@@ -1935,6 +1949,108 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
             self._teacher_forwards_skipped += 1
             return False
         return True
+
+    @staticmethod
+    def _build_ref_row_keys(
+        model_inputs: dict[str, Any],
+        rows: torch.Tensor,
+        columns: torch.Tensor,
+        real: int,
+        vocab_width: int | None,
+    ) -> tuple[list[bytes], list[tuple[int, int]]] | None:
+        """Build per-row content hashes + slices into flattened supervised ``ref_rows`` for cross-epoch caching."""
+        if torch.distributed.is_initialized():
+            return None
+        if set(model_inputs) - {"input_ids", "attention_mask", "use_cache"}:
+            return None
+        input_ids = model_inputs.get("input_ids")
+        attention_mask = model_inputs.get("attention_mask")
+        if not (torch.is_tensor(input_ids) and torch.is_tensor(attention_mask) and input_ids.ndim == 2):
+            return None
+        ids_cpu = input_ids[:real].detach().cpu()
+        mask_cpu = attention_mask[:real].detach().cpu().bool()
+        rows_cpu = rows.detach().cpu().tolist()
+        cols_cpu = columns.detach().cpu().tolist()
+
+        # Verify rows are non-decreasing (standard nonzero() order) so per-row slices are contiguous.
+        per_row_cols: list[list[int]] = [[] for _ in range(real)]
+        per_row_bounds: list[tuple[int, int]] = [(0, 0)] * real
+        cursor = 0
+        for r_idx in range(real):
+            lo = cursor
+            while cursor < len(rows_cpu) and rows_cpu[cursor] == r_idx:
+                per_row_cols[r_idx].append(cols_cpu[cursor])
+                cursor += 1
+            per_row_bounds[r_idx] = (lo, cursor)
+        if cursor != len(rows_cpu):
+            return None
+
+        keys: list[bytes] = []
+        vw_tag = f"|vw={vocab_width}".encode()
+        for r_idx in range(real):
+            m_row = mask_cpu[r_idx]
+            nz = torch.nonzero(m_row, as_tuple=False).squeeze(-1)
+            lead_zeros = int(nz[0].item()) if nz.numel() > 0 else int(m_row.numel())
+            valid_ids = ids_cpu[r_idx][m_row]
+            h = hashlib.blake2b(digest_size=16)
+            h.update(f"lz={lead_zeros}|".encode())
+            h.update(valid_ids.numpy().tobytes())
+            h.update(b"|cols=")
+            h.update(",".join(str(c) for c in per_row_cols[r_idx]).encode())
+            h.update(vw_tag)
+            keys.append(h.digest())
+        return keys, per_row_bounds
+
+    def _lookup_cached_ref_rows(
+        self,
+        row_keys: list[bytes],
+        *,
+        device: torch.device,
+    ) -> list[torch.Tensor] | None:
+        cache = getattr(self, "_ref_rows_cache", None)
+        if not getattr(self, "cache_ref_hidden", False) or not cache or not row_keys:
+            return None
+        if not all(k in cache for k in row_keys):
+            return None
+        first_entry = cache[row_keys[0]]
+        n_tensors = len(first_entry)
+        if n_tensors == 0:
+            return None
+        assembled = [
+            torch.cat([cache[k][t_i] for k in row_keys], dim=0).to(device=device) for t_i in range(n_tensors)
+        ]
+        self._ref_forwards_cached = getattr(self, "_ref_forwards_cached", 0) + 1
+        return assembled
+
+    def _store_cached_ref_rows(
+        self,
+        row_keys: list[bytes],
+        row_bounds: list[tuple[int, int]],
+        ref_rows: Sequence[torch.Tensor],
+        n_pos: int,
+    ) -> None:
+        if not getattr(self, "cache_ref_hidden", False) or not row_keys:
+            return
+        if not ref_rows or not all(torch.is_tensor(t) and t.dim() >= 1 and t.size(0) == n_pos for t in ref_rows):
+            return
+        cache = getattr(self, "_ref_rows_cache", None)
+        if cache is None:
+            cache = {}
+            self._ref_rows_cache = cache
+            self._ref_rows_cache_bytes = 0
+            self._ref_rows_cache_max_bytes = 512 * 1024 * 1024
+        max_bytes = getattr(self, "_ref_rows_cache_max_bytes", 512 * 1024 * 1024)
+        cur_bytes = getattr(self, "_ref_rows_cache_bytes", 0)
+        for key, (lo, hi) in zip(row_keys, row_bounds, strict=True):
+            if key in cache:
+                continue
+            slices = tuple(t[lo:hi].detach().cpu().contiguous() for t in ref_rows)
+            entry_bytes = sum(s.numel() * s.element_size() for s in slices)
+            if cur_bytes + entry_bytes > max_bytes:
+                break
+            cache[key] = slices
+            cur_bytes += entry_bytes
+        self._ref_rows_cache_bytes = cur_bytes
 
     @staticmethod
     def _chunked_ref_ce(
@@ -2145,6 +2261,34 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         pair_roles: torch.Tensor | None = None,
         dpo_pair_ids: torch.Tensor | None = None,
     ):
+        run_teacher = bool(self._should_run_teacher(opd_weights) and teacher)
+        w_dpo_idx, _ = self._match_dpo_pair_indices(pair_roles, dpo_pair_ids, device=labels.device)
+        has_dpo_pair = bool(self.dpo_margin_coef > 0.0 and w_dpo_idx.numel() > 0)
+        run_peft_ref = bool(
+            self._peft_reference_kl or (has_dpo_pair and self._has_peft_disable_adapter and self._reference_model is None)
+        )
+        run_ext_ref = bool(not run_peft_ref and self.reference_kl_coef > 0 and self._reference_model is not None)
+
+        teacher_logits = None
+        ref_logits = None
+        # Run detached teacher and reference passes BEFORE student forward when vision reuse is inactive so
+        # student's checkpointed activations are not live concurrently with no-grad teacher/ref activations.
+        if not reuse:
+            if run_teacher:
+                self._teacher_forwards_executed += 1
+                with privileged_teacher_pass(model):
+                    teacher_full_logits = self._forward_teacher_with_prefix_cache(
+                        model, _teacher_inputs(model_inputs, teacher), reuse, hidden_only=False
+                    )
+                    teacher_logits = split_rows_head(teacher_full_logits, real)
+            if run_peft_ref:
+                unwrapped = self.accelerator.unwrap_model(model)
+                with privileged_teacher_pass(model), unwrapped.disable_adapter():
+                    ref_logits = split_rows_head(model(**model_inputs).logits, real)
+            elif run_ext_ref:
+                with torch.no_grad():
+                    ref_logits = split_rows_head(self._reference_model(**model_inputs).logits, real)
+
         self._vision_record, self._vision_replay = reuse, False
         student_outputs = model(**model_inputs)
         self._vision_record = False
@@ -2158,16 +2302,17 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         sft_loss = masked_token_mean(student_ce_grid, supervised_head, eff_sft_weights)
 
         opd_loss = None
-        if self._should_run_teacher(opd_weights) and teacher:
-            self._teacher_forwards_executed += 1
-            self._vision_replay = reuse
-            with privileged_teacher_pass(model):
-                teacher_full_logits = self._forward_teacher_with_prefix_cache(
-                    model, _teacher_inputs(model_inputs, teacher), reuse, hidden_only=False
-                )
-                teacher_logits = split_rows_head(teacher_full_logits, real)
-            self._vision_replay = False
-            self._vision_cache = None
+        if run_teacher:
+            if reuse:
+                self._teacher_forwards_executed += 1
+                self._vision_replay = reuse
+                with privileged_teacher_pass(model):
+                    teacher_full_logits = self._forward_teacher_with_prefix_cache(
+                        model, _teacher_inputs(model_inputs, teacher), reuse, hidden_only=False
+                    )
+                    teacher_logits = split_rows_head(teacher_full_logits, real)
+                self._vision_replay = False
+                self._vision_cache = None
             eff_opd_weights = self._effective_row_weights(
                 confidence_weights,
                 opd_weights,
@@ -2183,19 +2328,17 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
                 eff_opd_weights,
             )
 
-        w_dpo_idx, _ = self._match_dpo_pair_indices(pair_roles, dpo_pair_ids, device=student_logits.device)
-        has_dpo_pair = bool(self.dpo_margin_coef > 0.0 and w_dpo_idx.numel() > 0)
         ref_loss = None
         dpo_loss = None
         dpo_margin_acc = None
-        ref_logits = None
-        if self._peft_reference_kl or (has_dpo_pair and self._has_peft_disable_adapter and self._reference_model is None):
-            unwrapped = self.accelerator.unwrap_model(model)
-            with privileged_teacher_pass(model), unwrapped.disable_adapter():
-                ref_logits = split_rows_head(model(**model_inputs).logits, real)
-        elif self.reference_kl_coef > 0 and self._reference_model is not None:
-            with torch.no_grad():
-                ref_logits = split_rows_head(self._reference_model(**model_inputs).logits, real)
+        if reuse:
+            if run_peft_ref:
+                unwrapped = self.accelerator.unwrap_model(model)
+                with privileged_teacher_pass(model), unwrapped.disable_adapter():
+                    ref_logits = split_rows_head(model(**model_inputs).logits, real)
+            elif run_ext_ref:
+                with torch.no_grad():
+                    ref_logits = split_rows_head(self._reference_model(**model_inputs).logits, real)
 
         if ref_logits is not None:
             if self._peft_reference_kl or self.reference_kl_coef > 0:
@@ -2245,33 +2388,60 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         unwrapped = self.accelerator.unwrap_model(model)
         reference = None
         ref_ce_tok = None
-        if self._peft_reference_kl or (has_dpo_pair and self._has_peft_disable_adapter and modules.reference is None):
-            with privileged_teacher_pass(model), unwrapped.disable_adapter():
-                ref_hidden = self._backbone_last_hidden_state(modules.student.backbone, **model_inputs)
-                ref_head = modules.student.head.projector(self._reference_vocab_width)
-                ref_rows = ref_head.head_inputs_at(ref_hidden, positions)
-                if self._peft_reference_kl:
+        need_peft_ref = bool(
+            self._peft_reference_kl or (has_dpo_pair and self._has_peft_disable_adapter and modules.reference is None)
+        )
+        need_ext_ref = bool(not need_peft_ref and modules.reference is not None)
+        if need_peft_ref or need_ext_ref:
+            key_info = (
+                self._build_ref_row_keys(model_inputs, rows, columns, real, self._reference_vocab_width)
+                if getattr(self, "cache_ref_hidden", False)
+                else None
+            )
+            cached_rows = (
+                self._lookup_cached_ref_rows(key_info[0], device=labels.device) if key_info is not None else None
+            )
+            if need_peft_ref:
+                with privileged_teacher_pass(model), unwrapped.disable_adapter():
+                    ref_head = modules.student.head.projector(self._reference_vocab_width)
+                    if cached_rows is not None:
+                        ref_rows = cached_rows
+                    else:
+                        self._ref_forwards_executed = getattr(self, "_ref_forwards_executed", 0) + 1
+                        ref_hidden = self._backbone_last_hidden_state(modules.student.backbone, **model_inputs)
+                        ref_rows = ref_head.head_inputs_at(ref_hidden, positions)
+                        del ref_hidden
+                        if key_info is not None:
+                            self._store_cached_ref_rows(key_info[0], key_info[1], ref_rows, int(positions.numel()))
+                    if self._peft_reference_kl:
+                        reference = ProjectedTarget(
+                            self.reference_kl_loss_fn,
+                            ref_head.project,
+                            ref_rows,
+                            width=self._reference_vocab_width,
+                            returns_cross_entropy=has_dpo_pair,
+                        )
+                    elif has_dpo_pair:
+                        ref_ce_tok = self._chunked_ref_ce(ref_head, ref_rows, hard_labels)
+            else:
+                with torch.no_grad():
+                    ref_head = modules.reference.head.projector(self._reference_vocab_width)
+                    if cached_rows is not None:
+                        ref_rows = cached_rows
+                    else:
+                        self._ref_forwards_executed = getattr(self, "_ref_forwards_executed", 0) + 1
+                        ref_hidden = modules.reference.backbone(**model_inputs).last_hidden_state
+                        ref_rows = ref_head.head_inputs_at(ref_hidden, positions)
+                        del ref_hidden
+                        if key_info is not None:
+                            self._store_cached_ref_rows(key_info[0], key_info[1], ref_rows, int(positions.numel()))
                     reference = ProjectedTarget(
                         self.reference_kl_loss_fn,
                         ref_head.project,
                         ref_rows,
                         width=self._reference_vocab_width,
+                        returns_cross_entropy=has_dpo_pair,
                     )
-                if has_dpo_pair:
-                    ref_ce_tok = self._chunked_ref_ce(ref_head, ref_rows, hard_labels)
-        elif modules.reference is not None:
-            with torch.no_grad():
-                ref_hidden = modules.reference.backbone(**model_inputs).last_hidden_state
-                ref_head = modules.reference.head.projector(self._reference_vocab_width)
-                ref_rows = ref_head.head_inputs_at(ref_hidden, positions)
-                reference = ProjectedTarget(
-                    self.reference_kl_loss_fn,
-                    ref_head.project,
-                    ref_rows,
-                    width=self._reference_vocab_width,
-                )
-                if has_dpo_pair:
-                    ref_ce_tok = self._chunked_ref_ce(ref_head, ref_rows, hard_labels)
 
         student_terms = functools.partial(self._projected_student_terms, model=model, reference=reference, reuse=reuse)
         terms = self._chunked_forward_redirection(
@@ -2312,7 +2482,10 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
 
         ref_loss = None
         if reference is not None:
-            ref_loss = masked_token_mean(per_token(terms[-1]), supervised_head)
+            ref_ce_fused = bool(reference.returns_cross_entropy)
+            ref_loss = masked_token_mean(per_token(terms[-2 if ref_ce_fused else -1]), supervised_head)
+            if ref_ce_fused:
+                ref_ce_tok = terms[-1].detach()
 
         dpo_loss = None
         dpo_margin_acc = None
@@ -3700,6 +3873,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--cold_start_epochs", type=float, default=2.0, help="Warm-start epochs over --cold_start_jsonl (default: 2.0).")
     p.add_argument("--cold_start_lr_scale", type=float, default=1.0, help="LR multiplier on effective_lr for cold-start (default: 1.0).")
     p.add_argument("--turn1_coders_per_parent", type=int, default=2, help="Turn-1 Coder rollouts per distinct parent.")
+    p.add_argument(
+        "--turn1_skip_fast_threshold",
+        type=float,
+        default=1.30,
+        help="Skip Turn-1 refinement on problems already hitting corr_ok, 0 spills, and speedup_vs_compile >= threshold at Turn-0 (0.0 disables; default: 1.30).",
+    )
+    p.add_argument(
+        "--baseline_cache_path",
+        default=None,
+        help="Optional persistent JSON file or directory caching torch.compile reference timings across rounds/runs (defaults to <output_dir>/baseline_cache.json).",
+    )
+    p.add_argument(
+        "--verifier_compile_workers",
+        type=int,
+        default=4,
+        help="Parallel CUDAZygotePool worker processes for Triton/AST/CPU compilation with strictly serialized GPU L2-flushed timing (default: 4).",
+    )
     p.add_argument("--num_rounds", type=int, default=2)
     p.add_argument("--problems_per_round", type=int, default=24)
     p.add_argument("--steps_per_round", type=int, default=24)
@@ -3724,7 +3914,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--sdpg_beta_base", type=float, default=1.0)
     p.add_argument("--reference_kl_coef", type=float, default=0.02, help="Frozen base-model KL anchor coefficient (0 disables).")
     p.add_argument("--confidence_power", type=float, default=1.0, help="Confidence exponent (1.0 preserves exact 4:1 Coder:Prescriber ratio).")
-    p.add_argument("--energy_is_keep_frac", type=float, default=0.5, help="Role-stratified Energy-IS subsample fraction (1.0 disables).")
+    p.add_argument("--energy_is_keep_frac", type=float, default=1.0, help="Role-stratified Energy-IS subsample fraction (1.0 disables; default: 1.0).")
     p.add_argument(
         "--use_grouped_gemm",
         action=argparse.BooleanOptionalAction,
@@ -3767,7 +3957,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional comma-separated fixed batch-size buckets for --compile_decode (e.g. '32' for 1 compile graph total).",
     )
-    p.add_argument("--max_cache_len", type=int, default=5120, help="StaticCache max_cache_len when --compile_decode is active.")
+    p.add_argument("--max_cache_len", type=int, default=7168, help="StaticCache max_cache_len when --compile_decode is active.")
     p.add_argument(
         "--sst_calib_jsonl",
         default=None,
@@ -3950,7 +4140,16 @@ def main() -> None:
         warmup_init_factor=0.25,
     )
 
-    env = KernelForgeEnvironment(target_arch=args.target_arch, l2_flush_mb=160, num_workers=1, standby_workers=1)
+    eff_baseline_cache_path = args.baseline_cache_path or str(out_dir / "baseline_cache.json")
+    eff_verifier_workers = max(1, int(args.verifier_compile_workers))
+    env = KernelForgeEnvironment(
+        target_arch=args.target_arch,
+        l2_flush_mb=160,
+        num_workers=eff_verifier_workers,
+        verifier_compile_workers=eff_verifier_workers,
+        standby_workers=1,
+        baseline_cache_path=eff_baseline_cache_path,
+    )
     collector_kwargs: dict[str, Any] = {
         "num_plans": args.num_plans,
         "coders_per_slot": coders_per_slot,
@@ -3963,6 +4162,8 @@ def main() -> None:
     collector_params = inspect.signature(PrescriberCoderCollector.__init__).parameters
     if "turn1_coders_per_parent" in collector_params:
         collector_kwargs["turn1_coders_per_parent"] = max(1, int(args.turn1_coders_per_parent))
+    if "turn1_skip_fast_threshold" in collector_params:
+        collector_kwargs["turn1_skip_fast_threshold"] = max(0.0, float(args.turn1_skip_fast_threshold))
     if "null_plan_coders" in collector_params and args.null_plan_coders is not None:
         collector_kwargs["null_plan_coders"] = max(1, int(args.null_plan_coders))
     collector = PrescriberCoderCollector(env, **collector_kwargs)
@@ -4242,24 +4443,26 @@ def main() -> None:
             gen.raw_history.clear()
             gen.reset_stats()
             tok_len_fn = lambda s: len(tokenizer.encode(s, add_special_tokens=False))  # noqa: E731
-            mode_a_batches = (
-                collect_mode_a_batches(
-                    env,
-                    round_mode_a_seeds,
-                    gen,
-                    coders_per_seed=int(args.mode_a_coders_per_seed),
-                    use_v7_reward=bool(args.v7_refine_reward),
-                    raw_history=gen.raw_history,
-                    token_len_fn=tok_len_fn,
+            rollout_ctx = merged_lora_for_rollout(model) if args.compile_decode else contextlib.nullcontext()
+            with rollout_ctx:
+                mode_a_batches = (
+                    collect_mode_a_batches(
+                        env,
+                        round_mode_a_seeds,
+                        gen,
+                        coders_per_seed=int(args.mode_a_coders_per_seed),
+                        use_v7_reward=bool(args.v7_refine_reward),
+                        raw_history=gen.raw_history,
+                        token_len_fn=tok_len_fn,
+                    )
+                    if round_mode_a_seeds
+                    else []
                 )
-                if round_mode_a_seeds
-                else []
-            )
-            mode_c_batches = (
-                collect_round_batches(collector, probs_raw, gen, chunk_size=max(1, len(probs_raw)))
-                if probs_raw
-                else []
-            )
+                mode_c_batches = (
+                    collect_round_batches(collector, probs_raw, gen, chunk_size=max(1, len(probs_raw)))
+                    if probs_raw
+                    else []
+                )
             batches = mode_a_batches + mode_c_batches
             update_family_stats_ema(family_stats, mode_c_batches)
             round_tok_eff = gen.get_generation_summary()
@@ -4538,6 +4741,9 @@ def main() -> None:
                 "cold_start_jsonl": args.cold_start_jsonl,
                 "cold_start_summary": cold_start_summary,
                 "turn1_coders_per_parent": args.turn1_coders_per_parent,
+                "turn1_skip_fast_threshold": float(args.turn1_skip_fast_threshold),
+                "baseline_cache_path": eff_baseline_cache_path,
+                "verifier_compile_workers": eff_verifier_workers,
                 "num_rounds": args.num_rounds,
                 "problems_per_round": args.problems_per_round,
                 "steps_per_round": args.steps_per_round,

@@ -802,7 +802,10 @@ def test_build_coder_scoring_samples_uses_parent_coder_id_and_cli_defaults():
 
     assert b_args.reference_kl_coef == pytest.approx(0.02)
     assert b_args.confidence_power == pytest.approx(1.0)
-    assert b_args.energy_is_keep_frac == pytest.approx(0.5)
+    assert b_args.energy_is_keep_frac == pytest.approx(1.0)
+    assert b_args.turn1_skip_fast_threshold == pytest.approx(1.30)
+    assert b_args.max_cache_len == 7168
+    assert b_args.verifier_compile_workers == 4
     assert b_args.sst_num_prompts == 512
     assert b_args.train_micro_batch_size == 2
     assert b_args.use_grouped_gemm is True

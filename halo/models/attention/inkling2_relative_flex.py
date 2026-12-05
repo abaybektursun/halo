@@ -255,6 +255,8 @@ def inkling2_relative_flex_attention(
         query, key, value, position_bias = (
             t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value, position_bias)
         )
+    # TODO(inkling2-flex): Pack heterogeneous padded mbs>1 batches into a single varlen FlexAttention launch once
+    # GPU-validated (preserving block-mask Dynamo guards and padded-batch CPU parity tests).
     batched = batch > 1 and _rows_share_mask(position_ids, attention_mask)
     flex_kwargs = {
         "scale": scaling,

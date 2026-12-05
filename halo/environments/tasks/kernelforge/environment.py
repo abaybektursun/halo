@@ -6,6 +6,7 @@ Exposes AST gating, Strategist plan checks, L2-flushed 5-case profiling, and zer
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import hashlib
 import json
 import logging
@@ -532,6 +533,8 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
         allow_text_code_fallback: bool = True,
         verifier_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         system_prompt: str | None = None,
+        baseline_cache_path: str | None = None,
+        verifier_compile_workers: int | None = None,
         **kwargs,
     ):
         require_callable(type(self).__name__, **present(verifier_fn=verifier_fn))
@@ -552,6 +555,8 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
         )
         require_int(type(self).__name__, ge=128, l2_flush_mb=l2_flush_mb)
         require_int(type(self).__name__, ge=0, standby_workers=standby_workers)
+        if verifier_compile_workers is not None:
+            require_int(type(self).__name__, ge=1, verifier_compile_workers=verifier_compile_workers)
         require_bool(
             type(self).__name__,
             strict_silicon_lessons=strict_silicon_lessons,
@@ -567,7 +572,13 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
         self.warmup_iters = int(warmup_iters)
         self.bench_iters = int(bench_iters)
         self.num_workers = int(num_workers)
+        self.verifier_compile_workers = (
+            max(1, int(verifier_compile_workers))
+            if verifier_compile_workers is not None
+            else (4 if self.num_workers > 1 else 1)
+        )
         self.standby_workers = int(standby_workers)
+        self.baseline_cache_path = baseline_cache_path
         self.strict_silicon_lessons = strict_silicon_lessons
         self.allow_text_code_fallback = allow_text_code_fallback
         self._verifier_fn = verifier_fn
@@ -676,13 +687,34 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
     def _get_pool(self) -> CUDAZygotePool:
         with self._pool_lock:
             if self._pool is None:
+                eff_workers = max(self.num_workers, self.verifier_compile_workers)
                 self._pool = CUDAZygotePool(
-                    num_workers=self.num_workers,
+                    num_workers=eff_workers,
                     standby_workers=self.standby_workers,
                     l2_flush_mb=self.l2_flush_mb,
                     eval_timeout_s=self.eval_timeout_s,
+                    baseline_cache_path=self.baseline_cache_path,
+                    compile_workers=self.verifier_compile_workers,
                 )
             return self._pool
+
+    def verify_batch_for_specs(self, specs_and_codes: list[tuple[dict[str, Any], str]]) -> list[dict[str, Any]]:
+        """Verify multiple ``(spec, code)`` candidates concurrently across pool workers while preserving order."""
+        n = len(specs_and_codes)
+        if n == 0:
+            return []
+        eff_workers = max(self.num_workers, self.verifier_compile_workers)
+        if n == 1 or eff_workers <= 1:
+            return [self.verify_source_for_spec(spec, code) for spec, code in specs_and_codes]
+        results: list[dict[str, Any]] = [{} for _ in range(n)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(eff_workers, n)) as ex:
+            futs = {
+                ex.submit(self.verify_source_for_spec, spec, code): idx
+                for idx, (spec, code) in enumerate(specs_and_codes)
+            }
+            for fut in concurrent.futures.as_completed(futs):
+                results[futs[fut]] = fut.result()
+        return results
 
     def verify_source_for_spec(self, spec: dict[str, Any], code: str) -> dict[str, Any]:
         """Run AST vetting and isolated verification for a parsed problem spec without duplicating evaluation paths."""
@@ -1238,6 +1270,38 @@ class PrescriberCoderRolloutBatch:
         return rows
 
 
+def should_skip_turn1_for_turn0_outcomes(
+    coders_out: list[CoderOutcome],
+    threshold: float,
+) -> bool:
+    """True when Turn-0 already solved the problem cleanly (correct, 0 spills, speedup >= threshold)."""
+    thr = float(threshold)
+    if thr <= 0.0 or not coders_out:
+        return False
+    for c in coders_out:
+        ver = c.verification or {}
+        if not bool(ver.get("correctness_passed", False)):
+            continue
+        if ver.get("ast_passed") is False:
+            continue
+        kms = ver.get("kernels_metadata") or []
+        if kms:
+            n_spills = sum(int(km.get("n_spills", 0) or 0) for km in kms)
+        else:
+            n_spills = int((c.summary_flags or {}).get("n_spills", 0) or 0)
+        if n_spills != 0:
+            continue
+        spd = float((c.reward_breakdown or {}).get("speedup_vs_compile", 0.0) or 0.0)
+        if spd <= 0.0:
+            cand_ms = (ver.get("candidate_timing") or {}).get("median_ms")
+            comp_ms = (ver.get("compile_timing") or {}).get("median_ms")
+            if cand_ms and comp_ms and float(cand_ms) > 0.0:
+                spd = float(comp_ms) / float(cand_ms)
+        if spd >= thr:
+            return True
+    return False
+
+
 class PrescriberCoderCollector:
     """Markovian Prescriber-Coder SDPG collector supporting counterfactual NULL_PLAN and single-agent num_plans=0."""
 
@@ -1252,6 +1316,7 @@ class PrescriberCoderCollector:
         enable_turn1: bool = True,
         turn1_branches: int = 2,
         turn1_coders_per_parent: int = 2,
+        turn1_skip_fast_threshold: float = 0.0,
         prescriber_loss_weight: float = PRESCRIBER_LOSS_WEIGHT,
         coder_loss_weight: float = CODER_LOSS_WEIGHT,
     ):
@@ -1270,6 +1335,11 @@ class PrescriberCoderCollector:
             prescriber_loss_weight=prescriber_loss_weight,
             coder_loss_weight=coder_loss_weight,
         )
+        require_finite(
+            type(self).__name__,
+            ge=0,
+            turn1_skip_fast_threshold=turn1_skip_fast_threshold,
+        )
         if num_plans == 0 and not include_null_plan:
             raise ValueError("num_plans=0 requires include_null_plan=True to generate direct Coders.")
         self.env = env
@@ -1280,6 +1350,7 @@ class PrescriberCoderCollector:
         self.enable_turn1 = bool(enable_turn1)
         self.turn1_branches = int(turn1_branches)
         self.turn1_coders_per_parent = int(turn1_coders_per_parent)
+        self.turn1_skip_fast_threshold = float(turn1_skip_fast_threshold)
         self.prescriber_loss_weight = float(prescriber_loss_weight)
         self.coder_loss_weight = float(coder_loss_weight)
 
@@ -1370,11 +1441,22 @@ class PrescriberCoderCollector:
         swarm_rows: list[dict[str, Any]] = []
         c0_items = code_0_list if code_0_list is not None else [code_0] * len(prompts)
         d0_items = diag_0_list if diag_0_list is not None else [diag_0] * len(prompts)
-        for idx, (prompt, comp, sid, fam, plan, c0, d0) in enumerate(
-            zip(prompts, completions, slot_ids, layout_families, plans, c0_items, d0_items, strict=True)
+        extracted_codes = [extract_python_source(comp) or comp for comp in completions]
+        verifications = self.env.verify_batch_for_specs([(spec, code) for code in extracted_codes])
+        for idx, (prompt, comp, code, ver, sid, fam, plan, c0, d0) in enumerate(
+            zip(
+                prompts,
+                completions,
+                extracted_codes,
+                verifications,
+                slot_ids,
+                layout_families,
+                plans,
+                c0_items,
+                d0_items,
+                strict=True,
+            )
         ):
-            code = extract_python_source(comp) or comp
-            ver = self.env.verify_source_for_spec(spec, code)
             rb = self.env._compute_breakdown_from_result(spec, ver)
             _, flags = _worker_telemetry_flags(ver, arch)
             if plan is not None:
@@ -1733,6 +1815,7 @@ class PrescriberCoderCollector:
             )
             st["parent_diags"] = [format_zygote_repair_diag(p.verification, max_chars=200) for p in top_parents]
             st["t1_swarm_xml"] = None
+            st["skip_turn1"] = should_skip_turn1_for_turn0_outcomes(coders_out, self.turn1_skip_fast_threshold)
 
         # ------------------------------------------------------------------
         # Turn 1 Phase A: Batch Turn-1 Prescribers across all problems
@@ -1740,6 +1823,10 @@ class PrescriberCoderCollector:
         if self.enable_turn1 and self.turn1_branches > 0 and self.num_plans > 0 and prescriber_generate_fn is not None:
             all_t1_pr_prompts: list[str] = []
             for st in states:
+                if st.get("skip_turn1"):
+                    st["t1_pr_slice"] = (len(all_t1_pr_prompts), len(all_t1_pr_prompts))
+                    st["t1_pr_prompts"] = []
+                    continue
                 pr_list = [
                     format_prescriber_turn1_prompt(st["prefix"], p.code, d)
                     for p, d in zip(st["top_parents"], st["parent_diags"], strict=True)
@@ -1760,6 +1847,10 @@ class PrescriberCoderCollector:
         all_t1_c_prompts: list[str] = []
         if self.enable_turn1 and self.turn1_branches > 0:
             for st in states:
+                if st.get("skip_turn1"):
+                    st["t1_c_slice"] = (len(all_t1_c_prompts), len(all_t1_c_prompts))
+                    st["t1_c_prompts"] = []
+                    continue
                 prefix = st["prefix"]
                 top_parents = st["top_parents"]
                 parent_diags = st["parent_diags"]
@@ -1867,7 +1958,7 @@ class PrescriberCoderCollector:
             ref_compile_ver = st["ref_compile_ver"]
             t1_swarm_xml: str | None = None
 
-            if self.enable_turn1 and top_parents and self.turn1_branches > 0:
+            if self.enable_turn1 and not st.get("skip_turn1") and top_parents and self.turn1_branches > 0:
                 lo, hi = st["t1_c_slice"]
                 t1_completions = all_t1_c_comps[lo:hi]
                 t1_entries, t1_swarm_rows = self._evaluate_coders(
@@ -2059,6 +2150,7 @@ class PrescriberCoderCollector:
                 "compile_baseline_reward": float(r_compile),
                 "turn1_distinct_parents": float(len(top_parents)),
                 "turn1_parents_have_distinct_rewards": 1.0 if st["parents_have_distinct_rewards"] else 0.0,
+                "turn1_skipped_fast": 1.0 if st.get("skip_turn1") else 0.0,
                 "best_coder_reward": max((c.reward for c in coders_out), default=-1.0),
                 "best_speedup_vs_compile": max(
                     (float(c.reward_breakdown.get("speedup_vs_compile", 0.0)) for c in coders_out),

@@ -596,6 +596,53 @@ def sample_jittered_think_cap(base_cap: int, max_tok: int, rng: random.Random) -
     return int(rng.choice(candidates))
 
 
+@contextlib.contextmanager
+def merged_lora_for_rollout(model: Any) -> Any:
+    """Merge LoRA adapters for fast compiled StaticCache rollout decode, then restore bit-exact base weights on exit.
+
+    Snapshotting only LoRA-targeted base weights prevents bf16 ``W + BA - BA`` rounding drift across RL rounds while
+    avoiding LoRA branch overhead during compiled decode.
+    """
+    merge_fn = getattr(model, "merge_adapter", None)
+    unmerge_fn = getattr(model, "unmerge_adapter", None)
+    if not (callable(merge_fn) and callable(unmerge_fn)):
+        yield model
+        return
+
+    snapshots: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
+    has_unmerged = False
+    for module in model.modules():
+        if not (hasattr(module, "get_base_layer") and callable(module.get_base_layer) and hasattr(module, "merge")):
+            continue
+        if not bool(getattr(module, "merged", False)):
+            has_unmerged = True
+        base = module.get_base_layer()
+        weight = getattr(base, "weight", None)
+        if isinstance(weight, torch.nn.Parameter):
+            snapshots.append((weight, weight.detach().clone()))
+        bias = getattr(base, "bias", None)
+        if isinstance(bias, torch.nn.Parameter) and getattr(module, "lora_bias", None):
+            snapshots.append((bias, bias.detach().clone()))
+
+    if not has_unmerged:
+        snapshots.clear()
+        yield model
+        return
+
+    with torch.no_grad():
+        merge_fn()
+    try:
+        yield model
+    finally:
+        with torch.no_grad():
+            try:
+                unmerge_fn()
+            finally:
+                for param, snap in snapshots:
+                    param.data.copy_(snap)
+                snapshots.clear()
+
+
 class LocalInklingGenerator:
     """Batched HF ``model.generate`` callable compatible with ``eval_kernelforge`` and ``PrescriberCoderCollector``."""
 
@@ -615,7 +662,7 @@ class LocalInklingGenerator:
         prescriber_effort: str | None = None,
         coder_effort: str | None = None,
         compile_decode_mode: str | None = None,
-        max_cache_len: int = 5120,
+        max_cache_len: int = 7168,
         training_think_cap: bool = False,
         think_cap_jitter: bool = False,
         prescriber_think_cap: int = 320,
@@ -630,6 +677,7 @@ class LocalInklingGenerator:
         prefill_token_budget: int = 16384,
         prefill_batch_size: int | None = None,
         compact_finished: bool = True,
+        stop_check_interval: int = 8,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -663,6 +711,7 @@ class LocalInklingGenerator:
         self.prefill_token_budget = max(0, int(prefill_token_budget))
         self.prefill_batch_size = max(1, int(prefill_batch_size)) if prefill_batch_size is not None else None
         self.compact_finished = bool(compact_finished)
+        self.stop_check_interval = max(1, int(stop_check_interval))
         self.raw_history: dict[tuple[str, str], tuple[str, str, str, dict[str, Any]]] = {}
         self._role_stats: dict[str, dict[str, Any]] = {}
         self._ct_id, self._end_msg_id, self._msg_model_id = self._resolve_special_ids()
@@ -758,8 +807,9 @@ class LocalInklingGenerator:
         eff_prefill_bs: int,
         trim_fn: Any,
         forced_rows_out: list[bool] | None = None,
+        stop_check_interval: int | None = None,
     ) -> tuple[list[tuple[list[int], bool]], int, int]:
-        """Eager DynamicCache decode with batch-chunked prefill and mid-decode finished-row KV compaction."""
+        """Eager DynamicCache decode with batch-chunked prefill, periodic host sync, and finished-row KV compaction."""
         real_bs = int(input_ids.size(0))
         if max_new_tokens <= 0:
             if forced_rows_out is not None:
@@ -767,10 +817,13 @@ class LocalInklingGenerator:
             return [([], False)] * real_bs, 0, 0
 
         device = input_ids.device
+        check_interval = max(1, int(self.stop_check_interval if stop_check_interval is None else stop_check_interval))
         eos_ids: tuple[int, ...] = (
             (int(eos_id),) if isinstance(eos_id, int) else tuple(int(x) for x in eos_id if x is not None)
         )
         eff_pad = int(pad_id) if pad_id is not None else (eos_ids[0] if eos_ids else 0)
+        pad_scalar = torch.tensor(eff_pad, dtype=input_ids.dtype, device=device)
+        eos_tensor = torch.tensor(eos_ids, dtype=input_ids.dtype, device=device) if eos_ids else None
         cache_kw = _cache_kwarg_name(self.model)
         assert cache_kw is not None
         use_ltk = _model_supports_logits_to_keep(self.model)
@@ -821,25 +874,27 @@ class LocalInklingGenerator:
         warpers = LogitsProcessorList(warpers_list)
 
         active_orig = list(range(real_bs))
+        active_orig_t = torch.arange(real_bs, dtype=torch.long, device=device)
         active_ids = input_ids
         active_mask = attention_mask
         active_last_pos = position_ids[:, -1:]
         active_finished = torch.zeros(real_bs, dtype=torch.bool, device=device)
 
-        generated_by_orig: list[list[int]] = [[] for _ in range(real_bs)]
-        forced_by_orig: list[bool] = [False] * real_bs
+        gen_buf = torch.full((real_bs, max_new_tokens), eff_pad, dtype=input_ids.dtype, device=device)
+        gen_valid = torch.zeros((real_bs, max_new_tokens), dtype=torch.bool, device=device)
+        forced_gpu = torch.zeros(real_bs, dtype=torch.bool, device=device)
         compactions = 0
+        steps_run = 0
 
         for step in range(max_new_tokens):
+            steps_run = step + 1
             scores = timer_proc(active_ids, next_logits)
             if think_proc is not None:
                 scores = think_proc(active_ids, scores)
                 if step == think_proc.think_cap and think_proc.forced_mask is not None:
-                    f_list = think_proc.forced_mask.tolist()
-                    fin_list = active_finished.tolist()
-                    for local_i, orig_i in enumerate(active_orig):
-                        if not fin_list[local_i] and bool(f_list[local_i]):
-                            forced_by_orig[orig_i] = True
+                    forced_gpu[active_orig_t] |= (~active_finished) & think_proc.forced_mask.to(
+                        device=device, dtype=torch.bool
+                    )
 
             if do_sample:
                 warped = warpers(active_ids, scores)
@@ -848,33 +903,36 @@ class LocalInklingGenerator:
             else:
                 next_tok = scores.argmax(dim=-1)
 
-            if active_finished.any():
-                next_tok = torch.where(active_finished, next_tok.new_full((), eff_pad), next_tok)
+            # Branchless device-side masking and token buffering avoid per-step CUDA->CPU host syncs.
+            next_tok = torch.where(active_finished, pad_scalar, next_tok)
+            gen_buf[active_orig_t, step] = next_tok
+            gen_valid[active_orig_t, step] = ~active_finished
 
-            tok_list = next_tok.tolist()
-            prev_fin = active_finished.tolist()
-            for local_i, orig_i in enumerate(active_orig):
-                if not prev_fin[local_i]:
-                    generated_by_orig[orig_i].append(int(tok_list[local_i]))
-
-            if eos_ids:
-                hit_eos_now = torch.zeros_like(active_finished)
-                for eid in eos_ids:
-                    hit_eos_now = hit_eos_now | (next_tok == eid)
+            if eos_tensor is not None:
+                hit_eos_now = (next_tok.unsqueeze(-1) == eos_tensor).any(dim=-1)
                 active_finished = active_finished | hit_eos_now
 
-            num_active = int((~active_finished).sum().item())
-            if num_active == 0 or step + 1 >= max_new_tokens:
+            if step + 1 >= max_new_tokens:
                 break
+
+            should_sync = ((step + 1) % check_interval == 0) or (
+                think_proc is not None and step == think_proc.think_cap
+            )
+            num_active: int | None = None
+            if should_sync:
+                num_active = int((~active_finished).sum().item())
+                if num_active == 0:
+                    break
 
             active_ids = torch.cat([active_ids, next_tok.unsqueeze(1)], dim=1)
             active_mask = torch.cat([active_mask, active_mask.new_ones((len(active_orig), 1))], dim=1)
             active_last_pos = active_last_pos + 1
 
-            if _should_compact_rows(len(active_orig), num_active):
+            if num_active is not None and _should_compact_rows(len(active_orig), num_active):
                 keep_local = torch.nonzero(~active_finished, as_tuple=False).squeeze(-1)
                 keep_list = keep_local.tolist()
                 active_orig = [active_orig[i] for i in keep_list]
+                active_orig_t = active_orig_t.index_select(0, keep_local)
                 active_ids = active_ids.index_select(0, keep_local)
                 active_mask = active_mask.index_select(0, keep_local)
                 active_last_pos = active_last_pos.index_select(0, keep_local)
@@ -897,6 +955,13 @@ class LocalInklingGenerator:
             step_out = self.model(**step_kw)
             next_logits = step_out.logits[:, -1, :].to(dtype=torch.float32, device=device, copy=True)
             cache = _extract_cache_from_outputs(step_out)
+
+        buf_cpu = gen_buf[:, :steps_run].detach().cpu().tolist()
+        valid_cpu = gen_valid[:, :steps_run].detach().cpu().tolist()
+        forced_by_orig = [bool(v) for v in forced_gpu.detach().cpu().tolist()]
+        generated_by_orig = [
+            [int(tok) for tok, is_v in zip(buf_cpu[i], valid_cpu[i], strict=True) if is_v] for i in range(real_bs)
+        ]
 
         per_row = [trim_fn(generated_by_orig[i]) for i in range(real_bs)]
         if forced_rows_out is not None:
@@ -1353,7 +1418,7 @@ class LocalInklingGenerator:
 
                         use_compacting_decode = bool(
                             self.compact_finished
-                            and compile_cfg is None
+                            and not can_use_static_compile
                             and real_bs > 1
                             and eos_id is not None
                             and not (self.training_think_cap and not use_single_pass_think_cap)

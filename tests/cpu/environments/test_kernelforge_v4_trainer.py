@@ -582,12 +582,13 @@ def test_isdpo_skips_teacher_forward_and_dpo_margin_zero_extra_forwards_and_grad
         assert "dpo_loss" in flushed_dpo and flushed_dpo["dpo_loss"] > 0.0
         assert "dpo_margin_acc" in flushed_dpo and 0.0 <= flushed_dpo["dpo_margin_acc"] <= 1.0
 
-        # (C) Active JSD OPD path: opd_weights=[1.0, 0.0] runs teacher forward (3 total: student + teacher + ref).
+        # (C) Active JSD OPD path: opd_weights=[1.0, 0.0] runs teacher forward (chunked reuses cached ref_rows -> 2;
+        # full-logits runs student + teacher + ref -> 3).
         collated_opd = {k: v.clone() for k, v in collated.items()}
         collated_opd["opd_weights"] = torch.tensor([1.0, 0.0])
         backbone_calls[0] = 0
         loss_opd = trainer_dpo.compute_loss(peft_model, collated_opd)
-        assert backbone_calls[0] == 3
+        assert backbone_calls[0] == (2 if use_chunked else 3)
         assert trainer_dpo._teacher_forwards_executed == 1
         assert torch.isfinite(loss_opd) and loss_opd.item() > 0.0
 

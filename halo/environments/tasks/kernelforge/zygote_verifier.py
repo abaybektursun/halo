@@ -6,8 +6,10 @@ Formats <privileged_compiler_feedback> diagnostics directly from Triton Compiled
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import contextlib
 import copy
+import fcntl
 import gc
 import hashlib
 import importlib.util
@@ -2807,49 +2809,77 @@ def _worker_main_loop(
             kernels_meta = [extract_kernel_metadata(ck, target_arch=arch_key) for ck in compiled_kernels]
             result["kernels_metadata"] = [km.to_dict() for km in kernels_meta]
 
-            cand_timing = benchmark_l2_flushed_events(cand_mod, base_inputs, l2_flush_buf, warmup=warmup, iters=iters)
-            result["candidate_timing"] = cand_timing
-
-            ref_hash = hashlib.sha256(
-                f"{ref_src}|{arch_key}|{warmup}|{iters}|{l2_bytes}|tf32={int(allow_tf32)}".encode()
-            ).hexdigest()[:16]
-            if cached_baseline is not None:
-                eager_timing = cached_baseline["eager_timing"]
-                compile_timing = cached_baseline["compile_timing"]
-                result["baseline_cached"] = True
-            elif ref_hash in local_compiled_baselines:
-                eager_timing, compile_timing = local_compiled_baselines[ref_hash]
-                result["baseline_cached"] = True
-            else:
+            cand_timing = None
+            ref_hash = make_persistent_baseline_key(
+                reference_code=ref_src,
+                target_arch=arch_key,
+                dtype=f"eb{elem_bytes}",
+                allow_tf32=allow_tf32,
+                warmup_iters=warmup,
+                bench_iters=iters,
+                l2_flush_mb=l2_bytes // (1024 * 1024),
+            )
+            timing_lock_path = req.get("gpu_timing_lock_path")
+            compiled_ref_ready = None
+            compiled_ref_mode = "max-autotune-no-cudagraphs"
+            need_baseline = cached_baseline is None and ref_hash not in local_compiled_baselines
+            if need_baseline:
+                # Run CPU-heavy torch.compile / Inductor compilation OUTSIDE the GPU timing lock so parallel workers
+                # compile concurrently while GPU L2-flushed timing stays strictly serialized.
                 prev_mm_tf32 = torch.backends.cuda.matmul.allow_tf32
                 prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
                 torch.backends.cuda.matmul.allow_tf32 = allow_tf32
                 torch.backends.cudnn.allow_tf32 = allow_tf32
                 try:
-                    eager_timing = benchmark_l2_flushed_events(
-                        ref_mod, base_inputs, l2_flush_buf, warmup=warmup, iters=iters
-                    )
-                    compile_mode = "max-autotune-no-cudagraphs"
                     try:
                         torch._dynamo.reset()
-                        compiled_ref = torch.compile(ref_mod, mode=compile_mode)
-                        compile_timing = benchmark_l2_flushed_events(
-                            compiled_ref, base_inputs, l2_flush_buf, warmup=max(warmup, 5), iters=iters
-                        )
-                        compile_timing["mode"] = compile_mode
+                        compiled_ref_ready = torch.compile(ref_mod, mode=compiled_ref_mode)
+                        with torch.no_grad():
+                            _ = compiled_ref_ready(*base_inputs)
+                        torch.cuda.synchronize()
                     except Exception:
-                        compile_mode = "default"
+                        compiled_ref_mode = "default"
                         torch._dynamo.reset()
-                        compiled_ref = torch.compile(ref_mod, mode=compile_mode)
-                        compile_timing = benchmark_l2_flushed_events(
-                            compiled_ref, base_inputs, l2_flush_buf, warmup=max(warmup, 5), iters=iters
-                        )
-                        compile_timing["mode"] = compile_mode
+                        compiled_ref_ready = torch.compile(ref_mod, mode=compiled_ref_mode)
+                        with torch.no_grad():
+                            _ = compiled_ref_ready(*base_inputs)
+                        torch.cuda.synchronize()
                 finally:
                     torch.backends.cuda.matmul.allow_tf32 = prev_mm_tf32
                     torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
-                local_compiled_baselines[ref_hash] = (eager_timing, compile_timing)
-                result["baseline_cached"] = False
+                compiled_ref = compiled_ref_ready
+
+            with _gpu_timing_lock(timing_lock_path):
+                cand_timing = benchmark_l2_flushed_events(
+                    cand_mod, base_inputs, l2_flush_buf, warmup=warmup, iters=iters
+                )
+                result["candidate_timing"] = cand_timing
+
+                if cached_baseline is not None:
+                    eager_timing = cached_baseline["eager_timing"]
+                    compile_timing = cached_baseline["compile_timing"]
+                    result["baseline_cached"] = True
+                elif ref_hash in local_compiled_baselines:
+                    eager_timing, compile_timing = local_compiled_baselines[ref_hash]
+                    result["baseline_cached"] = True
+                else:
+                    prev_mm_tf32 = torch.backends.cuda.matmul.allow_tf32
+                    prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+                    torch.backends.cuda.matmul.allow_tf32 = allow_tf32
+                    torch.backends.cudnn.allow_tf32 = allow_tf32
+                    try:
+                        eager_timing = benchmark_l2_flushed_events(
+                            ref_mod, base_inputs, l2_flush_buf, warmup=warmup, iters=iters
+                        )
+                        compile_timing = benchmark_l2_flushed_events(
+                            compiled_ref_ready, base_inputs, l2_flush_buf, warmup=max(warmup, 5), iters=iters
+                        )
+                        compile_timing["mode"] = compiled_ref_mode
+                    finally:
+                        torch.backends.cuda.matmul.allow_tf32 = prev_mm_tf32
+                        torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+                    local_compiled_baselines[ref_hash] = (eager_timing, compile_timing)
+                    result["baseline_cached"] = False
 
             result["eager_timing"] = eager_timing
             result["compile_timing"] = compile_timing
@@ -3014,6 +3044,179 @@ def _zygote_forkserver_socket_main(ctrl_sock_path: str, sock_path: str, l2_flush
             ctrl_conn.close()
 
 
+@contextlib.contextmanager
+def _gpu_timing_lock(lock_path: str | None) -> Any:
+    """Cross-process exclusive lock serializing GPU L2-flushed timing while keeping CPU/Triton compile parallel."""
+    if not lock_path:
+        yield
+        return
+    parent = os.path.dirname(lock_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def make_persistent_baseline_key(
+    *,
+    reference_code: str,
+    target_arch: str,
+    dtype: str | None = None,
+    allow_tf32: bool = True,
+    warmup_iters: int = 4,
+    bench_iters: int = 15,
+    l2_flush_mb: int = 160,
+) -> str:
+    """Deterministic key for persistent baseline timings over (problem_hash, target_arch, dtype, allow_tf32)."""
+    prob_hash = hashlib.sha256(reference_code.encode("utf-8")).hexdigest()[:24]
+    arch_norm = resolve_verifier_hardware_spec(target_arch).arch_key
+    dtype_norm = str(dtype or "").strip().lower()
+    if not dtype_norm or dtype_norm in ("auto", "none"):
+        dtype_norm = f"eb{_infer_elem_bytes(reference_code)}"
+    raw = (
+        f"{prob_hash}|{arch_norm}|{dtype_norm}|tf32={int(bool(allow_tf32))}|"
+        f"w={int(warmup_iters)}|i={int(bench_iters)}|l2={int(l2_flush_mb)}"
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+class PersistentBaselineCache:
+    """Atomic JSON-backed persistent cache for torch.compile reference timings keyed by (problem, arch, dtype, tf32)."""
+
+    def __init__(self, path: str | os.PathLike[str] | None) -> None:
+        self._lock = threading.Lock()
+        self.hits = 0
+        self.misses = 0
+        self._entries: dict[str, dict[str, Any]] = {}
+        self.file_path: str | None = None
+        if path is not None and str(path).strip():
+            raw_p = os.path.abspath(os.fspath(path))
+            if os.path.isdir(raw_p) or str(path).endswith(os.sep) or not os.path.splitext(raw_p)[1]:
+                os.makedirs(raw_p, exist_ok=True)
+                self.file_path = os.path.join(raw_p, "baseline_cache.json")
+            else:
+                self.file_path = raw_p
+            self.reload()
+
+    def reload(self) -> int:
+        if not self.file_path or not os.path.isfile(self.file_path):
+            return len(self._entries)
+        with self._lock:
+            try:
+                with open(self.file_path, encoding="utf-8") as fh:
+                    payload = json.load(fh)
+                if isinstance(payload, dict):
+                    loaded: dict[str, dict[str, Any]] = {}
+                    for k, v in payload.items():
+                        norm = _normalize_cached_baseline(v)
+                        if norm is not None:
+                            loaded[str(k)] = norm
+                    self._entries.update(loaded)
+            except Exception:
+                logger.debug("Ignoring unreadable persistent baseline cache at %s", self.file_path, exc_info=True)
+            return len(self._entries)
+
+    def get(self, key: str) -> dict[str, Any] | None:
+        with self._lock:
+            val = self._entries.get(key)
+            if val is not None:
+                self.hits += 1
+                return copy.deepcopy(val)
+            self.misses += 1
+            return None
+
+    def put(self, key: str, baseline: float | dict[str, Any]) -> dict[str, Any]:
+        norm = _normalize_cached_baseline(baseline)
+        if norm is None:
+            raise ValueError(f"Invalid baseline timing entry: {baseline!r}")
+        with self._lock:
+            self._entries[key] = norm
+            if self.file_path:
+                self._persist_locked()
+            return copy.deepcopy(norm)
+
+    def snapshot(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._entries)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def _persist_locked(self) -> None:
+        assert self.file_path is not None
+        parent = os.path.dirname(self.file_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        lock_file = f"{self.file_path}.lock"
+        with open(lock_file, "a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                merged: dict[str, dict[str, Any]] = {}
+                if os.path.isfile(self.file_path):
+                    with contextlib.suppress(Exception):
+                        with open(self.file_path, encoding="utf-8") as existing_fh:
+                            raw = json.load(existing_fh)
+                        if isinstance(raw, dict):
+                            for k, v in raw.items():
+                                norm = _normalize_cached_baseline(v)
+                                if norm is not None:
+                                    merged[str(k)] = norm
+                merged.update(self._entries)
+                self._entries = merged
+                fd, tmp_path = tempfile.mkstemp(prefix=".kf_base_", suffix=".json", dir=parent or None)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as tmp_fh:
+                        json.dump(merged, tmp_fh, indent=2, sort_keys=True)
+                        tmp_fh.write("\n")
+                    os.replace(tmp_path, self.file_path)
+                except Exception:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_path)
+                    raise
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def run_parallel_compile_serialized_timing(
+    items: Sequence[Any],
+    compile_fn: Callable[[Any], Any],
+    time_fn: Callable[[Any, Any], Any],
+    *,
+    max_workers: int = 4,
+    gpu_timing_lock: threading.Lock | None = None,
+) -> list[Any]:
+    """Run ``compile_fn`` concurrently across ``max_workers`` while serializing ``time_fn`` under ``gpu_timing_lock``."""
+    n = len(items)
+    if n == 0:
+        return []
+    lock = gpu_timing_lock if gpu_timing_lock is not None else threading.Lock()
+    workers = max(1, min(int(max_workers), n))
+    if workers == 1:
+        out = []
+        for item in items:
+            compiled = compile_fn(item)
+            with lock:
+                out.append(time_fn(item, compiled))
+        return out
+
+    def _run_one(item: Any) -> Any:
+        compiled = compile_fn(item)
+        with lock:
+            return time_fn(item, compiled)
+
+    results: list[Any] = [None] * n
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(_run_one, item): idx for idx, item in enumerate(items)}
+        for fut in concurrent.futures.as_completed(futs):
+            results[futs[fut]] = fut.result()
+    return results
+
+
 @dataclass
 class _WorkerSlot:
     worker_id: int
@@ -3040,20 +3243,28 @@ class CUDAZygotePool:
         max_evals_per_worker: int = 128,
         allow_tf32: bool = True,
         worker_start_method: str = "spawn",
+        baseline_cache_path: str | None = None,
+        compile_workers: int | None = None,
     ) -> None:
-        self.num_workers = max(1, int(num_workers))
+        eff_workers = max(1, int(num_workers))
+        if compile_workers is not None:
+            eff_workers = max(eff_workers, int(compile_workers))
+        self.num_workers = eff_workers
+        self.compile_workers = max(1, int(compile_workers)) if compile_workers is not None else eff_workers
         self.standby_workers = max(0, int(standby_workers))
         self.l2_flush_mb = max(128, int(l2_flush_mb))
         self.eval_timeout_s = float(eval_timeout_s)
         self.max_evals_per_worker = max(0, int(max_evals_per_worker))
         self.allow_tf32 = bool(allow_tf32)
         self.worker_start_method = str(worker_start_method)
+        self.baseline_cache_path = baseline_cache_path
 
         self._tmpdir = tempfile.mkdtemp(prefix="kf_zygote_")
+        self._gpu_timing_lock_path = os.path.join(self._tmpdir, "gpu_timing.lock")
         self._sock_path = os.path.join(self._tmpdir, "pool.sock")
         self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._listener.bind(self._sock_path)
-        self._listener.listen(16)
+        self._listener.listen(max(16, self.num_workers * 4))
         self._listener.settimeout(0.25)
 
         halo_pkg_root = os.path.dirname(
@@ -3071,7 +3282,8 @@ class CUDAZygotePool:
         self._slot_queue: queue.Queue[_WorkerSlot] = queue.Queue()
         self._standby: list[_WorkerSlot] = []
         self._replenish_threads: list[threading.Thread] = []
-        self._baseline_cache: dict[str, dict[str, Any]] = {}
+        self._persistent_cache = PersistentBaselineCache(baseline_cache_path)
+        self._baseline_cache: dict[str, dict[str, Any]] = self._persistent_cache.snapshot()
         self._closed = False
         self.forkserver_boot_ms = 0.0
         self.workers_recycled = 0
@@ -3130,6 +3342,7 @@ class CUDAZygotePool:
         warmup_iters: int = 4,
         bench_iters: int = 15,
         allow_tf32: bool | None = None,
+        dtype: str | None = None,
         cached_baseline_ms: float | dict[str, Any],
     ) -> str:
         """Pre-register an external baseline timing for a reference_code so workers skip redundant baseline compiles."""
@@ -3140,12 +3353,15 @@ class CUDAZygotePool:
             warmup_iters=warmup_iters,
             bench_iters=bench_iters,
             allow_tf32=eff_tf32,
+            dtype=dtype,
         )
         normalized = _normalize_cached_baseline(cached_baseline_ms=cached_baseline_ms)
         if normalized is None:
             raise ValueError(f"Invalid cached_baseline_ms: {cached_baseline_ms!r}")
         with self._lock:
             self._baseline_cache[ref_key] = normalized
+        if getattr(self, "_persistent_cache", None) is not None:
+            self._persistent_cache.put(ref_key, normalized)
         return ref_key
 
     def _make_baseline_key(
@@ -3156,10 +3372,37 @@ class CUDAZygotePool:
         warmup_iters: int,
         bench_iters: int,
         allow_tf32: bool,
+        dtype: str | None = None,
     ) -> str:
-        return hashlib.sha256(
-            f"{reference_code}|{arch_key}|{warmup_iters}|{bench_iters}|{self.l2_flush_mb}|tf32={int(allow_tf32)}".encode()
-        ).hexdigest()[:16]
+        return make_persistent_baseline_key(
+            reference_code=reference_code,
+            target_arch=arch_key,
+            dtype=dtype,
+            allow_tf32=allow_tf32,
+            warmup_iters=warmup_iters,
+            bench_iters=bench_iters,
+            l2_flush_mb=self.l2_flush_mb,
+        )
+
+    def evaluate_batch(
+        self,
+        requests: Sequence[dict[str, Any]],
+        *,
+        max_workers: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Dispatch a batch of candidate evaluations concurrently across pool workers while serializing GPU timing."""
+        n = len(requests)
+        if n == 0:
+            return []
+        eff_workers = max(1, min(int(max_workers or self.num_workers), n))
+        if eff_workers == 1:
+            return [self.evaluate(**req) for req in requests]
+        results: list[dict[str, Any]] = [{} for _ in range(n)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as ex:
+            futs = {ex.submit(self.evaluate, **req): idx for idx, req in enumerate(requests)}
+            for fut in concurrent.futures.as_completed(futs):
+                results[futs[fut]] = fut.result()
+        return results
 
     def evaluate(
         self,
@@ -3210,6 +3453,7 @@ class CUDAZygotePool:
             "bypass_ast_gate": bypass_ast_gate,
             "cached_baseline": cached_baseline,
             "allow_tf32": eff_tf32,
+            "gpu_timing_lock_path": self._gpu_timing_lock_path,
         }
 
         t_call0 = time.perf_counter()
@@ -3249,11 +3493,14 @@ class CUDAZygotePool:
             res["worker_recycled"] = False
         else:
             if not res.get("baseline_cached") and "eager_timing" in res and "compile_timing" in res:
+                entry = {
+                    "eager_timing": res["eager_timing"],
+                    "compile_timing": res["compile_timing"],
+                }
                 with self._lock:
-                    self._baseline_cache[ref_key] = {
-                        "eager_timing": res["eager_timing"],
-                        "compile_timing": res["compile_timing"],
-                    }
+                    self._baseline_cache[ref_key] = entry
+                if getattr(self, "_persistent_cache", None) is not None:
+                    self._persistent_cache.put(ref_key, entry)
             next_slot, recycled, rec_ms, rec_mode = self._maybe_recycle_slot(slot)
             self._checkin_slot(next_slot)
             res["recovered"] = False

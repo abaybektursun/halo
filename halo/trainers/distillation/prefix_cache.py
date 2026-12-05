@@ -203,12 +203,28 @@ def clone_and_repeat_cache(cache: Any, repeats: int) -> Any:
     return select_cache_rows(cache, idx)
 
 
+def _uses_inkling2_relative_flex(config: Any) -> bool:
+    """True when ``config`` (or its ``text_config``) runs ``inkling2_relative_flex``, which falls back to dense eager
+    attention whenever ``q_len != kv_len``."""
+    if config is None:
+        return False
+    for cfg in (config, getattr(config, "text_config", None)):
+        if cfg is None:
+            continue
+        impl = getattr(cfg, "_attn_implementation", None) or getattr(cfg, "attn_implementation", None)
+        if impl == "inkling2_relative_flex":
+            return True
+    return False
+
+
 def model_supports_prefix_kv_cache(model: Any) -> bool:
     """Whether ``model`` declares a CausalLM cache argument and is safe for text-only prefix KV caching."""
     if _model_accepts_cache_kwarg(model) is None:
         return False
     target = base_transformers_model(model)
     config = getattr(target, "config", None) or getattr(model, "config", None)
+    if _uses_inkling2_relative_flex(config):
+        return False
     return not (config is not None and model_type_matches(config, "qwen2_vl", "qwen2_5_vl", "qwen3_vl", "lfm2_vl"))
 
 

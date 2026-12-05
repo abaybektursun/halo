@@ -47,6 +47,15 @@ logger = logging.getLogger(__name__)
 
 # Opt-in per family: replay is only sound when both passes call get_image_features once, identically.
 _VISION_REUSE_MODEL_TYPES = ("lfm2_vl",)
+# Inkling 2 / Inkling-2-Mini use relative-bias FlexAttention that requires q_len == kv_len; prefix splitting forces
+# dense O(Q * KV) eager attention on the suffix pass.
+_PREFIX_CACHE_DISALLOWED_MODEL_TYPES = ("inkling2", "inkling2_loop")
+
+
+def _model_disallows_common_prefix_cache(module: torch.nn.Module) -> bool:
+    inner = unwrap_framework_wrappers(module)
+    config = getattr(inner, "config", None) or getattr(module, "config", None)
+    return config is not None and model_type_matches(config, *_PREFIX_CACHE_DISALLOWED_MODEL_TYPES)
 
 
 @dataclass(frozen=True)
@@ -259,6 +268,22 @@ class DistributedSelfDistillationTrainer(
 
     def _full_logits_losses(self, model, model_inputs, labels, teacher, real, confidence_weights, reuse):
         """``(student outputs, sft, opd or None, reference or None)`` from every model's full logits."""
+        teacher_logits = None
+        ref_logits = None
+        # When vision features are not shared from the student, run detached teacher/ref forwards BEFORE the student
+        # forward so the student's checkpointed activation graph is not live concurrently with no-grad activations.
+        if not reuse:
+            # The teacher forward is a collective: config-gated, never batch-gated, so every rank enters it.
+            if self.sdpg.sdpg_beta_base != 0.0:
+                with privileged_teacher_pass(model):
+                    teacher_full_logits = self._forward_teacher_with_prefix_cache(
+                        model, _teacher_inputs(model_inputs, teacher), reuse, hidden_only=False
+                    )
+                    teacher_logits = split_rows_head(teacher_full_logits, real)
+            if self.reference_kl_coef > 0:
+                with torch.no_grad():
+                    ref_logits = split_rows_head(self._reference_model(**model_inputs).logits, real)
+
         self._vision_record, self._vision_replay = reuse, False
         student_outputs = model(**model_inputs)
         self._vision_record = False
@@ -267,16 +292,16 @@ class DistributedSelfDistillationTrainer(
         sft_loss = self._weighted_cross_entropy(student_logits, labels, confidence_weights)
 
         opd_loss = None
-        # The teacher forward is a collective: config-gated, never batch-gated, so every rank enters it.
         if self.sdpg.sdpg_beta_base != 0.0:
-            self._vision_replay = reuse
-            with privileged_teacher_pass(model):
-                teacher_full_logits = self._forward_teacher_with_prefix_cache(
-                    model, _teacher_inputs(model_inputs, teacher), reuse, hidden_only=False
-                )
-                teacher_logits = split_rows_head(teacher_full_logits, real)
-            self._vision_replay = False
-            self._vision_cache = None
+            if reuse:
+                self._vision_replay = reuse
+                with privileged_teacher_pass(model):
+                    teacher_full_logits = self._forward_teacher_with_prefix_cache(
+                        model, _teacher_inputs(model_inputs, teacher), reuse, hidden_only=False
+                    )
+                    teacher_logits = split_rows_head(teacher_full_logits, real)
+                self._vision_replay = False
+                self._vision_cache = None
             # Each branch's response rows are gathered by its own mask, which the collators align
             # (require_aligned_responses); opd_exclude_eos drops EOS/stop tokens from OPD, not SFT.
             opd_loss = self._response_divergence(
@@ -290,8 +315,9 @@ class DistributedSelfDistillationTrainer(
 
         ref_loss = None
         if self.reference_kl_coef > 0:
-            with torch.no_grad():
-                ref_logits = split_rows_head(self._reference_model(**model_inputs).logits, real)
+            if reuse:
+                with torch.no_grad():
+                    ref_logits = split_rows_head(self._reference_model(**model_inputs).logits, real)
             ref_loss = self._reference_loss(student_logits, ref_logits, labels)
         return student_outputs, sft_loss, opd_loss, ref_loss
 
@@ -377,23 +403,38 @@ class DistributedSelfDistillationTrainer(
         redirected forward, where FSDP2 has gathered the student's head; one projector serves the student and its
         privileged teacher, holding those tensors for the backward's recompute."""
         backbone = self._resolve_chunked_loss_modules().student.backbone
-        self._vision_record, self._vision_replay = reuse, False
-        hidden = self._backbone_last_hidden_state(backbone, **model_inputs)
-        self._vision_record = False
         head = self._resolve_chunked_loss_modules().student.head.projector()
-        student_rows = head.head_inputs_at(hidden, positions)
 
-        targets = []
-        if teacher_inputs is not None:
-            self._vision_replay = reuse
+        teacher_rows = None
+        # Run detached teacher forward BEFORE student forward when vision reuse is inactive so the student's
+        # checkpointed activation graph does not overlap in VRAM with teacher activations.
+        if teacher_inputs is not None and not reuse:
             # Eval mode turns the adapters' dropout off for the teacher's head inputs too.
             with privileged_teacher_pass(model):
                 teacher_hidden = self._forward_teacher_with_prefix_cache(
                     backbone, teacher_inputs, reuse, hidden_only=True
                 )
                 teacher_rows = head.head_inputs_at(teacher_hidden, teacher_positions)
-            self._vision_replay = False
-            self._vision_cache = None
+                del teacher_hidden
+
+        self._vision_record, self._vision_replay = reuse, False
+        hidden = self._backbone_last_hidden_state(backbone, **model_inputs)
+        self._vision_record = False
+        student_rows = head.head_inputs_at(hidden, positions)
+
+        targets = []
+        if teacher_inputs is not None:
+            if reuse:
+                self._vision_replay = reuse
+                # Eval mode turns the adapters' dropout off for the teacher's head inputs too.
+                with privileged_teacher_pass(model):
+                    teacher_hidden = self._forward_teacher_with_prefix_cache(
+                        backbone, teacher_inputs, reuse, hidden_only=True
+                    )
+                    teacher_rows = head.head_inputs_at(teacher_hidden, teacher_positions)
+                    del teacher_hidden
+                self._vision_replay = False
+                self._vision_cache = None
             targets.append(ProjectedTarget(self.sdpg_loss_fn, head.project, teacher_rows))
         if reference is not None:
             targets.append(reference)
@@ -413,6 +454,7 @@ class DistributedSelfDistillationTrainer(
         if (
             self.enable_prefix_cache
             and not reuse
+            and not _model_disallows_common_prefix_cache(target)
             and set(teacher_inputs) <= {"input_ids", "attention_mask", "use_cache"}
             and "input_ids" in teacher_inputs
             and "attention_mask" in teacher_inputs

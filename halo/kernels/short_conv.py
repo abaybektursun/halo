@@ -265,7 +265,7 @@ def _short_conv_bwd_dv_kernel(
             other=0.0,
         ).to(tl.float32)
         if HAS_OUT_SCALE:
-            dv = (dv * tl.cast(out_scale, tl.float32)).to(tl.float32)
+            dv = dv * out_scale
         dv = tl.where(valid_t[:, None] & valid_d[None, :], dv, 0.0)
         tl.store(
             dv_ptr
@@ -381,6 +381,7 @@ def _short_conv_bwd_dx_kernel(
     S,
     D,
     H_c,
+    out_scale,
     stride_dvb,
     stride_dvt,
     stride_dvd,
@@ -401,6 +402,7 @@ def _short_conv_bwd_dx_kernel(
     HAS_STATIC_W: tl.constexpr,
     HAS_DYN_W: tl.constexpr,
     RESIDUAL_ADD: tl.constexpr,
+    HAS_OUT_SCALE: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -448,6 +450,8 @@ def _short_conv_bwd_dx_kernel(
                 mask=valid_t[:, None] & valid_d[None, :],
                 other=0.0,
             ).to(tl.float32)
+            if HAS_OUT_SCALE:
+                dx_acc = dx_acc * out_scale
         else:
             dx_acc = tl.zeros((BLOCK_T, BLOCK_D), dtype=tl.float32)
 
@@ -462,6 +466,8 @@ def _short_conv_bwd_dx_kernel(
                 mask=in_s[:, None] & valid_d[None, :],
                 other=0.0,
             ).to(tl.float32)
+            if HAS_OUT_SCALE:
+                dv_k = dv_k * out_scale
             if HAS_SEQ_IDX:
                 if k == 0:
                     seg_mask = valid_t
@@ -592,15 +598,32 @@ class _TritonShortConvFn(torch.autograd.Function):
                 num_warps=4,
             )
 
-        ctx.save_for_backward(x, w_static, dyn_weight, bias, seq_idx)
-        ctx.meta = (kernel_size, h_c, p_c, residual_add, float(out_scale))
+        needs_x_for_bwd = (w_static is not None and ctx.needs_input_grad[1]) or (has_dyn_w and ctx.needs_input_grad[2])
+        ctx.save_for_backward(
+            x if needs_x_for_bwd else None,
+            w_static,
+            dyn_weight,
+            bias if (bias is not None and ctx.needs_input_grad[3]) else None,
+            seq_idx,
+        )
+        ctx.meta = (
+            batch,
+            seq_len,
+            hidden_dim,
+            x.dtype,
+            x.device,
+            kernel_size,
+            h_c,
+            p_c,
+            residual_add,
+            float(out_scale),
+        )
         return y
 
     @staticmethod
     def backward(ctx, grad_y: torch.Tensor):
         x, w_static, dyn_weight, bias, seq_idx = ctx.saved_tensors
-        kernel_size, h_c, p_c, residual_add, out_scale = ctx.meta
-        batch, seq_len, hidden_dim = x.shape
+        batch, seq_len, hidden_dim, x_dtype, x_device, kernel_size, h_c, p_c, residual_add, out_scale = ctx.meta
         has_dyn_w = dyn_weight is not None
 
         needs_dx = ctx.needs_input_grad[0]
@@ -608,14 +631,14 @@ class _TritonShortConvFn(torch.autograd.Function):
         needs_ddyn = has_dyn_w and ctx.needs_input_grad[2]
         needs_dbias = bias is not None and ctx.needs_input_grad[3]
 
-        dx = torch.empty_like(x) if needs_dx else None
+        dx = torch.empty((batch, seq_len, hidden_dim), device=x_device, dtype=x_dtype) if needs_dx else None
         d_dyn = torch.empty_like(dyn_weight) if needs_ddyn else None
         dw = None
         dbias = None
 
         if batch == 0 or seq_len == 0:
             return (
-                torch.zeros_like(x) if needs_dx else None,
+                torch.zeros((batch, seq_len, hidden_dim), device=x_device, dtype=x_dtype) if needs_dx else None,
                 torch.zeros_like(w_static) if needs_dw else None,
                 torch.zeros_like(dyn_weight) if needs_ddyn else None,
                 torch.zeros_like(bias) if needs_dbias else None,
@@ -629,76 +652,90 @@ class _TritonShortConvFn(torch.autograd.Function):
         h_per_blk, block_d, num_d = _conv_launch_geom(hidden_dim, has_dyn_w, h_c, p_c)
         num_t = triton.cdiv(seq_len, block_t)
 
-        dv = torch.empty((batch, seq_len, hidden_dim), device=x.device, dtype=torch.float32)
-        part_dw = (
-            torch.empty((batch, num_t, kernel_size, hidden_dim), device=x.device, dtype=torch.float32)
-            if needs_dw
-            else None
-        )
-        part_dbias = (
-            torch.empty((batch, num_t, hidden_dim), device=x.device, dtype=torch.float32) if needs_dbias else None
-        )
-        dummy = dv
-        w_t = w_static if w_static is not None else dummy
-        d_t = dyn_weight if dyn_weight is not None else dummy
-        s_t = seq_idx if seq_idx is not None else dummy
-        pw_t = part_dw if part_dw is not None else dummy
-        pb_t = part_dbias if part_dbias is not None else dummy
-        dd_t = d_dyn if d_dyn is not None else dummy
+        needs_dv_pass = needs_dw or needs_dbias or needs_ddyn
+        if needs_dv_pass:
+            dv = torch.empty((batch, seq_len, hidden_dim), device=x_device, dtype=torch.float32)
+            part_dw = (
+                torch.empty((batch, num_t, kernel_size, hidden_dim), device=x_device, dtype=torch.float32)
+                if needs_dw
+                else None
+            )
+            part_dbias = (
+                torch.empty((batch, num_t, hidden_dim), device=x_device, dtype=torch.float32) if needs_dbias else None
+            )
+            dummy = dv
+            w_t = w_static if w_static is not None else dummy
+            d_t = dyn_weight if dyn_weight is not None else dummy
+            s_t = seq_idx if seq_idx is not None else dummy
+            pw_t = part_dw if part_dw is not None else dummy
+            pb_t = part_dbias if part_dbias is not None else dummy
+            dd_t = d_dyn if d_dyn is not None else dummy
+            x_t = x if x is not None else dummy
 
-        _short_conv_bwd_dv_kernel[(batch * num_t, num_d)](
-            x,
-            s_t,
-            grad_y,
-            dv,
-            pw_t,
-            pb_t,
-            dd_t,
-            batch,
-            seq_len,
-            hidden_dim,
-            h_c,
-            out_scale,
-            x.stride(0),
-            x.stride(1),
-            x.stride(2),
-            s_t.stride(0) if seq_idx is not None else 0,
-            s_t.stride(1) if seq_idx is not None else 0,
-            grad_y.stride(0),
-            grad_y.stride(1),
-            grad_y.stride(2),
-            dv.stride(0),
-            dv.stride(1),
-            dv.stride(2),
-            pw_t.stride(0) if part_dw is not None else 0,
-            pw_t.stride(1) if part_dw is not None else 0,
-            pw_t.stride(2) if part_dw is not None else 0,
-            pw_t.stride(3) if part_dw is not None else 0,
-            pb_t.stride(0) if part_dbias is not None else 0,
-            pb_t.stride(1) if part_dbias is not None else 0,
-            pb_t.stride(2) if part_dbias is not None else 0,
-            dd_t.stride(0) if d_dyn is not None else 0,
-            dd_t.stride(1) if d_dyn is not None else 0,
-            dd_t.stride(2) if d_dyn is not None else 0,
-            dd_t.stride(3) if d_dyn is not None else 0,
-            K=kernel_size,
-            P_C=p_c,
-            H_PER_BLK=h_per_blk,
-            HAS_STATIC_W=w_static is not None,
-            HAS_DYN_W=has_dyn_w,
-            HAS_OUT_SCALE=(out_scale != 1.0),
-            HAS_SEQ_IDX=seq_idx is not None,
-            NEEDS_DW=needs_dw,
-            NEEDS_DBIAS=needs_dbias,
-            NEEDS_DDYN=needs_ddyn,
-            BLOCK_T=block_t,
-            BLOCK_D=block_d,
-            num_warps=4,
-        )
+            _short_conv_bwd_dv_kernel[(batch * num_t, num_d)](
+                x_t,
+                s_t,
+                grad_y,
+                dv,
+                pw_t,
+                pb_t,
+                dd_t,
+                batch,
+                seq_len,
+                hidden_dim,
+                h_c,
+                out_scale,
+                x_t.stride(0),
+                x_t.stride(1),
+                x_t.stride(2),
+                s_t.stride(0) if seq_idx is not None else 0,
+                s_t.stride(1) if seq_idx is not None else 0,
+                grad_y.stride(0),
+                grad_y.stride(1),
+                grad_y.stride(2),
+                dv.stride(0),
+                dv.stride(1),
+                dv.stride(2),
+                pw_t.stride(0) if part_dw is not None else 0,
+                pw_t.stride(1) if part_dw is not None else 0,
+                pw_t.stride(2) if part_dw is not None else 0,
+                pw_t.stride(3) if part_dw is not None else 0,
+                pb_t.stride(0) if part_dbias is not None else 0,
+                pb_t.stride(1) if part_dbias is not None else 0,
+                pb_t.stride(2) if part_dbias is not None else 0,
+                dd_t.stride(0) if d_dyn is not None else 0,
+                dd_t.stride(1) if d_dyn is not None else 0,
+                dd_t.stride(2) if d_dyn is not None else 0,
+                dd_t.stride(3) if d_dyn is not None else 0,
+                K=kernel_size,
+                P_C=p_c,
+                H_PER_BLK=h_per_blk,
+                HAS_STATIC_W=w_static is not None,
+                HAS_DYN_W=has_dyn_w,
+                HAS_OUT_SCALE=(out_scale != 1.0),
+                HAS_SEQ_IDX=seq_idx is not None,
+                NEEDS_DW=needs_dw,
+                NEEDS_DBIAS=needs_dbias,
+                NEEDS_DDYN=needs_ddyn,
+                BLOCK_T=block_t,
+                BLOCK_D=block_d,
+                num_warps=4,
+            )
+            dx_in = dv
+            dx_has_out_scale = False
+        else:
+            part_dw = None
+            part_dbias = None
+            dummy = grad_y
+            w_t = w_static if w_static is not None else dummy
+            d_t = dyn_weight if dyn_weight is not None else dummy
+            s_t = seq_idx if seq_idx is not None else dummy
+            dx_in = grad_y
+            dx_has_out_scale = out_scale != 1.0
 
         if needs_dx:
             _short_conv_bwd_dx_kernel[(batch * num_t, num_d)](
-                dv,
+                dx_in,
                 w_t,
                 d_t,
                 s_t,
@@ -707,9 +744,10 @@ class _TritonShortConvFn(torch.autograd.Function):
                 seq_len,
                 hidden_dim,
                 h_c,
-                dv.stride(0),
-                dv.stride(1),
-                dv.stride(2),
+                out_scale,
+                dx_in.stride(0),
+                dx_in.stride(1),
+                dx_in.stride(2),
                 w_t.stride(0) if w_static is not None else 0,
                 w_t.stride(1) if w_static is not None else 0,
                 d_t.stride(0) if has_dyn_w else 0,
@@ -727,6 +765,7 @@ class _TritonShortConvFn(torch.autograd.Function):
                 HAS_STATIC_W=w_static is not None,
                 HAS_DYN_W=has_dyn_w,
                 RESIDUAL_ADD=residual_add,
+                HAS_OUT_SCALE=dx_has_out_scale,
                 HAS_SEQ_IDX=seq_idx is not None,
                 BLOCK_T=block_t,
                 BLOCK_D=block_d,

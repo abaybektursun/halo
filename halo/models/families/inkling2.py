@@ -19,6 +19,7 @@ from halo.kernels.fused_glu import SoftcappedSwiGLUCombine, fused_glu_enabled
 from halo.kernels.message_gate import fused_dual_rmsnorm_cat, fused_message_gate_enabled, fused_tanh_gate_mix
 from halo.kernels.short_conv import fused_short_conv_enabled, triton_short_conv
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.families.inkling2_selective_gc import selective_gc_text_model_forward
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
@@ -32,8 +33,7 @@ UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAtten
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 
-# Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, whether
-# a row restarts, and cached GPU segment indices.
+# Set on the forward's ``position_ids``: crossing taps, row restarts, and cached GPU segment indices.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
 _SEQ_IDX_ATTR = "_inkling2_seq_idx"
@@ -91,6 +91,25 @@ def _softcapped_swiglu_forward(self, gate: torch.Tensor, up: torch.Tensor) -> to
 
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 _CONCAT_GATE_CACHE_ATTR = "_halo_concat_gate_cache"
+_SHORT_CONV_WLAG_CACHE_ATTR = "_halo_short_conv_w_lag_cache"
+
+
+def _static_conv_w_lag(module: nn.Module, weight: torch.Tensor) -> torch.Tensor:
+    """Lag-ordered ``[K, D]`` layout of ``conv1d.weight`` (``[D, 1, K]``), cached while frozen so LoRA avoids
+    redundant per-call ``.flip(-1).t().contiguous()`` copies."""
+    if torch.compiler.is_compiling():
+        return weight.squeeze(1).flip(-1).t().contiguous()
+    if weight.requires_grad:
+        if hasattr(module, _SHORT_CONV_WLAG_CACHE_ATTR):
+            delattr(module, _SHORT_CONV_WLAG_CACHE_ATTR)
+        return weight.squeeze(1).flip(-1).t().contiguous()
+    key = (weight._version, weight.data_ptr(), weight.dtype, weight.device, weight.shape)
+    cached = getattr(module, _SHORT_CONV_WLAG_CACHE_ATTR, None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    w_lag = weight.squeeze(1).flip(-1).t().contiguous().detach()
+    setattr(module, _SHORT_CONV_WLAG_CACHE_ATTR, (key, w_lag))
+    return w_lag
 
 
 def _unweighted_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -411,7 +430,7 @@ def _short_convolution_forward(upstream):
         ):
             seq_idx = _resolve_triton_conv_seq_idx(self, hidden_states, kwargs)
             kernel_size = self.conv_kernel_size
-            w_lag = conv.weight.squeeze(1).flip(-1).t().contiguous()
+            w_lag = _static_conv_w_lag(self, conv.weight)
             scale = 1.0 / math.sqrt(kernel_size + 1)
             if conv_mask is None:
                 return triton_short_conv(
@@ -596,6 +615,7 @@ def apply_inkling2_patches() -> None:
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
+    loop_text_model = inkling2_loop_modeling.Inkling2LoopTextModel
     if message_residual.forward is not _message_attention_residual_forward:
         verify_upstream_parameters(
             message_residual.forward,
@@ -603,6 +623,12 @@ def apply_inkling2_patches() -> None:
             "_message_attention_residual_forward",
         )
         verify_upstream_parameters(message_gate.forward, ("self", "hidden_states", "message"), "_message_gate_forward")
+    if not getattr(loop_text_model.forward, "_inkling2_selective_gc_patched", False):
+        verify_upstream_parameters(
+            loop_text_model.forward,
+            ("self", "input_ids", "attention_mask", "position_ids", "cache", "inputs_embeds", "use_cache", "kwargs"),
+            "selective_gc_text_model_forward",
+        )
     _patch_module(
         inkling2_loop_modeling,
         "Inkling2Loop",
@@ -611,6 +637,10 @@ def apply_inkling2_patches() -> None:
     if message_residual.forward is not _message_attention_residual_forward:
         patch_layer_forward(message_residual, _message_attention_residual_forward)
         patch_layer_forward(message_gate, _message_gate_forward)
+    if not getattr(loop_text_model.forward, "_inkling2_selective_gc_patched", False):
+        wrapped_text_forward = selective_gc_text_model_forward(loop_text_model.forward)
+        wrapped_text_forward._inkling2_selective_gc_patched = True
+        patch_layer_forward(loop_text_model, wrapped_text_forward)
     # A later pass hands each looped layer its messages as an fp32 positional input, which one process keeps fp32. The
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
