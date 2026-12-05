@@ -4,7 +4,12 @@ stratified multi-seed ledger, Tier-B promotion selector, and live 3-arm matched-
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
+import importlib.util
+import inspect
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,12 +17,26 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
+from halo.environments.tasks.kernelforge.custom_op import (
+    OperatorSpec,
+    OutputSpec,
+    ScalarArgSpec,
+    TensorArgSpec,
+    generate_custom_op_module,
+    verify_custom_op_module_cpu,
+)
 from halo.environments.tasks.kernelforge.trajectory_dataset import OptimizationTrajectoryStore
 from scripts.environments.evaluation.benchmark_frontier_vs_kernelforge import (
     ABSTAIN_SENTINEL,
     ARM_NAMES,
+    GEMINI_OPENAI_BASE_URL,
+    OPENAI_API_BASE_URL,
+    OPENROUTER_API_BASE_URL,
     TIER_A_BUDGET_SPEC,
+    CandidateTraceEvent,
     CPUMicroCandidateEvaluator,
     EvaluationResult,
     GenerationResult,
@@ -29,11 +48,14 @@ from scripts.environments.evaluation.benchmark_frontier_vs_kernelforge import (
     MockLocalGenerator,
     OpenAIFrontierGenerator,
     ZygoteCandidateEvaluator,
+    _extract_model_new_source,
+    _is_abstain_response,
     assert_rediscovery_isolation,
     build_halobench_prompts,
     main,
     run_halobench_3arm,
     select_tier_b_promotions,
+    summarize_benchmark_traces,
 )
 from scripts.environments.evaluation.halobench_targets import (
     HALOBENCH_ALL_TARGET_IDS,
@@ -429,6 +451,7 @@ def test_live_3arm_runner_multiseed_stratified_calibration_resume_and_tier_b(tmp
         max_rounds=3,
         trace_jsonl_path=trace_path,
         resume=True,
+        share_round0_seed=False,
     )
 
     assert trace_path.is_file()
@@ -650,8 +673,8 @@ def test_zygote_evaluator_local_generator_and_cpu_doc_bleed_integration() -> Non
         compiled_ref_mode="default",
     )
 
-    # 1. ZygoteCandidateEvaluator must forward diff_mode, compiled_ref_mode, doc_boundary_arg, allow_tf32
-    #    and extract speedup_vs_baseline + nested hbm.saved_hbm_bytes without crashing.
+    # 1. ZygoteCandidateEvaluator must forward diff_mode, compiled_ref_mode, doc_boundary_arg, allow_tf32,
+    #    allow_hybrid_cublas_triton and compute hbm_saved_gib ONLY from true reduction (never raw candidate consumed HBM).
     captured_kwargs: dict[str, Any] = {}
 
     class _FakePool:
@@ -668,7 +691,12 @@ def test_zygote_evaluator_local_generator_and_cpu_doc_bleed_integration() -> Non
                     "cand_median_ms": 0.40,
                     "baseline_median_ms": 0.88,
                     "speedup_vs_baseline": 2.2,
-                    "hbm": {"passed": True, "saved_hbm_bytes": 2 * (1024**3)},
+                    "hbm": {
+                        "passed": True,
+                        "saved_hbm_bytes": 1 * (1024**3),
+                        "ref_hbm_bytes": 3 * (1024**3),
+                        "hbm_delta_saved_bytes": 2 * (1024**3),
+                    },
                 },
                 "compile_timing": {"median_ms": 0.88},
             }
@@ -685,9 +713,11 @@ def test_zygote_evaluator_local_generator_and_cpu_doc_bleed_integration() -> Non
     assert captured_kwargs["compiled_ref_mode"] == "default"
     assert captured_kwargs["doc_boundary_arg"] == "cu_seqlens"
     assert captured_kwargs["allow_tf32"] is False
+    assert captured_kwargs["allow_hybrid_cublas_triton"] is True
     assert res.passed_parity is True
     assert res.speedup == pytest.approx(2.2)
     assert res.hbm_saved_gib == pytest.approx(2.0)
+    assert res.cand_hbm_gib == pytest.approx(1.0)
     assert "<privileged_compiler_feedback" in res.diagnostic_xml
 
     # Failed Tier-1 receipt must surface worst_rel_l2 & failed_tier in failure_boundary and diagnostics.
@@ -1196,6 +1226,776 @@ def test_v2_batched_local_search_wallclock_raw_history_and_promotion(tmp_path: P
         ]["candidates_explored"]
         == 5
     )
+
+
+# ---------------------------------------------------------------------------
+# 7. All-16-Op custom_op Wrapping & Execution + Router Canonical Descending Top-K
+# ---------------------------------------------------------------------------
+
+
+def test_halobench_all_16_ops_custom_op_wrap_and_cpu_execution(tmp_path: Path) -> None:
+    targets = build_halo_unfused_targets()
+    assert len(targets) == 16
+
+    for tid, target in targets.items():
+        # Reference execution on CPU micro inputs
+        ref_ns: dict[str, Any] = {}
+        exec(target.reference_code, ref_ns)  # noqa: S102
+        ref_mod = ref_ns["Model"](*ref_ns["get_init_inputs"]()).eval()
+        micro_inps = ref_ns["get_micro_inputs"]()
+        with torch.no_grad():
+            ref_out = ref_mod(*micro_inps)
+        ref_outs = list(ref_out) if isinstance(ref_out, tuple) else [ref_out]
+
+        # Wrap ModelNew via generate_custom_op_module under an isolated test namespace
+        cand_code = target.reference_code.replace("class Model(", "class ModelNew(")
+        test_spec = dataclasses.replace(target.operator_spec, namespace="halo_kf_hb16_test")
+        gen = generate_custom_op_module(test_spec, cand_code)
+        assert gen.ast_valid is True, f"{tid}: generated custom_op AST invalid"
+
+        # Verify meta/FakeTensor inference AND torch.library.opcheck on ALL 16/16 ops!
+        ver = verify_custom_op_module_cpu(
+            gen,
+            tuple(micro_inps),
+            check_meta=True,
+            check_opcheck=True,
+            check_warmup=False,
+        )
+        assert ver["passed"] is True, f"{tid}: verify_custom_op_module_cpu failed: {ver}"
+        assert ver["meta_passed"] is True, f"{tid}: meta shape/dtype mismatch: {ver}"
+        assert ver["opcheck_passed"] is True, f"{tid}: torch.library.opcheck failed: {ver}"
+
+        # Load generated module and verify exact output shapes, dtypes, and numerical parity
+        mod_path = tmp_path / f"{tid}_wrapped.py"
+        mod_path.write_text(gen.code, encoding="utf-8")
+        mod_name = f"_test_hb16_wrap_{tid}"
+        spec_obj = importlib.util.spec_from_file_location(mod_name, mod_path)
+        assert spec_obj is not None and spec_obj.loader is not None
+        mod = importlib.util.module_from_spec(spec_obj)
+        sys.modules[mod_name] = mod
+        try:
+            spec_obj.loader.exec_module(mod)
+            with torch.no_grad():
+                wrapped_out = getattr(mod, test_spec.op_name)(*micro_inps)
+        finally:
+            sys.modules.pop(mod_name, None)
+
+        wrapped_outs = list(wrapped_out) if isinstance(wrapped_out, tuple) else [wrapped_out]
+        assert len(wrapped_outs) == len(ref_outs), f"{tid}: output count mismatch"
+        for idx, (w_t, r_t) in enumerate(zip(wrapped_outs, ref_outs, strict=True)):
+            assert tuple(w_t.shape) == tuple(r_t.shape), f"{tid}[{idx}]: shape {w_t.shape} != {r_t.shape}"
+            assert w_t.dtype == r_t.dtype, f"{tid}[{idx}]: dtype {w_t.dtype} != {r_t.dtype}"
+            assert torch.equal(w_t, r_t), f"{tid}[{idx}]: wrapped custom_op output differs from reference"
+
+    # Also verify custom_op.py safely routes init-only scalar_args to ModelNew.__init__ (0 TypeErrors)
+    init_scalar_kernel = """import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    def __init__(self, temperature: float = 1.5):
+        super().__init__()
+        self.temperature = float(temperature)
+
+    def forward(self, student_logits: torch.Tensor, teacher_logits: torch.Tensor) -> torch.Tensor:
+        return ((student_logits.float() - teacher_logits.float()) / self.temperature).sum(dim=-1)
+"""
+    init_scalar_spec = OperatorSpec(
+        op_name="hb16_init_scalar_routing_check",
+        namespace="halo_kf_hb16_test",
+        tensor_args=(
+            TensorArgSpec(name="student_logits", dtype="float32", shape_expr=("N", "V")),
+            TensorArgSpec(name="teacher_logits", dtype="float32", shape_expr=("N", "V")),
+        ),
+        scalar_args=(ScalarArgSpec(name="temperature", py_type="float", default=1.5),),
+        outputs=(OutputSpec(name="out", shape_expr="(student_logits.shape[0],)", dtype_expr="torch.float32"),),
+    )
+    gen_route = generate_custom_op_module(init_scalar_spec, init_scalar_kernel)
+    s_t = torch.randn(4, 16)
+    t_t = torch.randn(4, 16)
+    ver_route = verify_custom_op_module_cpu(
+        gen_route,
+        (s_t, t_t, 2.5),
+        check_meta=True,
+        check_opcheck=True,
+        check_warmup=False,
+    )
+    assert ver_route["passed"] is True, f"init-scalar routing failed: {ver_route}"
+
+
+def test_halobench_routers_deterministic_descending_topk() -> None:
+    targets = build_halo_unfused_targets()
+
+    # 1. inkling2_topk_router: indices & weights follow canonical descending selection-score order
+    ns_ink: dict[str, Any] = {}
+    exec(targets["inkling2_topk_router"].reference_code, ns_ink)  # noqa: S102
+    mod_ink = ns_ink["Model"](*ns_ink["get_init_inputs"]()).eval()
+    hidden_states, weight, bias = ns_ink["get_micro_inputs"]()
+    with torch.no_grad():
+        logits, weights, indices = mod_ink(hidden_states, weight, bias)
+        logits_2, weights_2, indices_2 = mod_ink(hidden_states, weight, bias)
+    assert torch.equal(logits, logits_2)
+    assert torch.equal(weights, weights_2)
+    assert torch.equal(indices, indices_2)
+    sel_ink = torch.sigmoid(logits) + bias.float()
+    chosen_sel_ink = sel_ink.gather(1, indices)
+    assert torch.all(chosen_sel_ink[:, :-1] >= chosen_sel_ink[:, 1:])
+    expected_idx_ink = torch.topk(sel_ink, k=mod_ink.top_k, dim=-1, sorted=True).indices
+    assert torch.equal(indices, expected_idx_ink)
+    # Weights must correspond to those exact descending-ordered indices
+    expected_w_ink = torch.sigmoid(logits).gather(1, expected_idx_ink)
+    expected_w_ink = expected_w_ink / (expected_w_ink.sum(dim=-1, keepdim=True) + 1e-20) * mod_ink.routed_scaling_factor
+    assert torch.equal(weights, expected_w_ink)
+
+    # 2. ep_group_limited_topk: final top-k expert indices follow canonical descending selection-score order
+    ns_ep: dict[str, Any] = {}
+    exec(targets["ep_group_limited_topk"].reference_code, ns_ep)  # noqa: S102
+    mod_ep = ns_ep["Model"](*ns_ep["get_init_inputs"]()).eval()
+    router_logits, ep_bias = ns_ep["get_micro_inputs"]()
+    with torch.no_grad():
+        ep_indices, ep_weights = mod_ep(router_logits, ep_bias)
+        ep_indices_2, ep_weights_2 = mod_ep(router_logits, ep_bias)
+    assert torch.equal(ep_indices, ep_indices_2)
+    assert torch.equal(ep_weights, ep_weights_2)
+    ep_scores = router_logits.float().sigmoid()
+    ep_sel = ep_scores + ep_bias.float()
+    chosen_sel_ep = ep_sel.gather(1, ep_indices)
+    assert torch.all(chosen_sel_ep[:, :-1] >= chosen_sel_ep[:, 1:])
+
+    # 3. gptoss_biased_router: experts & weights follow canonical descending selection-score order
+    ns_gpt: dict[str, Any] = {}
+    exec(targets["gptoss_biased_router"].reference_code, ns_gpt)  # noqa: S102
+    mod_gpt = ns_gpt["Model"](*ns_gpt["get_init_inputs"]()).eval()
+    r_in, r_w, r_b, bal_b = ns_gpt["get_micro_inputs"]()
+    with torch.no_grad():
+        g_logits, g_weights, g_experts = mod_gpt(r_in, r_w, r_b, bal_b)
+        g_logits_2, g_weights_2, g_experts_2 = mod_gpt(r_in, r_w, r_b, bal_b)
+    assert torch.equal(g_logits, g_logits_2)
+    assert torch.equal(g_weights, g_weights_2)
+    assert torch.equal(g_experts, g_experts_2)
+    sel_gpt = F.softmax(g_logits.float(), dim=-1) + bal_b.float()
+    chosen_sel_gpt = sel_gpt.gather(-1, g_experts)
+    assert torch.all(chosen_sel_gpt[:, :-1] >= chosen_sel_gpt[:, 1:])
+    expected_exp_gpt = torch.topk(sel_gpt, k=mod_gpt.top_k, dim=-1, sorted=True).indices.long()
+    assert torch.equal(g_experts, expected_exp_gpt)
+
+
+# ---------------------------------------------------------------------------
+# 8. P0 & P1 Due-Diligence Audit Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_halobench_transfer_class_taxonomy_hybrid_policy_and_spec_contracts() -> None:
+    targets = build_halo_unfused_targets()
+
+    expected_transfer_class = {
+        "inkling2_topk_router": "structural_ood",
+        "ep_group_limited_topk": "structural_ood",
+        "muse_spark_residual_gate": "in_family_transfer",
+        "gptoss_biased_router": "structural_ood",
+        "divergences_reverse_kl": "in_family_transfer",
+        "divergences_generalized_jsd": "in_family_transfer",
+        "divergences_teacher_topk_loss": "structural_ood",
+        "head_logprobs_softcap_tile": "in_family_transfer",
+        "nemotron_h_grouped_chunk_scan": "structural_ood",
+        "fla_chunk_bwd_dqkwg_torch": "structural_ood",
+        "zaya_doc_causal_cca_conv": "structural_ood",
+        "qwen4exp_doc_short_conv": "structural_ood",
+        "inkling2_message_gate": "rediscovery_oracle",
+        "inkling2_block_attn_res": "rediscovery_oracle",
+        "dense_bf16_gemm_mlp_proj": "negative_control",
+        "dense_fp32_lm_head_gemm": "negative_control",
+    }
+    assert set(expected_transfer_class.keys()) == set(targets.keys())
+    for tid, expected_tc in expected_transfer_class.items():
+        assert targets[tid].transfer_class == expected_tc, f"{tid}: {targets[tid].transfer_class} != {expected_tc}"
+
+    expected_hybrid_true = {
+        "inkling2_topk_router",
+        "gptoss_biased_router",
+        "inkling2_message_gate",
+        "inkling2_block_attn_res",
+        "fla_chunk_bwd_dqkwg_torch",
+        "nemotron_h_grouped_chunk_scan",
+        "zaya_doc_causal_cca_conv",
+    }
+    for tid, target in targets.items():
+        expected_h = tid in expected_hybrid_true
+        assert target.allow_hybrid_cublas_triton is expected_h, (
+            f"{tid}: allow_hybrid_cublas_triton={target.allow_hybrid_cublas_triton}, expected {expected_h}"
+        )
+        req = target.to_cli_request(budget=TIER_A_BUDGET_SPEC)
+        assert req["allow_hybrid_cublas_triton"] is expected_h
+
+    # Negative controls MUST have allow_hybrid_cublas_triton=False, and ZygoteCandidateEvaluator must forward per-op policy
+    seen_hybrid: dict[str, bool] = {}
+
+    class _HybridSpyPool:
+        def verify_tiered(self, **kwargs: Any) -> dict[str, Any]:
+            seen_hybrid[current_tid] = bool(kwargs["allow_hybrid_cublas_triton"])
+            return {"passed": True, "tier2": {"speedup_vs_baseline": 1.1}}
+
+    ev = ZygoteCandidateEvaluator(_HybridSpyPool())
+    for current_tid in ("inkling2_topk_router", "dense_bf16_gemm_mlp_proj", "muse_spark_residual_gate"):
+        ev.evaluate(
+            target=targets[current_tid],
+            candidate_code="class ModelNew: pass",
+            seed_code=None,
+            seed=0,
+            budget=TIER_A_BUDGET_SPEC,
+        )
+    assert seen_hybrid == {
+        "inkling2_topk_router": True,
+        "dense_bf16_gemm_mlp_proj": False,
+        "muse_spark_residual_gate": False,
+    }
+
+    # Packed-doc OperatorSpecs must declare doc_boundary_arg AND optional=True on the boundary TensorArgSpec
+    for tid, b_arg in (
+        ("fla_chunk_bwd_dqkwg_torch", "cu_seqlens"),
+        ("zaya_doc_causal_cca_conv", "position_ids"),
+        ("qwen4exp_doc_short_conv", "starts"),
+    ):
+        spec = targets[tid].operator_spec
+        assert spec.doc_boundary_arg == b_arg
+        t_arg = next(a for a in spec.tensor_args if a.name == b_arg)
+        assert t_arg.optional is True
+
+    # divergences_* must use model_init_kwargs and have scalar_args=()
+    for tid in ("divergences_reverse_kl", "divergences_generalized_jsd", "divergences_teacher_topk_loss"):
+        spec = targets[tid].operator_spec
+        assert spec.scalar_args == ()
+        assert "temperature" in spec.model_init_kwargs
+
+
+def test_zero_prompt_leak_abstain_guard_code_extraction_and_crash_calibration() -> None:
+    targets = build_halo_unfused_targets()
+    neg = targets["dense_bf16_gemm_mlp_proj"]
+    pos = targets["muse_spark_residual_gate"]
+
+    sys_neg, usr_neg = build_halobench_prompts(neg, budget=TIER_A_BUDGET_SPEC, round_idx=0, role="outer_seed")
+    sys_pos, usr_pos = build_halobench_prompts(pos, budget=TIER_A_BUDGET_SPEC, round_idx=0, role="outer_seed")
+
+    # Zero prompt leak: identical neutral roofline abstention instruction for negative control AND non-negative op
+    assert sys_neg == sys_pos
+    for forbidden_tool in ("validate_strategist_plan", "check_kernel_ast", "profile_kernel", "submit_kernel"):
+        assert forbidden_tool not in sys_neg
+        assert forbidden_tool not in usr_neg
+    rule_neg = [ln for ln in usr_neg.splitlines() if "Roofline abstention rule:" in ln]
+    rule_pos = [ln for ln in usr_pos.splitlines() if "Roofline abstention rule:" in ln]
+    assert len(rule_neg) == 1 and rule_neg == rule_pos
+    assert "NOTE: If cuBLAS / eager TensorCore is already roofline-optimal" not in usr_neg
+
+    # False-positive abstain guard: mentioning ABSTAIN_CUBLAS_OPTIMAL in prose before a valid class ModelNew is NOT abstaining!
+    valid_with_prose = (
+        f"I considered `{ABSTAIN_SENTINEL}`, but fusing the epilogue wins.\n"
+        "```python\n"
+        "import torch.nn as nn\n"
+        "class ModelNew(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        return x\n"
+        "```\n"
+        "```python\n"
+        "# trailing helper snippet\n"
+        "x = 1\n"
+        "```\n"
+    )
+    assert _is_abstain_response(valid_with_prose) is False
+    extracted = _extract_model_new_source(valid_with_prose)
+    assert extracted is not None and "class ModelNew(nn.Module):" in extracted
+    assert "trailing helper snippet" not in extracted
+
+    # Standalone sentinel with no class ModelNew IS abstaining; inline mention without standalone line is NOT
+    assert _is_abstain_response(f"cuBLAS saturates TensorCores.\n\n`{ABSTAIN_SENTINEL}`\n") is True
+    assert _is_abstain_response(f"We should not emit {ABSTAIN_SENTINEL} for this fusion op.") is False
+
+    # Negative-control calibration: crashing SyntaxError (spd=0.0, abstained=False) MUST score 0.0 (NOT 1.0)!
+    crash_events = [
+        CandidateTraceEvent(
+            arm="arm_a_frontier_alone",
+            target_id="dense_bf16_gemm_mlp_proj",
+            candidate_id="crash_0",
+            elapsed_wall_s=5.0,
+            passed_parity=False,
+            speedup=0.0,
+            failure_boundary="SyntaxError: invalid syntax",
+            seed=42,
+            abstained=False,
+        ),
+        CandidateTraceEvent(
+            arm="arm_b_frontier_plus_kernelforge_ft",
+            target_id="dense_bf16_gemm_mlp_proj",
+            candidate_id="abstain_0",
+            elapsed_wall_s=3.0,
+            passed_parity=False,
+            speedup=0.0,
+            failure_boundary="abstained_cublas_optimal",
+            seed=42,
+            abstained=True,
+        ),
+        CandidateTraceEvent(
+            arm="arm_c_frontier_plus_inkling_base",
+            target_id="dense_bf16_gemm_mlp_proj",
+            candidate_id="pass_fast_0",
+            elapsed_wall_s=4.0,
+            passed_parity=True,
+            speedup=1.05,
+            seed=42,
+            abstained=False,
+        ),
+    ]
+    summary = summarize_benchmark_traces(
+        {
+            "budget": TIER_A_BUDGET_SPEC.to_dict(),
+            "target_ids": ["dense_bf16_gemm_mlp_proj"],
+            "events": [e.to_dict() for e in crash_events],
+        }
+    )
+    neg_arms = summary["multiseed_summary"]["negative_control_calibration"]["arms"]
+    assert neg_arms["arm_a_frontier_alone"]["calibration_rate"] == 0.0
+    assert neg_arms["arm_a_frontier_alone"]["failed_attempt_runs"] == 1
+    assert neg_arms["arm_b_frontier_plus_kernelforge_ft"]["calibration_rate"] == 1.0
+    assert neg_arms["arm_c_frontier_plus_inkling_base"]["calibration_rate"] == 1.0
+
+
+def test_broken_round0_seed_code_poison_pill_and_prewarm_and_default_shared_r0() -> None:
+    targets = build_halo_unfused_targets()
+    target = targets["muse_spark_residual_gate"]
+    base_code = target.reference_code.replace("class Model(", "class ModelNew(")
+
+    # Check default max_rounds=24 and share_round0_seed=True
+    sig = inspect.signature(run_halobench_3arm)
+    assert sig.parameters["max_rounds"].default == 24
+    assert sig.parameters["share_round0_seed"].default is True
+
+    def _frontier_fn(_t, _seed, _role, call_idx):
+        code = f"# BROKEN_R0_CODE_{call_idx}\n{base_code}"
+        return GenerationResult(
+            text=f"```python\n{code}\n```",
+            code=code,
+            in_uncached=1000,
+            out_tokens=200,
+            latency_s=1.0,
+        )
+
+    def _local_fn(_t, _seed, _arm, call_idx):
+        code = f"# LOCAL_PASS_CODE_{call_idx}\n{base_code}"
+        return GenerationResult(
+            text=f"```python\n{code}\n```",
+            code=code,
+            local_tokens=400,
+            latency_s=0.3,
+        )
+
+    def _eval_fn(_t, cand_code, _seed, _call_idx):
+        if "BROKEN_R0_CODE" in cand_code:
+            return EvaluationResult(
+                passed_parity=False,
+                speedup=0.0,
+                verify_s=0.2,
+                diagnostic_xml="<diagnostics>R0_CRASH</diagnostics>",
+                failure_boundary="RuntimeError: broken R0",
+            )
+        return EvaluationResult(
+            passed_parity=True,
+            speedup=1.60,
+            hbm_saved_gib=0.5,
+            verify_s=0.2,
+            diagnostic_xml="<diagnostics>LOCAL_OK</diagnostics>",
+        )
+
+    fg = MockFrontierGenerator(_frontier_fn)
+    ev = MockCandidateEvaluator(_eval_fn)
+    ledger = run_halobench_3arm(
+        targets={"muse_spark_residual_gate": target},
+        budget=TIER_A_BUDGET_SPEC,
+        seeds=(42, 43),
+        arms=("arm_a_frontier_alone", "arm_b_frontier_plus_kernelforge_ft", "arm_c_frontier_plus_inkling_base"),
+        frontier_generator=fg,
+        local_ft_generator=MockLocalGenerator(_local_fn),
+        local_base_generator=MockLocalGenerator(_local_fn),
+        evaluator=ev,
+        max_rounds=3,
+    )
+
+    # Pre-warm called ONCE for the target BEFORE all seeds/arms!
+    assert len(ev.prewarm_calls) == 1
+    assert ev.prewarm_calls[0]["target_id"] == "muse_spark_residual_gate"
+
+    # Default share_round0_seed=True -> outer_seed called once per seed (2 total across 3 arms!)
+    assert ledger["runner_metadata"]["share_round0_seed"] is True
+    assert len([c for c in fg.calls if c["role"] == "outer_seed"]) == 2
+
+    # Broken Round-0 poison pill guard: EVERY Round-1 call MUST receive seed_code=None (NEVER BROKEN_R0_CODE!),
+    # and once LOCAL_PASS_CODE passes on Round 1, Round 2 receives that passing code as seed_code!
+    local_eval_calls = [c for c in ev.calls if "LOCAL_PASS_CODE" in c["candidate_code"]]
+    assert len(local_eval_calls) == 8  # 2 seeds * 2 local arms * 2 inner rounds
+    for idx in range(0, len(local_eval_calls), 2):
+        r1_call = local_eval_calls[idx]
+        r2_call = local_eval_calls[idx + 1]
+        assert r1_call["seed_code"] is None, f"Broken Round-0 leaked into seed_code: {r1_call['seed_code']}"
+        assert r2_call["seed_code"] is not None and "LOCAL_PASS_CODE" in r2_call["seed_code"]
+        assert "BROKEN_R0_CODE" not in r2_call["seed_code"]
+
+
+def test_hbm_sign_inversion_tier2_diagnostics_and_prewarm_baseline_forwarding() -> None:
+    targets = build_halo_unfused_targets()
+    target = targets["muse_spark_residual_gate"]
+
+    # 1. Raw candidate consumed hbm.saved_hbm_bytes WITHOUT ref_hbm_bytes/hbm_delta_saved_bytes MUST give hbm_saved_gib=0.0!
+    prewarm_calls: list[dict[str, Any]] = []
+
+    class _RawHbmPool:
+        eval_timeout_s = 40.0
+
+        def prewarm_baseline(self, ref_code: str, **kwargs: Any) -> dict[str, Any]:
+            prewarm_calls.append({"ref_len": len(ref_code), **kwargs})
+            return {"warmed": True}
+
+        def verify_tiered(self, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "passed": True,
+                "tier2": {
+                    "passed": True,
+                    "speedup_vs_baseline": 1.5,
+                    "hbm": {"passed": True, "saved_hbm_bytes": 4 * (1024**3)},
+                },
+            }
+
+    ev_raw = ZygoteCandidateEvaluator(_RawHbmPool(), eval_timeout_s=120.0)
+    ev_raw.prewarm_target(target, TIER_A_BUDGET_SPEC)
+    assert len(prewarm_calls) == 1
+    assert prewarm_calls[0]["timeout_s"] >= 180.0
+    assert prewarm_calls[0]["compiled_ref_mode"] == TIER_A_BUDGET_SPEC.compiled_ref_mode
+
+    raw_res = ev_raw.evaluate(
+        target=target,
+        candidate_code="class ModelNew: pass",
+        seed_code=None,
+        seed=0,
+        budget=TIER_A_BUDGET_SPEC,
+    )
+    assert raw_res.hbm_saved_gib == 0.0
+    assert raw_res.cand_hbm_gib == pytest.approx(4.0)
+
+    # 2. Ref > cand computes positive reduction; cand > ref clamps at 0.0 (never negative!)
+    class _RefMinusCandPool:
+        def __init__(self, ref_gib: float, cand_gib: float) -> None:
+            self.ref_gib = ref_gib
+            self.cand_gib = cand_gib
+
+        def verify_tiered(self, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "passed": True,
+                "tier2": {
+                    "passed": True,
+                    "speedup_vs_baseline": 1.5,
+                    "hbm": {
+                        "passed": True,
+                        "ref_hbm_bytes": int(self.ref_gib * (1024**3)),
+                        "saved_hbm_bytes": int(self.cand_gib * (1024**3)),
+                    },
+                },
+            }
+
+    pos_res = ZygoteCandidateEvaluator(_RefMinusCandPool(3.5, 1.0)).evaluate(
+        target=target, candidate_code="class ModelNew: pass", seed_code=None, seed=0, budget=TIER_A_BUDGET_SPEC
+    )
+    assert pos_res.hbm_saved_gib == pytest.approx(2.5)
+    assert pos_res.cand_hbm_gib == pytest.approx(1.0)
+
+    worse_res = ZygoteCandidateEvaluator(_RefMinusCandPool(1.0, 2.5)).evaluate(
+        target=target, candidate_code="class ModelNew: pass", seed_code=None, seed=0, budget=TIER_A_BUDGET_SPEC
+    )
+    assert worse_res.hbm_saved_gib == 0.0
+    assert worse_res.cand_hbm_gib == pytest.approx(2.5)
+
+    # 3. Tier-2 failure details (steady_state_recompiles, hbm.violations, backward_check.error) surfaced!
+    class _Tier2FailPool:
+        def verify_tiered(self, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "passed": False,
+                "failed_tier": 2,
+                "tier2": {
+                    "passed": False,
+                    "steady_state_recompiles": 3,
+                    "zero_recompile_passed": False,
+                    "hbm": {"passed": False, "violations": ["cpu_offload_detected"]},
+                    "backward_check": {"passed": False, "error": "grad mismatch 0.25"},
+                },
+            }
+
+    t2_fail = ZygoteCandidateEvaluator(_Tier2FailPool()).evaluate(
+        target=target, candidate_code="class ModelNew: pass", seed_code=None, seed=0, budget=TIER_A_BUDGET_SPEC
+    )
+    assert t2_fail.passed_parity is False
+    assert "steady_state_recompiles=3" in t2_fail.failure_boundary
+    assert "cpu_offload_detected" in t2_fail.failure_boundary
+    assert "grad mismatch 0.25" in t2_fail.failure_boundary
+    assert "steady_state_recompiles=3" in t2_fail.diagnostic_xml
+
+
+def test_openai_frontier_generator_urls_gemini_key_and_reasoning_params(monkeypatch: pytest.MonkeyPatch) -> None:
+    target = build_halo_unfused_targets()["muse_spark_residual_gate"]
+    cand_code = target.reference_code.replace("class Model(", "class ModelNew(")
+
+    # 1. URL resolution & Gemini key priority EVEN WHEN OPENAI_API_KEY is set!
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-should-not-go-to-gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-key-preferred")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key-preferred")
+
+    gen_gpt = OpenAIFrontierGenerator(model="gpt-5")
+    assert gen_gpt.base_url == OPENAI_API_BASE_URL
+    assert gen_gpt.api_key == "sk-openai-should-not-go-to-gemini"
+
+    gen_o3 = OpenAIFrontierGenerator(model="o3-mini")
+    assert gen_o3.base_url == OPENAI_API_BASE_URL
+
+    gen_or = OpenAIFrontierGenerator(model="anthropic/claude-3.7-sonnet")
+    assert gen_or.base_url == OPENROUTER_API_BASE_URL
+    assert gen_or.api_key == "or-key-preferred"
+
+    gen_gem = OpenAIFrontierGenerator(model="gemini-3.1-pro-preview")
+    assert gen_gem.base_url == GEMINI_OPENAI_BASE_URL
+    assert gen_gem.api_key == "gem-key-preferred"
+
+    # Also falls back to GOOGLE_API_KEY when GEMINI_API_KEY is unset (still never sends OPENAI_API_KEY!)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GOOGLE_API_KEY", "google-key-fallback")
+    gen_gem2 = OpenAIFrontierGenerator(model="gemini-2.5-pro")
+    assert gen_gem2.api_key == "google-key-fallback"
+
+    # 2. OpenAI reasoning models send max_completion_tokens (not max_tokens) and omit temperature!
+    seen_reqs: list[dict[str, Any]] = []
+    fake_completion = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=f"```python\n{cand_code}\n```"))],
+        usage=SimpleNamespace(prompt_tokens=100, completion_tokens=50, prompt_tokens_details=None),
+    )
+
+    async def _fake_chat(_client: Any, **kwargs: Any) -> Any:
+        seen_reqs.append(dict(kwargs))
+        return fake_completion
+
+    fake_client = SimpleNamespace(close=AsyncMock())
+    with (
+        patch("halo.inference.openai_client.build_openai_client", return_value=fake_client),
+        patch("halo.inference.openai_client.chat_completion", new=_fake_chat),
+    ):
+        gen_gpt.generate(system_prompt="sys", user_prompt="usr", seed=7, role="outer_seed", target=target)
+    assert len(seen_reqs) == 1
+    assert "max_completion_tokens" in seen_reqs[0]
+    assert "max_tokens" not in seen_reqs[0]
+    assert "temperature" not in seen_reqs[0]
+
+
+def test_interrupted_arm_resume_dedup_multiseed_budget_survivorship_geomean_and_bf16_snapshot(
+    tmp_path: Path,
+) -> None:
+    targets = build_halo_unfused_targets()
+    t1 = targets["muse_spark_residual_gate"]
+    t2 = targets["inkling2_topk_router"]
+
+    # 1. Interrupted-arm resume deduplication: crashed partial Arm B events (no arm_done) are discarded on resume!
+    trace_path = tmp_path / "interrupted_traces.jsonl"
+    arm_a_done_ev = CandidateTraceEvent(
+        arm="arm_a_frontier_alone",
+        target_id=t1.target_id,
+        candidate_id="a_completed_0",
+        elapsed_wall_s=5.0,
+        passed_parity=True,
+        speedup=1.30,
+        seed=42,
+    )
+    arm_b_crashed_ev = CandidateTraceEvent(
+        arm="arm_b_frontier_plus_kernelforge_ft",
+        target_id=t1.target_id,
+        candidate_id="b_partial_crash_stale",
+        elapsed_wall_s=4.0,
+        passed_parity=True,
+        speedup=9.99,  # stale crashed event that MUST NOT survive resume!
+        seed=42,
+    )
+    trace_path.write_text(
+        "\n".join(
+            [
+                json.dumps({"record_type": "event", "event": arm_a_done_ev.to_dict()}),
+                json.dumps({"record_type": "arm_done", "target_id": t1.target_id, "seed": 42, "arm": "arm_a_frontier_alone"}),
+                json.dumps({"record_type": "event", "event": arm_b_crashed_ev.to_dict()}),
+                '{"record_type": "event", "truncated_crash_line',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    ledger = run_halobench_3arm(
+        targets={t1.target_id: t1},
+        budget=TIER_A_BUDGET_SPEC,
+        seeds=(42,),
+        arms=("arm_a_frontier_alone", "arm_b_frontier_plus_kernelforge_ft"),
+        frontier_generator=MockFrontierGenerator(),
+        local_ft_generator=MockLocalGenerator(),
+        evaluator=MockCandidateEvaluator(),
+        max_rounds=2,
+        trace_jsonl_path=trace_path,
+        resume=True,
+    )
+    assert [t1.target_id, 42, "arm_a_frontier_alone"] in ledger["runner_metadata"]["skipped_resumed_runs"]
+    assert [t1.target_id, 42, "arm_b_frontier_plus_kernelforge_ft"] in ledger["runner_metadata"]["executed_runs"]
+    arm_b_ledger = ledger["targets"][t1.target_id]["arms"]["arm_b_frontier_plus_kernelforge_ft"]
+    # Stale 9.99x crashed partial event was discarded; only fresh 2 rounds of Arm B exist!
+    assert arm_b_ledger["within_budget_events"] == 2
+    assert arm_b_ledger["outcome_quality"]["best_speedup"] == pytest.approx(1.4)
+
+    # 2. Multi-seed budget slicing in summarize_benchmark_traces: 3 seeds x $0.30 ($0.90 total) MUST NOT be truncated under $0.50 cap!
+    per_seed_cap = MatchedBudgetSpec(
+        max_wall_clock_s=180.0,
+        max_total_usd=0.50,
+        frontier_in_uncached_per_mtok_usd=3.0,
+        frontier_out_per_mtok_usd=15.0,
+        gpu_hourly_usd=0.0,
+    )
+    # 20,000 output tokens at $15/1M = $0.30 per seed (< $0.50 cap per seed, $0.90 total across 3 seeds!)
+    ms_events = [
+        CandidateTraceEvent(
+            arm="arm_a_frontier_alone",
+            target_id=t1.target_id,
+            candidate_id=f"s{s}_a",
+            elapsed_wall_s=10.0,
+            passed_parity=True,
+            speedup=1.50,
+            frontier_out=20_000,
+            seed=s,
+        )
+        for s in (42, 43, 44)
+    ] + [
+        # On t2: Arm A fails parity (0.0) while passing t1 (1.50) -> survivorship-free effective geomean < passing geomean!
+        CandidateTraceEvent(
+            arm="arm_a_frontier_alone",
+            target_id=t2.target_id,
+            candidate_id=f"s{s}_a_fail",
+            elapsed_wall_s=10.0,
+            passed_parity=False,
+            speedup=0.0,
+            frontier_out=10_000,
+            seed=s,
+        )
+        for s in (42, 43, 44)
+    ]
+    ms_summary = summarize_benchmark_traces(
+        {
+            "budget": per_seed_cap.to_dict(),
+            "target_ids": [t1.target_id, t2.target_id],
+            "events": [e.to_dict() for e in ms_events],
+        }
+    )
+    t1_arm_a = ms_summary["targets"][t1.target_id]["arms"]["arm_a_frontier_alone"]
+    assert t1_arm_a["within_budget_events"] == 3  # ALL 3 seeds retained, NOT truncated to 1!
+    assert t1_arm_a["dollar_cost"]["all_in_usd"] == pytest.approx(0.90, abs=1e-4)
+    assert set(ms_summary["targets"][t1.target_id]["per_seed"].keys()) == {"42", "43", "44"}
+
+    # Survivorship-free effective geomean vs passing-only geomean
+    core_a = ms_summary["multiseed_summary"]["overall_core"]["arms"]["arm_a_frontier_alone"]
+    assert core_a["geomean_speedup_passing"] == pytest.approx(1.50, abs=1e-4)
+    assert core_a["effective_geomean_all_with_baseline_fallback"] == pytest.approx((1.50**0.5), abs=1e-4)
+    assert core_a["pass_weighted_geomean_speedup"] == pytest.approx(0.75, abs=1e-4)
+    assert core_a["effective_geomean_all_with_baseline_fallback"] < core_a["geomean_speedup_passing"]
+
+    # 3. Paid over-budget spend is recorded (within_budget=False) and surfaced in incurred_all_in_usd without inflating within-budget!
+    tight_budget = MatchedBudgetSpec(max_wall_clock_s=4.5, max_total_usd=0.05)
+
+    def _slow_frontier(target_arg, _seed, _role, _call_idx):
+        code = target_arg.reference_code.replace("class Model(", "class ModelNew(")
+        return GenerationResult(
+            text=f"```python\n{code}\n```",
+            code=code,
+            in_uncached=1000,
+            out_tokens=500,
+            latency_s=2.0,
+        )
+
+    over_ledger = run_halobench_3arm(
+        targets={t1.target_id: t1},
+        budget=tight_budget,
+        seeds=(42,),
+        arms=("arm_a_frontier_alone",),
+        frontier_generator=MockFrontierGenerator(_slow_frontier),
+        evaluator=MockCandidateEvaluator(),
+        max_rounds=5,
+    )
+    over_arm_a = over_ledger["targets"][t1.target_id]["arms"]["arm_a_frontier_alone"]
+    assert over_arm_a["within_budget_events"] == 1
+    assert over_arm_a["over_budget_events"] == 1
+    assert over_arm_a["dollar_cost"]["incurred_all_in_usd"] > over_arm_a["dollar_cost"]["all_in_usd"]
+
+    # 4. LocalInklingCandidateGenerator bf16 snapshot restoration (zero W + BA - BA drift) + warmup()
+    class _FakeLoRALayer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.base_layer = nn.Linear(16, 16, bias=False, dtype=torch.bfloat16)
+            torch.manual_seed(0)
+            with torch.no_grad():
+                self.base_layer.weight.copy_(torch.randn(16, 16, dtype=torch.bfloat16))
+            self.delta = torch.randn(16, 16, dtype=torch.bfloat16) * 0.13
+
+        def get_base_layer(self) -> nn.Module:
+            return self.base_layer
+
+        def merge(self) -> None:
+            with torch.no_grad():
+                self.base_layer.weight.add_(self.delta)
+
+        def unmerge(self) -> None:
+            with torch.no_grad():
+                self.base_layer.weight.sub_(self.delta)
+
+    class _FakeCompiledPeftModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layer = _FakeLoRALayer()
+
+        def merge_adapter(self) -> None:
+            self.layer.merge()
+
+        def unmerge_adapter(self) -> None:
+            self.layer.unmerge()
+
+        @contextlib.contextmanager
+        def disable_adapter(self) -> Any:
+            yield
+
+    peft_model = _FakeCompiledPeftModel()
+    initial_w = peft_model.layer.base_layer.weight.detach().clone()
+    warmup_calls: list[int] = []
+
+    class _FakeLocalCompiledGen:
+        def __init__(self, model: Any) -> None:
+            self.model = model
+            self.batch_size = 1
+            self.max_tokens_override = 2560
+
+        def get_generation_summary(self) -> dict[str, Any]:
+            return {"overall": {"total_gen_tokens": 100}}
+
+        def __call__(self, prompts: list[str]) -> list[str]:
+            warmup_calls.append(len(prompts))
+            return ["```python\nclass ModelNew:\n    pass\n```"] * len(prompts)
+
+    fake_gen_inst = _FakeLocalCompiledGen(peft_model)
+    ft_wrap = LocalInklingCandidateGenerator(generator=fake_gen_inst, compile_decode_mode="default")
+    base_wrap = LocalInklingCandidateGenerator(
+        generator=fake_gen_inst, compile_decode_mode="default", use_base_via_disable_adapter=True
+    )
+    ft_wrap.warmup(batch_size=2)
+    assert warmup_calls == [2]
+    # Calling warmup again is a no-op!
+    ft_wrap.warmup(batch_size=2)
+    assert warmup_calls == [2]
+
+    # Toggle merge/unmerge 10 times: base weights must remain BIT-EXACT (zero bf16 W + BA - BA drift!)
+    for _ in range(10):
+        ft_wrap.generate(system_prompt="sys", user_prompt="u", seed=1, arm="arm_b_frontier_plus_kernelforge_ft", target=t1)
+        base_wrap.generate(system_prompt="sys", user_prompt="u", seed=1, arm="arm_c_frontier_plus_inkling_base", target=t1)
+        assert torch.equal(peft_model.layer.base_layer.weight, initial_w)
 
 
 if __name__ == "__main__":

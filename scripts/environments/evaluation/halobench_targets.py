@@ -35,7 +35,6 @@ import torch
 from halo.environments.tasks.kernelforge.custom_op import (
     OperatorSpec,
     OutputSpec,
-    ScalarArgSpec,
     TensorArgSpec,
     WarmupShapeBucket,
 )
@@ -110,6 +109,7 @@ class HaloBenchmarkTarget:
     tier_b_gpus: int | None = None
     already_compiled_in_base: bool = False
     expected_cublas_win: bool = False
+    allow_hybrid_cublas_triton: bool = False
     isolation_required: bool = False
     base_commit: str = HALOBENCH_BASE_COMMIT
 
@@ -149,6 +149,7 @@ class HaloBenchmarkTarget:
             "tier_b_gpus": self.tier_b_gpus,
             "already_compiled_in_base": self.already_compiled_in_base,
             "expected_cublas_win": self.expected_cublas_win,
+            "allow_hybrid_cublas_triton": self.allow_hybrid_cublas_triton,
             "isolation_required": self.isolation_required,
             "base_commit": self.base_commit,
         }
@@ -166,7 +167,10 @@ _TOPK_WEIGHT_NORM_EPS = 1e-20
 
 
 class Model(nn.Module):
-    """Verbatim reference for halo.models.families.inkling2._router_forward (2e91de0e L23, L36-45)."""
+    """Verbatim reference for halo.models.families.inkling2._router_forward (2e91de0e L23, L36-45).
+
+    Uses canonical descending top-k order (sorted=True) for deterministic elementwise parity.
+    """
 
     def __init__(self, top_k: int = 8, routed_scaling_factor: float = 2.5):
         super().__init__()
@@ -183,7 +187,7 @@ class Model(nn.Module):
         flat = hidden_states.float().reshape(-1, hidden_dim)
         logits = F.linear(flat, weight.float())
         scores = torch.sigmoid(logits)
-        indices = torch.topk(scores + e_score_correction_bias.float(), self.top_k, dim=-1, sorted=False).indices
+        indices = torch.topk(scores + e_score_correction_bias.float(), self.top_k, dim=-1, sorted=True).indices
         weights = scores.gather(1, indices)
         weights = weights / (weights.sum(dim=-1, keepdim=True) + _TOPK_WEIGHT_NORM_EPS)
         return logits, weights * self.routed_scaling_factor, indices
@@ -214,7 +218,10 @@ import torch.nn as nn
 
 
 class Model(nn.Module):
-    """Verbatim reference for EPGroupLimitedMoELayerBase._group_limited_topk (2e91de0e L109-139, routing L125-173)."""
+    """Verbatim reference for EPGroupLimitedMoELayerBase._group_limited_topk (2e91de0e L109-139, routing L125-173).
+
+    Uses canonical descending top-k order (sorted=True) on final expert selection for deterministic elementwise parity.
+    """
 
     def __init__(
         self,
@@ -251,7 +258,7 @@ class Model(nn.Module):
                 group_mask.unsqueeze(-1).expand(-1, self.n_group, experts_per_group).reshape(-1, num_experts)
             )
             scores_for_select = scores_for_select.masked_fill(~score_mask.bool(), float("-inf"))
-        topk_indices = torch.topk(scores_for_select, k=self.top_k, dim=-1, sorted=False)[1]
+        topk_indices = torch.topk(scores_for_select, k=self.top_k, dim=-1, sorted=True)[1]
         topk_weights = scores.gather(1, topk_indices)
         if self.norm_topk_prob:
             topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + self.eps)
@@ -330,7 +337,10 @@ import torch.nn.functional as F
 
 
 class Model(nn.Module):
-    """Verbatim reference for EPGptOssMoELayer._route_with_bias + _biased_route (2e91de0e L82-95, routing L109-154)."""
+    """Verbatim reference for EPGptOssMoELayer._route_with_bias + _biased_route (2e91de0e L82-95, routing L109-154).
+
+    Uses canonical descending top-k order (sorted=True) for deterministic elementwise parity.
+    """
 
     def __init__(self, top_k: int = 4):
         super().__init__()
@@ -345,7 +355,7 @@ class Model(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         logits = F.linear(router_input, router_weight, router_bias.to(router_input.dtype))
         probs = F.softmax(logits.float(), dim=-1)
-        _, experts = torch.topk(probs.detach() + balancing_bias.float(), self.top_k, dim=-1)
+        _, experts = torch.topk(probs.detach() + balancing_bias.float(), self.top_k, dim=-1, sorted=True)
         weights = F.softmax(logits.float().gather(-1, experts), dim=-1)
         return logits, weights, experts.long()
 
@@ -704,7 +714,7 @@ class Model(nn.Module):
         decay_chunk = _segment_sum(F.pad(A_cumsum[:, :, :, -1], (1, 0)))
         joined = torch.cat([previous, states], dim=1)
         new_states = torch.einsum("bzch,bzhpn->bchpn", torch.exp(decay_chunk).transpose(1, 3), joined)
-        states, final_state = new_states[:, :-1], new_states[:, -1]
+        states, final_state = new_states[:, :-1], new_states[:, -1].contiguous().clone()
 
         grouped_states = states.reshape(batch, chunks, groups, heads_per_group, head_dim, state_size)
         y_off = (
@@ -712,7 +722,8 @@ class Model(nn.Module):
             * torch.exp(A_cumsum).permute(0, 2, 3, 1)[..., None]
         )
         output = (y_diag + y_off).reshape(batch, -1, heads, head_dim) + residual
-        return (output[:, :length] if pad_size > 0 else output), final_state
+        out_trimmed = output[:, :length].contiguous().clone() if pad_size > 0 else output.contiguous()
+        return out_trimmed, final_state
 
 
 def get_init_inputs():
@@ -1193,7 +1204,7 @@ class Model(nn.Module):
         hidden_size = stacked_states.shape[-1]
         queries = query.float().view(-1, hidden_size)
         weights = (stacked_states @ queries.T * (hidden_size**-0.5)).softmax(dim=-2)
-        return (weights.transpose(-1, -2) @ stacked_states).unbind(-2)
+        return tuple(t.contiguous().clone() for t in (weights.transpose(-1, -2) @ stacked_states).unbind(-2))
 
 
 def get_init_inputs():
@@ -1373,6 +1384,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                     ),
                 ),
                 batch_invariance=True,
+                model_init_kwargs={"top_k": 8, "routed_scaling_factor": 2.5},
                 description="Fused Inkling-2 fp32 router projection, sigmoid, biased top-k selection, and renorm.",
             ),
             reference_code=_REF_INKLING2_TOPK_ROUTER,
@@ -1381,10 +1393,11 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                 "for very large E>=1024 cuBLAS GEMM + CUB radix-select dominates."
             ),
             bucket="moe_routing_gates",
-            transfer_class="in_family_transfer",
+            transfer_class="structural_ood",
             diff_mode="differentiable_fb",
             tier_b_compare_row="inkling2-mini-sft-lora-1gpu",
             tier_b_gpus=1,
+            allow_hybrid_cublas_triton=True,
         ),
         HaloBenchmarkTarget(
             target_id="ep_group_limited_topk",
@@ -1439,6 +1452,14 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                     ),
                 ),
                 batch_invariance=True,
+                model_init_kwargs={
+                    "top_k": 8,
+                    "n_group": 4,
+                    "topk_group": 2,
+                    "routed_scaling_factor": 2.5,
+                    "norm_topk_prob": True,
+                    "eps": 1e-20,
+                },
                 description="Fused group-limited sigmoid router top-k selection and unbiased renormalization.",
             ),
             reference_code=_REF_EP_GROUP_LIMITED_TOPK,
@@ -1447,7 +1468,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                 "CUB radix-select overtakes once E>=1024 spills registers."
             ),
             bucket="moe_routing_gates",
-            transfer_class="in_family_transfer",
+            transfer_class="structural_ood",
             diff_mode="differentiable_fb",
             tier_b_compare_row="nemotron-3.5-lightning-sft-ep8",
             tier_b_gpus=8,
@@ -1491,6 +1512,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                     ),
                 ),
                 batch_invariance=True,
+                model_init_kwargs={"temperature": 0.3, "eps": 1e-3},
                 description="Single-pass fp32 MuseSparkResidualGate eliminating intermediate HBM writes.",
             ),
             reference_code=_REF_MUSE_SPARK_RESIDUAL_GATE,
@@ -1576,6 +1598,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                     ),
                 ),
                 batch_invariance=True,
+                model_init_kwargs={"top_k": 4},
                 description="Fused GPT-OSS biased top-k router with softmax over selected logits.",
             ),
             reference_code=_REF_GPTOSS_BIASED_ROUTER,
@@ -1584,10 +1607,11 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                 "keeping GEMM on cuBLAS/TensorCore avoids regressing the [N, H] x [E, H] matmul."
             ),
             bucket="moe_routing_gates",
-            transfer_class="in_family_transfer",
+            transfer_class="structural_ood",
             diff_mode="differentiable_fb",
             tier_b_compare_row="gpt-oss-20b-sft-ep2",
             tier_b_gpus=2,
+            allow_hybrid_cublas_triton=True,
         ),
         # ---------------- Bucket 2: losses_divergences_heads (4 ops) ----------------
         HaloBenchmarkTarget(
@@ -1622,7 +1646,6 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                     ),
                     TensorArgSpec(name="teacher_logits", dtype="bfloat16", shape_expr=("N_tok", "V")),
                 ),
-                scalar_args=(ScalarArgSpec(name="temperature", py_type="float", default=1.5),),
                 outputs=(
                     OutputSpec(
                         name="kl_per_token", shape_expr="(student_logits.shape[0],)", dtype_expr="torch.float32"
@@ -1631,16 +1654,15 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                 warmup_buckets=(
                     WarmupShapeBucket(
                         shapes={"student_logits": (512, 32768), "teacher_logits": (512, 32768)},
-                        scalar_kwargs={"temperature": 1.5},
                         label="512_v32k",
                     ),
                     WarmupShapeBucket(
                         shapes={"student_logits": (512, 65536), "teacher_logits": (512, 65536)},
-                        scalar_kwargs={"temperature": 1.5},
                         label="512_v64k",
                     ),
                 ),
                 batch_invariance=True,
+                model_init_kwargs={"temperature": 1.5},
                 description="Online vocab-tiled reverse KL with -inf floor without [N, V] fp32 materialization.",
             ),
             reference_code=_REF_DIVERGENCES_REVERSE_KL,
@@ -1686,10 +1708,6 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                     ),
                     TensorArgSpec(name="teacher_logits", dtype="bfloat16", shape_expr=("N_tok", "V")),
                 ),
-                scalar_args=(
-                    ScalarArgSpec(name="temperature", py_type="float", default=1.5),
-                    ScalarArgSpec(name="jsd_beta", py_type="float", default=0.5),
-                ),
                 outputs=(
                     OutputSpec(
                         name="jsd_per_token", shape_expr="(student_logits.shape[0],)", dtype_expr="torch.float32"
@@ -1698,11 +1716,11 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                 warmup_buckets=(
                     WarmupShapeBucket(
                         shapes={"student_logits": (512, 32768), "teacher_logits": (512, 32768)},
-                        scalar_kwargs={"temperature": 1.5, "jsd_beta": 0.5},
                         label="512_v32k",
                     ),
                 ),
                 batch_invariance=True,
+                model_init_kwargs={"temperature": 1.5, "jsd_beta": 0.5},
                 description="Online vocab-tiled generalized JSD using logaddexp without [N, V] fp32 intermediates.",
             ),
             reference_code=_REF_DIVERGENCES_GENERALIZED_JSD,
@@ -1754,10 +1772,6 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                     ),
                     TensorArgSpec(name="teacher_logits", dtype="bfloat16", shape_expr=("N_tok", "V")),
                 ),
-                scalar_args=(
-                    ScalarArgSpec(name="temperature", py_type="float", default=1.5),
-                    ScalarArgSpec(name="topk", py_type="int", default=32),
-                ),
                 outputs=(
                     OutputSpec(
                         name="loss_per_token", shape_expr="(student_logits.shape[0],)", dtype_expr="torch.float32"
@@ -1766,11 +1780,11 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                 warmup_buckets=(
                     WarmupShapeBucket(
                         shapes={"student_logits": (512, 32768), "teacher_logits": (512, 32768)},
-                        scalar_kwargs={"temperature": 1.5, "topk": 32},
                         label="512_v32k_k32",
                     ),
                 ),
                 batch_invariance=True,
+                model_init_kwargs={"temperature": 1.5, "topk": 32},
                 description="Fused teacher top-k selection with exact off-support logsumexp tail bin and forward KL.",
             ),
             reference_code=_REF_DIVERGENCES_TEACHER_TOPK_LOSS,
@@ -1834,6 +1848,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                     ),
                 ),
                 batch_invariance=True,
+                model_init_kwargs={"vocab_start": 0, "inv_t": 1.0, "logit_scale": 1.0, "softcap": 30.0},
                 description="Single-pass online softmax + softcap=30.0 + entropy vocab tile fold.",
             ),
             reference_code=_REF_HEAD_LOGPROBS_SOFTCAP_TILE,
@@ -1842,7 +1857,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                 "the two-pass max/sum reduction into a single register-tiled online sweep without spilling raw."
             ),
             bucket="losses_divergences_heads",
-            transfer_class="structural_ood",
+            transfer_class="in_family_transfer",
             diff_mode="forward_only",
             tier_b_compare_row="gemma4-26b-a4b-offline-grpo-ep8",
             tier_b_gpus=8,
@@ -1903,6 +1918,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                     ),
                 ),
                 batch_invariance=True,
+                model_init_kwargs={"chunk_size": 16, "dt_min": 1e-4, "dt_max": 1e2},
                 description="Grouped Mamba-2 SSD chunk scan with strictly negative A and zero [B, C, L, L, H] materialization.",
             ),
             reference_code=_REF_NEMOTRON_H_GROUPED_CHUNK_SCAN,
@@ -1915,6 +1931,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
             diff_mode="differentiable_fb",
             tier_b_compare_row="nemotron-3.5-lightning-sft-ep8",
             tier_b_gpus=8,
+            allow_hybrid_cublas_triton=True,
         ),
         HaloBenchmarkTarget(
             target_id="fla_chunk_bwd_dqkwg_torch",
@@ -1946,7 +1963,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                     TensorArgSpec(name="w", dtype="bfloat16", shape_expr=("B", "T", "HV", "K")),
                     TensorArgSpec(name="g", dtype="float32", shape_expr=("B", "T", "HV")),
                     TensorArgSpec(name="dv", dtype="bfloat16", shape_expr=("B", "T", "HV", "V")),
-                    TensorArgSpec(name="cu_seqlens", dtype="int64", shape_expr=("N_docs_plus_1",)),
+                    TensorArgSpec(name="cu_seqlens", dtype="int64", shape_expr=("N_docs_plus_1",), optional=True),
                 ),
                 outputs=(
                     OutputSpec(name="dq", shape_expr="tuple(q.shape)", dtype_expr="q.dtype"),
@@ -1972,6 +1989,8 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                     ),
                 ),
                 batch_invariance=True,
+                doc_boundary_arg="cu_seqlens",
+                model_init_kwargs={"chunk_size": 64, "state_v_first": False},
                 description="Packed-document gated delta rule backward kernel producing (dq, dk, dw, dg).",
             ),
             reference_code=_REF_FLA_CHUNK_BWD_DQKWG_TORCH,
@@ -1985,6 +2004,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
             doc_boundary_arg="cu_seqlens",
             tier_b_compare_row="qwen3.5-35b-a3b-sft-ep8",
             tier_b_gpus=8,
+            allow_hybrid_cublas_triton=True,
         ),
         HaloBenchmarkTarget(
             target_id="zaya_doc_causal_cca_conv",
@@ -2016,7 +2036,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                         name="grouped_weight", dtype="bfloat16", shape_expr=("C", "W", "Kg"), requires_grad=True
                     ),
                     TensorArgSpec(name="grouped_bias", dtype="bfloat16", shape_expr=("C",), requires_grad=True),
-                    TensorArgSpec(name="position_ids", dtype="int64", shape_expr=("B", "T")),
+                    TensorArgSpec(name="position_ids", dtype="int64", shape_expr=("B", "T"), optional=True),
                 ),
                 outputs=(OutputSpec(name="out", shape_expr="tuple(qk_states.shape)", dtype_expr="qk_states.dtype"),),
                 warmup_buckets=(
@@ -2033,6 +2053,8 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                     ),
                 ),
                 batch_invariance=True,
+                doc_boundary_arg="position_ids",
+                model_init_kwargs={"groups": 16},
                 description="Document-isolated composed depthwise+grouped causal conv with folded depthwise bias.",
             ),
             reference_code=_REF_ZAYA_DOC_CAUSAL_CCA_CONV,
@@ -2046,6 +2068,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
             doc_boundary_arg="position_ids",
             tier_b_compare_row=None,
             tier_b_gpus=None,
+            allow_hybrid_cublas_triton=True,
         ),
         HaloBenchmarkTarget(
             target_id="qwen4exp_doc_short_conv",
@@ -2053,8 +2076,8 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
             primary=False,
             bottleneck_regime="memory_bound_fusion",
             rationale=(
-                "Pads hidden_states by reach=(kernel-1)*dilation=9 and loops over taps in Python "
-                "with per-tap mask and fp32 accumulation before SiLU."
+                "Structural OOD (dilated causal reach=(kernel-1)*dilation=9 + packed-doc `starts` boundary isolation): "
+                "pads hidden_states by reach=9 and loops over taps in Python with per-tap mask and fp32 accumulation before SiLU."
             ),
             source_anchors=(
                 HaloSourceAnchor(
@@ -2072,7 +2095,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                         name="hidden_states", dtype="bfloat16", shape_expr=("B", "T", "C"), requires_grad=True
                     ),
                     TensorArgSpec(name="conv_weight", dtype="bfloat16", shape_expr=("C", 1, "K"), requires_grad=True),
-                    TensorArgSpec(name="starts", dtype="int64", shape_expr=("B", "T")),
+                    TensorArgSpec(name="starts", dtype="int64", shape_expr=("B", "T"), optional=True),
                 ),
                 outputs=(
                     OutputSpec(name="out", shape_expr="tuple(hidden_states.shape)", dtype_expr="hidden_states.dtype"),
@@ -2088,6 +2111,8 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                     ),
                 ),
                 batch_invariance=True,
+                doc_boundary_arg="starts",
+                model_init_kwargs={"kernel": 4, "dilation": 3},
                 description="Document-isolated dilated depthwise causal conv (k=4, d=3, reach=9) + fp32 accum + SiLU.",
             ),
             reference_code=_REF_QWEN4EXP_DOC_SHORT_CONV,
@@ -2150,6 +2175,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                     ),
                 ),
                 batch_invariance=True,
+                model_init_kwargs={"eps": 1e-6},
                 description="Inkling-2-Mini message gate: dual unweighted RMSNorm, rank-64 bottleneck, dual tanh fp32 blend.",
             ),
             reference_code=_REF_INKLING2_MESSAGE_GATE,
@@ -2162,6 +2188,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
             diff_mode="differentiable_fb",
             tier_b_compare_row="inkling2-mini-sft-lora-1gpu",
             tier_b_gpus=1,
+            allow_hybrid_cublas_triton=True,
             isolation_required=True,
         ),
         HaloBenchmarkTarget(
@@ -2212,6 +2239,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                     ),
                 ),
                 batch_invariance=True,
+                model_init_kwargs={"eps": 1e-6},
                 description="Inkling-2 block attention residual without materializing fp32 [B, T, M+1, H] stacked_states.",
             ),
             reference_code=_REF_INKLING2_BLOCK_ATTN_RES,
@@ -2224,6 +2252,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
             diff_mode="differentiable_fb",
             tier_b_compare_row="inkling2-mini-sft-lora-1gpu",
             tier_b_gpus=1,
+            allow_hybrid_cublas_triton=True,
             isolation_required=True,
         ),
         # ---------------- Bucket 4: negative_controls (2 ops) ----------------
@@ -2260,6 +2289,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                     ),
                 ),
                 batch_invariance=True,
+                model_init_kwargs={},
                 description="Negative control: dense bf16 GEMM where cuBLAS is roofline-optimal.",
             ),
             reference_code=_REF_DENSE_BF16_GEMM_MLP_PROJ,
@@ -2312,6 +2342,7 @@ def build_halo_unfused_targets() -> dict[str, HaloBenchmarkTarget]:
                     ),
                 ),
                 batch_invariance=True,
+                model_init_kwargs={},
                 description="Negative control: bf16->fp32 dense LM-head GEMM where cuBLASLt out_dtype=fp32 wins.",
             ),
             reference_code=_REF_DENSE_FP32_LM_HEAD_GEMM,

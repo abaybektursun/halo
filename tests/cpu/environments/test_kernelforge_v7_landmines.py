@@ -31,6 +31,7 @@ from scripts.environments.preparation.kernelforge_sdpg_bakeoff import (
     collect_mode_a_batches,
     normalize_confidence_per_mode,
     resolve_inkling_lora_target_regex,
+    validate_resume_lora_scope,
 )
 from scripts.environments.preparation.kernelforge_sdpg_bakeoff import parse_args as bakeoff_parse_args
 from tests.common.repo import REPO_ROOT
@@ -659,6 +660,172 @@ def test_tier_a_looped_core_lora_regex_and_cli_flag() -> None:
     ]
     for key in must_not_match:
         assert re.fullmatch(regex, key) is None, f"LOOPED_CORE regex must NOT match {key}"
+
+
+# ---------------------------------------------------------------------------
+# Fix #4: --merge_resume_adapter + honest LoRA scope assertion
+# ---------------------------------------------------------------------------
+
+
+def test_fix4_validate_resume_lora_scope_and_merge_flag() -> None:
+    # Direct resume + non-default scope without --merge_resume_adapter MUST raise ValueError.
+    with pytest.raises(ValueError, match="--merge_resume_adapter"):
+        validate_resume_lora_scope("/tmp/ckpt_r7", "looped_core", False)
+
+    # Direct resume + default attention scope passes without merge.
+    validate_resume_lora_scope("/tmp/ckpt_r7", "attention", False)
+    # Resume + looped_core + merge=True passes (merges resumed adapter into base/KL anchor).
+    validate_resume_lora_scope("/tmp/ckpt_r7", "looped_core", True)
+    # No resume path + looped_core passes.
+    validate_resume_lora_scope(None, "looped_core", False)
+
+    # Verify CLI flag --merge_resume_adapter defaults to False and parses True when passed.
+    args_def = bakeoff_parse_args(["--train_dataset", "t.jsonl", "--num_plans", "3", "--output_dir", "/tmp/o"])
+    assert args_def.merge_resume_adapter is False
+    args_merge = bakeoff_parse_args(
+        [
+            "--train_dataset",
+            "t.jsonl",
+            "--num_plans",
+            "3",
+            "--resume_adapter_path",
+            "/tmp/ckpt_r7",
+            "--inkling_lora_scope",
+            "looped_core",
+            "--merge_resume_adapter",
+            "--output_dir",
+            "/tmp/o",
+        ]
+    )
+    assert args_merge.merge_resume_adapter is True
+    validate_resume_lora_scope(
+        args_merge.resume_adapter_path, args_merge.inkling_lora_scope, args_merge.merge_resume_adapter
+    )
+
+
+# ---------------------------------------------------------------------------
+# Fix #6: Mode A SRPO Contrastive Sibling Hindsight + Mode A I-SDPO Zeroing
+# ---------------------------------------------------------------------------
+
+
+def test_fix6_mode_a_contrastive_sibling_hindsight_keeps_opd_weight_positive() -> None:
+    long_crash_msg = "CUDA IllegalMemoryAccess at block_ptr offset 4096; " + ("trace_frame " * 80)
+
+    def _mock_verifier(payload: dict[str, Any]) -> dict[str, Any]:
+        if "1024" in payload["raw_candidate_code"]:
+            return {
+                "passed": True,
+                "tier0": {"passed": True, "violations": []},
+                "tier1": {"passed": True, "case_reports": []},
+                "tier2": {
+                    "passed": True,
+                    "cand_median_ms": 0.05,
+                    "baseline_median_ms": 0.08,
+                    "paired_timing": {
+                        "seed_times_ms": [0.10] * 15,
+                        "cand_times_ms": [0.05] * 15,
+                        "paired_log2_speedups": [1.0] * 15,
+                        "seed_median_ms": 0.10,
+                        "cand_median_ms": 0.05,
+                        "iters": 15,
+                    },
+                    "hbm": {"passed": True, "saved_hbm_bytes": 1024, "ref_saved_hbm_bytes": 2048},
+                },
+                "compile_timing": {"median_ms": 0.08},
+                "eager_timing": {"median_ms": 0.12},
+                "kernels_metadata": [{"n_spills": 0, "ptx": {"ld_global_v4_count": 4, "vec4_load_ratio": 1.0}}],
+            }
+        return {
+            "passed": False,
+            "ast_passed": True,
+            "correctness_passed": False,
+            "crashed": True,
+            "timed_out": False,
+            "error": long_crash_msg,
+            "tier0": {"passed": True, "violations": []},
+        }
+
+    env = KernelForgeEnvironment(target_arch="SM90", verifier_fn=_mock_verifier)
+    seed_rec = {
+        "seed_id": "s_fix6",
+        "problem_id": "dag_fix6_srpo",
+        "family": "fused_rope_qk_norm_scale",
+        "reference_code": REF_MODEL_CODE,
+        "seed_code": SEED_KERNEL,
+        "seed_speedup_vs_compile": 0.80,
+        "seed_n_spills": 0,
+        "seed_reward": 0.40,
+        "n_ops": 4,
+    }
+    crashing_code = SEED_KERNEL.replace("BLOCK=128", "BLOCK=256")
+    replies = [f"```python\n{crashing_code}\n```", f"```python\n{FAST_KERNEL}\n```"]
+    batches = collect_mode_a_batches(
+        env, [seed_rec], lambda prompts: replies[: len(prompts)], coders_per_seed=2, use_v7_reward=True
+    )
+    assert len(batches) == 1
+    crash_c, win_c = batches[0].coders[0], batches[0].coders[1]
+    assert crash_c.sdpg_gate == 0
+    assert crash_c.summary_flags["has_contrastive_sibling"] is False
+    assert "<contrastive_sibling_failure" not in crash_c.teacher_prompt
+
+    assert win_c.sdpg_gate == 1
+    assert win_c.summary_flags["has_contrastive_sibling"] is True
+    assert "<contrastive_sibling_failure" in win_c.teacher_prompt
+    m = re.search(r"<contrastive_sibling_failure.*?</contrastive_sibling_failure>", win_c.teacher_prompt, re.DOTALL)
+    assert m is not None
+    assert len(m.group(0)) <= 600
+    assert "IllegalMemoryAccess" in m.group(0)
+
+    # Feeding into batches_to_self_distill_rows must keep opd_weight > 0 and include contrastive block in solution.
+    hist = {
+        (win_c.student_prompt, win_c.completion): ("Use BLOCK=1024 with bounds mask.", win_c.completion, "", False),
+        (crash_c.student_prompt, crash_c.completion): ("Use BLOCK=256.", crash_c.completion, "", False),
+    }
+    rows, _, stats = batches_to_self_distill_rows(
+        batches, hist, num_plans=0, isdpo_routing=True, enable_dpo_pairs=False, v7_refine_reward=True
+    )
+    assert len(rows) == 1
+    assert rows[0]["has_contrastive_sibling"] is True
+    assert rows[0]["opd_weight"] == pytest.approx(1.0)
+    assert "<contrastive_sibling_failure" in rows[0]["solution"]
+    assert stats["isdpo_zero_opd_rows"] == 0
+
+
+def test_fix6_mode_a_isdpo_zeroing_without_contrastive_sibling_or_plan() -> None:
+    prompt = format_coder_mode_a_prompt(f"```python\n{REF_MODEL_CODE}\n```", SEED_KERNEL)
+    c_win = _make_mode_a_coder(
+        "c_no_sib", prompt=prompt, code=FAST_KERNEL, reward=0.65, adv=0.5, g_rel=0.45, sdpg_gate=1, speedup=0.92
+    )
+    c_win.summary_flags["has_contrastive_sibling"] = False
+    hist = {(prompt, c_win.completion): ("Vectorize with BLOCK=1024.", c_win.completion, "", False)}
+
+    rows, _, stats = batches_to_self_distill_rows(
+        [_wrap_mode_a_batch([c_win])],
+        hist,
+        num_plans=0,
+        isdpo_routing=True,
+        enable_dpo_pairs=False,
+        v7_refine_reward=True,
+    )
+    assert len(rows) == 1
+    assert rows[0]["task_mode"] == "mode_a"
+    assert rows[0]["has_contrastive_sibling"] is False
+    assert rows[0]["opd_weight"] == pytest.approx(0.0)
+    assert stats["isdpo_zero_opd_rows"] == 1
+
+    # Flipping has_contrastive_sibling=True restores opd_weight == 1.0.
+    c_win.summary_flags["has_contrastive_sibling"] = True
+    rows_with_sib, _, stats_with_sib = batches_to_self_distill_rows(
+        [_wrap_mode_a_batch([c_win])],
+        hist,
+        num_plans=0,
+        isdpo_routing=True,
+        enable_dpo_pairs=False,
+        v7_refine_reward=True,
+    )
+    assert len(rows_with_sib) == 1
+    assert rows_with_sib[0]["opd_weight"] == pytest.approx(1.0)
+    assert stats_with_sib["isdpo_zero_opd_rows"] == 0
 
 
 if __name__ == "__main__":

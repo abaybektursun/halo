@@ -187,6 +187,7 @@ class ThinkCapTransitionProcessor(LogitsProcessor):
         transition_ids: Sequence[int],
         end_msg_id: int | None = None,
         eos_token_id: int | Sequence[int] | None = None,
+        banned_token_ids: Sequence[int] | None = None,
     ) -> None:
         if not transition_ids:
             raise ValueError("transition_ids must be non-empty")
@@ -202,11 +203,16 @@ class ThinkCapTransitionProcessor(LogitsProcessor):
             self._eos_ids = (int(eos_token_id),)
         else:
             self._eos_ids = tuple(int(x) for x in eos_token_id if x is not None)
+        trans_set = set(self.transition_ids)
+        self.banned_token_ids: tuple[int, ...] = tuple(
+            sorted({int(t) for t in (banned_token_ids or ()) if int(t) >= 0 and int(t) not in trans_set})
+        )
 
         self.steps_called: int = 0
         self._forced_mask: torch.Tensor | None = None
         self._cursor: torch.Tensor | None = None
         self._trans_tensor_cache: dict[torch.device, torch.Tensor] = {}
+        self._banned_tensor_cache: dict[torch.device, torch.Tensor] = {}
 
     def _get_trans_tensor(self, device: torch.device) -> torch.Tensor:
         t = self._trans_tensor_cache.get(device)
@@ -214,6 +220,20 @@ class ThinkCapTransitionProcessor(LogitsProcessor):
             t = torch.tensor(self.transition_ids, dtype=torch.long, device=device)
             self._trans_tensor_cache[device] = t
         return t
+
+    def _mask_banned(self, scores: torch.Tensor) -> torch.Tensor:
+        if not self.banned_token_ids:
+            return scores
+        idx = self._banned_tensor_cache.get(scores.device)
+        if idx is None:
+            idx = torch.tensor(self.banned_token_ids, dtype=torch.long, device=scores.device)
+            self._banned_tensor_cache[scores.device] = idx
+        vocab_size = int(scores.shape[-1])
+        if self.banned_token_ids[-1] >= vocab_size:
+            idx = idx[idx < vocab_size]
+            if idx.numel() == 0:
+                return scores
+        return scores.index_fill(1, idx, -math.inf)
 
     @property
     def forced_mask(self) -> torch.Tensor | None:
@@ -242,7 +262,7 @@ class ThinkCapTransitionProcessor(LogitsProcessor):
         self.steps_called += 1
         gen_len = int(input_ids.shape[1]) - self.prompt_len
         if gen_len < self.think_cap or gen_len >= self.think_cap + self._n_trans:
-            return scores
+            return self._mask_banned(scores)
 
         device = scores.device
         batch_size = input_ids.shape[0]
@@ -281,7 +301,7 @@ class ThinkCapTransitionProcessor(LogitsProcessor):
             self._cursor = torch.where(needs_force, start_offset, done_val)
 
         if self._cursor is None:
-            return scores
+            return self._mask_banned(scores)
 
         active = self._cursor < self._n_trans
         trans_t = self._get_trans_tensor(device)
@@ -289,9 +309,36 @@ class ThinkCapTransitionProcessor(LogitsProcessor):
         target_ids = trans_t[clamped_idx]
         forced_scores = torch.full_like(scores, -math.inf)
         forced_scores.scatter_(1, target_ids.unsqueeze(1), 0.0)
-        scores_out = torch.where(active.unsqueeze(1), forced_scores, scores)
+        masked_scores = self._mask_banned(scores)
+        scores_out = torch.where(active.unsqueeze(1), forced_scores, masked_scores)
         self._cursor = torch.where(active, self._cursor + 1, self._cursor)
         return scores_out
+
+
+class ToolCallSuppressionProcessor(LogitsProcessor):
+    """Lightweight logits processor masking banned tool-invocation token IDs to ``-inf`` every decode step."""
+
+    def __init__(self, banned_token_ids: Sequence[int]) -> None:
+        self.banned_token_ids: tuple[int, ...] = tuple(sorted({int(t) for t in banned_token_ids if int(t) >= 0}))
+        self._idx_cache: dict[torch.device, torch.Tensor] = {}
+
+    def _get_idx_tensor(self, device: torch.device) -> torch.Tensor:
+        t = self._idx_cache.get(device)
+        if t is None:
+            t = torch.tensor(self.banned_token_ids, dtype=torch.long, device=device)
+            self._idx_cache[device] = t
+        return t
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
+        if not self.banned_token_ids:
+            return scores
+        idx = self._get_idx_tensor(scores.device)
+        vocab_size = int(scores.shape[-1])
+        if self.banned_token_ids[-1] >= vocab_size:
+            idx = idx[idx < vocab_size]
+            if idx.numel() == 0:
+                return scores
+        return scores.index_fill(1, idx, -math.inf)
 
 
 class _GenerationTimingProcessor(LogitsProcessor):
@@ -678,6 +725,7 @@ class LocalInklingGenerator:
         prefill_batch_size: int | None = None,
         compact_finished: bool = True,
         stop_check_interval: int = 8,
+        suppress_tool_calls: bool = False,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -712,9 +760,11 @@ class LocalInklingGenerator:
         self.prefill_batch_size = max(1, int(prefill_batch_size)) if prefill_batch_size is not None else None
         self.compact_finished = bool(compact_finished)
         self.stop_check_interval = max(1, int(stop_check_interval))
+        self.suppress_tool_calls = bool(suppress_tool_calls)
         self.raw_history: dict[tuple[str, str], tuple[str, str, str, dict[str, Any]]] = {}
         self._role_stats: dict[str, dict[str, Any]] = {}
         self._ct_id, self._end_msg_id, self._msg_model_id = self._resolve_special_ids()
+        self._tool_invoke_ids: tuple[int, ...] = self._resolve_tool_invoke_ids()
         self.reset_stats()
 
     def _resolve_special_ids(self) -> tuple[int | None, int | None, int | None]:
@@ -732,6 +782,69 @@ class LocalInklingGenerator:
             _single_id("<|end_message|>"),
             _single_id("<|message_model|>"),
         )
+
+    def _resolve_tool_invoke_ids(self) -> tuple[int, ...]:
+        """Resolve tool-invocation special token IDs in the tokenizer for decode-time suppression."""
+        if self.tokenizer is None:
+            return ()
+        candidates: set[str] = {
+            "<|content_invoke_tool_json|>",
+            "<|content_invoke_tool|>",
+            "<|tool_call|>",
+        }
+        for attr in ("all_special_tokens", "additional_special_tokens"):
+            toks = getattr(self.tokenizer, attr, None)
+            if isinstance(toks, (list, tuple, set)):
+                for tok in toks:
+                    if isinstance(tok, str) and "invoke_tool" in tok:
+                        candidates.add(tok)
+
+        added_enc = getattr(self.tokenizer, "added_tokens_encoder", None)
+        if isinstance(added_enc, dict):
+            for tok in added_enc:
+                if isinstance(tok, str) and "invoke_tool" in tok:
+                    candidates.add(tok)
+
+        vocab: dict[str, int] | None = None
+        get_vocab = getattr(self.tokenizer, "get_vocab", None)
+        if callable(get_vocab):
+            with contextlib.suppress(Exception):
+                raw_vocab = get_vocab()
+                if isinstance(raw_vocab, dict):
+                    vocab = raw_vocab
+                    for tok in vocab:
+                        if isinstance(tok, str) and "invoke_tool" in tok:
+                            candidates.add(tok)
+
+        unk_id = getattr(self.tokenizer, "unk_token_id", None)
+        resolved: set[int] = set()
+        for tok_str in candidates:
+            tid: int | None = None
+            if isinstance(added_enc, dict) and tok_str in added_enc:
+                with contextlib.suppress(Exception):
+                    tid = int(added_enc[tok_str])
+            if tid is None and vocab is not None and tok_str in vocab:
+                with contextlib.suppress(Exception):
+                    tid = int(vocab[tok_str])
+            if tid is None and vocab is None:
+                conv = getattr(self.tokenizer, "convert_tokens_to_ids", None)
+                if callable(conv):
+                    with contextlib.suppress(Exception):
+                        raw_id = conv(tok_str)
+                        if isinstance(raw_id, int) and raw_id >= 0 and raw_id != unk_id:
+                            tid = int(raw_id)
+                if tid is None:
+                    encode_fn = getattr(self.tokenizer, "encode", None)
+                    if callable(encode_fn):
+                        with contextlib.suppress(Exception):
+                            ids = encode_fn(tok_str, add_special_tokens=False)
+                            if isinstance(ids, (list, tuple)) and len(ids) == 1:
+                                cand_id = int(ids[0])
+                                if cand_id >= 0 and cand_id != unk_id:
+                                    tid = cand_id
+            if tid is not None and tid >= 0:
+                resolved.add(tid)
+        return tuple(sorted(resolved))
 
     def _build_transition_ids(self) -> list[int]:
         if self._ct_id is not None and self._msg_model_id is not None:
@@ -808,6 +921,7 @@ class LocalInklingGenerator:
         trim_fn: Any,
         forced_rows_out: list[bool] | None = None,
         stop_check_interval: int | None = None,
+        tool_proc: ToolCallSuppressionProcessor | None = None,
     ) -> tuple[list[tuple[list[int], bool]], int, int]:
         """Eager DynamicCache decode with batch-chunked prefill, periodic host sync, and finished-row KV compaction."""
         real_bs = int(input_ids.size(0))
@@ -895,6 +1009,8 @@ class LocalInklingGenerator:
                     forced_gpu[active_orig_t] |= (~active_finished) & think_proc.forced_mask.to(
                         device=device, dtype=torch.bool
                     )
+            elif tool_proc is not None:
+                scores = tool_proc(active_ids, scores)
 
             if do_sample:
                 warped = warpers(active_ids, scores)
@@ -1391,8 +1507,10 @@ class LocalInklingGenerator:
                         if eff_prefill_chunk is not None:
                             gen_kwargs["prefill_chunk_size"] = eff_prefill_chunk
 
+                        banned_tool_ids = self._tool_invoke_ids if self.suppress_tool_calls else ()
                         timer_proc = _GenerationTimingProcessor(sync_cuda=is_cuda)
                         think_proc: ThinkCapTransitionProcessor | None = None
+                        tool_proc: ToolCallSuppressionProcessor | None = None
                         processors: list[LogitsProcessor] = [timer_proc]
                         if use_single_pass_think_cap:
                             assert self._ct_id is not None
@@ -1403,8 +1521,12 @@ class LocalInklingGenerator:
                                 transition_ids=transition_ids,
                                 end_msg_id=self._end_msg_id,
                                 eos_token_id=eos_id,
+                                banned_token_ids=banned_tool_ids,
                             )
                             processors.append(think_proc)
+                        elif banned_tool_ids:
+                            tool_proc = ToolCallSuppressionProcessor(banned_tool_ids)
+                            processors.append(tool_proc)
                         gen_kwargs["logits_processor"] = LogitsProcessorList(processors)
 
                         if is_cuda:
@@ -1458,6 +1580,7 @@ class LocalInklingGenerator:
                                 eff_prefill_bs=eff_prefill_bs,
                                 trim_fn=_trim_gen,
                                 forced_rows_out=chunk_forced_rows,
+                                tool_proc=tool_proc,
                             )
                         else:
                             prefill_ctx = (

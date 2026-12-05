@@ -1251,8 +1251,10 @@ def _build_rl_export_buckets(
                     continue
                 if rej.abstained:
                     continue
-                # CRITICAL CONCISE-COT GUARD: never pair verbose reasoning chosen against 0-reasoning rejected.
-                if int(ch.reasoning_tokens) > 0 and int(rej.reasoning_tokens) == 0:
+                # CRITICAL CONCISE-COT GUARD: never pair verbose reasoning chosen against 0-reasoning rejected
+                # within the same arm (blocks same-arm local verbose-vs-zero-CoT inflation while preserving
+                # cross-arm student_beat_frontier pairs where Gemini strips reasoning -> reasoning_tokens == 0).
+                if ch.arm == rej.arm and int(ch.reasoning_tokens) > 0 and int(rej.reasoning_tokens) == 0:
                     continue
                 rej_text = rej.raw_completion.strip() or (
                     f"```python\n{rej.candidate_code}\n```" if rej.candidate_code else ""

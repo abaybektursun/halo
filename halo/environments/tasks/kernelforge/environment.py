@@ -95,12 +95,19 @@ CODER_GENERATION_PARAMS: dict[str, Any] = {
 
 
 def extract_python_source(text: str) -> str | None:
-    """Extract the last fenced Python block (or raw kernel source) from a model response."""
+    """Extract the preferred fenced Python block (or raw kernel source) from a model response."""
     if not text:
         return None
     matches = _PYTHON_BLOCK_RE.findall(text)
     if matches:
-        return matches[-1].strip()
+        stripped = [m.strip() for m in matches]
+        model_new_triton = [m for m in stripped if "class ModelNew" in m and "@triton.jit" in m]
+        if model_new_triton:
+            return model_new_triton[-1]
+        model_new_only = [m for m in stripped if "class ModelNew" in m]
+        if model_new_only:
+            return model_new_only[-1]
+        return stripped[-1]
     if "class ModelNew" in text and "@triton.jit" in text:
         # Handle an unclosed ```python fence cleanly so Turn-1 Code_0 never has double fences.
         cleaned = re.sub(r"^\s*```(?:python|py)?\s*\n", "", text.strip(), count=1, flags=re.IGNORECASE)
@@ -668,6 +675,8 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
         standby_workers: int = 1,
         strict_silicon_lessons: bool = True,
         allow_text_code_fallback: bool = True,
+        allow_tf32: bool = True,
+        allow_hybrid_cublas_triton: bool = False,
         verifier_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         system_prompt: str | None = None,
         baseline_cache_path: str | None = None,
@@ -698,6 +707,8 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
             type(self).__name__,
             strict_silicon_lessons=strict_silicon_lessons,
             allow_text_code_fallback=allow_text_code_fallback,
+            allow_tf32=allow_tf32,
+            allow_hybrid_cublas_triton=allow_hybrid_cublas_triton,
         )
 
         self.target_arch: TargetHardware = resolve_hardware_spec(target_arch).arch_key
@@ -718,6 +729,8 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
         self.baseline_cache_path = baseline_cache_path
         self.strict_silicon_lessons = strict_silicon_lessons
         self.allow_text_code_fallback = allow_text_code_fallback
+        self.allow_tf32 = bool(allow_tf32)
+        self.allow_hybrid_cublas_triton = bool(allow_hybrid_cublas_triton)
         self._verifier_fn = verifier_fn
 
         self._pool_lock = threading.Lock()
@@ -832,6 +845,7 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
                     eval_timeout_s=self.eval_timeout_s,
                     baseline_cache_path=self.baseline_cache_path,
                     compile_workers=self.verifier_compile_workers,
+                    allow_tf32=self.allow_tf32,
                 )
             return self._pool
 
@@ -1014,6 +1028,7 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
             max_autotune_configs=self.max_autotune_configs,
             reject_autotune_bombs=False,
             strict_silicon_lessons=self.strict_silicon_lessons,
+            allow_hybrid_cublas_triton=self.allow_hybrid_cublas_triton,
         )
         if not ast_res.passed:
             return {
@@ -1066,6 +1081,8 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
                 "warmup_iters": self.warmup_iters,
                 "bench_iters": self.bench_iters,
                 "max_autotune_configs": self.max_autotune_configs,
+                "allow_tf32": self.allow_tf32,
+                "allow_hybrid_cublas_triton": self.allow_hybrid_cublas_triton,
                 "ast_result": ast_res.to_dict(),
                 "autotune_report": at_report.to_dict(),
             }
@@ -1093,6 +1110,8 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
             max_tier=int(max_tier),
             max_autotune_configs=self.max_autotune_configs,
             bypass_ast_gate=not self.strict_silicon_lessons,
+            allow_hybrid_cublas_triton=self.allow_hybrid_cublas_triton,
+            allow_tf32=self.allow_tf32,
             warmup_iters=self.warmup_iters,
             bench_iters=self.bench_iters,
         )
@@ -1144,6 +1163,7 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
             max_autotune_configs=self.max_autotune_configs,
             reject_autotune_bombs=False,
             strict_silicon_lessons=self.strict_silicon_lessons,
+            allow_hybrid_cublas_triton=self.allow_hybrid_cublas_triton,
         )
         if not ast_res.passed:
             return {
@@ -1182,6 +1202,8 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
                         "warmup_iters": self.warmup_iters,
                         "bench_iters": self.bench_iters,
                         "max_autotune_configs": self.max_autotune_configs,
+                        "allow_tf32": self.allow_tf32,
+                        "allow_hybrid_cublas_triton": self.allow_hybrid_cublas_triton,
                         "ast_result": ast_res.to_dict(),
                         "autotune_report": at_report.to_dict(),
                     }
@@ -1201,6 +1223,8 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
             bench_iters=self.bench_iters,
             max_autotune_configs=self.max_autotune_configs,
             bypass_ast_gate=not self.strict_silicon_lessons,
+            allow_hybrid_cublas_triton=self.allow_hybrid_cublas_triton,
+            allow_tf32=self.allow_tf32,
         )
 
     def _evaluate_candidate(self, trajectory: Trajectory, code: str) -> dict[str, Any]:
@@ -1287,6 +1311,7 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
             max_autotune_configs=self.max_autotune_configs,
             reject_autotune_bombs=False,
             strict_silicon_lessons=self.strict_silicon_lessons,
+            allow_hybrid_cublas_triton=self.allow_hybrid_cublas_triton,
         )
         capped_src, at_rep = cap_autotune_configs(
             code,

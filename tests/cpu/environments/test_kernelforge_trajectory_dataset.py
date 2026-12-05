@@ -522,12 +522,13 @@ def test_export_rl_datasets_holdout_guard_and_concise_cot_dpo(tmp_path: Path) ->
     assert seed_row["seed_n_spills"] == 8
     assert seed_row["arch"] == "SM90"
 
-    # Verify DPO concise-CoT guard: NEVER pair chosen(reasoning_tokens > 0) with rejected(reasoning_tokens == 0)!
+    # Verify same-arm DPO concise-CoT guard: never pair chosen(reasoning>0) with rejected(reasoning==0) within the same arm!
     dpo_rows = [json.loads(l) for l in (export_dir / "dpo_pairs.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     for pair in dpo_rows:
-        assert not (pair["chosen_reasoning_tokens"] > 0 and pair["rejected_reasoning_tokens"] == 0), (
-            f"Concise-CoT guard violated: {pair}"
-        )
+        if pair["chosen_arm"] == pair["rejected_arm"]:
+            assert not (pair["chosen_reasoning_tokens"] > 0 and pair["rejected_reasoning_tokens"] == 0), (
+                f"Same-arm concise-CoT guard violated: {pair}"
+            )
     assert any(pair["rejection_reason"] == "wc_flagged_rejected" for pair in dpo_rows)
     assert any(pair["rejection_reason"] == "speedup_margin_ge_0_15" for pair in dpo_rows)
 
@@ -648,8 +649,8 @@ def test_halobench_runner_annotated_capture_gemini_shared_model_and_zygote_telem
         target=target,
     )
     assert build_calls == [(GEMINI_OPENAI_BASE_URL, "test-gemini-key")]
-    assert len(calls) == 2
-    assert "seed" in calls[0] and "seed" not in calls[1]
+    assert len(calls) == 1
+    assert "seed" not in calls[0]
     assert out.in_cached == 500 and out.in_uncached == 1500 and out.out_tokens == 400
 
     # 3. Shared-model VRAM fix: Arm B & Arm C share ONE loaded model; Arm C invokes disable_adapter()
@@ -737,7 +738,7 @@ def test_halobench_runner_annotated_capture_gemini_shared_model_and_zygote_telem
                     "speedup_vs_baseline": 1.62,
                     "cand_median_ms": 0.42,
                     "baseline_median_ms": 0.68,
-                    "hbm": {"saved_hbm_bytes": 1024**3},
+                    "hbm": {"ref_saved_hbm_bytes": 2 * (1024**3), "cand_saved_hbm_bytes": 1024**3},
                 },
                 "compile_timing": {"median_ms": 0.68},
                 "kernels_metadata": [

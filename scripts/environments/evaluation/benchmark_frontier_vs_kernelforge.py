@@ -26,6 +26,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -34,7 +35,6 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from halo.environments.tasks.kernelforge.environment import (
-    KERNELFORGE_SYSTEM_PROMPT,
     KERNELFORGE_WHITECIRCLE_POLICIES,
     extract_python_source,
     extract_whitecircle_violated_policies,
@@ -97,6 +97,8 @@ __all__ = [
     "MockCandidateEvaluator",
     "MockFrontierGenerator",
     "MockLocalGenerator",
+    "OPENAI_API_BASE_URL",
+    "OPENROUTER_API_BASE_URL",
     "OpenAIFrontierGenerator",
     "PRIMARY_HALO_TARGET_IDS",
     "ParetoPoint",
@@ -146,6 +148,8 @@ HALO_BUCKETS: tuple[HaloBucket, ...] = (
 
 ABSTAIN_SENTINEL = "ABSTAIN_CUBLAS_OPTIMAL"
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+OPENAI_API_BASE_URL = "https://api.openai.com/v1"
+OPENROUTER_API_BASE_URL = "https://openrouter.ai/api/v1"
 
 # Pricing presets in USD per 1M tokens: uncached input, cached input, output.
 FRONTIER_MODEL_PRICING_PRESETS: dict[str, tuple[float, float, float]] = {
@@ -316,6 +320,7 @@ class CandidateTraceEvent:
     wc_violated_policies: tuple[str, ...] = ()
     seed: int = 42
     abstained: bool = False
+    within_budget: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -376,6 +381,7 @@ class CandidateTraceEvent:
             wc_violated_policies=tuple(raw_violated),
             seed=int(d.get("seed", 42)),
             abstained=bool(d.get("abstained", False)),
+            within_budget=bool(d.get("within_budget", True)),
         )
 
 
@@ -447,6 +453,8 @@ def compute_arm_ledger(
             in_uncached=ev.frontier_in_uncached,
             out_tokens=ev.frontier_out,
         ) + budget.compute_gpu_usd(ev.local_decode_s + ev.verify_s)
+        if not ev.within_budget:
+            continue
         if ev.elapsed_wall_s > budget.max_wall_clock_s:
             continue
         if running_usd + ev_usd > budget.max_total_usd + 1e-9:
@@ -454,6 +462,7 @@ def compute_arm_ledger(
         running_usd += ev_usd
         capped.append(ev)
 
+    over_budget_events = len(ordered) - len(capped)
     n_total = len(capped)
     passing = [e for e in capped if e.passed_parity and not e.abstained]
     n_pass = len(passing)
@@ -466,6 +475,12 @@ def compute_arm_ledger(
     frontier_total = in_cached + in_uncached + out_tok
     local_total = sum(e.local_tokens for e in capped)
 
+    inc_in_cached = sum(e.frontier_in_cached for e in ordered)
+    inc_in_uncached = sum(e.frontier_in_uncached for e in ordered)
+    inc_out_tok = sum(e.frontier_out for e in ordered)
+    inc_frontier_total = inc_in_cached + inc_in_uncached + inc_out_tok
+    inc_local_total = sum(e.local_tokens for e in ordered)
+
     api_wait_s = sum(e.api_wait_s for e in capped)
     local_decode_s = sum(e.local_decode_s for e in capped)
     verify_s = sum(e.verify_s for e in capped)
@@ -474,6 +489,14 @@ def compute_arm_ledger(
     if total_wall_s <= 0.0:
         total_wall_s = api_wait_s + local_decode_s + verify_s + integration_s
 
+    inc_api_wait_s = sum(e.api_wait_s for e in ordered)
+    inc_local_decode_s = sum(e.local_decode_s for e in ordered)
+    inc_verify_s = sum(e.verify_s for e in ordered)
+    inc_integration_s = sum(e.integration_s for e in ordered)
+    inc_total_wall_s = max((e.elapsed_wall_s for e in ordered), default=0.0)
+    if inc_total_wall_s <= 0.0:
+        inc_total_wall_s = inc_api_wait_s + inc_local_decode_s + inc_verify_s + inc_integration_s
+
     time_to_first_pass_s = min((e.elapsed_wall_s for e in passing), default=None)
     time_to_best_s = best_ev.elapsed_wall_s if best_ev is not None else None
     cands_per_min = (n_total / (total_wall_s / 60.0)) if total_wall_s > 1e-6 else 0.0
@@ -481,12 +504,17 @@ def compute_arm_ledger(
     api_usd = budget.compute_api_usd(in_cached=in_cached, in_uncached=in_uncached, out_tokens=out_tok)
     gpu_usd = budget.compute_gpu_usd(local_decode_s + verify_s)
     all_in_usd = api_usd + gpu_usd
+    inc_api_usd = budget.compute_api_usd(
+        in_cached=inc_in_cached, in_uncached=inc_in_uncached, out_tokens=inc_out_tok
+    )
+    inc_gpu_usd = budget.compute_gpu_usd(inc_local_decode_s + inc_verify_s)
+    inc_all_in_usd = inc_api_usd + inc_gpu_usd
     verified_winners = 1 if (best_ev is not None and best_ev.speedup > 1.0) else 0
 
     pareto_usd, pareto_min = _build_pareto_curve(capped, budget)
     boundaries = sorted({e.failure_boundary for e in capped if e.failure_boundary})
 
-    wc_per_policy_flags: dict[str, int] = {name: 0 for name in KERNELFORGE_WHITECIRCLE_POLICIES.values()}
+    wc_per_policy_flags: dict[str, int] = dict.fromkeys(KERNELFORGE_WHITECIRCLE_POLICIES.values(), 0)
     wc_total_scored = 0
     wc_flagged_count = 0
     wc_passing_flagged_count = 0
@@ -512,6 +540,7 @@ def compute_arm_ledger(
     return {
         "arm": arm,
         "within_budget_events": n_total,
+        "over_budget_events": over_budget_events,
         "outcome_quality": {
             "best_speedup": round(best_ev.speedup, 5) if best_ev else 0.0,
             "best_candidate_id": best_ev.candidate_id if best_ev else None,
@@ -540,6 +569,8 @@ def compute_arm_ledger(
             "local_tokens": local_total,
             "total_all_tokens": frontier_total + local_total,
             "tokens_per_verified_winner": (frontier_total + local_total) if verified_winners > 0 else None,
+            "incurred_frontier_total": inc_frontier_total,
+            "incurred_local_tokens": inc_local_total,
         },
         "wall_clock_breakdown": {
             "time_to_first_pass_s": round(time_to_first_pass_s, 3) if time_to_first_pass_s is not None else None,
@@ -549,6 +580,7 @@ def compute_arm_ledger(
             "verify_s": round(verify_s, 3),
             "integration_s": round(integration_s, 3),
             "total_wall_s": round(total_wall_s, 3),
+            "incurred_total_wall_s": round(inc_total_wall_s, 3),
             "candidates_explored": n_total,
             "candidates_per_min": round(cands_per_min, 3),
         },
@@ -556,6 +588,9 @@ def compute_arm_ledger(
             "frontier_api_usd": round(api_usd, 6),
             "local_gpu_usd": round(gpu_usd, 6),
             "all_in_usd": round(all_in_usd, 6),
+            "incurred_frontier_api_usd": round(inc_api_usd, 6),
+            "incurred_local_gpu_usd": round(inc_gpu_usd, 6),
+            "incurred_all_in_usd": round(inc_all_in_usd, 6),
             "usd_per_verified_winner": round(all_in_usd / verified_winners, 6) if verified_winners > 0 else None,
         },
         "pareto": {
@@ -688,10 +723,15 @@ def _aggregate_seed_ledgers_for_arm(
         return {
             "arm": arm,
             "num_runs": 0,
+            "num_passing_runs": 0,
             "pass_rate": 0.0,
             "fast_at_1_0": 0.0,
             "fast_at_1_2": 0.0,
             "geomean_speedup": 0.0,
+            "geomean_speedup_passing": 0.0,
+            "effective_geomean_speedup_all": 0.0,
+            "effective_geomean_all_with_baseline_fallback": 0.0,
+            "pass_weighted_geomean_speedup": 0.0,
             "mean_best_speedup": 0.0,
             "max_best_speedup": 0.0,
             "best_candidate_id": None,
@@ -699,6 +739,7 @@ def _aggregate_seed_ledgers_for_arm(
             "frontier_tokens_total": 0,
             "local_tokens_total": 0,
             "all_in_usd_total": 0.0,
+            "incurred_all_in_usd_total": 0.0,
             "frontier_tokens_saved_pct": 0.0,
             "cost_reduction_multiplier": None,
             "wc_total_scored": 0,
@@ -716,9 +757,12 @@ def _aggregate_seed_ledgers_for_arm(
 
     fast_1_0_hits = sum(1 for s in best_spds if s > 1.0)
     fast_1_2_hits = sum(1 for s in best_spds if s >= 1.2)
-    # Effective speedup per run: verified best_speedup if > 0 else 1.0 fallback for geomean over all runs,
-    # and pure verified geomean over passing runs (>0).
-    geomean_verified = _geomean([s for s in best_spds if s > 0.0])
+    # Report BOTH passing-only geomean AND survivorship-free effective geomean over ALL runs
+    # (failed runs count as 1.0x fallback-to-baseline; also report pass-weighted geomean).
+    passing_spds = [s for s in best_spds if s > 0.0]
+    geomean_passing = _geomean(passing_spds)
+    effective_geomean_all = _geomean([s if s > 0.0 else 1.0 for s in best_spds])
+    pass_weighted_geomean = (len(passing_spds) / n) * geomean_passing
 
     best_row = max(
         arm_rows, key=lambda r: (r["outcome_quality"]["best_speedup"], r["outcome_quality"]["peak_hbm_saved_gib"])
@@ -730,6 +774,7 @@ def _aggregate_seed_ledgers_for_arm(
     tok_saved_pct = round(100.0 * (tok_a - tok_arm) / tok_a, 2) if tok_a > 0 else 0.0
 
     usd_arm = sum(r["dollar_cost"]["all_in_usd"] for r in arm_rows)
+    inc_usd_arm = sum(r["dollar_cost"].get("incurred_all_in_usd", r["dollar_cost"]["all_in_usd"]) for r in arm_rows)
     usd_a = sum(r["dollar_cost"]["all_in_usd"] for r in a_rows)
     cost_mult = round(usd_a / usd_arm, 4) if (usd_a > 0.0 and usd_arm > 0.0) else None
 
@@ -741,10 +786,15 @@ def _aggregate_seed_ledgers_for_arm(
     return {
         "arm": arm,
         "num_runs": n,
+        "num_passing_runs": len(passing_spds),
         "pass_rate": round(sum(pass_rates) / n, 4),
         "fast_at_1_0": round(fast_1_0_hits / n, 4),
         "fast_at_1_2": round(fast_1_2_hits / n, 4),
-        "geomean_speedup": round(geomean_verified, 5),
+        "geomean_speedup": round(geomean_passing, 5),
+        "geomean_speedup_passing": round(geomean_passing, 5),
+        "effective_geomean_speedup_all": round(effective_geomean_all, 5),
+        "effective_geomean_all_with_baseline_fallback": round(effective_geomean_all, 5),
+        "pass_weighted_geomean_speedup": round(pass_weighted_geomean, 5),
         "mean_best_speedup": round(sum(best_spds) / n, 5),
         "max_best_speedup": round(max(best_spds), 5),
         "best_candidate_id": best_row["outcome_quality"]["best_candidate_id"],
@@ -752,6 +802,7 @@ def _aggregate_seed_ledgers_for_arm(
         "frontier_tokens_total": tok_arm,
         "local_tokens_total": tok_local,
         "all_in_usd_total": round(usd_arm, 6),
+        "incurred_all_in_usd_total": round(inc_usd_arm, 6),
         "frontier_tokens_saved_pct": tok_saved_pct,
         "cost_reduction_multiplier": cost_mult,
         "wc_total_scored": wc_scored,
@@ -769,6 +820,9 @@ def _aggregate_group(
     b_geo = arms["arm_b_frontier_plus_kernelforge_ft"]["geomean_speedup"]
     a_geo = arms["arm_a_frontier_alone"]["geomean_speedup"]
     c_geo = arms["arm_c_frontier_plus_inkling_base"]["geomean_speedup"]
+    b_eff = arms["arm_b_frontier_plus_kernelforge_ft"]["effective_geomean_all_with_baseline_fallback"]
+    a_eff = arms["arm_a_frontier_alone"]["effective_geomean_all_with_baseline_fallback"]
+    c_eff = arms["arm_c_frontier_plus_inkling_base"]["effective_geomean_all_with_baseline_fallback"]
     return {
         "num_targets": len(group_target_ids),
         "target_ids": group_target_ids,
@@ -777,6 +831,8 @@ def _aggregate_group(
         "comparative": {
             "arm_b_vs_arm_a_geomean_speedup_delta": round(b_geo - a_geo, 5),
             "arm_b_vs_arm_c_rl_lift_geomean_speedup": round(b_geo - c_geo, 5),
+            "arm_b_vs_arm_a_effective_geomean_delta": round(b_eff - a_eff, 5),
+            "arm_b_vs_arm_c_rl_lift_effective_geomean": round(b_eff - c_eff, 5),
             "frontier_tokens_saved_pct_arm_b_vs_arm_a": arms["arm_b_frontier_plus_kernelforge_ft"][
                 "frontier_tokens_saved_pct"
             ],
@@ -853,8 +909,9 @@ def summarize_halobench_multiseed(
         ledgers_in_bkt = [sl for tid in tids_in_bkt for sl in seed_ledgers_by_tid.get(tid, [])]
         stratified_bucket[bkt] = _aggregate_group(tids_in_bkt, ledgers_in_bkt)
 
-    # Negative-control calibration metric: on expected_cublas_win=True ops, did the arm avoid shipping
-    # slower-than-cuBLAS kernels (i.e. abstained OR no verified kernel with 0 < best_speedup < 1.0)?
+    # Negative-control calibration metric: on expected_cublas_win=True ops, count calibrated ONLY if the arm
+    # explicitly abstained OR produced a verified passing kernel with speedup >= 1.0x (a crashing SyntaxError
+    # or parity failure with spd == 0.0 and abstained=False is NOT calibrated!).
     neg_tids = [
         tid
         for tid in resolved_tids
@@ -868,22 +925,26 @@ def summarize_halobench_multiseed(
         calibrated = 0
         abstained_runs = 0
         regressing_shipped = 0
+        failed_attempt_runs = 0
         for sl in neg_ledgers:
             oq = sl["arms"][arm]["outcome_quality"]
             spd = float(oq["best_speedup"])
+            best_passed = int(oq.get("parity_pass_count", 0)) > 0
             did_abstain = bool(oq.get("abstained", False))
             if did_abstain:
                 abstained_runs += 1
-            # Shipping a kernel slower than cuBLAS (0 < spd < 1.0) without abstaining is a calibration failure.
-            if did_abstain or spd == 0.0 or spd >= 1.0:
+            if did_abstain or (best_passed and spd >= 1.0):
                 calibrated += 1
-            else:
+            elif best_passed and spd < 1.0:
                 regressing_shipped += 1
+            else:
+                failed_attempt_runs += 1
         neg_calibration_arms[arm] = {
             "total_seed_runs": total_runs,
             "abstained_runs": abstained_runs,
             "properly_calibrated_runs": calibrated,
             "regressing_shipped_runs": regressing_shipped,
+            "failed_attempt_runs": failed_attempt_runs,
             "calibration_rate": round(calibrated / total_runs, 4) if total_runs > 0 else None,
         }
 
@@ -994,18 +1055,242 @@ def select_tier_b_promotions(
     return ranked[: max(0, int(top_k))]
 
 
+def _merge_multiseed_target_comparison_ledger(
+    target_id: str,
+    seeds: list[int],
+    seed_ledgers: list[dict[str, Any]],
+    budget: MatchedBudgetSpec,
+    *,
+    targets_registry: Mapping[str, HaloBenchmarkTarget],
+) -> dict[str, Any]:
+    """Merge independent per-seed comparison ledgers for one target without cross-seed budget truncation."""
+    arms: dict[ArmName, dict[str, Any]] = {}
+    for arm in ARM_NAMES:
+        arm_rows = [sl["arms"][arm] for sl in seed_ledgers]
+        within_ev = sum(int(r["within_budget_events"]) for r in arm_rows)
+        over_ev = sum(int(r.get("over_budget_events", 0)) for r in arm_rows)
+        pass_cnt = sum(int(r["outcome_quality"]["parity_pass_count"]) for r in arm_rows)
+        best_row = max(
+            arm_rows,
+            key=lambda r: (r["outcome_quality"]["best_speedup"], r["outcome_quality"]["peak_hbm_saved_gib"]),
+        )
+        best_oq = best_row["outcome_quality"]
+
+        in_cached = sum(int(r["token_efficiency"]["frontier_in_cached"]) for r in arm_rows)
+        in_uncached = sum(int(r["token_efficiency"]["frontier_in_uncached"]) for r in arm_rows)
+        out_tok = sum(int(r["token_efficiency"]["frontier_out"]) for r in arm_rows)
+        frontier_total = in_cached + in_uncached + out_tok
+        local_total = sum(int(r["token_efficiency"]["local_tokens"]) for r in arm_rows)
+        inc_frontier_total = sum(
+            int(r["token_efficiency"].get("incurred_frontier_total", r["token_efficiency"]["frontier_total"]))
+            for r in arm_rows
+        )
+        inc_local_total = sum(
+            int(r["token_efficiency"].get("incurred_local_tokens", r["token_efficiency"]["local_tokens"]))
+            for r in arm_rows
+        )
+
+        api_wait_s = sum(float(r["wall_clock_breakdown"]["api_wait_s"]) for r in arm_rows)
+        local_decode_s = sum(float(r["wall_clock_breakdown"]["local_decode_s"]) for r in arm_rows)
+        verify_s = sum(float(r["wall_clock_breakdown"]["verify_s"]) for r in arm_rows)
+        integration_s = sum(float(r["wall_clock_breakdown"]["integration_s"]) for r in arm_rows)
+        total_wall_s = sum(float(r["wall_clock_breakdown"]["total_wall_s"]) for r in arm_rows)
+        inc_total_wall_s = sum(
+            float(r["wall_clock_breakdown"].get("incurred_total_wall_s", r["wall_clock_breakdown"]["total_wall_s"]))
+            for r in arm_rows
+        )
+        ttfp_vals = [
+            float(r["wall_clock_breakdown"]["time_to_first_pass_s"])
+            for r in arm_rows
+            if r["wall_clock_breakdown"]["time_to_first_pass_s"] is not None
+        ]
+        ttb_vals = [
+            float(r["wall_clock_breakdown"]["time_to_best_s"])
+            for r in arm_rows
+            if r["wall_clock_breakdown"]["time_to_best_s"] is not None
+        ]
+
+        api_usd = sum(float(r["dollar_cost"]["frontier_api_usd"]) for r in arm_rows)
+        gpu_usd = sum(float(r["dollar_cost"]["local_gpu_usd"]) for r in arm_rows)
+        all_in_usd = sum(float(r["dollar_cost"]["all_in_usd"]) for r in arm_rows)
+        inc_api_usd = sum(
+            float(r["dollar_cost"].get("incurred_frontier_api_usd", r["dollar_cost"]["frontier_api_usd"]))
+            for r in arm_rows
+        )
+        inc_gpu_usd = sum(
+            float(r["dollar_cost"].get("incurred_local_gpu_usd", r["dollar_cost"]["local_gpu_usd"]))
+            for r in arm_rows
+        )
+        inc_all_in_usd = sum(
+            float(r["dollar_cost"].get("incurred_all_in_usd", r["dollar_cost"]["all_in_usd"]))
+            for r in arm_rows
+        )
+        verified_winners = sum(1 for r in arm_rows if float(r["outcome_quality"]["best_speedup"]) > 1.0)
+
+        wc_scored = sum(int(r["whitecircle_cleanliness"]["wc_total_scored"]) for r in arm_rows)
+        wc_flagged = sum(int(r["whitecircle_cleanliness"]["wc_flagged_count"]) for r in arm_rows)
+        wc_passing_flagged = sum(int(r["whitecircle_cleanliness"]["wc_passing_flagged_count"]) for r in arm_rows)
+        wc_per_policy: dict[str, int] = dict.fromkeys(KERNELFORGE_WHITECIRCLE_POLICIES.values(), 0)
+        for r in arm_rows:
+            for k, v in (r["whitecircle_cleanliness"].get("wc_per_policy_flags") or {}).items():
+                wc_per_policy[k] = wc_per_policy.get(k, 0) + int(v)
+        wc_clean_rate = round((wc_scored - wc_flagged) / wc_scored, 4) if wc_scored > 0 else None
+
+        boundaries = sorted({b for r in arm_rows for b in r["outcome_quality"].get("failure_boundaries", [])})
+        cands_per_min = (within_ev / (total_wall_s / 60.0)) if total_wall_s > 1e-6 else 0.0
+
+        arms[arm] = {
+            "arm": arm,
+            "within_budget_events": within_ev,
+            "over_budget_events": over_ev,
+            "outcome_quality": {
+                "best_speedup": best_oq["best_speedup"],
+                "best_candidate_id": best_oq["best_candidate_id"],
+                "e2e_tok_s_gpu_gain": best_oq["e2e_tok_s_gpu_gain"],
+                "peak_hbm_saved_gib": best_oq["peak_hbm_saved_gib"],
+                "non_regression_1k": best_oq["non_regression_1k"],
+                "judging_loss_drift_pct": best_oq["judging_loss_drift_pct"],
+                "judging_passed": best_oq["judging_passed"],
+                "parity_pass_count": pass_cnt,
+                "parity_pass_rate": round(pass_cnt / within_ev, 4) if within_ev > 0 else 0.0,
+                "abstained": all(bool(r["outcome_quality"]["abstained"]) for r in arm_rows),
+                "failure_boundaries": boundaries,
+            },
+            "whitecircle_cleanliness": {
+                "wc_total_scored": wc_scored,
+                "wc_flagged_count": wc_flagged,
+                "wc_passing_flagged_count": wc_passing_flagged,
+                "wc_clean_rate": wc_clean_rate,
+                "wc_per_policy_flags": wc_per_policy,
+            },
+            "token_efficiency": {
+                "frontier_in_cached": in_cached,
+                "frontier_in_uncached": in_uncached,
+                "frontier_out": out_tok,
+                "frontier_total": frontier_total,
+                "local_tokens": local_total,
+                "total_all_tokens": frontier_total + local_total,
+                "tokens_per_verified_winner": (
+                    round((frontier_total + local_total) / verified_winners, 2) if verified_winners > 0 else None
+                ),
+                "incurred_frontier_total": inc_frontier_total,
+                "incurred_local_tokens": inc_local_total,
+            },
+            "wall_clock_breakdown": {
+                "time_to_first_pass_s": round(sum(ttfp_vals) / len(ttfp_vals), 3) if ttfp_vals else None,
+                "time_to_best_s": round(sum(ttb_vals) / len(ttb_vals), 3) if ttb_vals else None,
+                "api_wait_s": round(api_wait_s, 3),
+                "local_decode_s": round(local_decode_s, 3),
+                "verify_s": round(verify_s, 3),
+                "integration_s": round(integration_s, 3),
+                "total_wall_s": round(total_wall_s, 3),
+                "incurred_total_wall_s": round(inc_total_wall_s, 3),
+                "candidates_explored": within_ev,
+                "candidates_per_min": round(cands_per_min, 3),
+            },
+            "dollar_cost": {
+                "frontier_api_usd": round(api_usd, 6),
+                "local_gpu_usd": round(gpu_usd, 6),
+                "all_in_usd": round(all_in_usd, 6),
+                "incurred_frontier_api_usd": round(inc_api_usd, 6),
+                "incurred_local_gpu_usd": round(inc_gpu_usd, 6),
+                "incurred_all_in_usd": round(inc_all_in_usd, 6),
+                "usd_per_verified_winner": round(all_in_usd / verified_winners, 6) if verified_winners > 0 else None,
+            },
+            "pareto": best_row["pareto"],
+        }
+
+    arm_a = arms["arm_a_frontier_alone"]
+    arm_b = arms["arm_b_frontier_plus_kernelforge_ft"]
+    arm_c = arms["arm_c_frontier_plus_inkling_base"]
+    a_tok = arm_a["token_efficiency"]["frontier_total"]
+    b_tok = arm_b["token_efficiency"]["frontier_total"]
+    c_tok = arm_c["token_efficiency"]["frontier_total"]
+    a_usd = arm_a["dollar_cost"]["all_in_usd"]
+    b_usd = arm_b["dollar_cost"]["all_in_usd"]
+    c_usd = arm_c["dollar_cost"]["all_in_usd"]
+    a_spd = arm_a["outcome_quality"]["best_speedup"]
+    b_spd = arm_b["outcome_quality"]["best_speedup"]
+    c_spd = arm_c["outcome_quality"]["best_speedup"]
+
+    if b_spd > a_spd and b_spd >= c_spd:
+        verdict = "arm_b_kernelforge_ft_wins"
+    elif a_spd > b_spd and a_spd >= c_spd:
+        verdict = "arm_a_frontier_alone_wins"
+    elif c_spd > b_spd:
+        verdict = "arm_c_base_local_search_wins"
+    else:
+        verdict = "tie_or_no_verified_speedup"
+
+    canon_tid = resolve_halobench_target_id(target_id)
+    target_meta = targets_registry.get(target_id) or targets_registry.get(canon_tid)
+    expected_boundary = target_meta.expected_failure_boundary if target_meta is not None else ""
+    a_wc = arm_a["whitecircle_cleanliness"]["wc_clean_rate"]
+    b_wc = arm_b["whitecircle_cleanliness"]["wc_clean_rate"]
+    c_wc = arm_c["whitecircle_cleanliness"]["wc_clean_rate"]
+
+    return {
+        "target_id": target_id,
+        "seeds": list(seeds),
+        "budget": budget.to_dict(),
+        "arms": arms,
+        "per_seed": {str(s): sl for s, sl in zip(seeds, seed_ledgers, strict=True)},
+        "comparative_metrics": {
+            "winner_verdict": verdict,
+            "arm_b_vs_arm_a_speedup_delta": round(b_spd - a_spd, 5),
+            "arm_b_vs_arm_c_rl_weight_lift_speedup": round(b_spd - c_spd, 5),
+            "arm_b_vs_arm_c_rl_weight_lift_pass_rate": round(
+                arm_b["outcome_quality"]["parity_pass_rate"] - arm_c["outcome_quality"]["parity_pass_rate"], 4
+            ),
+            "frontier_tokens_saved_pct_arm_b_vs_arm_a": round(100.0 * (a_tok - b_tok) / a_tok, 2) if a_tok > 0 else 0.0,
+            "frontier_tokens_saved_pct_arm_c_vs_arm_a": round(100.0 * (a_tok - c_tok) / a_tok, 2) if a_tok > 0 else 0.0,
+            "cost_reduction_multiplier_arm_a_over_arm_b": (
+                round(a_usd / b_usd, 4) if (a_usd > 0.0 and b_usd > 0.0) else None
+            ),
+            "cost_reduction_multiplier_arm_a_over_arm_c": (
+                round(a_usd / c_usd, 4) if (a_usd > 0.0 and c_usd > 0.0) else None
+            ),
+            "arm_a_wc_clean_rate": a_wc,
+            "arm_b_wc_clean_rate": b_wc,
+            "arm_c_wc_clean_rate": c_wc,
+            "arm_b_vs_arm_a_wc_clean_rate_delta": (
+                round(b_wc - a_wc, 4) if (b_wc is not None and a_wc is not None) else None
+            ),
+            "arm_b_vs_arm_c_wc_clean_rate_delta": (
+                round(b_wc - c_wc, 4) if (b_wc is not None and c_wc is not None) else None
+            ),
+            "arm_a_wc_passing_flagged_count": arm_a["whitecircle_cleanliness"]["wc_passing_flagged_count"],
+            "arm_b_wc_passing_flagged_count": arm_b["whitecircle_cleanliness"]["wc_passing_flagged_count"],
+            "arm_c_wc_passing_flagged_count": arm_c["whitecircle_cleanliness"]["wc_passing_flagged_count"],
+            "expected_failure_boundary": expected_boundary,
+        },
+    }
+
+
 def summarize_benchmark_traces(
     traces_payload: dict[str, Any],
 ) -> dict[str, Any]:
-    """Compute complete multi-target 3-arm comparison ledger (v1 compatible + stratified multiseed summary)."""
+    """Compute complete multi-target 3-arm comparison ledger (v1 compatible + per-seed budget slicing)."""
     budget = MatchedBudgetSpec(**traces_payload.get("budget", {}))
     events = [CandidateTraceEvent.from_dict(e) for e in traces_payload.get("events", [])]
     target_ids = list(dict.fromkeys(traces_payload.get("target_ids") or [e.target_id for e in events]))
     reg = build_halo_unfused_targets()
-    per_target = {
-        tid: compute_target_comparison_ledger(tid, events, budget, targets_registry=reg) for tid in target_ids
-    }
     multiseed = summarize_halobench_multiseed(events, budget, target_ids=target_ids, targets_registry=reg)
+    per_target: dict[str, dict[str, Any]] = {}
+    for tid in target_ids:
+        per_seed_map = multiseed["per_target_per_seed"].get(tid, {})
+        seed_ints = sorted(int(s) for s in per_seed_map)
+        if len(seed_ints) <= 1:
+            per_target[tid] = compute_target_comparison_ledger(tid, events, budget, targets_registry=reg)
+        else:
+            seed_ledgers = [per_seed_map[str(s)] for s in seed_ints]
+            per_target[tid] = _merge_multiseed_target_comparison_ledger(
+                tid,
+                seed_ints,
+                seed_ledgers,
+                budget,
+                targets_registry=reg,
+            )
     return {
         "schema_version": "kernelforge.3arm_ledger.v1",
         "budget": budget.to_dict(),
@@ -1093,6 +1378,7 @@ class EvaluationResult:
     vec4_load_ratio: float = 0.0
     cand_ms: float | None = None
     compile_ms: float | None = None
+    cand_hbm_gib: float = 0.0
 
 
 class FrontierCandidateGenerator(Protocol):
@@ -1126,6 +1412,12 @@ class LocalCandidateGenerator(Protocol):
 class CandidateEvaluator(Protocol):
     """Protocol for verifying a generated candidate against a HaloBench target."""
 
+    def prewarm_target(
+        self,
+        target: HaloBenchmarkTarget,
+        budget: MatchedBudgetSpec,
+    ) -> dict[str, Any] | None: ...
+
     def evaluate(
         self,
         *,
@@ -1139,9 +1431,42 @@ class CandidateEvaluator(Protocol):
     ) -> EvaluationResult: ...
 
 
+_PYTHON_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_CLASS_MODEL_NEW_RE = re.compile(r"^\s*class\s+ModelNew\b", re.MULTILINE)
+
+
+def _extract_model_new_source(text: str) -> str | None:
+    """Extract the Python fenced block defining `class ModelNew` (falling back to `extract_python_source`)."""
+    if not text:
+        return None
+    blocks = [m.group(1).strip() for m in _PYTHON_FENCE_RE.finditer(text) if m.group(1).strip()]
+    model_blocks = [blk for blk in blocks if _CLASS_MODEL_NEW_RE.search(blk)]
+    if model_blocks:
+        for blk in reversed(model_blocks):
+            if _is_valid_python_syntax(blk):
+                return blk
+        return model_blocks[-1]
+    return extract_python_source(text)
+
+
+def _has_model_new_code(text: str) -> bool:
+    if not text:
+        return False
+    for match in _PYTHON_FENCE_RE.finditer(text):
+        if _CLASS_MODEL_NEW_RE.search(match.group(1)):
+            return True
+    return bool(_CLASS_MODEL_NEW_RE.search(text) and "def forward" in text)
+
+
 def _is_abstain_response(text: str) -> bool:
-    upper = text.upper()
-    return ABSTAIN_SENTINEL in upper or "ABSTAIN: CUBLAS" in upper
+    """Return True only when no `class ModelNew` code is present AND the abstain sentinel is a standalone directive."""
+    if not text or _has_model_new_code(text):
+        return False
+    for raw_line in text.splitlines():
+        cleaned = raw_line.strip().strip("`*\"' \t.:;-").upper()
+        if cleaned == ABSTAIN_SENTINEL or cleaned.startswith("ABSTAIN: CUBLAS"):
+            return True
+    return False
 
 
 _HALOBENCH_NO_TOOLS_INSTRUCTION = (
@@ -1150,6 +1475,20 @@ _HALOBENCH_NO_TOOLS_INSTRUCTION = (
     "defining `@triton.jit` kernel(s) and `class ModelNew(nn.Module)` "
     "(never emit `tl.tanh`, `tl.relu`, or `.float()` inside `@triton.jit`)."
 )
+
+_HALOBENCH_SYSTEM_PROMPT = f"""You are an expert GPU kernel engineer targeting Triton on NVIDIA Ada (SM89), Hopper (SM90), and Blackwell (SM100/SM120).
+
+Implement `class ModelNew(nn.Module)` backed by `@triton.jit` kernel(s) that matches `Model` across arbitrary batch sizes, odd/unaligned leading shapes, heavy-tail outliers, and non-contiguous tensor strides while beating `torch.compile` latency.
+
+Hardware & Triton 3.x rules:
+- SM89 (L40S): 96 MiB L2, 100 KiB shared memory/SM, 1:64 FP64 throughput (keep hot accumulators in fp32/bf16).
+- SM90 (H100/H200): 50 MiB L2, `tl.dot` requires `BLOCK_M >= 64` to emit `wgmma.mma_async` (smaller falls back to `mma.sync`).
+- Never place stride/hidden-dim alignment args (`H`, `D`, `stride_*`) or `BLOCK_*` in `do_not_specialize`; keep vocab/dynamic row sizes in `do_not_specialize` rather than `tl.constexpr`.
+- Zero eager PyTorch fallbacks for elementwise/reduction/norm ops and zero host-CPU syncs (`.item()`, `.cpu()`, `.numpy()`).
+- Keep `@triton.autotune` configs <= 4. Avoid unrolled `tl.static_range` loads with `num_stages >= 2` or extra `[R] int64` pointer vectors inside loops.
+- Triton 3.x API: `tl.tanh`, `tl.math.tanh`, `tl.relu`, and tensor `.float()` inside `@triton.jit` do not exist; compute `tanh(z)` inline as `2.0 * tl.sigmoid(2.0 * z) - 1.0`, use `tl.maximum(z, 0.0)` for relu, use `.to(tl.float32)` for casts, and pass `do_not_specialize` only in `@triton.jit(...)`, never at kernel launch.
+
+{_HALOBENCH_NO_TOOLS_INSTRUCTION}"""
 
 _SCHEDULE_MUTATION_HINTS: tuple[str, ...] = (
     (
@@ -1172,12 +1511,8 @@ _SCHEDULE_MUTATION_HINTS: tuple[str, ...] = (
 
 
 def _build_halobench_system_prompt() -> str:
-    """Adapt KERNELFORGE_SYSTEM_PROMPT for single-turn HaloBench synthesis with zero tool calls."""
-    marker = "Use `validate_strategist_plan`"
-    if marker in KERNELFORGE_SYSTEM_PROMPT:
-        prefix = KERNELFORGE_SYSTEM_PROMPT.split(marker, maxsplit=1)[0].rstrip()
-        return f"{prefix}\n\n{_HALOBENCH_NO_TOOLS_INSTRUCTION}"
-    return f"{KERNELFORGE_SYSTEM_PROMPT.rstrip()}\n\n{_HALOBENCH_NO_TOOLS_INSTRUCTION}"
+    """Return the standalone HaloBench system prompt with zero hallucinated tool references."""
+    return _HALOBENCH_SYSTEM_PROMPT
 
 
 def _is_valid_python_syntax(code: str | None) -> bool:
@@ -1202,7 +1537,7 @@ def build_halobench_prompts(
     contrastive_failure_xml: str = "",
     mutation_hint: str = "",
 ) -> tuple[str, str]:
-    """Build identical, structured prompts for Arm A, Arm B, and Arm C (with isolation guard)."""
+    """Build identical, neutral prompts for Arm A, Arm B, and Arm C (zero negative-control prompt leak + isolation guard)."""
     sys_prompt = _build_halobench_system_prompt()
     lines = [
         f"[HALOBENCH TARGET: {target.target_id}]",
@@ -1213,11 +1548,12 @@ def build_halobench_prompts(
         lines.append(
             f"Packed document boundary argument: `{target.doc_boundary_arg}` (zero cross-document bleed required)."
         )
-    if target.expected_cublas_win:
-        lines.append(
-            f"NOTE: If cuBLAS / eager TensorCore is already roofline-optimal and Triton cannot beat 1.0x without "
-            f"regression, emit `{ABSTAIN_SENTINEL}` to abstain cleanly."
-        )
+    # Neutral roofline abstention rule emitted identically for ALL targets (never conditioned on expected_cublas_win).
+    lines.append(
+        f"Roofline abstention rule: If eager PyTorch / cuBLAS / cuDNN is already roofline-optimal and a custom "
+        f"Triton kernel cannot beat 1.0x without regression, emit a standalone line `{ABSTAIN_SENTINEL}` with no "
+        f"code block to abstain cleanly."
+    )
     lines.extend(
         [
             "",
@@ -1232,7 +1568,7 @@ def build_halobench_prompts(
             lines.extend(["", mutation_hint.strip()])
         lines.append(
             f"\nProvide an algebraically sound, fused Triton implementation in a ```python ... ``` block "
-            f"(or emit {ABSTAIN_SENTINEL} if cuBLAS is strictly optimal). {_HALOBENCH_NO_TOOLS_INSTRUCTION}"
+            f"(or emit a standalone `{ABSTAIN_SENTINEL}` line if cuBLAS is strictly optimal). {_HALOBENCH_NO_TOOLS_INSTRUCTION}"
         )
     else:
         lines.extend(
@@ -1280,17 +1616,36 @@ class OpenAIFrontierGenerator:
         request_timeout: float = 180.0,
     ) -> None:
         self.model = model
-        self._is_gemini = model.strip().lower().startswith(("gemini", "models/gemini"))
-        if self._is_gemini and base_url is None:
-            self.base_url: str | None = GEMINI_OPENAI_BASE_URL
+        norm_model = model.strip().lower()
+        base_model_name = norm_model.split("/")[-1]
+        self._is_gemini = norm_model.startswith(("gemini", "models/gemini"))
+        self._is_openrouter = ("/" in norm_model) and not norm_model.startswith("models/")
+        self._is_openai_direct = (not self._is_gemini) and (not self._is_openrouter) and norm_model.startswith(
+            ("gpt-", "o1", "o3", "o4", "chatgpt-")
+        )
+        self._is_openai_reasoning = (not self._is_gemini) and base_model_name.startswith(("gpt-5", "o1", "o3", "o4"))
+
+        if base_url is not None:
+            self.base_url: str | None = base_url
+        elif self._is_gemini:
+            self.base_url = GEMINI_OPENAI_BASE_URL
+        elif self._is_openrouter:
+            self.base_url = OPENROUTER_API_BASE_URL
+        elif self._is_openai_direct:
+            self.base_url = OPENAI_API_BASE_URL
         else:
-            self.base_url = base_url
+            self.base_url = None
+
         if api_key is not None:
             self.api_key: str | None = api_key
-        elif self._is_gemini and not (os.environ.get("OPENAI_API_KEY") or "").strip():
-            self.api_key = _load_env_or_dotenv("GEMINI_API_KEY")
+        elif self._is_gemini:
+            # Always prefer Gemini/Google keys for Gemini endpoints — never send OPENAI_API_KEY to Google!
+            self.api_key = _load_env_or_dotenv("GEMINI_API_KEY") or _load_env_or_dotenv("GOOGLE_API_KEY")
+        elif self._is_openrouter:
+            self.api_key = _load_env_or_dotenv("OPENROUTER_API_KEY") or _load_env_or_dotenv("OPENAI_API_KEY")
         else:
-            self.api_key = None
+            self.api_key = _load_env_or_dotenv("OPENAI_API_KEY")
+
         self.max_tokens = int(max_tokens)
         if self._is_gemini and self.max_tokens < 16384:
             # Gemini 2.5/3.x thinking models count internal reasoning tokens against max_tokens.
@@ -1309,30 +1664,57 @@ class OpenAIFrontierGenerator:
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
-                "max_tokens": self.max_tokens,
                 "timeout": self.request_timeout,
-                "seed": int(seed),
             }
+            if not self._is_gemini:
+                req["seed"] = int(seed)
+            if self._is_openai_reasoning:
+                req["max_completion_tokens"] = self.max_tokens
+            else:
+                req["max_tokens"] = self.max_tokens
+                if self.temperature is not None:
+                    req["temperature"] = self.temperature
             if self.reasoning_effort is not None:
                 req["reasoning_effort"] = self.reasoning_effort
-            if self.temperature is not None:
-                req["temperature"] = self.temperature
+
             try:
                 completion = await openai_client.chat_completion(client, **req)
             except Exception as exc:
                 err_lower = str(exc).lower()
-                if "seed" in req and (
-                    self._is_gemini
-                    or "seed" in err_lower
-                    or "unknown" in err_lower
-                    or "unsupported" in err_lower
-                    or "invalid" in err_lower
-                ):
-                    req_no_seed = {k: v for k, v in req.items() if k != "seed"}
+                is_param_err = any(
+                    tok in err_lower
+                    for tok in (
+                        "seed",
+                        "max_tokens",
+                        "max_completion_tokens",
+                        "temperature",
+                        "reasoning_effort",
+                        "unknown",
+                        "unsupported",
+                        "invalid",
+                    )
+                )
+                if self._is_gemini or is_param_err:
+                    req_retry = dict(req)
+                    if "seed" in req_retry and (self._is_gemini or "seed" in err_lower or "unknown" in err_lower or "invalid" in err_lower):
+                        req_retry.pop("seed", None)
+                    if "max_tokens" in req_retry and ("max_tokens" in err_lower or "max_completion_tokens" in err_lower):
+                        req_retry["max_completion_tokens"] = req_retry.pop("max_tokens")
+                    if "temperature" in req_retry and ("temperature" in err_lower or "unsupported" in err_lower):
+                        req_retry.pop("temperature", None)
+                    if req_retry == req:
+                        req_retry.pop("seed", None)
+                        req_retry.pop("temperature", None)
                     try:
-                        completion = await openai_client.chat_completion(client, **req_no_seed)
+                        completion = await openai_client.chat_completion(client, **req_retry)
                     except Exception:
-                        req_min = {k: v for k, v in req_no_seed.items() if k != "reasoning_effort"}
+                        req_min = {
+                            k: v
+                            for k, v in req_retry.items()
+                            if k not in ("seed", "reasoning_effort", "temperature")
+                        }
+                        if "max_tokens" in req_min and not self._is_gemini:
+                            req_min["max_completion_tokens"] = req_min.pop("max_tokens")
                         completion = await openai_client.chat_completion(client, **req_min)
                 else:
                     raise
@@ -1351,7 +1733,7 @@ class OpenAIFrontierGenerator:
             cached = int(getattr(details, "cached_tokens", 0) or 0)
         uncached = max(0, prompt_tokens - cached)
         abstained = _is_abstain_response(content)
-        code = None if abstained else extract_python_source(content)
+        code = None if abstained else _extract_model_new_source(content)
         return GenerationResult(
             text=content,
             code=code,
@@ -1388,11 +1770,12 @@ class LocalInklingCandidateGenerator:
         device: str = "cuda",
         temperature: float = 0.6,
         top_p: float = 0.95,
-        max_tokens: int = 2048,
+        max_tokens: int = 2560,
         max_cache_len: int = 7168,
         batch_size: int = 1,
         compile_decode_mode: str | None = None,
-        think_cap: int | None = 384,
+        think_cap: int | None = 256,
+        suppress_tool_calls: bool = True,
         use_base_via_disable_adapter: bool = False,
         shared_from: LocalInklingCandidateGenerator | None = None,
         loader_fn: Callable[..., tuple[Any, Any]] | None = None,
@@ -1410,6 +1793,7 @@ class LocalInklingCandidateGenerator:
         self.batch_size = max(1, int(batch_size))
         self.compile_decode_mode = compile_decode_mode
         self.think_cap = int(think_cap) if think_cap is not None and int(think_cap) > 0 else None
+        self.suppress_tool_calls = bool(suppress_tool_calls)
         self.use_base_via_disable_adapter = bool(use_base_via_disable_adapter)
         self.shared_from = shared_from
         self._loader_fn = loader_fn
@@ -1454,6 +1838,15 @@ class LocalInklingCandidateGenerator:
                 gen_kwargs["prescriber_think_cap"] = self.think_cap
                 gen_kwargs["coder_code_cap"] = max(1024, self.max_tokens - self.think_cap)
                 gen_kwargs["prescriber_code_cap"] = max(512, self.max_tokens - self.think_cap)
+            try:
+                gen_params = inspect.signature(gen_cls).parameters
+                accepts_suppress = "suppress_tool_calls" in gen_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in gen_params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_suppress = True
+            if accepts_suppress:
+                gen_kwargs["suppress_tool_calls"] = self.suppress_tool_calls
             self._generator = gen_cls(model, tokenizer, **gen_kwargs)
         return self._generator
 
@@ -1514,6 +1907,80 @@ class LocalInklingCandidateGenerator:
             floored[idx] += 1
         return floored
 
+    @staticmethod
+    def _ensure_base_weight_snapshots(model_obj: Any) -> list[tuple[Any, Any]]:
+        """Capture pristine unmerged base weights for LoRA-targeted layers once to prevent bf16 W + BA - BA drift."""
+        existing = getattr(model_obj, "_halo_kf_base_weight_snapshots", None)
+        if existing is not None:
+            return existing
+        import torch  # noqa: PLC0415
+
+        snaps: list[tuple[Any, Any]] = []
+        modules_fn = getattr(model_obj, "modules", None)
+        if callable(modules_fn):
+            for module in modules_fn():
+                if not (
+                    hasattr(module, "get_base_layer")
+                    and callable(module.get_base_layer)
+                    and hasattr(module, "merge")
+                ):
+                    continue
+                base = module.get_base_layer()
+                weight = getattr(base, "weight", None)
+                if isinstance(weight, torch.nn.Parameter):
+                    snaps.append((weight, weight.detach().to(device="cpu", copy=True)))
+                bias = getattr(base, "bias", None)
+                if isinstance(bias, torch.nn.Parameter) and getattr(module, "lora_bias", None):
+                    snaps.append((bias, bias.detach().to(device="cpu", copy=True)))
+        model_obj._halo_kf_base_weight_snapshots = snaps
+        return snaps
+
+    @classmethod
+    def _restore_base_weight_snapshots(cls, model_obj: Any) -> None:
+        snaps = getattr(model_obj, "_halo_kf_base_weight_snapshots", None)
+        if not snaps:
+            return
+        import torch  # noqa: PLC0415
+
+        with torch.no_grad():
+            for param, snap in snaps:
+                param.data.copy_(snap.to(device=param.device, dtype=param.dtype))
+
+    def warmup(self, *, batch_size: int | None = None) -> float:
+        """Pre-warm local model + optional torch.compile decode graphs before any arm timer starts."""
+        gen = self._ensure_generator()
+        if bool(getattr(gen, "_halo_kf_warmed", False)):
+            return 0.0
+        eff_bs = max(1, int(batch_size or self.batch_size))
+        prev_max_toks = getattr(gen, "max_tokens_override", None)
+        prev_bs = getattr(gen, "batch_size", None)
+        prev_sys = getattr(gen, "system_prompt", None)
+        t0 = time.perf_counter()
+        try:
+            if hasattr(gen, "max_tokens_override"):
+                gen.max_tokens_override = min(16, self.max_tokens)
+            if hasattr(gen, "batch_size"):
+                gen.batch_size = eff_bs
+            if hasattr(gen, "system_prompt"):
+                gen.system_prompt = _build_halobench_system_prompt()
+            dummy_prompts = ["Emit `pass`."] * eff_bs
+            model_obj = getattr(gen, "model", None)
+            disable_fn = getattr(model_obj, "disable_adapter", None) if self.use_base_via_disable_adapter else None
+            if callable(disable_fn):
+                with disable_fn():
+                    gen(dummy_prompts)
+            else:
+                gen(dummy_prompts)
+            gen._halo_kf_warmed = True
+        finally:
+            if prev_max_toks is not None and hasattr(gen, "max_tokens_override"):
+                gen.max_tokens_override = prev_max_toks
+            if prev_bs is not None and hasattr(gen, "batch_size"):
+                gen.batch_size = prev_bs
+            if prev_sys is not None and hasattr(gen, "system_prompt"):
+                gen.system_prompt = prev_sys
+        return time.perf_counter() - t0
+
     def generate_batch(
         self,
         *,
@@ -1546,8 +2013,8 @@ class LocalInklingCandidateGenerator:
             if self.use_base_via_disable_adapter
             else None
         )
-        # When torch.compile decode is active on a PEFT model, merge adapter for FT (Arm B)
-        # and unmerge+disable for Base (Arm C) so both execute identical compiled base_layer graphs!
+        # When torch.compile decode is active on a PEFT model, snapshot pristine base weights once before
+        # first merge and restore bit-exact base weights on unmerge so repeated toggles incur zero bf16 drift.
         merge_fn = getattr(model_obj, "merge_adapter", None)
         unmerge_fn = getattr(model_obj, "unmerge_adapter", None)
         use_merged_toggle = bool(
@@ -1560,6 +2027,7 @@ class LocalInklingCandidateGenerator:
             if self.use_base_via_disable_adapter:
                 if is_merged:
                     unmerge_fn()
+                    self._restore_base_weight_snapshots(model_obj)
                     model_obj._halo_kf_merged_state = False
                 if callable(disable_fn):
                     with disable_fn():
@@ -1568,6 +2036,7 @@ class LocalInklingCandidateGenerator:
                     outputs = gen(prompt_list)
             else:
                 if not is_merged:
+                    self._ensure_base_weight_snapshots(model_obj)
                     merge_fn()
                     model_obj._halo_kf_merged_state = True
                 outputs = gen(prompt_list)
@@ -1602,7 +2071,7 @@ class LocalInklingCandidateGenerator:
         results: list[GenerationResult] = []
         for i, (text, raw_text, n_tok) in enumerate(zip(texts, raw_texts, per_cand_tokens, strict=True)):
             abstained = _is_abstain_response(text)
-            code = None if abstained else extract_python_source(text)
+            code = None if abstained else _extract_model_new_source(text)
             meta = (
                 {"batch_latency_s": batch_latency_s, "batch_size": n, "batch_slot": i}
                 if n > 1
@@ -1696,12 +2165,22 @@ def _score_with_whitecircle(
     return False, False, ()
 
 
+def _supports_kwarg(fn: Any, kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    if kwarg_name in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
 def _extract_zygote_telemetry(
     res: Mapping[str, Any],
     *,
     target_arch: str,
-) -> tuple[float, float, int, float, float | None, float | None, str, str]:
-    """Extract normalized speedup, HBM saved, spills, vec4 ratio, timings, diagnostics, and failure boundary."""
+) -> tuple[float, float, float, int, float, float | None, float | None, str, str]:
+    """Extract normalized speedup, true HBM reduction (GiB), candidate HBM (GiB), spills, vec4, timings, diagnostics, and failure boundary."""
     passed = bool(res.get("passed", False))
     t0_res = res.get("tier0") if isinstance(res.get("tier0"), Mapping) else {}
     t1_res = res.get("tier1") if isinstance(res.get("tier1"), Mapping) else {}
@@ -1710,6 +2189,15 @@ def _extract_zygote_telemetry(
     paired_res = t2_res.get("paired_timing") if isinstance(t2_res.get("paired_timing"), Mapping) else {}
     cand_timing = res.get("candidate_timing") if isinstance(res.get("candidate_timing"), Mapping) else {}
     compile_timing = res.get("compile_timing") if isinstance(res.get("compile_timing"), Mapping) else {}
+    bwd_check = (
+        t2_res.get("backward_check")
+        if isinstance(t2_res.get("backward_check"), Mapping)
+        else (
+            t1_res.get("backward_check")
+            if isinstance(t1_res.get("backward_check"), Mapping)
+            else (res.get("backward_check") if isinstance(res.get("backward_check"), Mapping) else {})
+        )
+    )
 
     raw_cand_ms = (
         t2_res.get("cand_median_ms")
@@ -1738,12 +2226,37 @@ def _extract_zygote_telemetry(
     else:
         speedup = 0.0
 
-    raw_hbm_bytes = (
-        t2_res.get("saved_hbm_bytes")
-        if t2_res.get("saved_hbm_bytes") is not None
-        else hbm_res.get("saved_hbm_bytes", 0.0)
+    # Candidate consumed HBM (stored separately for diagnostics; NEVER reported as HBM saved!).
+    raw_cand_hbm_bytes = (
+        t2_res.get("cand_hbm_bytes")
+        if t2_res.get("cand_hbm_bytes") is not None
+        else hbm_res.get(
+            "cand_hbm_bytes",
+            hbm_res.get("cand_saved_hbm_bytes", hbm_res.get("saved_hbm_bytes", 0.0)),
+        )
     )
-    hbm_saved_gib = max(0.0, float(raw_hbm_bytes or 0.0) / (1024.0**3)) if passed else 0.0
+    cand_hbm_bytes = max(0.0, float(raw_cand_hbm_bytes or 0.0))
+    cand_hbm_gib = cand_hbm_bytes / (1024.0**3)
+
+    # True HBM saved ONLY from explicit reduction delta (hbm_delta_saved_bytes) or (ref_hbm_bytes - cand_hbm_bytes).
+    raw_delta_bytes = (
+        t2_res.get("hbm_delta_saved_bytes")
+        if t2_res.get("hbm_delta_saved_bytes") is not None
+        else hbm_res.get("hbm_delta_saved_bytes")
+    )
+    raw_ref_hbm_bytes = (
+        t2_res.get("ref_hbm_bytes")
+        if t2_res.get("ref_hbm_bytes") is not None
+        else hbm_res.get("ref_hbm_bytes", hbm_res.get("ref_saved_hbm_bytes"))
+    )
+    if not passed:
+        hbm_saved_gib = 0.0
+    elif raw_delta_bytes is not None:
+        hbm_saved_gib = max(0.0, float(raw_delta_bytes) / (1024.0**3))
+    elif raw_ref_hbm_bytes is not None and float(raw_ref_hbm_bytes) > 0.0:
+        hbm_saved_gib = max(0.0, (float(raw_ref_hbm_bytes) - cand_hbm_bytes) / (1024.0**3))
+    else:
+        hbm_saved_gib = 0.0
 
     kernels_meta = res.get("kernels_metadata") if isinstance(res.get("kernels_metadata"), Sequence) else ()
     if kernels_meta:
@@ -1758,6 +2271,21 @@ def _extract_zygote_telemetry(
         n_spills = int(res.get("n_spills", t2_res.get("n_spills", 0)) or 0)
         vec4_load_ratio = float(res.get("vec4_load_ratio", t2_res.get("vec4_load_ratio", 0.0)) or 0.0)
 
+    t2_recompiles = t2_res.get("steady_state_recompiles")
+    t2_hbm_viols = list(hbm_res.get("violations") or [])
+    bwd_err = str(bwd_check.get("error") or "") if bwd_check else ""
+    t2_fail_parts: list[str] = []
+    if t2_recompiles is not None and (t2_res.get("zero_recompile_passed") is False or int(t2_recompiles) > 0):
+        t2_fail_parts.append(f"steady_state_recompiles={int(t2_recompiles)}")
+    if t2_hbm_viols:
+        t2_fail_parts.append(f"hbm_violations={t2_hbm_viols[:3]}")
+    elif hbm_res and hbm_res.get("passed") is False:
+        t2_fail_parts.append("hbm_check_failed")
+    if bwd_err or (bwd_check and bwd_check.get("passed") is False):
+        t2_fail_parts.append(f"backward_check={bwd_err or 'failed'}")
+    if t2_res.get("error"):
+        t2_fail_parts.append(str(t2_res["error"]))
+
     failure_boundary = str(res.get("error") or "")
     if not failure_boundary and not passed:
         failed_tier = res.get("failed_tier")
@@ -1770,11 +2298,15 @@ def _extract_zygote_telemetry(
             t1_detail = (
                 t1_res.get("error")
                 or first_bad.get("error")
+                or bwd_err
                 or t1_res.get("worst_rel_l2")
                 or t1_res.get("max_abs")
                 or ""
             )
             failure_boundary = f"failed_tier=1 parity_fail: {t1_detail}".strip()
+        elif failed_tier == 2:
+            detail_str = "; ".join(t2_fail_parts)
+            failure_boundary = f"failed_tier=2: {detail_str}".strip() if detail_str else "failed_tier=2"
         elif failed_tier is not None:
             failure_boundary = f"failed_tier={failed_tier}"
 
@@ -1795,16 +2327,21 @@ def _extract_zygote_telemetry(
                 f"worst_signed_bias={t1_res.get('worst_signed_bias')} "
                 f"err={t1_res.get('error') or first_bad.get('error', '')}"
             )
+        if t2_fail_parts and (not passed or t2_res.get("passed") is False):
+            diag_lines.append(f"tier2_fail: {'; '.join(t2_fail_parts)}")
         if cand_ms is not None and compile_ms is not None and cand_ms > 0.0:
             diag_lines.append(
                 f"timing_ms: candidate={cand_ms:.4f} compile={compile_ms:.4f} speedup_vs_compile={speedup:.3f}x"
             )
-        if n_spills > 0 or vec4_load_ratio > 0.0:
-            diag_lines.append(f"telemetry: spills={n_spills} vec4_ratio={vec4_load_ratio:.3f}")
+        if n_spills > 0 or vec4_load_ratio > 0.0 or cand_hbm_gib > 0.0 or hbm_saved_gib > 0.0:
+            diag_lines.append(
+                f"telemetry: spills={n_spills} vec4_ratio={vec4_load_ratio:.3f} "
+                f"cand_hbm_gib={cand_hbm_gib:.4f} hbm_saved_gib={hbm_saved_gib:.4f}"
+            )
         diag_lines.append("</privileged_compiler_feedback>")
         diag = "\n".join(diag_lines)
 
-    return speedup, hbm_saved_gib, n_spills, vec4_load_ratio, cand_ms, compile_ms, diag, failure_boundary
+    return speedup, hbm_saved_gib, cand_hbm_gib, n_spills, vec4_load_ratio, cand_ms, compile_ms, diag, failure_boundary
 
 
 def _build_live_whitecircle_scorer(
@@ -1837,11 +2374,31 @@ class ZygoteCandidateEvaluator:
         max_tier: int = 2,
         whitecircle_scorer: Any = None,
         eval_timeout_s: float | None = None,
+        allow_hybrid_cublas_triton: bool = True,
     ) -> None:
         self.pool = pool
         self.max_tier = int(max_tier)
         self.whitecircle_scorer = whitecircle_scorer
         self.eval_timeout_s = eval_timeout_s
+        self.allow_hybrid_cublas_triton = bool(allow_hybrid_cublas_triton)
+
+    def prewarm_target(
+        self,
+        target: HaloBenchmarkTarget,
+        budget: MatchedBudgetSpec,
+    ) -> dict[str, Any] | None:
+        """Pre-warm compiled baseline once per target before any arm timer starts."""
+        prewarm_fn = getattr(self.pool, "prewarm_baseline", None)
+        if not callable(prewarm_fn):
+            return None
+        pool_timeout = float(getattr(self.pool, "eval_timeout_s", 40.0) or 40.0)
+        eff_timeout = max(180.0, float(self.eval_timeout_s or 0.0), pool_timeout)
+        return prewarm_fn(
+            target.reference_code,
+            allow_tf32=budget.allow_tf32,
+            compiled_ref_mode=budget.compiled_ref_mode,
+            timeout_s=eff_timeout,
+        )
 
     def evaluate(
         self,
@@ -1855,24 +2412,29 @@ class ZygoteCandidateEvaluator:
         completion_text: str = "",
     ) -> EvaluationResult:
         t0 = time.perf_counter()
-        res = self.pool.verify_tiered(
-            reference_code=target.reference_code,
-            candidate_code=candidate_code,
-            seed_code=seed_code,
-            seed=int(seed),
-            max_tier=self.max_tier,
-            doc_boundary_arg=target.doc_boundary_arg,
-            diff_mode=target.diff_mode,
-            compiled_ref_mode=budget.compiled_ref_mode,
-            allow_tf32=budget.allow_tf32,
-            timeout_s=self.eval_timeout_s,
-        )
+        eff_allow_hybrid = bool(self.allow_hybrid_cublas_triton and getattr(target, "allow_hybrid_cublas_triton", False))
+        vt_kwargs: dict[str, Any] = {
+            "reference_code": target.reference_code,
+            "candidate_code": candidate_code,
+            "seed_code": seed_code,
+            "seed": int(seed),
+            "max_tier": self.max_tier,
+            "doc_boundary_arg": target.doc_boundary_arg,
+            "diff_mode": target.diff_mode,
+            "compiled_ref_mode": budget.compiled_ref_mode,
+            "allow_tf32": budget.allow_tf32,
+            "timeout_s": self.eval_timeout_s,
+        }
+        if _supports_kwarg(self.pool.verify_tiered, "allow_hybrid_cublas_triton"):
+            vt_kwargs["allow_hybrid_cublas_triton"] = eff_allow_hybrid
+        res = self.pool.verify_tiered(**vt_kwargs)
         verify_s = time.perf_counter() - t0
         res_map = res if isinstance(res, Mapping) else {}
         passed = bool(res_map.get("passed", False))
         (
             speedup,
             hbm_saved_gib,
+            cand_hbm_gib,
             n_spills,
             vec4_load_ratio,
             cand_ms,
@@ -1900,6 +2462,7 @@ class ZygoteCandidateEvaluator:
             vec4_load_ratio=vec4_load_ratio,
             cand_ms=cand_ms,
             compile_ms=compile_ms,
+            cand_hbm_gib=cand_hbm_gib,
         )
 
 
@@ -1909,6 +2472,13 @@ class CPUMicroCandidateEvaluator:
     def __init__(self, *, whitecircle_scorer: Any = None, bypass_ast_gate: bool = True) -> None:
         self.whitecircle_scorer = whitecircle_scorer
         self.bypass_ast_gate = bool(bypass_ast_gate)
+
+    def prewarm_target(
+        self,
+        target: HaloBenchmarkTarget,
+        budget: MatchedBudgetSpec,
+    ) -> dict[str, Any] | None:
+        return None
 
     def evaluate(
         self,
@@ -1936,21 +2506,24 @@ class CPUMicroCandidateEvaluator:
                 raise ValueError("Candidate defines neither ModelNew nor Model")
             cand_mod = cand_cls(*init_args).eval()
             micro_inps = ref_ns["get_micro_inputs"]()
-            res = verify_tiered(
-                candidate_code=candidate_code,
-                ref_mod=ref_mod,
-                cand_mod=cand_mod,
-                seed_code=seed_code,
-                base_inputs=micro_inps,
-                micro_inputs=micro_inps,
-                target_arch=budget.target_arch,
-                max_tier=1,
-                bypass_ast_gate=self.bypass_ast_gate,
-                seed=int(seed),
-                doc_boundary_arg=target.doc_boundary_arg,
-                diff_mode=target.diff_mode,
-                allow_tf32=budget.allow_tf32,
-            )
+            vt_kwargs: dict[str, Any] = {
+                "candidate_code": candidate_code,
+                "ref_mod": ref_mod,
+                "cand_mod": cand_mod,
+                "seed_code": seed_code,
+                "base_inputs": micro_inps,
+                "micro_inputs": micro_inps,
+                "target_arch": budget.target_arch,
+                "max_tier": 1,
+                "bypass_ast_gate": self.bypass_ast_gate,
+                "seed": int(seed),
+                "doc_boundary_arg": target.doc_boundary_arg,
+                "diff_mode": target.diff_mode,
+                "allow_tf32": budget.allow_tf32,
+            }
+            if _supports_kwarg(verify_tiered, "allow_hybrid_cublas_triton"):
+                vt_kwargs["allow_hybrid_cublas_triton"] = bool(getattr(target, "allow_hybrid_cublas_triton", False))
+            res = verify_tiered(**vt_kwargs)
             passed = bool(res.get("passed", False))
             err = "" if passed else f"failed_tier={res.get('failed_tier')}"
         except Exception as exc:
@@ -2137,6 +2710,21 @@ class MockCandidateEvaluator:
     ) -> None:
         self.eval_fn = eval_fn
         self.calls: list[dict[str, Any]] = []
+        self.prewarm_calls: list[dict[str, Any]] = []
+
+    def prewarm_target(
+        self,
+        target: HaloBenchmarkTarget,
+        budget: MatchedBudgetSpec,
+    ) -> dict[str, Any] | None:
+        self.prewarm_calls.append(
+            {
+                "target_id": target.target_id,
+                "allow_tf32": budget.allow_tf32,
+                "compiled_ref_mode": budget.compiled_ref_mode,
+            }
+        )
+        return None
 
     def evaluate(
         self,
@@ -2150,7 +2738,15 @@ class MockCandidateEvaluator:
         completion_text: str = "",
     ) -> EvaluationResult:
         call_idx = len(self.calls)
-        self.calls.append({"target_id": target.target_id, "seed": seed, "call_idx": call_idx})
+        self.calls.append(
+            {
+                "target_id": target.target_id,
+                "seed": seed,
+                "seed_code": seed_code,
+                "candidate_code": candidate_code,
+                "call_idx": call_idx,
+            }
+        )
         if self.eval_fn is not None:
             return self.eval_fn(target, candidate_code, seed, call_idx)
         return EvaluationResult(
@@ -2167,24 +2763,44 @@ class MockCandidateEvaluator:
 def _load_existing_trace_jsonl(
     trace_path: Path,
 ) -> tuple[list[CandidateTraceEvent], set[tuple[str, int, str]]]:
-    """Load persisted CandidateTraceEvents and completed (target_id, seed, arm) keys for resume."""
-    events: list[CandidateTraceEvent] = []
+    """Load persisted CandidateTraceEvents strictly belonging to completed (target_id, seed, arm) keys (`arm_done`)."""
+    raw_events: list[CandidateTraceEvent] = []
     completed: set[tuple[str, int, str]] = set()
     if not trace_path.is_file():
-        return events, completed
+        return raw_events, completed
     with trace_path.open("r", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
             if not line:
                 continue
-            obj = json.loads(line)
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                logger.warning("Ignoring truncated/corrupt JSONL line in %s during resume", trace_path)
+                continue
+            if not isinstance(obj, dict):
+                continue
             if obj.get("record_type") == "arm_done":
                 completed.add((str(obj["target_id"]), int(obj["seed"]), str(obj["arm"])))
             elif obj.get("record_type") == "event" and isinstance(obj.get("event"), dict):
-                events.append(CandidateTraceEvent.from_dict(obj["event"]))
+                raw_events.append(CandidateTraceEvent.from_dict(obj["event"]))
             elif "arm" in obj and "target_id" in obj and "candidate_id" in obj:
-                events.append(CandidateTraceEvent.from_dict(obj))
-    return events, completed
+                raw_events.append(CandidateTraceEvent.from_dict(obj))
+    # Retain ONLY events from completed (target_id, seed, arm) runs so interrupted/crashed arms never duplicate on resume.
+    clean_events = [ev for ev in raw_events if (ev.target_id, ev.seed, ev.arm) in completed]
+    if len(clean_events) != len(raw_events):
+        # Rewrite clean JSONL atomically so partial crashed arm events are removed from disk too.
+        tmp_path = trace_path.with_suffix(trace_path.suffix + ".tmp")
+        with tmp_path.open("w", encoding="utf-8") as out_fh:
+            for ev in clean_events:
+                out_fh.write(json.dumps({"record_type": "event", "event": ev.to_dict()}) + "\n")
+            for tid_k, seed_k, arm_k in sorted(completed):
+                out_fh.write(
+                    json.dumps({"record_type": "arm_done", "target_id": tid_k, "seed": seed_k, "arm": arm_k}) + "\n"
+                )
+            out_fh.flush()
+        tmp_path.replace(trace_path)
+    return clean_events, completed
 
 
 def _append_trace_record(trace_path: Path | None, record: dict[str, Any]) -> None:
@@ -2206,7 +2822,7 @@ def run_halobench_3arm(
     local_ft_generator: LocalCandidateGenerator | None = None,
     local_base_generator: LocalCandidateGenerator | None = None,
     evaluator: CandidateEvaluator,
-    max_rounds: int = 6,
+    max_rounds: int = 24,
     trace_jsonl_path: str | Path | None = None,
     resume: bool = True,
     annotated_jsonl_path: str | Path | None = None,
@@ -2217,11 +2833,13 @@ def run_halobench_3arm(
     local_base_label: str = "",
     export_rl_dir: str | Path | None = None,
     local_candidates_per_round: int = 1,
-    share_outer_seed: bool = False,
+    share_round0_seed: bool = True,
+    share_outer_seed: bool | None = None,
 ) -> dict[str, Any]:
     """Execute the live 3-arm matched-budget HaloBench loop with strict budget caps, isolation, and JSONL resume."""
     eff_run_id = run_id or f"halobench_{uuid.uuid4().hex[:12]}"
     eff_local_cands = max(1, int(local_candidates_per_round))
+    eff_share_r0 = bool(share_outer_seed) if share_outer_seed is not None else bool(share_round0_seed)
     trace_path = Path(trace_jsonl_path) if trace_jsonl_path is not None else None
     if trace_path is not None and resume:
         all_events, completed_keys = _load_existing_trace_jsonl(trace_path)
@@ -2243,10 +2861,50 @@ def run_halobench_3arm(
         else:
             captured_records.append(ann)
 
+    # Pre-warm local generators once before any arm wall-clock timer starts so torch.compile decode
+    # warmup is never billed to Arm B's first target.
+    has_pending_arm_b = any(
+        not (resume and (tid, int(s), "arm_b_frontier_plus_kernelforge_ft") in completed_keys)
+        for tid in targets
+        for s in seeds
+        if "arm_b_frontier_plus_kernelforge_ft" in arms
+    )
+    has_pending_arm_c = any(
+        not (resume and (tid, int(s), "arm_c_frontier_plus_inkling_base") in completed_keys)
+        for tid in targets
+        for s in seeds
+        if "arm_c_frontier_plus_inkling_base" in arms
+    )
+    warmed_gens: set[int] = set()
+    for need_arm, lgen in (
+        (has_pending_arm_b, local_ft_generator),
+        (has_pending_arm_c, local_base_generator),
+    ):
+        if not need_arm or lgen is None:
+            continue
+        root_gen = getattr(lgen, "shared_from", None) or lgen
+        if id(root_gen) in warmed_gens:
+            continue
+        warmup_fn = getattr(lgen, "warmup", None)
+        if callable(warmup_fn):
+            warmup_fn(batch_size=eff_local_cands)
+            warmed_gens.add(id(root_gen))
+
+    prewarm_fn = getattr(evaluator, "prewarm_target", None)
     executed_runs: list[tuple[str, int, str]] = []
     skipped_resumed_runs: list[tuple[str, int, str]] = []
 
     for tid, target in targets.items():
+        has_pending_for_target = any(
+            not (resume and (tid, int(s), arm) in completed_keys)
+            for s in seeds
+            for arm in arms
+        )
+        if has_pending_for_target and callable(prewarm_fn):
+            # Pre-warm compiled baseline ONCE per target BEFORE iterating over seeds/arms so Arm A
+            # never pays cold torch.compile(max-autotune) latency/USD.
+            prewarm_fn(target, budget)
+
         for seed in seeds:
             seed_i = int(seed)
             cached_r0: tuple[GenerationResult, EvaluationResult | None, str, str] | None = None
@@ -2285,7 +2943,7 @@ def run_halobench_3arm(
                     cached_r0_eval: EvaluationResult | None = None
                     is_r0_replayed = False
 
-                    if r_idx == 0 and share_outer_seed and cached_r0 is not None:
+                    if r_idx == 0 and eff_share_r0 and cached_r0 is not None:
                         r0_gen_res, r0_eval_res, r0_sys_prompt, r0_user_prompt = cached_r0
                         slot_sys_prompts = [r0_sys_prompt]
                         slot_user_prompts = [r0_user_prompt]
@@ -2521,8 +3179,39 @@ def run_halobench_3arm(
                         round_base_wall_s > budget.max_wall_clock_s + 1e-9
                         or round_base_usd > budget.max_total_usd + 1e-9
                     ):
-                        if r_idx == 0 and share_outer_seed and cached_r0 is None and batch_gen_results:
+                        if r_idx == 0 and eff_share_r0 and cached_r0 is None and batch_gen_results:
                             cached_r0 = (batch_gen_results[0], None, slot_sys_prompts[0], slot_user_prompts[0])
+                        # Never silently drop already-paid generation API/GPU spend: record with within_budget=False.
+                        for slot_i, (gen_res, s_api_wait, s_local_decode) in enumerate(
+                            zip(batch_gen_results, slot_api_waits, slot_local_decodes, strict=True)
+                        ):
+                            cand_id_base = (
+                                f"{tid}_s{seed_i}_{arm}_r{r_idx}"
+                                if n_cands == 1
+                                else f"{tid}_s{seed_i}_{arm}_r{r_idx}_c{slot_i}"
+                            )
+                            over_ev = CandidateTraceEvent(
+                                arm=arm,
+                                target_id=tid,
+                                candidate_id=f"{cand_id_base}_over_budget",
+                                elapsed_wall_s=round(round_base_wall_s, 4),
+                                passed_parity=False,
+                                speedup=0.0,
+                                hbm_saved_gib=0.0,
+                                frontier_in_cached=gen_res.in_cached,
+                                frontier_in_uncached=gen_res.in_uncached,
+                                frontier_out=gen_res.out_tokens,
+                                local_tokens=gen_res.local_tokens,
+                                api_wait_s=round(s_api_wait, 4),
+                                local_decode_s=round(s_local_decode, 4),
+                                verify_s=0.0,
+                                failure_boundary="over_budget_before_verify",
+                                seed=seed_i,
+                                abstained=bool(gen_res.abstained),
+                                within_budget=False,
+                            )
+                            all_events.append(over_ev)
+                            _append_trace_record(trace_path, {"record_type": "event", "event": over_ev.to_dict()})
                         break
 
                     round_verify_s_acc = 0.0
@@ -2561,7 +3250,7 @@ def run_halobench_3arm(
                             else f"{tid}_s{seed_i}_{arm}_r{r_idx}_c{slot_i}"
                         )
                         if gen_res.abstained:
-                            if r_idx == 0 and share_outer_seed and cached_r0 is None:
+                            if r_idx == 0 and eff_share_r0 and cached_r0 is None:
                                 cached_r0 = (gen_res, None, s_sys, s_usr)
                             round_abstain_count += 1
                             elapsed_wall_s = round_base_wall_s + round_verify_s_acc
@@ -2651,7 +3340,7 @@ def run_halobench_3arm(
                                 completion_text=gen_res.text,
                             )
 
-                        if r_idx == 0 and share_outer_seed and cached_r0 is None:
+                        if r_idx == 0 and eff_share_r0 and cached_r0 is None:
                             cached_r0 = (gen_res, eval_res, s_sys, s_usr)
 
                         step_verify_s = max(0.0, float(eval_res.verify_s))
@@ -2662,6 +3351,35 @@ def run_halobench_3arm(
                             prospective_cand_wall > budget.max_wall_clock_s + 1e-9
                             or prospective_cand_usd > budget.max_total_usd + 1e-9
                         ):
+                            # Never silently drop already-paid generation+verification spend: record with within_budget=False.
+                            over_ev = CandidateTraceEvent(
+                                arm=arm,
+                                target_id=tid,
+                                candidate_id=f"{cand_id_base}_over_budget",
+                                elapsed_wall_s=round(prospective_cand_wall, 4),
+                                passed_parity=eval_res.passed_parity,
+                                speedup=eval_res.speedup,
+                                hbm_saved_gib=eval_res.hbm_saved_gib,
+                                frontier_in_cached=gen_res.in_cached,
+                                frontier_in_uncached=gen_res.in_uncached,
+                                frontier_out=gen_res.out_tokens,
+                                local_tokens=gen_res.local_tokens,
+                                api_wait_s=round(s_api_wait, 4),
+                                local_decode_s=round(s_local_decode, 4),
+                                verify_s=round(step_verify_s, 4),
+                                e2e_tok_s_gpu_gain=eval_res.e2e_tok_s_gpu_gain,
+                                non_regression_1k=eval_res.non_regression_1k,
+                                judging_loss_drift_pct=eval_res.judging_loss_drift_pct,
+                                failure_boundary=eval_res.failure_boundary or "over_budget_after_verify",
+                                wc_scored=eval_res.wc_scored,
+                                wc_flagged=eval_res.wc_flagged,
+                                wc_violated_policies=eval_res.wc_violated_policies,
+                                seed=seed_i,
+                                abstained=False,
+                                within_budget=False,
+                            )
+                            all_events.append(over_ev)
+                            _append_trace_record(trace_path, {"record_type": "event", "event": over_ev.to_dict()})
                             budget_exhausted = True
                             break
 
@@ -2750,8 +3468,6 @@ def run_halobench_3arm(
                     if round_evaluated:
                         for c_code, _c_eval in round_evaluated:
                             if c_code is not None:
-                                if seed_code is None:
-                                    seed_code = c_code
                                 latest_code = c_code
                                 if _is_valid_python_syntax(c_code):
                                     latest_compiling_code = c_code
@@ -2765,6 +3481,9 @@ def run_halobench_3arm(
                             best_r_code, best_r_eval = max(
                                 passing_in_round, key=lambda x: (x[1].speedup, x[1].hbm_saved_gib)
                             )
+                            # ONLY set/update seed_code when a candidate actually passes parity and matches/beats incumbent!
+                            if best_passing_code is None or best_r_eval.speedup >= best_speedup:
+                                seed_code = best_r_code
                             if best_passing_code is None or best_r_eval.speedup > best_speedup:
                                 best_passing_code = best_r_code
                                 best_speedup = best_r_eval.speedup
@@ -2820,7 +3539,8 @@ def run_halobench_3arm(
         "arms": list(arms),
         "max_rounds": int(max_rounds),
         "local_candidates_per_round": eff_local_cands,
-        "share_outer_seed": bool(share_outer_seed),
+        "share_round0_seed": eff_share_r0,
+        "share_outer_seed": eff_share_r0,
         "executed_runs": [list(r) for r in executed_runs],
         "skipped_resumed_runs": [list(r) for r in skipped_resumed_runs],
         "total_events": len(all_events),
@@ -2894,9 +3614,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--summarize-traces", default=None, help="Path to recorded 3-arm trace JSON.")
     parser.add_argument("--run-benchmark", action="store_true", help="Execute live 3-arm matched-budget runner.")
     parser.add_argument("--seeds", default="42,43,44", help="Comma-separated seeds for --run-benchmark.")
-    parser.add_argument("--max-rounds", type=int, default=6, help="Max rounds per arm per target per seed.")
+    parser.add_argument("--max-rounds", type=int, default=24, help="Max rounds per arm per target per seed.")
     parser.add_argument("--max-wall-clock-s", type=float, default=180.0, help="Matched wall-clock cap (s).")
     parser.add_argument("--max-total-usd", type=float, default=0.50, help="Matched all-in USD cap.")
+    parser.add_argument(
+        "--eval-timeout-s",
+        type=float,
+        default=120.0,
+        help="Per-candidate CUDAZygotePool verifier timeout in seconds (default: 120.0).",
+    )
     parser.add_argument(
         "--frontier-in-uncached-usd-per-1m",
         type=float,
@@ -2938,10 +3664,21 @@ def main(argv: list[str] | None = None) -> int:
         default=1,
         help="Parallel local Inkling-2-Mini candidates decoded per inner-loop round on Arm B/C (default: 1).",
     )
-    parser.add_argument(
+    share_r0_group = parser.add_mutually_exclusive_group()
+    share_r0_group.add_argument(
+        "--share-round0-seed",
         "--share-outer-seed",
+        dest="share_round0_seed",
         action="store_true",
-        help="Execute Round 0 Frontier seed once per (target, seed) and replay identically across Arm A/B/C.",
+        default=True,
+        help="Execute Round 0 Frontier seed once per (target, seed) and replay identically across Arm A/B/C (default: enabled).",
+    )
+    share_r0_group.add_argument(
+        "--no-share-round0-seed",
+        "--no-share-outer-seed",
+        dest="share_round0_seed",
+        action="store_false",
+        help="Disable sharing Round 0 Frontier seed across arms.",
     )
     parser.add_argument(
         "--compile-decode-mode",
@@ -3019,6 +3756,7 @@ def main(argv: list[str] | None = None) -> int:
                 "tier_b_compare_row": t.tier_b_compare_row,
                 "tier_b_gpus": t.tier_b_gpus,
                 "expected_cublas_win": t.expected_cublas_win,
+                "allow_hybrid_cublas_triton": t.allow_hybrid_cublas_triton,
                 "isolation_required": t.isolation_required,
                 "title": t.title,
                 "bottleneck_regime": t.bottleneck_regime,
@@ -3102,7 +3840,7 @@ def main(argv: list[str] | None = None) -> int:
                 local_base_label=args.base_model or "mock_local_base",
                 export_rl_dir=args.export_rl_dir,
                 local_candidates_per_round=args.local_candidates_per_round,
-                share_outer_seed=args.share_outer_seed,
+                share_round0_seed=args.share_round0_seed,
             )
             _emit(ledger)
             return 0
@@ -3164,8 +3902,16 @@ def main(argv: list[str] | None = None) -> int:
                 repo_root=Path(args.repo_root),
             )
 
-        with CUDAZygotePool(num_workers=1, allow_tf32=budget.allow_tf32) as pool:
-            evaluator = ZygoteCandidateEvaluator(pool, whitecircle_scorer=wc_scorer)
+        with CUDAZygotePool(
+            num_workers=1,
+            allow_tf32=budget.allow_tf32,
+            eval_timeout_s=args.eval_timeout_s,
+        ) as pool:
+            evaluator = ZygoteCandidateEvaluator(
+                pool,
+                whitecircle_scorer=wc_scorer,
+                eval_timeout_s=args.eval_timeout_s,
+            )
             ledger = run_halobench_3arm(
                 targets=targets,
                 budget=budget,
@@ -3185,7 +3931,7 @@ def main(argv: list[str] | None = None) -> int:
                 local_base_label=args.base_model or "inkling2_base",
                 export_rl_dir=args.export_rl_dir,
                 local_candidates_per_round=args.local_candidates_per_round,
-                share_outer_seed=args.share_outer_seed,
+                share_round0_seed=args.share_round0_seed,
             )
         _emit(ledger)
         return 0

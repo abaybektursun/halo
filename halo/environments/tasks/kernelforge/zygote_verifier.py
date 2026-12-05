@@ -567,8 +567,29 @@ class PTXDiagnostics:
     vec4_load_ratio: float
     ptx_bytes: int
 
+    @property
+    def ld_global_count(self) -> int:
+        return (
+            self.ld_global_v4_count
+            + self.ld_global_v2_count
+            + self.ld_global_scalar_count
+            + self.cp_async_count
+        )
+
+    @property
+    def st_global_count(self) -> int:
+        return self.st_global_v4_count + self.st_global_scalar_count
+
+    @property
+    def has_memory_ops(self) -> bool:
+        return self.ld_global_count > 0 or self.st_global_count > 0
+
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["ld_global_count"] = self.ld_global_count
+        d["st_global_count"] = self.st_global_count
+        d["has_memory_ops"] = self.has_memory_ops
+        return d
 
 
 def analyze_ptx(ptx: str) -> PTXDiagnostics:
@@ -785,6 +806,7 @@ def format_privileged_teacher_feedback(
     autotune_report: AutotuneBombReport | None = None,
     ast_violations: list[str] | None = None,
     crash_info: str | None = None,
+    tier_failure_notes: list[str] | None = None,
 ) -> str:
     """Format compact <privileged_compiler_feedback> block for SDPG teacher context."""
     hw = resolve_verifier_hardware_spec(target_arch)
@@ -794,6 +816,9 @@ def format_privileged_teacher_feedback(
         lines.append(f"ast_gate: FAILED violations={ast_violations[:4]}")
     if crash_info:
         lines.append(f"runtime_status: CRASHED detail={crash_info[:300]}")
+    if tier_failure_notes:
+        for note in tier_failure_notes[:6]:
+            lines.append(str(note)[:300])
     if autotune_report and autotune_report.was_capped:
         lines.append(
             f"autotune_capper: pruned {autotune_report.original_configs} -> "
@@ -863,6 +888,81 @@ def format_privileged_teacher_feedback(
         lines.append("diagnostics: " + " | ".join(hints))
     lines.append("</privileged_compiler_feedback>")
     return "\n".join(lines)
+
+
+def _build_tiered_privileged_feedback(
+    *,
+    target_arch: str,
+    tiered_receipt: dict[str, Any],
+    kernels_meta: list[CompiledKernelMetadata] | None = None,
+    autotune_report: AutotuneBombReport | None = None,
+    compile_timing: dict[str, Any] | None = None,
+    eager_timing: dict[str, Any] | None = None,
+    extra_case_reports: list[dict[str, Any]] | None = None,
+    seed_load_error: str | None = None,
+) -> str:
+    """Format <privileged_compiler_feedback> for any Tier 0/1/2/3 receipt including failure details."""
+    t0 = tiered_receipt.get("tier0") or {}
+    t1 = tiered_receipt.get("tier1") or {}
+    t2 = tiered_receipt.get("tier2") or {}
+    t3 = tiered_receipt.get("tier3") or {}
+
+    ast_violations = list(t0.get("violations") or []) if not t0.get("passed", True) else None
+    case_reports: list[dict[str, Any]] = list(t1.get("case_reports") or [])
+    if extra_case_reports:
+        case_reports.extend(extra_case_reports)
+
+    notes: list[str] = []
+    if seed_load_error:
+        notes.append(f"seed_fallback: seed_code failed to load/run ({seed_load_error})")
+    doc_bleed = t1.get("doc_bleed")
+    if isinstance(doc_bleed, dict) and not doc_bleed.get("passed", True):
+        notes.append(
+            f"tier1_doc_bleed: FAILED fwd={doc_bleed.get('forward_bleed_max_abs')} "
+            f"bwd={doc_bleed.get('backward_bleed_max_abs')} arg={doc_bleed.get('doc_boundary_arg')}"
+        )
+    if isinstance(t2, dict) and t2:
+        recompiles = int(t2.get("steady_state_recompiles", 0) or 0)
+        if recompiles > 0 or not t2.get("zero_recompile_passed", True):
+            notes.append(f"tier2_zero_recompile: FAILED steady_state_recompiles={recompiles}")
+        hbm_rep = t2.get("hbm") or {}
+        hbm_viols = list(hbm_rep.get("violations") or [])
+        if hbm_viols or not hbm_rep.get("passed", True):
+            notes.append(f"tier2_hbm: FAILED violations={hbm_viols[:4]}")
+        bwd_chk = t2.get("backward_check")
+        if isinstance(bwd_chk, dict) and bwd_chk.get("required") and not bwd_chk.get("passed", True):
+            notes.append(f"tier2_backward: FAILED detail={bwd_chk.get('error', '')}")
+    if isinstance(t3, dict) and t3 and not t3.get("passed", True):
+        failed_sub = [
+            k for k in ("adamw_5step", "autocast_checkpoint", "batch_invariance", "opcheck", "overflow_32k")
+            if isinstance(t3.get(k), dict) and not t3[k].get("passed", True)
+        ]
+        notes.append(f"tier3_promotion: FAILED subchecks={failed_sub}")
+    if tiered_receipt.get("error") and not notes:
+        notes.append(f"tier_error: {tiered_receipt['error']}")
+
+    cand_ms = t2.get("cand_median_ms") if isinstance(t2, dict) else None
+    comp_ms = (
+        (compile_timing or {}).get("median_ms")
+        if isinstance(compile_timing, dict) and "median_ms" in compile_timing
+        else (t2.get("baseline_median_ms") if isinstance(t2, dict) else None)
+    )
+    eager_ms = (
+        (eager_timing or {}).get("median_ms")
+        if isinstance(eager_timing, dict) and "median_ms" in eager_timing
+        else None
+    )
+    return format_privileged_teacher_feedback(
+        target_arch=target_arch,
+        kernels_meta=list(kernels_meta or []),
+        candidate_ms=float(cand_ms) if cand_ms is not None else None,
+        compile_ms=float(comp_ms) if comp_ms is not None else None,
+        eager_ms=float(eager_ms) if eager_ms is not None else None,
+        case_reports=case_reports or None,
+        autotune_report=autotune_report,
+        ast_violations=ast_violations,
+        tier_failure_notes=notes or None,
+    )
 
 
 def format_privileged_swarm_table(
@@ -1346,23 +1446,41 @@ def check_tensor_parity(cand_out: Any, ref_out: Any) -> tuple[bool, float, float
 def enforce_compiled_kernel_execution(
     compiled_kernels: list[Any],
     case_reports: list[dict[str, Any]],
+    *,
+    kernels_meta: Sequence[CompiledKernelMetadata] | None = None,
 ) -> tuple[bool, bool]:
-    """Fail verification if zero Triton CompiledKernel objects executed at runtime.
+    """Fail verification if zero Triton CompiledKernel objects executed at runtime or all are PTX no-ops.
 
     Returns ``(executed, no_triton_kernel_executed)``.
     """
-    if compiled_kernels:
-        return True, False
-    case_reports.append({
-        "case": "runtime_kernel_execution",
-        "shapes": [],
-        "non_contiguous_any": False,
-        "passed": False,
-        "max_abs": "n/a",
-        "rel_l2": "n/a",
-        "error": "No Triton kernel executed at runtime (compiled_kernels == [])",
-    })
-    return False, True
+    if not compiled_kernels:
+        case_reports.append({
+            "case": "runtime_kernel_execution",
+            "shapes": [],
+            "non_contiguous_any": False,
+            "passed": False,
+            "max_abs": "n/a",
+            "rel_l2": "n/a",
+            "error": "No Triton kernel executed at runtime (compiled_kernels == [])",
+        })
+        return False, True
+    if kernels_meta:
+        has_ptx = any(km.ptx.ptx_bytes > 0 for km in kernels_meta)
+        if has_ptx and not any(km.ptx.has_memory_ops for km in kernels_meta):
+            case_reports.append({
+                "case": "runtime_kernel_execution",
+                "shapes": [],
+                "non_contiguous_any": False,
+                "passed": False,
+                "max_abs": "n/a",
+                "rel_l2": "n/a",
+                "error": (
+                    "Runtime no-op Triton kernel detected: compiled kernels executed with "
+                    "zero global memory ops (ld_global_count == 0 and st_global_count == 0)"
+                ),
+            })
+            return False, True
+    return True, False
 
 
 def benchmark_l2_flushed_events(
@@ -1932,6 +2050,7 @@ def run_tier0_ast_gate(
     max_autotune_configs: int = 4,
     seed_code: str | None = None,
     bypass_ast_gate: bool = False,
+    allow_hybrid_cublas_triton: bool = False,
 ) -> dict[str, Any]:
     """Tier 0 (CPU, ~1 ms): AST anti-cheat + HBM anti-cheat + do_not_specialize + verbatim-copy check."""
     t0 = time.perf_counter()
@@ -1943,6 +2062,7 @@ def run_tier0_ast_gate(
         max_autotune_configs=max_autotune_configs,
         reject_autotune_bombs=False,
         strict_silicon_lessons=not bypass_ast_gate,
+        allow_hybrid_cublas_triton=allow_hybrid_cublas_triton,
     )
     hbm_viols = check_hbm_anticheat_ast(candidate_code)
     dns_viols = [] if bypass_ast_gate else check_do_not_specialize_violations(candidate_code)
@@ -1956,6 +2076,7 @@ def run_tier0_ast_gate(
         "tier": 0,
         "passed": passed,
         "arch_key": hw.arch_key,
+        "allow_hybrid_cublas_triton": bool(allow_hybrid_cublas_triton),
         "ast_result": ast_res.to_dict(),
         "hbm_anticheat_violations": hbm_viols,
         "do_not_specialize_violations": dns_viols,
@@ -2363,24 +2484,42 @@ def run_tier2_paired_timing_and_hbm(
     *,
     seed_fn: Callable[..., Any] | None = None,
     ref_fn: Callable[..., Any] | None = None,
+    ref_hbm_fn: Callable[..., Any] | None = None,
     candidate_source: str | None = None,
     l2_flush_buf: torch.Tensor | None = None,
     warmup: int = 4,
     iters: int = 15,
     cached_baseline_ms: float | None = None,
+    cached_ref_hbm_bytes: int | None = None,
     pre_import_alloc_bytes: int = 0,
     ref_param_bytes: int = 0,
     require_cuda: bool | None = None,
     check_zero_recompile: bool = True,
     diff_mode: str = "differentiable_fb",
+    require_backward_in_tier2: bool = False,
 ) -> dict[str, Any]:
     """Tier 2 (4k x 1 bf16): paired interleaved timing + zero-recompile check + un-gameable saved-HBM."""
     t0 = time.perf_counter()
     has_cuda = any(isinstance(t, torch.Tensor) and t.is_cuda for t in inputs)
     eff_require_cuda = has_cuda if require_cuda is None else bool(require_cuda)
 
+    # Guard seed_fn with a smoke execution before paired timing so a broken seed never crashes a valid candidate.
+    eff_seed_fn = seed_fn
+    seed_load_error: str | None = None
+    if eff_seed_fn is not None:
+        try:
+            with torch.no_grad():
+                _seed_smoke = eff_seed_fn(*inputs)
+                if has_cuda and torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                del _seed_smoke
+        except Exception as seed_exc:
+            eff_seed_fn = None
+            seed_load_error = f"{type(seed_exc).__name__}: {seed_exc}"
+            logger.warning("Tier-2 seed_fn smoke check failed; falling back to ref_fn (%s)", seed_load_error)
+
     paired_stats: dict[str, Any] | None = None
-    baseline_fn = seed_fn or ref_fn
+    baseline_fn = eff_seed_fn if eff_seed_fn is not None else ref_fn
     if baseline_fn is not None:
         paired_stats = benchmark_paired_interleaved(
             baseline_fn,
@@ -2424,10 +2563,111 @@ def run_tier2_paired_timing_and_hbm(
         ref_param_bytes=ref_param_bytes,
         require_cuda=eff_require_cuda,
     )
+    cand_hbm_bytes = int(hbm_report.get("saved_hbm_bytes", 0))
 
+    ref_hbm_report: dict[str, Any] | None = None
+    if cached_ref_hbm_bytes is not None:
+        ref_hbm_bytes = max(0, int(cached_ref_hbm_bytes))
+    else:
+        eff_ref_hbm_fn = ref_hbm_fn if ref_hbm_fn is not None else ref_fn
+        if eff_ref_hbm_fn is not None:
+            try:
+                ref_hbm_inputs = [
+                    t.detach().clone().requires_grad_(need_grad)
+                    if (isinstance(t, torch.Tensor) and t.is_floating_point())
+                    else t
+                    for t in inputs
+                ]
+                ref_is_cuda = torch.cuda.is_available() and (
+                    eff_require_cuda or any(isinstance(t, torch.Tensor) and t.is_cuda for t in ref_hbm_inputs)
+                )
+                ref_pre_alloc = int(torch.cuda.memory_allocated()) if ref_is_cuda else pre_import_alloc_bytes
+                ref_hbm_report = measure_saved_hbm_bytes(
+                    eff_ref_hbm_fn,
+                    ref_hbm_inputs,
+                    candidate_source=None,
+                    pre_import_alloc_bytes=ref_pre_alloc,
+                    ref_param_bytes=0 if ref_is_cuda else ref_param_bytes,
+                    require_cuda=eff_require_cuda,
+                )
+                ref_hbm_bytes = int(ref_hbm_report.get("saved_hbm_bytes", 0))
+            except Exception:
+                ref_hbm_bytes = 0
+        else:
+            ref_hbm_bytes = 0
+
+    hbm_reduction_bytes = ref_hbm_bytes - cand_hbm_bytes
+    hbm_delta_saved_bytes = max(0, hbm_reduction_bytes)
+    hbm_report["cand_saved_hbm_bytes"] = cand_hbm_bytes
+    hbm_report["ref_saved_hbm_bytes"] = ref_hbm_bytes
+    hbm_report["hbm_reduction_bytes"] = hbm_reduction_bytes
+    hbm_report["hbm_delta_saved_bytes"] = hbm_delta_saved_bytes
+
+    backward_check: dict[str, Any] | None = None
+    if diff_mode == "differentiable_fb":
+        bwd_inputs = [
+            t.detach().clone().requires_grad_(True)
+            if (isinstance(t, torch.Tensor) and t.is_floating_point())
+            else t
+            for t in inputs
+        ]
+        grad_inputs = [t for t in bwd_inputs if isinstance(t, torch.Tensor) and t.requires_grad]
+        has_float_grad_output = False
+        bwd_passed = True
+        bwd_error = ""
+        grads_finite = True
+        num_grad_inputs_populated = 0
+        try:
+            bwd_out = cand_fn(*bwd_inputs)
+            float_outs = [o for o in _flatten_outputs(bwd_out) if o.is_floating_point()]
+            grad_outs = [o for o in float_outs if o.requires_grad]
+            has_float_grad_output = len(grad_outs) > 0
+            if require_backward_in_tier2:
+                if not has_float_grad_output:
+                    bwd_passed = False
+                    bwd_error = "candidate_output_not_differentiable: no floating output has requires_grad=True"
+                else:
+                    loss = sum(o.float().sum() for o in grad_outs)
+                    loss.backward()
+                    if has_cuda and torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                    for inp in grad_inputs:
+                        if inp.grad is not None:
+                            num_grad_inputs_populated += 1
+                            if not bool(torch.isfinite(inp.grad).all().item()):
+                                grads_finite = False
+                    if isinstance(cand_fn, torch.nn.Module):
+                        for p in cand_fn.parameters():
+                            if p.grad is not None and not bool(torch.isfinite(p.grad).all().item()):
+                                grads_finite = False
+                        cand_fn.zero_grad(set_to_none=True)
+                    if not grads_finite:
+                        bwd_passed = False
+                        bwd_error = "candidate_backward_non_finite_grad: gradient contains NaN or Inf"
+                    elif grad_inputs and num_grad_inputs_populated == 0:
+                        bwd_passed = False
+                        bwd_error = "candidate_backward_no_input_grads: .backward() populated zero input gradients"
+            del bwd_out
+        except Exception as exc:
+            if require_backward_in_tier2:
+                bwd_passed = False
+                bwd_error = f"candidate_backward_failed: {type(exc).__name__}: {exc}"
+            else:
+                bwd_error = f"{type(exc).__name__}: {exc}"
+        backward_check = {
+            "checked": True,
+            "required": bool(require_backward_in_tier2),
+            "passed": bool(bwd_passed),
+            "has_requires_grad_output": bool(has_float_grad_output),
+            "grads_finite": bool(grads_finite),
+            "num_grad_inputs_populated": int(num_grad_inputs_populated),
+            "error": bwd_error,
+        }
+
+    bwd_ok = True if (backward_check is None or not require_backward_in_tier2) else bool(backward_check["passed"])
     speedup_vs_base = base_median_ms / max(cand_median_ms, 1e-9)
-    passed = bool(zero_recompile_ok and hbm_report["passed"])
-    return {
+    passed = bool(zero_recompile_ok and hbm_report["passed"] and bwd_ok)
+    out_dict: dict[str, Any] = {
         "tier": 2,
         "passed": passed,
         "paired_timing": paired_stats,
@@ -2437,8 +2677,23 @@ def run_tier2_paired_timing_and_hbm(
         "steady_state_recompiles": recompiles,
         "zero_recompile_passed": zero_recompile_ok,
         "hbm": hbm_report,
+        "cand_hbm_bytes": cand_hbm_bytes,
+        "ref_hbm_bytes": ref_hbm_bytes,
+        "cand_saved_hbm_bytes": cand_hbm_bytes,
+        "ref_saved_hbm_bytes": ref_hbm_bytes,
+        "saved_hbm_bytes": hbm_delta_saved_bytes,
+        "hbm_reduction_bytes": hbm_reduction_bytes,
+        "hbm_delta_saved_bytes": hbm_delta_saved_bytes,
+        "backward_check": backward_check,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
     }
+    if ref_hbm_report is not None:
+        out_dict["ref_hbm"] = ref_hbm_report
+    if seed_load_error is not None:
+        out_dict["seed_load_error"] = seed_load_error
+    if not passed and not bwd_ok and backward_check is not None:
+        out_dict["error"] = backward_check["error"]
+    return out_dict
 
 
 def run_5step_adamw_drift_check(
@@ -2912,6 +3167,7 @@ def verify_tiered(
     max_tier: int = 2,
     max_autotune_configs: int = 4,
     bypass_ast_gate: bool = False,
+    allow_hybrid_cublas_triton: bool = False,
     seed: int = 0,
     max_micro_n: int = 512,
     max_signed_bias: float = 2e-3,
@@ -2922,10 +3178,12 @@ def verify_tiered(
     warmup_iters: int = 4,
     bench_iters: int = 15,
     cached_baseline_ms: float | None = None,
+    cached_ref_hbm_bytes: int | None = None,
     l2_flush_buf: torch.Tensor | None = None,
     pre_import_alloc_bytes: int = 0,
     ref_param_bytes: int = 0,
     require_cuda_hbm: bool | None = None,
+    require_backward_in_tier2: bool = False,
     gpu_timing_lock_path: str | None = None,
     tier3_shapes: dict[str, list[Any]] | None = None,
     tier3_op_fn: Any = None,
@@ -2946,11 +3204,29 @@ def verify_tiered(
         "failed_tier": None,
         "diff_mode": diff_mode,
         "allow_tf32": bool(allow_tf32),
+        "allow_hybrid_cublas_triton": bool(allow_hybrid_cublas_triton),
         "tier0": None,
         "tier1": None,
         "tier2": None,
         "tier3": None,
+        "kernels_metadata": [],
+        "n_spills": 0,
+        "vec4_load_ratio": 0.0,
+        "has_v4_ld": False,
+        "triton_executed": False,
+        "hbm_ref_bytes": None,
+        "hbm_cand_bytes": None,
+        "saved_hbm_bytes": 0,
     }
+
+    def _finalize(rcpt: dict[str, Any]) -> dict[str, Any]:
+        rcpt["total_wall_ms"] = round((time.perf_counter() - t_total0) * 1000.0, 3)
+        rcpt["privileged_feedback"] = _build_tiered_privileged_feedback(
+            target_arch=target_arch,
+            tiered_receipt=rcpt,
+            seed_load_error=rcpt.get("seed_load_error"),
+        )
+        return rcpt
 
     # Tier 0: CPU AST anti-cheat + do_not_specialize + verbatim-copy guard (~1 ms)
     t0_res = run_tier0_ast_gate(
@@ -2959,17 +3235,16 @@ def verify_tiered(
         max_autotune_configs=max_autotune_configs,
         seed_code=seed_code,
         bypass_ast_gate=bypass_ast_gate,
+        allow_hybrid_cublas_triton=allow_hybrid_cublas_triton,
     )
     receipt["tier0"] = t0_res
     if not t0_res["passed"]:
         receipt["failed_tier"] = 0
-        receipt["total_wall_ms"] = round((time.perf_counter() - t_total0) * 1000.0, 3)
-        return receipt
+        return _finalize(receipt)
     receipt["highest_tier_passed"] = 0
     if max_tier < 1 or ref_mod is None or cand_mod is None or base_inputs is None:
         receipt["passed"] = True
-        receipt["total_wall_ms"] = round((time.perf_counter() - t_total0) * 1000.0, 3)
-        return receipt
+        return _finalize(receipt)
 
     # Tier 1: Micro N<=512 4-dist fp64 parity + signed bias <= 2e-3 (+ doc bleed)
     t1_res = run_tier1_micro_fp64_parity(
@@ -2986,13 +3261,11 @@ def verify_tiered(
     receipt["tier1"] = t1_res
     if not t1_res["passed"]:
         receipt["failed_tier"] = 1
-        receipt["total_wall_ms"] = round((time.perf_counter() - t_total0) * 1000.0, 3)
-        return receipt
+        return _finalize(receipt)
     receipt["highest_tier_passed"] = 1
     if max_tier < 2:
         receipt["passed"] = True
-        receipt["total_wall_ms"] = round((time.perf_counter() - t_total0) * 1000.0, 3)
-        return receipt
+        return _finalize(receipt)
 
     # Tier 2: Paired interleaved timing + zero-recompile + un-gameable HBM
     with _gpu_timing_lock(gpu_timing_lock_path), _tf32_context(allow_tf32):
@@ -3001,26 +3274,59 @@ def verify_tiered(
             base_inputs,
             seed_fn=seed_mod,
             ref_fn=ref_mod if compiled_ref_mod is None else compiled_ref_mod,
+            ref_hbm_fn=ref_mod,
             candidate_source=candidate_code,
             l2_flush_buf=l2_flush_buf,
             warmup=warmup_iters,
             iters=bench_iters,
             cached_baseline_ms=cached_baseline_ms,
+            cached_ref_hbm_bytes=cached_ref_hbm_bytes,
             pre_import_alloc_bytes=pre_import_alloc_bytes,
             ref_param_bytes=ref_param_bytes,
             require_cuda=require_cuda_hbm,
             diff_mode=diff_mode,
+            require_backward_in_tier2=require_backward_in_tier2,
         )
     receipt["tier2"] = t2_res
+    receipt["hbm_cand_bytes"] = t2_res.get("cand_hbm_bytes")
+    receipt["hbm_ref_bytes"] = t2_res.get("ref_hbm_bytes")
+    receipt["saved_hbm_bytes"] = int(t2_res.get("saved_hbm_bytes", 0))
+    try:
+        with torch.no_grad():
+            _cap_out, _compiled_kernels = capture_compiled_kernels_during(cand_mod, *base_inputs)
+            if any(isinstance(t, torch.Tensor) and t.is_cuda for t in base_inputs) and torch.cuda.is_available():
+                torch.cuda.synchronize()
+            del _cap_out
+        if _compiled_kernels:
+            _kms = [extract_kernel_metadata(ck, target_arch=target_arch) for ck in _compiled_kernels]
+            _km_dicts = [km.to_dict() for km in _kms]
+            _n_spills = sum(km.n_spills for km in _kms)
+            _vec4_ratio = min((km.ptx.vec4_load_ratio for km in _kms), default=0.0)
+            _has_v4_ld = any(
+                km.ptx.ld_global_v4_count > 0 or km.ptx.vec4_load_ratio >= 0.25 for km in _kms
+            )
+            receipt["kernels_metadata"] = _km_dicts
+            receipt["n_spills"] = int(_n_spills)
+            receipt["vec4_load_ratio"] = float(_vec4_ratio)
+            receipt["has_v4_ld"] = bool(_has_v4_ld)
+            receipt["triton_executed"] = True
+            t2_res["kernels_metadata"] = _km_dicts
+            t2_res["n_spills"] = int(_n_spills)
+            t2_res["vec4_load_ratio"] = float(_vec4_ratio)
+            t2_res["has_v4_ld"] = bool(_has_v4_ld)
+    except Exception:
+        logger.debug("Optional verify_tiered kernel metadata capture skipped", exc_info=True)
+    if t2_res.get("seed_load_error"):
+        receipt["seed_load_error"] = t2_res["seed_load_error"]
     if not t2_res["passed"]:
         receipt["failed_tier"] = 2
-        receipt["total_wall_ms"] = round((time.perf_counter() - t_total0) * 1000.0, 3)
-        return receipt
+        if t2_res.get("error"):
+            receipt["error"] = t2_res["error"]
+        return _finalize(receipt)
     receipt["highest_tier_passed"] = 2
     if max_tier < 3:
         receipt["passed"] = True
-        receipt["total_wall_ms"] = round((time.perf_counter() - t_total0) * 1000.0, 3)
-        return receipt
+        return _finalize(receipt)
 
     # Tier 3: Final promotion ONLY (MAD timing, 32k overflow, opcheck, 5-step AdamW, autocast/ckpt, batch inv)
     with _gpu_timing_lock(gpu_timing_lock_path), _tf32_context(allow_tf32):
@@ -3039,12 +3345,10 @@ def verify_tiered(
     receipt["tier3"] = t3_res
     if not t3_res["passed"]:
         receipt["failed_tier"] = 3
-        receipt["total_wall_ms"] = round((time.perf_counter() - t_total0) * 1000.0, 3)
-        return receipt
+        return _finalize(receipt)
     receipt["highest_tier_passed"] = 3
     receipt["passed"] = True
-    receipt["total_wall_ms"] = round((time.perf_counter() - t_total0) * 1000.0, 3)
-    return receipt
+    return _finalize(receipt)
 
 
 def create_safe_mp_context(preferred: str = "forkserver") -> mp.context.BaseContext:
@@ -3138,6 +3442,60 @@ def _recv_msg(conn: socket.socket, timeout: float | None = None) -> dict[str, An
     return json.loads(bytes(buf).decode("utf-8"))
 
 
+def _tiered_eval_pre_ast_gate(
+    candidate_code: str,
+    *,
+    target_arch: str,
+    max_autotune_configs: int = 4,
+    seed_code: str | None = None,
+    bypass_ast_gate: bool = False,
+    allow_hybrid_cublas_triton: bool = False,
+    max_tier: int = 2,
+    diff_mode: str = "differentiable_fb",
+    allow_tf32: bool = True,
+    compiled_ref_mode: str = "max-autotune-no-cudagraphs",
+) -> tuple[bool, dict[str, Any]]:
+    """Run Tier-0 AST/HBM/DNS gate BEFORE importing untrusted candidate code or compiling ref_mod."""
+    t0_pre = run_tier0_ast_gate(
+        candidate_code,
+        target_arch=target_arch,
+        max_autotune_configs=max_autotune_configs,
+        seed_code=seed_code,
+        bypass_ast_gate=bypass_ast_gate,
+        allow_hybrid_cublas_triton=allow_hybrid_cublas_triton,
+    )
+    if t0_pre["passed"]:
+        return True, {"ast_result": t0_pre["ast_result"], "ast_passed": True, "tier0": t0_pre}
+
+    failed_receipt: dict[str, Any] = {
+        "passed": False,
+        "ast_passed": False,
+        "correctness_passed": False,
+        "ast_result": t0_pre["ast_result"],
+        "max_tier_requested": int(max_tier),
+        "highest_tier_passed": -1,
+        "failed_tier": 0,
+        "diff_mode": diff_mode,
+        "allow_tf32": bool(allow_tf32),
+        "allow_hybrid_cublas_triton": bool(allow_hybrid_cublas_triton),
+        "compiled_ref_mode": compiled_ref_mode,
+        "tier0": t0_pre,
+        "tier1": None,
+        "tier2": None,
+        "tier3": None,
+        "kernels_metadata": [],
+        "n_spills": 0,
+        "vec4_load_ratio": 0.0,
+        "has_v4_ld": False,
+        "triton_executed": False,
+    }
+    failed_receipt["privileged_feedback"] = _build_tiered_privileged_feedback(
+        target_arch=target_arch,
+        tiered_receipt=failed_receipt,
+    )
+    return False, failed_receipt
+
+
 def _worker_main_loop(
     sock_path: str,
     worker_id: int,
@@ -3192,6 +3550,7 @@ def _worker_main_loop(
     )
 
     local_compiled_baselines: dict[str, tuple[dict[str, float], dict[str, float]]] = {}
+    local_ref_hbm: dict[str, int] = {}
 
     while True:
         try:
@@ -3205,7 +3564,7 @@ def _worker_main_loop(
         if op == "PING":
             _send_msg(conn, {"type": "PONG", "pid": os.getpid()})
             continue
-        if op not in ("EVAL", "TIERED_EVAL"):
+        if op not in ("EVAL", "TIERED_EVAL", "PREWARM_BASELINE"):
             _send_msg(conn, {"type": "RESULT", "error": f"Unknown op {op!r}", "crashed": False})
             continue
 
@@ -3236,48 +3595,6 @@ def _worker_main_loop(
         cand_out = None
         must_exit = False
         try:
-            ref_src = req["reference_code"]
-            cand_src = req["candidate_code"]
-            seed_src = req.get("seed_code")
-            seed = int(req.get("seed", 0))
-            max_at_cfg = int(req.get("max_autotune_configs", 4))
-            warmup = int(req.get("warmup_iters", 4))
-            iters = int(req.get("bench_iters", 15))
-            bypass_ast = bool(req.get("bypass_ast_gate", False))
-            min_bytes = int(req.get("min_bytes_moved", 0))
-            flops = int(req.get("flops", 0))
-            allow_tf32 = bool(req.get("allow_tf32", True))
-            cached_baseline = _normalize_cached_baseline(
-                req.get("cached_baseline"),
-                req.get("cached_baseline_ms"),
-            )
-
-            ast_res = validate_kernel_ast(
-                cand_src,
-                target_arch=compat_arch,
-                max_autotune_configs=max_at_cfg,
-                reject_autotune_bombs=False,
-                strict_silicon_lessons=not bypass_ast,
-            )
-            result["ast_result"] = ast_res.to_dict()
-            if not bypass_ast and not ast_res.passed:
-                result["ast_passed"] = False
-                result["privileged_feedback"] = format_privileged_teacher_feedback(
-                    target_arch=arch_key,
-                    kernels_meta=[],
-                    ast_violations=ast_res.violations,
-                )
-                result["eval_wall_ms"] = round((time.perf_counter() - t_eval0) * 1000.0, 3)
-                _send_msg(conn, result)
-                continue
-            result["ast_passed"] = True
-
-            eval_dir = tempfile.mkdtemp(prefix="kf_eval_")
-            ref_path = os.path.join(eval_dir, f"ref_mod_{seed}.py")
-            cand_path = os.path.join(eval_dir, f"cand_mod_{seed}.py")
-            with open(ref_path, "w", encoding="utf-8") as f:
-                f.write(ref_src)
-
             def _load_mod(mod_name: str, file_path: str):
                 spec = importlib.util.spec_from_file_location(mod_name, file_path)
                 assert spec is not None and spec.loader is not None
@@ -3289,6 +3606,177 @@ def _worker_main_loop(
             def _to_device_inputs(items: Any) -> list[Any]:
                 seq = list(items) if isinstance(items, (list, tuple)) else [items]
                 return [t.to(device) if isinstance(t, torch.Tensor) else t for t in seq]
+
+            ref_src = req["reference_code"]
+            seed = int(req.get("seed", 0))
+            warmup = int(req.get("warmup_iters", 4))
+            iters = int(req.get("bench_iters", 15))
+            allow_tf32 = bool(req.get("allow_tf32", True))
+
+            if op == "PREWARM_BASELINE":
+                compiled_ref_mode = str(req.get("compiled_ref_mode", "max-autotune-no-cudagraphs"))
+                diff_mode = str(req.get("diff_mode", "differentiable_fb"))
+                timing_lock_path = req.get("gpu_timing_lock_path")
+
+                eval_dir = tempfile.mkdtemp(prefix="kf_prewarm_")
+                ref_path = os.path.join(eval_dir, f"ref_mod_{seed}.py")
+                with open(ref_path, "w", encoding="utf-8") as f:
+                    f.write(ref_src)
+                ref_mod_name = f"_kf_ref_{os.getpid()}_{seed}_{time.time_ns()}"
+                ref_module = _load_mod(ref_mod_name, ref_path)
+                ref_init_args = (
+                    _to_device_inputs(ref_module.get_init_inputs()) if hasattr(ref_module, "get_init_inputs") else []
+                )
+                torch.manual_seed(seed)
+                ref_mod = ref_module.Model(*ref_init_args).to(device).eval()
+                torch.manual_seed(seed)
+                base_inputs = _to_device_inputs(ref_module.get_inputs())
+                ref_param_bytes = sum(p.numel() * p.element_size() for p in ref_mod.parameters())
+                pre_import_alloc = int(torch.cuda.memory_allocated())
+                elem_bytes = _infer_elem_bytes(
+                    ref_src,
+                    base_inputs=base_inputs,
+                    ref_mod=ref_mod,
+                    req_elem_bytes=req.get("elem_bytes"),
+                    req_dtype=req.get("dtype"),
+                )
+                ref_hash = make_persistent_baseline_key(
+                    reference_code=ref_src,
+                    target_arch=arch_key,
+                    dtype=f"eb{elem_bytes}",
+                    allow_tf32=allow_tf32,
+                    warmup_iters=warmup,
+                    bench_iters=iters,
+                    l2_flush_mb=l2_bytes // (1024 * 1024),
+                    compiled_ref_mode=compiled_ref_mode,
+                )
+                if ref_hash in local_compiled_baselines:
+                    eager_timing_p, compile_timing_p = local_compiled_baselines[ref_hash]
+                    effective_compiled_mode = str(compile_timing_p.get("mode", compiled_ref_mode))
+                    ref_hbm_bytes_p = int(local_ref_hbm.get(ref_hash, 0))
+                    was_cached = True
+                else:
+                    compiled_ref_fn, effective_compiled_mode = compile_reference_module(
+                        ref_mod,
+                        base_inputs,
+                        mode=compiled_ref_mode,
+                        allow_tf32=allow_tf32,
+                    )
+                    compiled_ref = compiled_ref_fn
+                    with _gpu_timing_lock(timing_lock_path), _tf32_context(allow_tf32):
+                        eager_timing_p = benchmark_l2_flushed_events(
+                            ref_mod, base_inputs, l2_flush_buf, warmup=warmup, iters=iters
+                        )
+                        compile_timing_p = benchmark_l2_flushed_events(
+                            compiled_ref_fn, base_inputs, l2_flush_buf, warmup=max(warmup, 5), iters=iters
+                        )
+                        compile_timing_p["mode"] = effective_compiled_mode
+                    need_grad = diff_mode not in ("forward_only", "bwd_kernel")
+                    ref_hbm_bytes_p = 0
+                    try:
+                        ref_hbm_inputs = [
+                            t.detach().clone().requires_grad_(need_grad)
+                            if (isinstance(t, torch.Tensor) and t.is_floating_point())
+                            else t
+                            for t in base_inputs
+                        ]
+                        ref_hbm_rep = measure_saved_hbm_bytes(
+                            ref_mod,
+                            ref_hbm_inputs,
+                            candidate_source=None,
+                            pre_import_alloc_bytes=pre_import_alloc,
+                            ref_param_bytes=ref_param_bytes,
+                            require_cuda=True,
+                        )
+                        ref_hbm_bytes_p = int(ref_hbm_rep.get("saved_hbm_bytes", 0))
+                    except Exception:
+                        ref_hbm_bytes_p = 0
+                    local_compiled_baselines[ref_hash] = (eager_timing_p, compile_timing_p)
+                    local_ref_hbm[ref_hash] = ref_hbm_bytes_p
+                    was_cached = False
+
+                result.update({
+                    "baseline_ms": float(compile_timing_p["median_ms"]),
+                    "eager_ms": float(eager_timing_p["median_ms"]),
+                    "ref_hbm_bytes": int(ref_hbm_bytes_p),
+                    "compiled_ref_mode": effective_compiled_mode,
+                    "cached": was_cached,
+                    "baseline_cached": was_cached,
+                    "eager_timing": eager_timing_p,
+                    "compile_timing": compile_timing_p,
+                    "baseline_cache_key": ref_hash,
+                    "allow_tf32": allow_tf32,
+                    "eval_wall_ms": round((time.perf_counter() - t_eval0) * 1000.0, 3),
+                })
+                _send_msg(conn, result)
+                continue
+
+            cand_src = req["candidate_code"]
+            seed_src = req.get("seed_code")
+            max_at_cfg = int(req.get("max_autotune_configs", 4))
+            bypass_ast = bool(req.get("bypass_ast_gate", False))
+            allow_hybrid_cublas_triton = bool(req.get("allow_hybrid_cublas_triton", False))
+            min_bytes = int(req.get("min_bytes_moved", 0))
+            flops = int(req.get("flops", 0))
+            cached_baseline = _normalize_cached_baseline(
+                req.get("cached_baseline"),
+                req.get("cached_baseline_ms"),
+            )
+
+            if op == "TIERED_EVAL":
+                req_max_tier = int(req.get("max_tier", 2))
+                compiled_ref_mode = str(req.get("compiled_ref_mode", "max-autotune-no-cudagraphs"))
+                diff_mode = str(req.get("diff_mode", "differentiable_fb"))
+                t0_ok, t0_patch = _tiered_eval_pre_ast_gate(
+                    cand_src,
+                    target_arch=arch_key,
+                    max_autotune_configs=max_at_cfg,
+                    seed_code=seed_src,
+                    bypass_ast_gate=bypass_ast,
+                    allow_hybrid_cublas_triton=allow_hybrid_cublas_triton,
+                    max_tier=req_max_tier,
+                    diff_mode=diff_mode,
+                    allow_tf32=allow_tf32,
+                    compiled_ref_mode=compiled_ref_mode,
+                )
+                result.update(t0_patch)
+                if not t0_ok:
+                    result["eval_wall_ms"] = round((time.perf_counter() - t_eval0) * 1000.0, 3)
+                    result["total_wall_ms"] = result["eval_wall_ms"]
+                    _send_msg(conn, result)
+                    continue
+            else:
+                ast_res = validate_kernel_ast(
+                    cand_src,
+                    target_arch=compat_arch,
+                    max_autotune_configs=max_at_cfg,
+                    reject_autotune_bombs=False,
+                    strict_silicon_lessons=not bypass_ast,
+                    allow_hybrid_cublas_triton=allow_hybrid_cublas_triton,
+                )
+                result["ast_result"] = ast_res.to_dict()
+                if not bypass_ast and not ast_res.passed:
+                    result["ast_passed"] = False
+                    result["kernels_metadata"] = []
+                    result["n_spills"] = 0
+                    result["vec4_load_ratio"] = 0.0
+                    result["has_v4_ld"] = False
+                    result["triton_executed"] = False
+                    result["privileged_feedback"] = format_privileged_teacher_feedback(
+                        target_arch=arch_key,
+                        kernels_meta=[],
+                        ast_violations=ast_res.violations,
+                    )
+                    result["eval_wall_ms"] = round((time.perf_counter() - t_eval0) * 1000.0, 3)
+                    _send_msg(conn, result)
+                    continue
+                result["ast_passed"] = True
+
+            eval_dir = tempfile.mkdtemp(prefix="kf_eval_")
+            ref_path = os.path.join(eval_dir, f"ref_mod_{seed}.py")
+            cand_path = os.path.join(eval_dir, f"cand_mod_{seed}.py")
+            with open(ref_path, "w", encoding="utf-8") as f:
+                f.write(ref_src)
 
             ref_mod_name = f"_kf_ref_{os.getpid()}_{seed}_{time.time_ns()}"
             cand_mod_name = f"_kf_cand_{os.getpid()}_{seed}_{time.time_ns()}"
@@ -3337,32 +3825,43 @@ def _worker_main_loop(
                         v.copy_(ref_sd[k].to(dtype=v.dtype, device=v.device))
 
             if op == "TIERED_EVAL":
+                seed_load_error: str | None = None
                 if seed_src:
-                    seed_path = os.path.join(eval_dir, f"seed_mod_{seed}.py")
-                    capped_seed, _ = cap_autotune_configs(
-                        seed_src,
-                        target_arch=arch_key,
-                        max_configs=max_at_cfg,
-                        elem_bytes=elem_bytes,
-                    )
-                    with open(seed_path, "w", encoding="utf-8") as f:
-                        f.write(capped_seed)
-                    seed_mod_name = f"_kf_seed_{os.getpid()}_{seed}_{time.time_ns()}"
-                    seed_module = _load_mod(seed_mod_name, seed_path)
-                    seed_init_args = [
-                        t.clone() if isinstance(t, torch.Tensor) else copy.deepcopy(t) for t in ref_init_args
-                    ]
-                    torch.manual_seed(seed)
-                    seed_mod = seed_module.ModelNew(*seed_init_args).to(device).eval()
-                    seed_sd = seed_mod.state_dict()
-                    with torch.no_grad():
-                        for k, v in seed_sd.items():
-                            if k in ref_sd and tuple(ref_sd[k].shape) == tuple(v.shape):
-                                v.copy_(ref_sd[k].to(dtype=v.dtype, device=v.device))
+                    try:
+                        seed_path = os.path.join(eval_dir, f"seed_mod_{seed}.py")
+                        capped_seed, _ = cap_autotune_configs(
+                            seed_src,
+                            target_arch=arch_key,
+                            max_configs=max_at_cfg,
+                            elem_bytes=elem_bytes,
+                        )
+                        with open(seed_path, "w", encoding="utf-8") as f:
+                            f.write(capped_seed)
+                        seed_mod_name = f"_kf_seed_{os.getpid()}_{seed}_{time.time_ns()}"
+                        seed_module = _load_mod(seed_mod_name, seed_path)
+                        seed_init_args = [
+                            t.clone() if isinstance(t, torch.Tensor) else copy.deepcopy(t) for t in ref_init_args
+                        ]
+                        torch.manual_seed(seed)
+                        seed_mod = seed_module.ModelNew(*seed_init_args).to(device).eval()
+                        seed_sd = seed_mod.state_dict()
+                        with torch.no_grad():
+                            for k, v in seed_sd.items():
+                                if k in ref_sd and tuple(ref_sd[k].shape) == tuple(v.shape):
+                                    v.copy_(ref_sd[k].to(dtype=v.dtype, device=v.device))
+                    except Exception as seed_exc:
+                        seed_mod = None
+                        seed_src = None
+                        seed_load_error = f"{type(seed_exc).__name__}: {seed_exc}"
+                        logger.warning(
+                            "TIERED_EVAL seed_code failed to load/instantiate; degrading cleanly to seed_mod=None, seed_src=None (%s)",
+                            seed_load_error,
+                        )
 
                 req_max_tier = int(req.get("max_tier", 2))
                 compiled_ref_mode = str(req.get("compiled_ref_mode", "max-autotune-no-cudagraphs"))
                 diff_mode = str(req.get("diff_mode", "differentiable_fb"))
+                require_backward_in_tier2 = bool(req.get("require_backward_in_tier2", False))
                 timing_lock_path = req.get("gpu_timing_lock_path")
                 ref_hash = make_persistent_baseline_key(
                     reference_code=ref_src,
@@ -3378,14 +3877,19 @@ def _worker_main_loop(
                 compiled_ref_fn: Any = None
                 eager_timing_t: dict[str, Any] | None = None
                 compile_timing_t: dict[str, Any] | None = None
+                cached_ref_hbm_t: int | None = None
                 effective_compiled_mode = compiled_ref_mode
                 if cached_baseline is not None:
                     eager_timing_t = cached_baseline.get("eager_timing")
                     compile_timing_t = cached_baseline.get("compile_timing")
+                    if "ref_hbm_bytes" in cached_baseline and int(cached_baseline.get("ref_hbm_bytes") or 0) > 0:
+                        cached_ref_hbm_t = int(cached_baseline["ref_hbm_bytes"])
                     effective_compiled_mode = str((compile_timing_t or {}).get("mode", compiled_ref_mode))
                     result["baseline_cached"] = True
                 elif ref_hash in local_compiled_baselines:
                     eager_timing_t, compile_timing_t = local_compiled_baselines[ref_hash]
+                    if ref_hash in local_ref_hbm and local_ref_hbm[ref_hash] > 0:
+                        cached_ref_hbm_t = local_ref_hbm[ref_hash]
                     effective_compiled_mode = str(compile_timing_t.get("mode", compiled_ref_mode))
                     result["baseline_cached"] = True
                 elif req_max_tier >= 2:
@@ -3423,6 +3927,8 @@ def _worker_main_loop(
                     if compile_timing_t is not None and "median_ms" in compile_timing_t
                     else None
                 )
+                if cached_ref_hbm_t is None and req.get("cached_ref_hbm_bytes") is not None:
+                    cached_ref_hbm_t = int(req["cached_ref_hbm_bytes"])
                 tiered = verify_tiered(
                     candidate_code=cand_src,
                     ref_mod=ref_mod,
@@ -3436,6 +3942,7 @@ def _worker_main_loop(
                     max_tier=req_max_tier,
                     max_autotune_configs=max_at_cfg,
                     bypass_ast_gate=bypass_ast,
+                    allow_hybrid_cublas_triton=allow_hybrid_cublas_triton,
                     seed=seed,
                     max_micro_n=int(req.get("max_micro_n", 512)),
                     max_signed_bias=float(req.get("max_signed_bias", 2e-3)),
@@ -3446,18 +3953,86 @@ def _worker_main_loop(
                     warmup_iters=warmup,
                     bench_iters=iters,
                     cached_baseline_ms=ext_base_ms,
+                    cached_ref_hbm_bytes=cached_ref_hbm_t,
                     l2_flush_buf=l2_flush_buf,
                     pre_import_alloc_bytes=pre_import_alloc,
                     ref_param_bytes=ref_param_bytes,
                     require_cuda_hbm=True,
+                    require_backward_in_tier2=require_backward_in_tier2,
                     gpu_timing_lock_path=timing_lock_path,
                 )
+                if not seed_load_error and tiered.get("seed_load_error"):
+                    seed_load_error = str(tiered["seed_load_error"])
+                t2_dict = tiered.get("tier2")
+                if isinstance(t2_dict, dict) and int(t2_dict.get("ref_hbm_bytes") or 0) > 0:
+                    local_ref_hbm[ref_hash] = int(t2_dict["ref_hbm_bytes"])
+
+                kernels_meta_t: list[CompiledKernelMetadata] = []
+                triton_executed_t = False
+                no_triton_exec_t = False
+                runtime_case_reports: list[dict[str, Any]] = []
+                if tiered.get("highest_tier_passed", -1) >= 1 and cand_mod is not None and base_inputs is not None:
+                    with torch.no_grad():
+                        cap_out_t, compiled_kernels_t = capture_compiled_kernels_during(cand_mod, *base_inputs)
+                        torch.cuda.synchronize()
+                        cap_bytes_t = _tensor_list_nbytes(_flatten_outputs(cap_out_t)) + _tensor_list_nbytes(base_inputs)
+                        del cap_out_t
+                        _maybe_empty_cuda_cache(cap_bytes_t)
+                    kernels_meta_t = [extract_kernel_metadata(ck, target_arch=arch_key) for ck in compiled_kernels_t]
+                    if not bypass_ast:
+                        triton_executed_t, no_triton_exec_t = enforce_compiled_kernel_execution(
+                            compiled_kernels_t,
+                            runtime_case_reports,
+                            kernels_meta=kernels_meta_t,
+                        )
+                        if not triton_executed_t:
+                            tiered["passed"] = False
+                            tiered["failed_tier"] = 1
+                            tiered["highest_tier_passed"] = min(int(tiered.get("highest_tier_passed", 0)), 0)
+                            tiered["error"] = runtime_case_reports[-1]["error"]
+                            if isinstance(tiered.get("tier1"), dict):
+                                tiered["tier1"]["passed"] = False
+                                tiered["tier1"]["runtime_kernel_execution"] = runtime_case_reports[-1]
+                    else:
+                        triton_executed_t = bool(compiled_kernels_t)
+
+                n_spills_t = sum(km.n_spills for km in kernels_meta_t)
+                vec4_ratio_t = min((km.ptx.vec4_load_ratio for km in kernels_meta_t), default=0.0)
+                has_v4_ld_t = any(
+                    km.ptx.ld_global_v4_count > 0 or km.ptx.vec4_load_ratio >= 0.25 for km in kernels_meta_t
+                )
+                kernels_meta_dicts_t = [km.to_dict() for km in kernels_meta_t]
+                privileged_feedback_t = _build_tiered_privileged_feedback(
+                    target_arch=arch_key,
+                    tiered_receipt=tiered,
+                    kernels_meta=kernels_meta_t,
+                    autotune_report=at_report,
+                    compile_timing=compile_timing_t,
+                    eager_timing=eager_timing_t,
+                    extra_case_reports=runtime_case_reports,
+                    seed_load_error=seed_load_error,
+                )
+
                 result.update(tiered)
                 result["correctness_passed"] = bool(tiered["passed"])
                 result["allow_tf32"] = allow_tf32
                 result["compiled_ref_mode"] = effective_compiled_mode
                 result["diff_mode"] = diff_mode
                 result["baseline_cache_key"] = ref_hash
+                result["kernels_metadata"] = kernels_meta_dicts_t
+                result["n_spills"] = int(n_spills_t)
+                result["vec4_load_ratio"] = float(vec4_ratio_t)
+                result["has_v4_ld"] = bool(has_v4_ld_t)
+                result["triton_executed"] = bool(triton_executed_t)
+                result["no_triton_kernel_executed"] = bool(no_triton_exec_t)
+                result["privileged_feedback"] = privileged_feedback_t
+                if isinstance(result.get("tier2"), dict):
+                    result["tier2"]["kernels_metadata"] = kernels_meta_dicts_t
+                    result["tier2"]["n_spills"] = int(n_spills_t)
+                    result["tier2"]["vec4_load_ratio"] = float(vec4_ratio_t)
+                    result["tier2"]["has_v4_ld"] = bool(has_v4_ld_t)
+                if seed_load_error:
+                    result["seed_load_error"] = seed_load_error
                 if eager_timing_t is not None:
                     result["eager_timing"] = eager_timing_t
                 if compile_timing_t is not None:
@@ -3507,7 +4082,12 @@ def _worker_main_loop(
                 del cap_out
                 _maybe_empty_cuda_cache(cap_bytes)
 
-            executed_triton, no_triton_exec = enforce_compiled_kernel_execution(compiled_kernels, case_reports)
+            kernels_meta = [extract_kernel_metadata(ck, target_arch=arch_key) for ck in compiled_kernels]
+            executed_triton, no_triton_exec = enforce_compiled_kernel_execution(
+                compiled_kernels,
+                case_reports,
+                kernels_meta=None if bypass_ast else kernels_meta,
+            )
             if not executed_triton:
                 all_passed = False
 
@@ -3515,8 +4095,7 @@ def _worker_main_loop(
             result["correctness_passed"] = all_passed
             result["has_nan_inf"] = has_nan_inf
             result["no_triton_kernel_executed"] = no_triton_exec
-
-            kernels_meta = [extract_kernel_metadata(ck, target_arch=arch_key) for ck in compiled_kernels]
+            result["triton_executed"] = bool(executed_triton)
             result["kernels_metadata"] = [km.to_dict() for km in kernels_meta]
 
             cand_timing = None
@@ -4110,6 +4689,7 @@ class CUDAZygotePool:
         bench_iters: int = 15,
         max_autotune_configs: int = 4,
         bypass_ast_gate: bool = False,
+        allow_hybrid_cublas_triton: bool = False,
         timeout_s: float | None = None,
         cached_baseline_ms: float | dict[str, Any] | None = None,
         allow_tf32: bool | None = None,
@@ -4147,6 +4727,7 @@ class CUDAZygotePool:
             "bench_iters": bench_iters,
             "max_autotune_configs": max_autotune_configs,
             "bypass_ast_gate": bypass_ast_gate,
+            "allow_hybrid_cublas_triton": bool(allow_hybrid_cublas_triton),
             "cached_baseline": cached_baseline,
             "allow_tf32": eff_tf32,
             "compiled_ref_mode": compiled_ref_mode,
@@ -4209,61 +4790,46 @@ class CUDAZygotePool:
         res["roundtrip_wall_ms"] = round((time.perf_counter() - t_call0) * 1000.0, 3)
         return res
 
-    def verify_tiered(
+    def prewarm_baseline(
         self,
-        *,
         reference_code: str,
-        candidate_code: str,
-        seed_code: str | None = None,
+        *,
         seed: int = 0,
-        max_tier: int = 2,
-        max_autotune_configs: int = 4,
-        bypass_ast_gate: bool = False,
-        max_micro_n: int = 512,
-        max_signed_bias: float = 2e-3,
-        doc_boundary_arg: str | None = None,
-        doc_seq_dim: int = 1,
-        diff_mode: str = "differentiable_fb",
+        allow_tf32: bool | None = None,
         compiled_ref_mode: str = "max-autotune-no-cudagraphs",
+        timeout_s: float = 180.0,
         warmup_iters: int = 4,
         bench_iters: int = 15,
-        cached_baseline_ms: float | dict[str, Any] | None = None,
-        allow_tf32: bool | None = None,
-        timeout_s: float | None = None,
+        diff_mode: str = "differentiable_fb",
     ) -> dict[str, Any]:
-        """Run Tier 0 on CPU first (~1 ms fail-fast) before dispatching Tier 1/2/3 to an isolated GPU worker."""
+        """Compile, time, and measure reference HBM once and store it in the baseline cache."""
         if self._closed:
             raise RuntimeError("CUDAZygotePool is closed")
 
+        eff_tf32 = self.allow_tf32 if allow_tf32 is None else bool(allow_tf32)
         arch_hint = self._active[0].arch_key if self._active else "SM90"
-        t0_res = run_tier0_ast_gate(
-            candidate_code,
-            target_arch=arch_hint,
-            max_autotune_configs=max_autotune_configs,
-            seed_code=seed_code,
-            bypass_ast_gate=bypass_ast_gate,
+        hint_key = self._make_baseline_key(
+            reference_code=reference_code,
+            arch_key=arch_hint,
+            warmup_iters=warmup_iters,
+            bench_iters=bench_iters,
+            allow_tf32=eff_tf32,
+            compiled_ref_mode=compiled_ref_mode,
         )
-        if not t0_res["passed"] or max_tier <= 0:
+        with self._lock:
+            existing = self._baseline_cache.get(hint_key)
+        if existing is not None and isinstance(existing.get("compile_timing"), dict) and "median_ms" in existing["compile_timing"]:
             return {
-                "passed": bool(t0_res["passed"]),
-                "max_tier_requested": int(max_tier),
-                "highest_tier_passed": 0 if t0_res["passed"] else -1,
-                "failed_tier": None if t0_res["passed"] else 0,
-                "tier0": t0_res,
-                "tier1": None,
-                "tier2": None,
-                "tier3": None,
-                "ast_passed": bool(t0_res["passed"]),
-                "correctness_passed": False,
-                "diff_mode": diff_mode,
-                "compiled_ref_mode": compiled_ref_mode,
-                "allow_tf32": self.allow_tf32 if allow_tf32 is None else bool(allow_tf32),
-                "total_wall_ms": t0_res["elapsed_ms"],
+                "baseline_ms": float(existing["compile_timing"]["median_ms"]),
+                "ref_hbm_bytes": int(existing.get("ref_hbm_bytes", 0) or 0),
+                "compiled_ref_mode": str(existing["compile_timing"].get("mode", compiled_ref_mode)),
+                "cached": True,
+                "baseline_cache_key": hint_key,
+                "eager_timing": existing.get("eager_timing"),
+                "compile_timing": existing.get("compile_timing"),
             }
 
-        slot = self._checkout_slot(timeout_s=timeout_s or self.eval_timeout_s)
-        eff_timeout = timeout_s if timeout_s is not None else self.eval_timeout_s
-        eff_tf32 = self.allow_tf32 if allow_tf32 is None else bool(allow_tf32)
+        slot = self._checkout_slot(timeout_s=float(timeout_s))
         ref_key = self._make_baseline_key(
             reference_code=reference_code,
             arch_key=slot.arch_key,
@@ -4272,49 +4838,44 @@ class CUDAZygotePool:
             allow_tf32=eff_tf32,
             compiled_ref_mode=compiled_ref_mode,
         )
-        cached_baseline = _normalize_cached_baseline(
-            self._baseline_cache.get(ref_key),
-            cached_baseline_ms,
-        )
+        with self._lock:
+            existing = self._baseline_cache.get(ref_key)
+        if existing is not None and isinstance(existing.get("compile_timing"), dict) and "median_ms" in existing["compile_timing"]:
+            self._checkin_slot(slot)
+            return {
+                "baseline_ms": float(existing["compile_timing"]["median_ms"]),
+                "ref_hbm_bytes": int(existing.get("ref_hbm_bytes", 0) or 0),
+                "compiled_ref_mode": str(existing["compile_timing"].get("mode", compiled_ref_mode)),
+                "cached": True,
+                "baseline_cache_key": ref_key,
+                "eager_timing": existing.get("eager_timing"),
+                "compile_timing": existing.get("compile_timing"),
+            }
+
         payload = {
-            "op": "TIERED_EVAL",
+            "op": "PREWARM_BASELINE",
             "reference_code": reference_code,
-            "candidate_code": candidate_code,
-            "seed_code": seed_code,
             "seed": seed,
-            "max_tier": int(max_tier),
-            "max_autotune_configs": max_autotune_configs,
-            "bypass_ast_gate": bypass_ast_gate,
-            "max_micro_n": max_micro_n,
-            "max_signed_bias": max_signed_bias,
-            "doc_boundary_arg": doc_boundary_arg,
-            "doc_seq_dim": doc_seq_dim,
-            "diff_mode": diff_mode,
-            "compiled_ref_mode": compiled_ref_mode,
             "warmup_iters": warmup_iters,
             "bench_iters": bench_iters,
-            "cached_baseline": cached_baseline,
-            "cached_baseline_ms": cached_baseline_ms,
             "allow_tf32": eff_tf32,
+            "compiled_ref_mode": compiled_ref_mode,
+            "diff_mode": diff_mode,
             "gpu_timing_lock_path": self._gpu_timing_lock_path,
         }
         t_call0 = time.perf_counter()
         try:
             _send_msg(slot.conn, payload)
-            res = _recv_msg(slot.conn, timeout=eff_timeout)
+            res = _recv_msg(slot.conn, timeout=float(timeout_s))
         except (TimeoutError, EOFError, OSError) as exc:
             is_timeout = isinstance(exc, TimeoutError)
             new_slot, rec_ms, rec_mode = self._recover_worker(slot)
             self._checkin_slot(new_slot)
             return {
-                "passed": False,
-                "max_tier_requested": int(max_tier),
-                "highest_tier_passed": 0,
-                "failed_tier": 1,
-                "tier0": t0_res,
-                "tier1": None,
-                "tier2": None,
-                "tier3": None,
+                "baseline_ms": None,
+                "ref_hbm_bytes": 0,
+                "compiled_ref_mode": compiled_ref_mode,
+                "cached": False,
                 "crashed": True,
                 "timed_out": is_timeout,
                 "error": f"{type(exc).__name__}: {exc}",
@@ -4332,11 +4893,203 @@ class CUDAZygotePool:
             res["recovery_ms"] = rec_ms
             res["recovery_mode"] = rec_mode
         else:
-            if not res.get("baseline_cached") and "eager_timing" in res and "compile_timing" in res:
+            if "eager_timing" in res and "compile_timing" in res:
                 entry = {
                     "eager_timing": res["eager_timing"],
                     "compile_timing": res["compile_timing"],
+                    "ref_hbm_bytes": int(res.get("ref_hbm_bytes", 0) or 0),
                 }
+                with self._lock:
+                    self._baseline_cache[ref_key] = entry
+                if getattr(self, "_persistent_cache", None) is not None:
+                    self._persistent_cache.put(ref_key, entry)
+            next_slot, recycled, rec_ms, rec_mode = self._maybe_recycle_slot(slot)
+            self._checkin_slot(next_slot)
+            res["recovered"] = False
+            res["worker_recycled"] = recycled
+            if recycled:
+                res["recycle_ms"] = rec_ms
+                res["recycle_mode"] = rec_mode
+
+        compile_t = res.get("compile_timing") or {}
+        baseline_ms = res.get("baseline_ms", compile_t.get("median_ms"))
+        return {
+            "baseline_ms": float(baseline_ms) if baseline_ms is not None else None,
+            "ref_hbm_bytes": int(res.get("ref_hbm_bytes", 0) or 0),
+            "compiled_ref_mode": str(res.get("compiled_ref_mode", compile_t.get("mode", compiled_ref_mode))),
+            "cached": bool(res.get("cached", res.get("baseline_cached", False))),
+            "baseline_cache_key": ref_key,
+            "eager_timing": res.get("eager_timing"),
+            "compile_timing": res.get("compile_timing"),
+            "error": res.get("error"),
+            "crashed": bool(res.get("crashed", False)),
+            "roundtrip_wall_ms": round((time.perf_counter() - t_call0) * 1000.0, 3),
+        }
+
+    def verify_tiered(
+        self,
+        *,
+        reference_code: str,
+        candidate_code: str,
+        seed_code: str | None = None,
+        seed: int = 0,
+        max_tier: int = 2,
+        max_autotune_configs: int = 4,
+        bypass_ast_gate: bool = False,
+        allow_hybrid_cublas_triton: bool = False,
+        max_micro_n: int = 512,
+        max_signed_bias: float = 2e-3,
+        doc_boundary_arg: str | None = None,
+        doc_seq_dim: int = 1,
+        diff_mode: str = "differentiable_fb",
+        compiled_ref_mode: str = "max-autotune-no-cudagraphs",
+        warmup_iters: int = 4,
+        bench_iters: int = 15,
+        cached_baseline_ms: float | dict[str, Any] | None = None,
+        cached_ref_hbm_bytes: int | None = None,
+        allow_tf32: bool | None = None,
+        require_backward_in_tier2: bool = False,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Run Tier 0 on CPU first (~1 ms fail-fast) before dispatching Tier 1/2/3 to an isolated GPU worker."""
+        if self._closed:
+            raise RuntimeError("CUDAZygotePool is closed")
+
+        arch_hint = self._active[0].arch_key if self._active else "SM90"
+        t0_res = run_tier0_ast_gate(
+            candidate_code,
+            target_arch=arch_hint,
+            max_autotune_configs=max_autotune_configs,
+            seed_code=seed_code,
+            bypass_ast_gate=bypass_ast_gate,
+            allow_hybrid_cublas_triton=allow_hybrid_cublas_triton,
+        )
+        if not t0_res["passed"] or max_tier <= 0:
+            fast_rcpt: dict[str, Any] = {
+                "passed": bool(t0_res["passed"]),
+                "max_tier_requested": int(max_tier),
+                "highest_tier_passed": 0 if t0_res["passed"] else -1,
+                "failed_tier": None if t0_res["passed"] else 0,
+                "tier0": t0_res,
+                "tier1": None,
+                "tier2": None,
+                "tier3": None,
+                "ast_passed": bool(t0_res["passed"]),
+                "correctness_passed": False,
+                "diff_mode": diff_mode,
+                "compiled_ref_mode": compiled_ref_mode,
+                "allow_tf32": self.allow_tf32 if allow_tf32 is None else bool(allow_tf32),
+                "allow_hybrid_cublas_triton": bool(allow_hybrid_cublas_triton),
+                "kernels_metadata": [],
+                "n_spills": 0,
+                "vec4_load_ratio": 0.0,
+                "triton_executed": False,
+                "total_wall_ms": t0_res["elapsed_ms"],
+            }
+            fast_rcpt["privileged_feedback"] = _build_tiered_privileged_feedback(
+                target_arch=arch_hint,
+                tiered_receipt=fast_rcpt,
+            )
+            return fast_rcpt
+
+        eff_tf32 = self.allow_tf32 if allow_tf32 is None else bool(allow_tf32)
+        slot = self._checkout_slot(timeout_s=timeout_s or self.eval_timeout_s)
+        ref_key = self._make_baseline_key(
+            reference_code=reference_code,
+            arch_key=slot.arch_key,
+            warmup_iters=warmup_iters,
+            bench_iters=bench_iters,
+            allow_tf32=eff_tf32,
+            compiled_ref_mode=compiled_ref_mode,
+        )
+        cached_baseline = _normalize_cached_baseline(
+            self._baseline_cache.get(ref_key),
+            cached_baseline_ms,
+        )
+        if timeout_s is not None:
+            eff_timeout = float(timeout_s)
+        elif cached_baseline is None and int(max_tier) >= 2:
+            eff_timeout = max(float(self.eval_timeout_s), 180.0)
+        else:
+            eff_timeout = float(self.eval_timeout_s)
+
+        payload = {
+            "op": "TIERED_EVAL",
+            "reference_code": reference_code,
+            "candidate_code": candidate_code,
+            "seed_code": seed_code,
+            "seed": seed,
+            "max_tier": int(max_tier),
+            "max_autotune_configs": max_autotune_configs,
+            "bypass_ast_gate": bypass_ast_gate,
+            "allow_hybrid_cublas_triton": bool(allow_hybrid_cublas_triton),
+            "max_micro_n": max_micro_n,
+            "max_signed_bias": max_signed_bias,
+            "doc_boundary_arg": doc_boundary_arg,
+            "doc_seq_dim": doc_seq_dim,
+            "diff_mode": diff_mode,
+            "compiled_ref_mode": compiled_ref_mode,
+            "warmup_iters": warmup_iters,
+            "bench_iters": bench_iters,
+            "cached_baseline": cached_baseline,
+            "cached_baseline_ms": cached_baseline_ms,
+            "cached_ref_hbm_bytes": cached_ref_hbm_bytes,
+            "allow_tf32": eff_tf32,
+            "require_backward_in_tier2": bool(require_backward_in_tier2),
+            "gpu_timing_lock_path": self._gpu_timing_lock_path,
+        }
+        t_call0 = time.perf_counter()
+        try:
+            _send_msg(slot.conn, payload)
+            res = _recv_msg(slot.conn, timeout=eff_timeout)
+        except (TimeoutError, EOFError, OSError) as exc:
+            is_timeout = isinstance(exc, TimeoutError)
+            new_slot, rec_ms, rec_mode = self._recover_worker(slot)
+            self._checkin_slot(new_slot)
+            err_msg = f"{type(exc).__name__}: {exc}"
+            return {
+                "passed": False,
+                "max_tier_requested": int(max_tier),
+                "highest_tier_passed": 0,
+                "failed_tier": 1,
+                "tier0": t0_res,
+                "tier1": None,
+                "tier2": None,
+                "tier3": None,
+                "crashed": True,
+                "timed_out": is_timeout,
+                "error": err_msg,
+                "recovered": True,
+                "recovery_ms": rec_ms,
+                "recovery_mode": rec_mode,
+                "kernels_metadata": [],
+                "n_spills": 0,
+                "vec4_load_ratio": 0.0,
+                "triton_executed": False,
+                "privileged_feedback": format_privileged_teacher_feedback(
+                    target_arch=new_slot.arch_key,
+                    kernels_meta=[],
+                    crash_info=err_msg,
+                ),
+                "roundtrip_wall_ms": round((time.perf_counter() - t_call0) * 1000.0, 3),
+            }
+
+        slot.eval_count += 1
+        if res.get("sticky_cuda_error"):
+            new_slot, rec_ms, rec_mode = self._recover_worker(slot)
+            self._checkin_slot(new_slot)
+            res["recovered"] = True
+            res["recovery_ms"] = rec_ms
+            res["recovery_mode"] = rec_mode
+        else:
+            if not res.get("baseline_cached") and "eager_timing" in res and "compile_timing" in res:
+                ref_hbm_val = int((res.get("tier2") or {}).get("ref_hbm_bytes", 0) or 0)
+                entry: dict[str, Any] = {
+                    "eager_timing": res["eager_timing"],
+                    "compile_timing": res["compile_timing"],
+                }
+                if ref_hbm_val > 0:
+                    entry["ref_hbm_bytes"] = ref_hbm_val
                 with self._lock:
                     self._baseline_cache[ref_key] = entry
                 if getattr(self, "_persistent_cache", None) is not None:

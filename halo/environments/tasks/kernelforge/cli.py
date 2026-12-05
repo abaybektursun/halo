@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -304,6 +304,60 @@ def _load_python_module_from_source(source: str, mod_name: str, tmpdir: str) -> 
     return mod
 
 
+def _build_tier3_batch_invariance_inputs(
+    ref_mod: torch.nn.Module,
+    base_inputs: list[Any],
+    spec: OperatorSpec,
+) -> dict[int, list[Any]] | None:
+    """Build {1: b1_inputs, B: base_inputs} for Tier-3 batch-invariance probing when batch dim > 1."""
+    if not spec.batch_invariance or spec.doc_boundary_arg == "cu_seqlens" or not base_inputs:
+        return None
+    x0 = base_inputs[0]
+    if not isinstance(x0, torch.Tensor) or x0.ndim < 2 or int(x0.shape[0]) <= 1:
+        return None
+    b_full = int(x0.shape[0])
+    b1_inputs = [
+        t[:1].contiguous() if (isinstance(t, torch.Tensor) and t.ndim >= 1 and int(t.shape[0]) == b_full) else t
+        for t in base_inputs
+    ]
+    try:
+        with torch.no_grad():
+            _ = ref_mod(*b1_inputs)
+    except Exception:
+        return None
+    return {1: b1_inputs, b_full: list(base_inputs)}
+
+
+def _run_wrapped_custom_op_opcheck(
+    code: str,
+    spec: OperatorSpec,
+    sample_inputs: Sequence[Any],
+    tmpdir: str,
+    loaded_mod_names: list[str],
+) -> dict[str, Any]:
+    """Load generated custom_op module and run torch.library.opcheck, returning a structured status dict."""
+    mod_name = f"_kf_cli_wrap_{spec.namespace}_{spec.op_name}_{time.time_ns()}"
+    loaded_mod_names.append(mod_name)
+    try:
+        _load_python_module_from_source(code, mod_name, tmpdir)
+        op_overload = getattr(getattr(torch.ops, spec.namespace), spec.op_name).default
+        res = torch.library.opcheck(op_overload, tuple(sample_inputs))
+        checks = list(res.keys()) if isinstance(res, dict) else ["passed"]
+        return {
+            "passed": True,
+            "skipped": False,
+            "checks": checks,
+            "error": "",
+        }
+    except Exception as exc:
+        return {
+            "passed": False,
+            "skipped": False,
+            "checks": [],
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
 def _resolve_device(device_arg: str) -> torch.device:
     if device_arg == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -493,6 +547,7 @@ def run_optimize_request(
     whitecircle_gate: bool = False,
     whitecircle_scorer: Callable[[ScoringSample], Any] | None = None,
     allow_tf32: bool | None = None,
+    allow_hybrid_cublas_triton: bool | None = None,
     compiled_ref_mode: str | None = None,
     diff_mode: str | None = None,
     annotated_jsonl_path: str | Path | None = None,
@@ -537,6 +592,11 @@ def run_optimize_request(
     eff_allow_tf32 = bool(
         request_data.get("allow_tf32", budget.get("allow_tf32", True)) if allow_tf32 is None else allow_tf32
     )
+    eff_allow_hybrid_cublas_triton = bool(
+        request_data.get("allow_hybrid_cublas_triton", budget.get("allow_hybrid_cublas_triton", False))
+        if allow_hybrid_cublas_triton is None
+        else allow_hybrid_cublas_triton
+    )
     eff_compiled_ref_mode = str(
         request_data.get("compiled_ref_mode", budget.get("compiled_ref_mode", "max-autotune-no-cudagraphs"))
         if compiled_ref_mode is None
@@ -571,6 +631,7 @@ def run_optimize_request(
             "op_qualname": spec.qualname,
             "target_arch": target_arch,
             "allow_tf32": eff_allow_tf32,
+            "allow_hybrid_cublas_triton": eff_allow_hybrid_cublas_triton,
             "compiled_ref_mode": eff_compiled_ref_mode,
             "diff_mode": eff_diff_mode,
             "validation": validation,
@@ -705,6 +766,7 @@ def run_optimize_request(
                     target_arch=target_arch,
                     max_tier=inner_tier,
                     bypass_ast_gate=bypass_ast_gate,
+                    allow_hybrid_cublas_triton=eff_allow_hybrid_cublas_triton,
                     seed=seed,
                     doc_boundary_arg=eff_doc_boundary_arg,
                     doc_seq_dim=doc_seq_dim,
@@ -713,6 +775,7 @@ def run_optimize_request(
                     warmup_iters=int(request_data.get("warmup_iters", 2)),
                     bench_iters=int(request_data.get("bench_iters", 5)),
                     cached_baseline_ms=cached_baseline_ms,
+                    cached_ref_hbm_bytes=(ref_hbm_bytes if ref_hbm_bytes > 0 else None),
                     require_cuda_hbm=(device.type == "cuda"),
                 )
             ver_s = time.perf_counter() - t_ver0
@@ -723,12 +786,17 @@ def run_optimize_request(
             cand_ms_raw = t2_raw.get("cand_median_ms")
             compile_ms_raw = t2_raw.get("baseline_median_ms")
             spd_compile = float(t2_raw.get("speedup_vs_baseline", 1.0)) if ver["passed"] else 0.0
-            cand_hbm_bytes = int((t2_raw.get("hbm") or {}).get("saved_hbm_bytes", 0))
-            hbm_saved_bytes_val = (
-                max(0, ref_hbm_bytes - cand_hbm_bytes)
-                if ref_hbm_bytes > 0
-                else int(cand_entry.get("saved_hbm_bytes", cand_hbm_bytes))
+            cand_hbm_bytes = int(
+                t2_raw.get("cand_hbm_bytes", (t2_raw.get("hbm") or {}).get("saved_hbm_bytes", 0))
             )
+            eff_ref_hbm_bytes = ref_hbm_bytes if ref_hbm_bytes > 0 else int(t2_raw.get("ref_hbm_bytes", 0) or 0)
+            if eff_ref_hbm_bytes > 0:
+                hbm_saved_bytes_val = max(0, eff_ref_hbm_bytes - cand_hbm_bytes)
+            elif "hbm_delta_saved_bytes" in t2_raw and int(t2_raw.get("hbm_delta_saved_bytes", 0) or 0) > 0:
+                hbm_saved_bytes_val = int(t2_raw["hbm_delta_saved_bytes"])
+            else:
+                # Never fall back to cand_hbm_bytes (VRAM consumed!) as saved HBM.
+                hbm_saved_bytes_val = max(0, int(cand_entry.get("saved_hbm_bytes", 0) or 0))
             failure_boundary = str(ver.get("error") or "")
             if not failure_boundary and not ver["passed"]:
                 ftier = ver.get("failed_tier")
@@ -813,6 +881,7 @@ def run_optimize_request(
         promoted: list[ArchiveCandidate] = archive.top_m(top_m)
         tier3_eligible: list[ArchiveCandidate] = []
         if eff_max_tier >= 3 and promoted and ref_mod is not None and base_inputs is not None:
+            t3_bi_inputs = _build_tier3_batch_invariance_inputs(ref_mod, base_inputs, spec)
             for cand in promoted:
                 c_mod = candidate_mods.get(cand.candidate_id)
                 if c_mod is None:
@@ -830,6 +899,7 @@ def run_optimize_request(
                     target_arch=target_arch,
                     max_tier=3,
                     bypass_ast_gate=bypass_ast_gate,
+                    allow_hybrid_cublas_triton=eff_allow_hybrid_cublas_triton,
                     seed=seed,
                     doc_boundary_arg=eff_doc_boundary_arg,
                     doc_seq_dim=doc_seq_dim,
@@ -838,7 +908,9 @@ def run_optimize_request(
                     warmup_iters=int(request_data.get("warmup_iters", 2)),
                     bench_iters=int(request_data.get("bench_iters", 5)),
                     cached_baseline_ms=cached_baseline_ms,
+                    cached_ref_hbm_bytes=(ref_hbm_bytes if ref_hbm_bytes > 0 else None),
                     require_cuda_hbm=(device.type == "cuda"),
+                    tier3_batch_invariance_inputs=t3_bi_inputs,
                 )
                 ledger.verify_s += time.perf_counter() - t_ver3
                 cand.tier_verdicts["tier3"] = ver3.get("tier3")
@@ -909,6 +981,23 @@ def run_optimize_request(
             if wrapped_out_path:
                 Path(wrapped_out_path).parent.mkdir(parents=True, exist_ok=True)
                 Path(wrapped_out_path).write_text(gen.code, encoding="utf-8")
+            opcheck_report: dict[str, Any] = {
+                "passed": True,
+                "skipped": True,
+                "checks": [],
+                "error": "",
+            }
+            if eff_max_tier >= 3 and base_inputs is not None:
+                opcheck_inputs = micro_inputs if micro_inputs is not None else base_inputs
+                opcheck_report = _run_wrapped_custom_op_opcheck(
+                    gen.code,
+                    spec,
+                    opcheck_inputs,
+                    tmpdir,
+                    loaded_mod_names,
+                )
+                if isinstance(winner.tier_verdicts.get("tier3"), dict):
+                    winner.tier_verdicts["tier3"]["opcheck"] = opcheck_report
             ledger.wrap_s = round(time.perf_counter() - t_wrap0, 4)
             wrapped_info = {
                 "op_qualname": gen.op_qualname,
@@ -917,6 +1006,8 @@ def run_optimize_request(
                 "has_autograd": gen.has_autograd,
                 "code_sha256": gen.code_sha256,
                 "warnings": list(gen.warnings),
+                "opcheck": opcheck_report,
+                "opcheck_passed": bool(opcheck_report["passed"]),
             }
 
         if winner is not None:
@@ -933,6 +1024,7 @@ def run_optimize_request(
             "target_arch": target_arch,
             "device": str(device),
             "allow_tf32": eff_allow_tf32,
+            "allow_hybrid_cublas_triton": eff_allow_hybrid_cublas_triton,
             "compiled_ref_mode": eff_compiled_ref_mode,
             "diff_mode": eff_diff_mode,
             "validation": validation,
@@ -1010,6 +1102,7 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
         whitecircle_config=args.whitecircle_config,
         whitecircle_gate=args.whitecircle_gate,
         allow_tf32=args.allow_tf32,
+        allow_hybrid_cublas_triton=args.allow_hybrid_cublas_triton,
         compiled_ref_mode=args.compiled_ref_mode,
         diff_mode=args.diff_mode,
         annotated_jsonl_path=args.annotated_jsonl,
@@ -1065,6 +1158,12 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Enable/disable TF32 matmul & cuDNN math during baseline compilation and timing (default: True).",
+    )
+    p_opt.add_argument(
+        "--allow-hybrid-cublas-triton",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Permit cuBLAS GEMM calls (F.linear/torch.matmul/mm/bmm/@) when paired with a launched @triton.jit kernel (default: False).",
     )
     p_opt.add_argument(
         "--compiled-ref-mode",

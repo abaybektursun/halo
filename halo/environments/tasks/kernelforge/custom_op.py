@@ -360,24 +360,65 @@ class GeneratedCustomOp:
         return asdict(self)
 
 
+def _extract_and_strip_future_imports(source: str) -> tuple[list[str], str]:
+    """Extract all `from __future__ import ...` names and remove those statements from source."""
+    tree = ast.parse(source)
+    future_names: list[str] = []
+    strip_spans: list[tuple[int, int]] = []
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__" and node.level == 0:
+            for alias in node.names:
+                entry = alias.name if alias.asname is None else f"{alias.name} as {alias.asname}"
+                if entry not in future_names:
+                    future_names.append(entry)
+            if node.lineno is not None and node.end_lineno is not None:
+                strip_spans.append((node.lineno, node.end_lineno))
+    if not strip_spans:
+        return future_names, source
+    lines = source.splitlines()
+    remove_lines: set[int] = set()
+    for start, end in strip_spans:
+        for ln in range(start, end + 1):
+            remove_lines.add(ln)
+    kept = [line for idx, line in enumerate(lines, start=1) if idx not in remove_lines]
+    return future_names, "\n".join(kept)
+
+
 def _format_signature(spec: OperatorSpec) -> tuple[str, str, str]:
     """Build (param_sig, forward_call_args, return_annotation) for custom_op & register_fake."""
-    params: list[str] = []
+    raw_params: list[tuple[str, str, bool, str]] = []
     call_args: list[str] = []
 
     for t in spec.tensor_args:
         if t.optional:
-            params.append(f"{t.name}: Optional[torch.Tensor] = None")
+            raw_params.append((t.name, "Optional[torch.Tensor]", True, "None"))
         else:
-            params.append(f"{t.name}: torch.Tensor")
+            raw_params.append((t.name, "torch.Tensor", False, ""))
         call_args.append(t.name)
 
     for s in spec.scalar_args:
         if s.default is not None:
-            params.append(f"{s.name}: {s.py_type} = {s.default!r}")
+            raw_params.append((s.name, s.py_type, True, repr(s.default)))
         else:
-            params.append(f"{s.name}: {s.py_type}")
+            raw_params.append((s.name, s.py_type, False, ""))
         call_args.append(s.name)
+
+    # Only emit `= default` when every subsequent parameter also has a default (valid Python syntax).
+    can_default = [False] * len(raw_params)
+    all_after_have_default = True
+    for idx in range(len(raw_params) - 1, -1, -1):
+        _, _, has_def, _ = raw_params[idx]
+        if has_def and all_after_have_default:
+            can_default[idx] = True
+        else:
+            all_after_have_default = False
+
+    params: list[str] = []
+    for idx, (name, ann, _, def_repr) in enumerate(raw_params):
+        if can_default[idx]:
+            params.append(f"{name}: {ann} = {def_repr}")
+        else:
+            params.append(f"{name}: {ann}")
 
     if len(spec.outputs) == 1:
         ret_ann = "torch.Tensor"
@@ -390,13 +431,16 @@ def _format_signature(spec: OperatorSpec) -> tuple[str, str, str]:
 
 def _build_fake_body(spec: OperatorSpec) -> list[str]:
     """Generate exact meta/fake tensor return expressions for `@custom_op.register_fake`."""
-    first_tensor = next(t.name for t in spec.tensor_args if not t.optional)
+    non_opt = [t.name for t in spec.tensor_args if not t.optional]
+    first_tensor = non_opt[0] if non_opt else spec.tensor_args[0].name
+    tensor_names_tuple = ", ".join(t.name for t in spec.tensor_args) + ("," if len(spec.tensor_args) == 1 else "")
+    default_dev_expr = f"{first_tensor}.device" if non_opt else f"_resolve_model_device({tensor_names_tuple})"
     lines: list[str] = []
     out_vars: list[str] = []
     for idx, out in enumerate(spec.outputs):
         vname = f"_out_{idx}"
         out_vars.append(vname)
-        dev_expr = out.device_expr.strip() or f"{first_tensor}.device"
+        dev_expr = out.device_expr.strip() or default_dev_expr
         dtype_expr = _normalize_dtype_expr(out.dtype_expr)
         lines.append(f"    {vname} = torch.empty({out.shape_expr}, dtype={dtype_expr}, device={dev_expr})")
     if len(out_vars) == 1:
@@ -441,6 +485,60 @@ def _build_warmup_block(spec: OperatorSpec) -> list[str]:
         "",
         "WARMUP_BUCKETS: list[dict[str, Any]] = " + repr([b.to_dict() for b in spec.warmup_buckets]),
         "",
+        "",
+        "def _make_warmup_tensor(",
+        "    name: str,",
+        "    shape: tuple[int, ...],",
+        "    device: torch.device,",
+        "    dtype: torch.dtype,",
+        "    shapes: dict[str, Any],",
+        ") -> torch.Tensor:",
+        '    """Build domain-valid warmup tensors (including packed-doc cu_seqlens/position_ids/starts/seq_idx)."""',
+        "    if not dtype.is_floating_point and len(shape) >= 1:",
+        "        if name == 'cu_seqlens' and len(shape) == 1 and shape[0] >= 2:",
+        "            n_pts = int(shape[0])",
+        "            total_toks = 0",
+        "            for _k, _sh in shapes.items():",
+        "                if _k != 'cu_seqlens' and _sh is not None and len(_sh) >= 1:",
+        "                    total_toks = int(_sh[1]) if (len(_sh) >= 2 and int(_sh[0]) == 1) else int(_sh[0])",
+        "                    break",
+        "            if total_toks <= 0:",
+        "                total_toks = max(2, n_pts - 1)",
+        "            n_docs = n_pts - 1",
+        "            step = total_toks // n_docs",
+        "            if step >= 64:",
+        "                step = (step // 64) * 64",
+        "            vals = [0]",
+        "            for _i in range(1, n_docs):",
+        "                vals.append(min(total_toks, max(vals[-1], step * _i)))",
+        "            vals.append(total_toks)",
+        "            return torch.tensor(vals, device=device, dtype=dtype)",
+        "        if name == 'position_ids':",
+        "            s_len = int(shape[-1])",
+        "            if s_len >= 2:",
+        "                mid = max(1, s_len // 2)",
+        "                pos_1d = torch.cat([",
+        "                    torch.arange(0, mid, device=device, dtype=dtype),",
+        "                    torch.arange(0, s_len - mid, device=device, dtype=dtype),",
+        "                ], dim=0)",
+        "                return pos_1d.expand(shape).contiguous()",
+        "        if name == 'starts':",
+        "            s_len = int(shape[-1])",
+        "            if s_len >= 2:",
+        "                mid = s_len // 2",
+        "                starts_1d = torch.zeros((s_len,), device=device, dtype=dtype)",
+        "                starts_1d[mid:] = mid",
+        "                return starts_1d.expand(shape).contiguous()",
+        "        if name == 'seq_idx':",
+        "            s_len = int(shape[-1])",
+        "            if s_len >= 2:",
+        "                mid = s_len // 2",
+        "                seq_1d = torch.zeros((s_len,), device=device, dtype=dtype)",
+        "                seq_1d[mid:] = 1",
+        "                return seq_1d.expand(shape).contiguous()",
+        "    return torch.zeros(shape, device=device, dtype=dtype)",
+        "",
+        "",
         "def warm_kernels(",
         '    device: str | torch.device = "cuda",',
         "    dtype: torch.dtype | None = None,",
@@ -462,14 +560,14 @@ def _build_warmup_block(spec: OperatorSpec) -> list[str]:
             lines.extend([
                 f"            if {t.name!r} in shapes and shapes[{t.name!r}] is not None:",
                 f"                _dt = dtype if (dtype is not None and _default_dtypes[{t.name!r}].is_floating_point) else _default_dtypes[{t.name!r}]",
-                f"                args.append(torch.zeros(tuple(shapes[{t.name!r}]), device=dev, dtype=_dt))",
+                f"                args.append(_make_warmup_tensor({t.name!r}, tuple(shapes[{t.name!r}]), dev, _dt, shapes))",
                 "            else:",
                 "                args.append(None)",
             ])
         else:
             lines.extend([
                 f"            _dt = dtype if (dtype is not None and _default_dtypes[{t.name!r}].is_floating_point) else _default_dtypes[{t.name!r}]",
-                f"            args.append(torch.zeros(tuple(shapes[{t.name!r}]), device=dev, dtype=_dt))",
+                f"            args.append(_make_warmup_tensor({t.name!r}, tuple(shapes[{t.name!r}]), dev, _dt, shapes))",
             ])
 
     for s in spec.scalar_args:
@@ -490,6 +588,45 @@ def _build_warmup_block(spec: OperatorSpec) -> list[str]:
     return lines
 
 
+def _inspect_model_new_signatures(tree: ast.AST) -> dict[str, Any]:
+    """Inspect `ModelNew.__init__` and `ModelNew.forward` parameter names from a parsed AST."""
+    info: dict[str, Any] = {
+        "found_class": False,
+        "init_params": set(),
+        "init_has_var_kw": False,
+        "forward_params": set(),
+        "forward_positional_count": 0,
+        "forward_has_var_args": False,
+        "forward_has_var_kw": False,
+        "has_forward": False,
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "ModelNew":
+            info["found_class"] = True
+            for item in node.body:
+                if not isinstance(item, ast.FunctionDef):
+                    continue
+                if item.name == "__init__":
+                    pos_args = list(item.args.posonlyargs) + list(item.args.args)
+                    if pos_args:
+                        pos_args = pos_args[1:]
+                    kw_args = list(item.args.kwonlyargs)
+                    info["init_params"] = {a.arg for a in pos_args + kw_args}
+                    info["init_has_var_kw"] = item.args.kwarg is not None
+                elif item.name == "forward":
+                    info["has_forward"] = True
+                    pos_args = list(item.args.posonlyargs) + list(item.args.args)
+                    if pos_args:
+                        pos_args = pos_args[1:]
+                    kw_args = list(item.args.kwonlyargs)
+                    info["forward_params"] = {a.arg for a in pos_args + kw_args}
+                    info["forward_positional_count"] = len(pos_args)
+                    info["forward_has_var_args"] = item.args.vararg is not None
+                    info["forward_has_var_kw"] = item.args.kwarg is not None
+            break
+    return info
+
+
 def generate_custom_op_module(
     spec: OperatorSpec,
     kernel_source: str,
@@ -501,11 +638,19 @@ def generate_custom_op_module(
     if errors:
         raise ValueError(f"Invalid OperatorSpec for {spec.qualname}: {'; '.join(errors)}")
 
-    # Verify kernel_source parses cleanly before embedding
+    # Verify kernel_source parses AND compiles cleanly before embedding
     try:
-        ast.parse(kernel_source)
+        kernel_tree = ast.parse(kernel_source)
+        compile(kernel_source, "<kernel_source>", "exec")
     except SyntaxError as exc:
         raise ValueError(f"Winning kernel_source has invalid Python syntax: {exc}") from exc
+
+    hoisted_futures, stripped_kernel_source = _extract_and_strip_future_imports(kernel_source)
+    all_futures = ["annotations"]
+    for fut_name in hoisted_futures:
+        if fut_name not in all_futures:
+            all_futures.append(fut_name)
+    future_import_line = f"from __future__ import {', '.join(all_futures)}"
 
     warnings: list[str] = []
     use_autograd = bool(spec.backward_code) if include_autograd is None else bool(include_autograd)
@@ -514,22 +659,53 @@ def generate_custom_op_module(
         use_autograd = False
 
     param_sig, call_args, ret_ann = _format_signature(spec)
+    sig_info = _inspect_model_new_signatures(kernel_tree)
+    tensor_arg_names = [t.name for t in spec.tensor_args]
+    forward_scalar_names: list[str] = []
+    init_scalar_names: list[str] = []
+    for s in spec.scalar_args:
+        if not sig_info["found_class"] or not sig_info["has_forward"]:
+            forward_scalar_names.append(s.name)
+            continue
+        accepts_in_forward = (
+            s.name in sig_info["forward_params"]
+            or sig_info["forward_has_var_args"]
+            or sig_info["forward_has_var_kw"]
+            or (sig_info["forward_positional_count"] > len(tensor_arg_names) + len(forward_scalar_names))
+        )
+        if accepts_in_forward:
+            forward_scalar_names.append(s.name)
+        elif s.name in sig_info["init_params"] or sig_info["init_has_var_kw"]:
+            init_scalar_names.append(s.name)
+        else:
+            warnings.append(
+                f"Scalar arg {s.name!r} is not accepted by ModelNew.forward or ModelNew.__init__; "
+                "omitting from ModelNew forward call"
+            )
+
+    model_forward_call_args = ", ".join(tensor_arg_names + forward_scalar_names)
+    init_override_str = (
+        ", " + ", ".join(f"{name}={name}" for name in init_scalar_names) if init_scalar_names else ""
+    )
+
     fake_body = _build_fake_body(spec)
     autograd_block = _build_autograd_block(spec) if use_autograd else []
     warmup_block = _build_warmup_block(spec)
 
     schema_kw = f", schema={spec.schema_override!r}" if spec.schema_override else ""
     init_kwargs_repr = repr(dict(spec.model_init_kwargs))
+    tensor_names_tuple = ", ".join(tensor_arg_names) + ("," if len(tensor_arg_names) == 1 else "")
 
     header_lines: list[str] = [
+        future_import_line,
+        "",
         f'"""Auto-generated KernelForge PyTorch 2.x custom_op module for {spec.qualname}.',
         "",
         f"Description: {spec.description or 'Deterministically wrapped Triton kernel'}",
         f"Batch invariance mode: {spec.batch_invariance}",
         '"""',
         "",
-        "from __future__ import annotations",
-        "",
+        "import inspect",
         "import time",
         "from typing import Any, Optional, Tuple",
         "",
@@ -538,7 +714,7 @@ def generate_custom_op_module(
         "# =============================================================================",
         "# Winning Native KernelForge Implementation (embedded verbatim)",
         "# =============================================================================",
-        kernel_source.rstrip(),
+        stripped_kernel_source.rstrip(),
         "",
         "# =============================================================================",
         "# Deterministic PyTorch 2.x @torch.library.custom_op Wrapper",
@@ -549,7 +725,7 @@ def generate_custom_op_module(
         f"BATCH_INVARIANCE_REQUIRED: bool = {spec.batch_invariance!r}",
         f"DOC_BOUNDARY_ARG: Optional[str] = {spec.doc_boundary_arg!r}",
         f"_MODEL_INIT_KWARGS: dict[str, Any] = {init_kwargs_repr}",
-        "_MODEL_INSTANCE_CACHE: dict[str, Any] = {}",
+        "_MODEL_INSTANCE_CACHE: dict[Any, Any] = {}",
         "",
         "",
         "def select_batch_orthogonal_dispatch_regime(",
@@ -583,21 +759,64 @@ def generate_custom_op_module(
         "    }",
         "",
         "",
-        "def _get_kernel_model(device: torch.device) -> Any:",
-        "    key = str(device)",
+        "def _get_kernel_model(device: torch.device, **init_overrides: Any) -> Any:",
+        "    init_kwargs = dict(_MODEL_INIT_KWARGS)",
+        "    if init_overrides:",
+        "        init_kwargs.update(init_overrides)",
+        "    key = (str(device), tuple(sorted(init_kwargs.items())))",
         "    inst = _MODEL_INSTANCE_CACHE.get(key)",
         "    if inst is None:",
-        "        inst = ModelNew(**_MODEL_INIT_KWARGS)",
+        "        call_kwargs = init_kwargs",
+        "        if call_kwargs:",
+        "            if ModelNew.__init__ in (object.__init__, torch.nn.Module.__init__):",
+        "                call_kwargs = {}",
+        "            else:",
+        "                sig = inspect.signature(ModelNew.__init__)",
+        "                params = sig.parameters",
+        "                if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):",
+        "                    call_kwargs = {k: v for k, v in call_kwargs.items() if k in params}",
+        "        inst = ModelNew(**call_kwargs)",
         "        if isinstance(inst, torch.nn.Module):",
         "            inst = inst.to(device).eval()",
         "        _MODEL_INSTANCE_CACHE[key] = inst",
         "    return inst",
         "",
         "",
+        "def _resolve_model_device(*tensors: Any) -> torch.device:",
+        "    for item in tensors:",
+        "        if isinstance(item, torch.Tensor):",
+        "            return item.device",
+        "    return torch.device('cpu')",
+        "",
+        "",
+        "def _materialize_custom_op_outputs(out: Any, inputs: tuple[Any, ...] = ()) -> Any:",
+        '    """Guarantee PyTorch 2.x non-aliasing and storage_offset == 0 / contiguous parity."""',
+        "    seen_storages: set[int] = {",
+        "        t.untyped_storage()._cdata for t in inputs if isinstance(t, torch.Tensor)",
+        "    }",
+        "",
+        "    def _clean(item: Any) -> Any:",
+        "        if not isinstance(item, torch.Tensor):",
+        "            return item",
+        "        sid = item.untyped_storage()._cdata",
+        "        if sid in seen_storages or int(item.storage_offset()) != 0 or not item.is_contiguous():",
+        "            item = item.clone(memory_format=torch.contiguous_format)",
+        "            sid = item.untyped_storage()._cdata",
+        "        seen_storages.add(sid)",
+        "        return item",
+        "",
+        "    if isinstance(out, tuple):",
+        "        return tuple(_clean(item) for item in out)",
+        "    if isinstance(out, list):",
+        "        return tuple(_clean(item) for item in out)",
+        "    return _clean(out)",
+        "",
+        "",
         f"@torch.library.custom_op({spec.qualname!r}, mutates_args=(){schema_kw})",
         f"def _{spec.op_name}_impl({param_sig}) -> {ret_ann}:",
-        f"    _mod = _get_kernel_model({next(t.name for t in spec.tensor_args if not t.optional)}.device)",
-        f"    return _mod({call_args})",
+        f"    _mod = _get_kernel_model(_resolve_model_device({tensor_names_tuple}){init_override_str})",
+        f"    _res = _mod({model_forward_call_args})",
+        f"    return _materialize_custom_op_outputs(_res, ({tensor_names_tuple}))",
         "",
         "",
         f"@_{spec.op_name}_impl.register_fake",
@@ -615,6 +834,7 @@ def generate_custom_op_module(
 
     code = "\n".join(header_lines)
     ast.parse(code)
+    compile(code, "<custom_op>", "exec")
     code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
     return GeneratedCustomOp(
         code=code,
@@ -652,6 +872,7 @@ def verify_custom_op_module_cpu(
         op = op_name
 
     ast.parse(code)
+    compile(code, "<custom_op>", "exec")
     tmpdir = tempfile.mkdtemp(prefix="kf_custom_op_verify_")
     mod_path = os.path.join(tmpdir, f"{ns}_{op}.py")
     mod_name = f"_kf_verify_{ns}_{op}_{hashlib.sha256(code.encode()).hexdigest()[:10]}"

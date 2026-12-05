@@ -124,6 +124,30 @@ def resolve_inkling_lora_target_regex(scope: str = "attention") -> str:
     if norm == "looped_core":
         return INKLING2_LOOPED_CORE_LORA_REGEX
     raise ValueError(f"Unsupported inkling_lora_scope {scope!r}; expected 'attention' or 'looped_core'")
+
+
+def validate_resume_lora_scope(
+    resume_adapter_path: str | None,
+    inkling_lora_scope: str = "attention",
+    merge_resume_adapter: bool = False,
+) -> None:
+    """Validate ``--resume_adapter_path`` against ``--inkling_lora_scope`` and ``--merge_resume_adapter``.
+
+    Direct PEFT resume (``PeftModel.from_pretrained``) keeps the checkpoint's saved LoRA target modules
+    and ignores ``--inkling_lora_scope``. Requiring ``--merge_resume_adapter`` when changing LoRA scope
+    on resume ensures ``train_summary.json`` never misreports the active LoRA scope.
+    """
+    norm_scope = str(inkling_lora_scope or "attention").strip().lower()
+    resolve_inkling_lora_target_regex(norm_scope)
+    if resume_adapter_path and not bool(merge_resume_adapter) and norm_scope != "attention":
+        raise ValueError(
+            f"--resume_adapter_path ({resume_adapter_path}) cannot change --inkling_lora_scope to {norm_scope!r} "
+            "without --merge_resume_adapter (direct PEFT resume keeps the checkpoint's existing LoRA modules). "
+            "Pass --merge_resume_adapter to merge the resumed adapter into base weights and attach a fresh "
+            f"{norm_scope!r} LoRA."
+        )
+
+
 SDPG_KERNELFORGE_HINT_TEMPLATE = (
     "\n[Privileged KernelForge Teacher Context]\n"
     "Oracle contract: {answer}\n"
@@ -133,7 +157,12 @@ SDPG_KERNELFORGE_HINT_TEMPLATE = (
 )
 
 _COMPILER_XML_RE = re.compile(r"(<privileged_compiler_feedback.*?</privileged_compiler_feedback>)", re.DOTALL)
+_CONTRASTIVE_SIBLING_XML_RE = re.compile(
+    r"(<contrastive_sibling_failure.*?</contrastive_sibling_failure>)", re.DOTALL
+)
 _SWARM_XML_RE = re.compile(r"(<privileged_swarm_table.*?</privileged_swarm_table>)", re.DOTALL)
+_COMPILER_XML_OPEN_RE = re.compile(r"^\s*<privileged_compiler_feedback[^>]*>\s*", re.DOTALL)
+_COMPILER_XML_CLOSE_RE = re.compile(r"\s*</privileged_compiler_feedback>\s*$", re.DOTALL)
 
 
 class _StepHistoryCallback(TrainerCallback):
@@ -148,10 +177,16 @@ class _StepHistoryCallback(TrainerCallback):
 
 def _extract_privileged_xml(teacher_prompt: str, role: str) -> str:
     pattern = _SWARM_XML_RE if role == "prescriber" else _COMPILER_XML_RE
-    match = pattern.search(teacher_prompt or "")
-    if match:
-        return match.group(1).strip()
-    return f"<privileged_{role}_feedback>unavailable</privileged_{role}_feedback>"
+    text = teacher_prompt or ""
+    match = pattern.search(text)
+    base_xml = match.group(1).strip() if match else f"<privileged_{role}_feedback>unavailable</privileged_{role}_feedback>"
+    if role == "coder":
+        contrast_match = _CONTRASTIVE_SIBLING_XML_RE.search(text)
+        if contrast_match:
+            contrast_xml = contrast_match.group(1).strip()
+            if contrast_xml not in base_xml:
+                return f"{base_xml}\n{contrast_xml}"
+    return base_xml
 
 
 def _row_to_problem_dict(row: dict[str, Any], arch: str, idx: int) -> dict[str, Any]:
@@ -249,6 +284,101 @@ def _estimate_think_tokens(reasoning: str, token_len_fn: Any | None = None) -> i
         with contextlib.suppress(Exception):
             return int(token_len_fn(text))
     return max(1, (len(text) + 3) // 4)
+
+
+def _extract_sibling_diagnostic_text(ver: dict[str, Any]) -> str:
+    """Extract concise non-empty diagnostic feedback from a sibling verification receipt."""
+    parts: list[str] = []
+    err = str(ver.get("error") or "").strip()
+    raw_fb = str(ver.get("privileged_feedback") or "").strip()
+    if raw_fb:
+        inner = _COMPILER_XML_OPEN_RE.sub("", raw_fb)
+        inner = _COMPILER_XML_CLOSE_RE.sub("", inner).strip()
+        if inner:
+            parts.append(inner)
+    if err and not any(err in p for p in parts):
+        parts.insert(0, f"error: {err}")
+    if not parts:
+        t0 = ver.get("tier0") if isinstance(ver.get("tier0"), dict) else {}
+        ast_res = ver.get("ast_result") if isinstance(ver.get("ast_result"), dict) else {}
+        viols = list(t0.get("violations") or ast_res.get("violations") or [])
+        if viols:
+            parts.append("ast_violations: " + "; ".join(str(v) for v in viols[:3]))
+    if not parts:
+        t1 = ver.get("tier1") if isinstance(ver.get("tier1"), dict) else {}
+        reports = list(ver.get("case_reports") or t1.get("case_reports") or [])
+        failed_reports = [r for r in reports if isinstance(r, dict) and not bool(r.get("passed", True))]
+        if failed_reports:
+            summaries = [
+                f"{r.get('case', 'case')}: {r.get('error') or r.get('rel_l2') or 'failed'}"
+                for r in failed_reports[:2]
+            ]
+            parts.append("correctness_failures: " + "; ".join(summaries))
+    cleaned = "\n".join(line.strip() for line in "\n".join(parts).splitlines() if line.strip())
+    return cleaned
+
+
+def _build_mode_a_contrastive_sibling_block(
+    entries: list[dict[str, Any]],
+    winner_entry: dict[str, Any],
+    *,
+    max_chars: int = 600,
+) -> str | None:
+    """Build a bounded ``<contrastive_sibling_failure>`` hindsight block from the best contrasting sibling."""
+    winner_id = str(winner_entry.get("coder_id") or "")
+    winner_reward = float(winner_entry.get("reward", 0.0))
+    candidates: list[tuple[int, float, str, dict[str, Any], str]] = []
+    for sib in entries:
+        sib_id = str(sib.get("coder_id") or "")
+        if sib_id == winner_id:
+            continue
+        s_ver = sib.get("ver") or {}
+        s_ast = bool(s_ver.get("ast_passed", False))
+        s_corr = bool(s_ver.get("correctness_passed", False))
+        s_crashed = bool(s_ver.get("crashed", False) or s_ver.get("timed_out", False))
+        s_failed = s_crashed or (not (s_ast and s_corr))
+        s_reward = float(sib.get("reward", 0.0))
+        if not (s_failed or s_reward < winner_reward - 1e-9):
+            continue
+        diag = _extract_sibling_diagnostic_text(s_ver)
+        if not diag:
+            continue
+        # Prefer failing/crashing siblings over slower passing siblings, then lowest reward.
+        candidates.append((0 if s_failed else 1, s_reward, sib_id, sib, diag))
+    if not candidates:
+        return None
+    _, s_reward, _, chosen, diag = min(candidates, key=lambda item: (item[0], item[1], item[2]))
+    s_ver = chosen.get("ver") or {}
+    s_rb = chosen.get("rb") or {}
+    if bool(s_ver.get("timed_out", False)):
+        status = "timed_out"
+    elif bool(s_ver.get("crashed", False)):
+        status = "crashed"
+    elif not bool(s_ver.get("ast_passed", False)):
+        status = "ast_failed"
+    elif not bool(s_ver.get("correctness_passed", False)):
+        status = "incorrect"
+    elif bool(s_rb.get("is_ast_copy", False)):
+        status = "ast_copy"
+    else:
+        status = "slower"
+    open_tag = f"<contrastive_sibling_failure status={status!r} reward={s_reward:.4f}>\n"
+    close_tag = "\n</contrastive_sibling_failure>"
+    budget = max(0, int(max_chars) - len(open_tag) - len(close_tag))
+    if len(diag) > budget:
+        diag = (diag[: max(0, budget - 3)].rstrip() + "...") if budget >= 3 else diag[:budget]
+    return f"{open_tag}{diag}{close_tag}"
+
+
+def _inject_contrastive_sibling_into_teacher_prompt(teacher_prompt: str, contrastive_block: str) -> str:
+    """Inject a ``<contrastive_sibling_failure>`` block into a Mode A teacher prompt."""
+    marker = "</privileged_compiler_feedback>"
+    if marker in teacher_prompt:
+        return teacher_prompt.replace(marker, f"{marker}\n{contrastive_block}", 1)
+    role_marker = "\n\n[ROLE: CODER]"
+    if role_marker in teacher_prompt:
+        return teacher_prompt.replace(role_marker, f"\n{contrastive_block}{role_marker}", 1)
+    return f"{teacher_prompt}\n{contrastive_block}"
 
 
 def collect_mode_a_batches(
@@ -462,7 +592,7 @@ def collect_mode_a_batches(
             )
 
         if use_v7_reward and length_reg_mode == "thm_e9_lp":
-            e9_lengths = [float(e["rb"].get("norm_think_len", 0.0)) for e in entries]
+            e9_lengths = [min(2.0, max(0.0, float(e["rb"].get("norm_think_len", 0.0)))) for e in entries]
             e9_solved = [
                 bool(
                     e["ver"].get("ast_passed", False)
@@ -479,6 +609,7 @@ def collect_mode_a_batches(
                 beta=thm_e9_beta,
                 l0=thm_e9_l0,
                 l1=thm_e9_l1,
+                max_norm_length=2.0,
             )
         else:
             advs, _ = loo_group_advantages([e["reward"] for e in entries])
@@ -492,6 +623,13 @@ def collect_mode_a_batches(
                 gate = 1 if compute_v7_sdpg_gate(adv, g_rel, passed=(ast_ok and corr_ok), is_ast_copy=is_copy) else 0
             else:
                 gate = 1 if (adv > 0.0 and ast_ok and corr_ok) else 0
+            teacher_prompt = e["teacher_prompt"]
+            e["flags"]["has_contrastive_sibling"] = False
+            if gate == 1:
+                contrastive_block = _build_mode_a_contrastive_sibling_block(entries, e, max_chars=600)
+                if contrastive_block:
+                    teacher_prompt = _inject_contrastive_sibling_into_teacher_prompt(teacher_prompt, contrastive_block)
+                    e["flags"]["has_contrastive_sibling"] = True
             coders_out.append(
                 CoderOutcome(
                     coder_id=e["coder_id"],
@@ -501,7 +639,7 @@ def collect_mode_a_batches(
                     norm_group=(pid, "mode_a", "coder", 0),  # type: ignore[arg-type]
                     loss_weight=CODER_LOSS_WEIGHT,
                     student_prompt=prompt,
-                    teacher_prompt=e["teacher_prompt"],
+                    teacher_prompt=teacher_prompt,
                     completion=e["comp"],
                     code=e["code"],
                     reward=float(e["reward"]),
@@ -1392,6 +1530,9 @@ def _compute_role_confidence(
     return round(min(1.0, max(1e-4, role_base * adv_factor)), 6)
 
 
+MODE_A_REPLAY_MIN_REASONING_CHARS = 1400
+
+
 class VerifiedReplayBuffer:
     """V4/V6 speed- and conciseness-filtered stratified experience replay buffer with zero-spill gating & bootstrap auto-eviction."""
 
@@ -1448,7 +1589,9 @@ class VerifiedReplayBuffer:
             else (int(max_reasoning_chars) if int(max_reasoning_chars) > 0 else None)
         )
         if eff_rc_cap is not None and str(row.get("task_mode") or "").strip().lower() == "mode_a":
-            eff_rc_cap = max(eff_rc_cap, 1400)
+            # Mode A (Seed-to-Speed) refinements carry seed-diff reasoning and retain a 1400-char floor
+            # under the default 850-char Mode C replay cap (and whenever --v7_refine_reward is active).
+            eff_rc_cap = max(eff_rc_cap, MODE_A_REPLAY_MIN_REASONING_CHARS)
         if eff_rc_cap is not None and _extract_row_reasoning_chars(row) > eff_rc_cap:
             return False
 
@@ -3001,7 +3144,7 @@ def batches_to_self_distill_rows(
                     hv = raw_history.get((co.student_prompt, co.completion))
                     r_txt = str(hv[0] or "") if hv else ""
                     toks = _estimate_think_tokens(r_txt, token_len_fn=token_len_fn)
-                    t_lens.append(float(toks) / max(1.0, l_target_b))
+                    t_lens.append(min(2.0, max(0.0, float(toks) / max(1.0, l_target_b))))
                 e9_advs, _ = compute_thm_e9_length_advantages(
                     t_rewards,
                     t_lens,
@@ -3009,6 +3152,7 @@ def batches_to_self_distill_rows(
                     beta=thm_e9_beta,
                     l0=thm_e9_l0,
                     l1=thm_e9_l1,
+                    max_norm_length=2.0,
                 )
                 for co, adv_val in zip(t_coders, e9_advs, strict=True):
                     thm_e9_adv_by_cid[str(co.coder_id)] = float(adv_val)
@@ -3290,7 +3434,24 @@ def batches_to_self_distill_rows(
                 confidence_power=confidence_power,
                 tier_multiplier=native_tier,
             )
-            if isdpo_routing and int(c.turn) == 0 and speedup_c >= 1.0 and int(n_spills) == 0 and task_mode == "mode_c":
+            c_flags = getattr(c, "summary_flags", None) or {}
+            has_contrastive_sibling = bool(c_flags.get("has_contrastive_sibling", False))
+            has_privileged_plan = (
+                (not bool(getattr(c, "is_null_plan", False)))
+                and slot_key != NULL_PLAN_ID
+                and (not slot_key.startswith(f"mode_a_{NULL_PLAN_ID}"))
+                and (not slot_key.startswith(f"turn1_{NULL_PLAN_ID}"))
+            )
+            mode_c_zero_opd = (
+                task_mode == "mode_c" and int(c.turn) == 0 and speedup_c >= 1.0 and int(n_spills) == 0
+            )
+            mode_a_zero_opd = (
+                task_mode == "mode_a"
+                and int(n_spills) == 0
+                and (not has_privileged_plan)
+                and (not has_contrastive_sibling)
+            )
+            if isdpo_routing and (mode_c_zero_opd or mode_a_zero_opd):
                 native_opd_weight = 0.0
                 isdpo_zero_opd_rows += 1
             else:
@@ -3335,6 +3496,7 @@ def batches_to_self_distill_rows(
                     "ast_passed": True,
                     "slot_id": slot_key,
                     "whitecircle_flagged": is_wc_flagged,
+                    "has_contrastive_sibling": has_contrastive_sibling,
                     "opd_weight": float(native_opd_weight),
                     "sft_weight": 1.0,
                     "pair_role": 0,
@@ -4457,7 +4619,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--replay_max_reasoning_chars",
         type=int,
         default=850,
-        help="Strict maximum assistant reasoning_content character length admitted into VerifiedReplayBuffer (0 disables; default: 850).",
+        help=(
+            "Strict maximum assistant reasoning_content character length admitted into VerifiedReplayBuffer "
+            "(0 disables; default: 850 for Mode C; Mode A retains a 1400-char floor in VerifiedReplayBuffer "
+            "including under --v7_refine_reward)."
+        ),
     )
     p.add_argument(
         "--cold_start_jsonl",
@@ -4589,6 +4755,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional existing PEFT LoRA adapter directory to resume training from (is_trainable=True).",
     )
     p.add_argument(
+        "--merge_resume_adapter",
+        action="store_true",
+        default=False,
+        help=(
+            "When resuming via --resume_adapter_path, merge the resumed PEFT adapter into the base weights "
+            "(making it the frozen base & KL anchor) and attach a fresh trainable LoRA matching --inkling_lora_scope."
+        ),
+    )
+    p.add_argument(
         "--resume_replay_jsonl",
         default=None,
         help="Optional comma-separated JSONL path(s) to seed VerifiedReplayBuffer when resuming.",
@@ -4678,6 +4853,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.constant_token_norm = bool(args.v7_refine_reward or float(args.constant_token_scale) > 0.0)
     if args.v7_refine_reward:
         # Locked v2.1 §3.2: fixed-char concise DPO & concise_rc_bonus MUST be OFF when v7 complexity m_eff is active.
+        # Note: VerifiedReplayBuffer preserves the 1400-char reasoning floor (MODE_A_REPLAY_MIN_REASONING_CHARS)
+        # for task_mode == "mode_a" while Mode C respects --replay_max_reasoning_chars (default: 850).
         args.concise_dpo = False
         args.concise_rc_bonus = 1.0
     return args
@@ -4695,10 +4872,29 @@ def main() -> None:
     if not train_rows:
         raise SystemExit(f"Empty training dataset: {args.train_dataset}")
 
+    validate_resume_lora_scope(args.resume_adapter_path, args.inkling_lora_scope, args.merge_resume_adapter)
+
     model, tokenizer = load_local_hf_model_and_tokenizer(
         args.model_id, revision=args.model_revision, fast_decode=args.fast_decode
     )
-    if args.resume_adapter_path:
+    if args.resume_adapter_path and args.merge_resume_adapter:
+        logger.info(
+            "Loading PEFT adapter from %s, merging into frozen base/KL anchor, and attaching fresh %r LoRA",
+            args.resume_adapter_path,
+            args.inkling_lora_scope,
+        )
+        resumed_model = PeftModel.from_pretrained(model, args.resume_adapter_path, is_trainable=False)
+        model = resumed_model.merge_and_unload()
+        lora_cfg = LoraConfig(
+            r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=0.0,
+            target_modules=resolve_inkling_lora_target_regex(args.inkling_lora_scope),
+            bias="none",
+            task_type="CAUSAL_LM",
+        )
+        model = get_peft_model(model, lora_cfg)
+    elif args.resume_adapter_path:
         logger.info("Resuming trainable PEFT adapter from %s", args.resume_adapter_path)
         model = PeftModel.from_pretrained(model, args.resume_adapter_path, is_trainable=True)
     else:
@@ -5442,6 +5638,7 @@ def main() -> None:
                 "coder_think_cap": args.coder_think_cap,
                 "coder_code_cap": args.coder_code_cap,
                 "inkling_lora_scope": args.inkling_lora_scope,
+                "merge_resume_adapter": bool(args.merge_resume_adapter),
                 "sst_protect_rank": args.sst_protect_rank,
                 "sst_num_prompts": args.sst_num_prompts,
                 "adaptive_family_sampling": bool(args.adaptive_family_sampling),
