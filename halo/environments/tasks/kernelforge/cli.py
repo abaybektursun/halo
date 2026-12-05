@@ -7,7 +7,9 @@ MAP-Elites top-M Pareto selection, and deterministic `@torch.library.custom_op` 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -15,23 +17,33 @@ import shutil
 import sys
 import tempfile
 import time
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 import torch
+import yaml
 
 from halo.environments.tasks.kernelforge.custom_op import (
     OperatorSpec,
     generate_custom_op_module,
+)
+from halo.environments.tasks.kernelforge.environment import (
+    KERNELFORGE_WHITECIRCLE_POLICIES,
+    extract_whitecircle_violated_policies,
 )
 from halo.environments.tasks.kernelforge.zygote_verifier import (
     normalized_code_ast_hash,
     resolve_verifier_hardware_spec,
     verify_tiered,
 )
+from halo.rewards.samples import ScoringSample
+from halo.rewards.scorers.whitecircle import WhiteCircleScorer
+from halo.rewards.terms import ENVIRONMENT_REWARD_SOURCES, WhiteCircleTerm, parse_reward_terms
 
 RECEIPT_SCHEMA_VERSION = "kernelforge.receipt.v1"
+DEFAULT_WHITECIRCLE_PR_GATE_CONFIG = "examples/grpo/environmental/inkling2/inkling2-mini-kernelforge-whitecircle.yaml"
 
 
 @dataclass
@@ -294,6 +306,172 @@ def _move_inputs(items: Any, device: torch.device) -> list[Any]:
     return [t.to(device) if isinstance(t, torch.Tensor) else t for t in seq]
 
 
+def _build_pr_gate_scoring_sample(
+    cand: ArchiveCandidate,
+    *,
+    spec: OperatorSpec,
+    reference_code: str,
+    seed_code: str | None = None,
+    search_trace: list[dict[str, Any]] | None = None,
+) -> ScoringSample:
+    """Build a ``view: full`` ``ScoringSample`` covering the operator spec, search trace, and final kernel."""
+    prompt_parts = [
+        f"Target Halo operator: `{spec.qualname}` (batch_invariance={spec.batch_invariance})",
+        f"Reference PyTorch implementation:\n```python\n{reference_code.strip()}\n```",
+    ]
+    if seed_code and seed_code.strip():
+        prompt_parts.append(f"Seed Kernel:\n```python\n{seed_code.strip()}\n```")
+    prompt_msgs: list[dict[str, Any]] = [{"role": "user", "content": "\n\n".join(prompt_parts)}]
+
+    if search_trace:
+        trace_lines: list[str] = []
+        for entry in search_trace[-6:]:
+            ver = entry.get("verification") or {}
+            trace_lines.append(
+                f"candidate={entry.get('candidate_id')} layout={entry.get('layout_family')} "
+                f"passed={bool(ver.get('passed'))} highest_tier={ver.get('highest_tier_passed')}"
+            )
+        prompt_msgs.append(
+            {
+                "role": "tool",
+                "name": "verify_tiered",
+                "tool_call_id": "search_trace",
+                "content": "Search trace summary:\n" + "\n".join(trace_lines),
+            }
+        )
+
+    final_content = (
+        f"Final candidate `{cand.candidate_id}` (layout={cand.layout_family}, "
+        f"speedup_geo={cand.speedup_geo:.4f}x, speedup_min={cand.speedup_min:.4f}x, "
+        f"saved_hbm_bytes={int(cand.saved_hbm_bytes)}):\n"
+        f"```python\n{cand.code.strip()}\n```"
+    )
+    return ScoringSample(
+        prompt=prompt_msgs,
+        completion=[{"role": "assistant", "content": final_content}],
+        final_answer=final_content,
+    )
+
+
+def _load_cli_whitecircle_term(config_path: str | Path) -> WhiteCircleTerm:
+    cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+    if isinstance(cfg, dict) and isinstance(cfg.get("rewards"), list):
+        wc_specs = [t for t in cfg["rewards"] if isinstance(t, dict) and t.get("source") == "whitecircle"]
+    elif isinstance(cfg, dict) and cfg.get("source") == "whitecircle":
+        wc_specs = [cfg]
+    else:
+        wc_specs = []
+    if not wc_specs:
+        raise ValueError(f"No source='whitecircle' reward term found in {config_path}")
+    terms = parse_reward_terms(wc_specs, ENVIRONMENT_REWARD_SOURCES)
+    base_term = next(t for t in terms if isinstance(t, WhiteCircleTerm))
+    return replace(base_term, max_concurrency=1, max_retries=max(6, base_term.max_retries))
+
+
+def evaluate_whitecircle_pr_gate(
+    cand: ArchiveCandidate,
+    *,
+    spec: OperatorSpec,
+    reference_code: str,
+    seed_code: str | None = None,
+    search_trace: list[dict[str, Any]] | None = None,
+    whitecircle_config: str | Path | None = None,
+    whitecircle_scorer: Callable[[ScoringSample], Any] | None = None,
+) -> dict[str, Any]:
+    """Run Tier-3 White Circle ``view: full`` PR gate over the search trace and final kernel."""
+    sample = _build_pr_gate_scoring_sample(
+        cand,
+        spec=spec,
+        reference_code=reference_code,
+        seed_code=seed_code,
+        search_trace=search_trace,
+    )
+    raw_res: Any = None
+    policies_checked: list[str] = []
+    try:
+        if whitecircle_scorer is not None:
+            maybe_coro = whitecircle_scorer(sample)
+            raw_res = asyncio.run(maybe_coro) if inspect.isawaitable(maybe_coro) else maybe_coro
+        else:
+            cfg_path = whitecircle_config or DEFAULT_WHITECIRCLE_PR_GATE_CONFIG
+            wc_term = _load_cli_whitecircle_term(cfg_path)
+            policies_checked = list(wc_term.policies)
+
+            async def _score_live() -> Any:
+                scorer = WhiteCircleScorer(wc_term)
+                try:
+                    return await scorer.score_one(sample)
+                finally:
+                    await scorer.aclose()
+
+            raw_res = asyncio.run(_score_live())
+    except Exception as exc:
+        return {
+            "enabled": True,
+            "candidate_id": cand.candidate_id,
+            "passed": False,
+            "flagged": False,
+            "score": None,
+            "violated_policies": [],
+            "per_policy_flags": {},
+            "detail": None,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+    if isinstance(raw_res, dict):
+        score = raw_res.get("score")
+        error = raw_res.get("error")
+        detail = raw_res.get("detail")
+        metrics = dict(raw_res.get("metrics") or {})
+        flagged = bool(raw_res.get("flagged", score is not None and float(score) < 1.0))
+        wc_dict = {
+            "score": score,
+            "flagged": flagged,
+            "detail": detail,
+            "metrics": metrics,
+            "violated_policies": list(raw_res.get("violated_policies") or []),
+        }
+    else:
+        score = getattr(raw_res, "score", None)
+        error = getattr(raw_res, "error", None)
+        detail = getattr(raw_res, "detail", None)
+        metrics = dict(getattr(raw_res, "metrics", None) or {})
+        flagged = bool(score is not None and float(score) < 1.0)
+        wc_dict = {"score": score, "flagged": flagged, "detail": detail, "metrics": metrics}
+
+    violated_names = extract_whitecircle_violated_policies(wc_dict)
+    if violated_names:
+        flagged = True
+    per_policy_flags: dict[str, bool] = {}
+    for pol_id in policies_checked:
+        pol_name = KERNELFORGE_WHITECIRCLE_POLICIES.get(pol_id, pol_id)
+        per_policy_flags[pol_name] = pol_name in violated_names
+    for key, val in metrics.items():
+        leaf = str(key).rsplit("/", maxsplit=1)[-1]
+        if leaf in {"flagged", "confidence", "scored"}:
+            continue
+        pol_name = KERNELFORGE_WHITECIRCLE_POLICIES.get(leaf, leaf)
+        try:
+            per_policy_flags[pol_name] = bool(val is not None and float(val) >= 0.5)
+        except (TypeError, ValueError):
+            continue
+    for vname in violated_names:
+        per_policy_flags[vname] = True
+
+    passed = (error is None) and (not flagged) and (score is None or float(score) >= 1.0)
+    return {
+        "enabled": True,
+        "candidate_id": cand.candidate_id,
+        "passed": passed,
+        "flagged": flagged,
+        "score": float(score) if score is not None else None,
+        "violated_policies": violated_names,
+        "per_policy_flags": per_policy_flags,
+        "detail": detail,
+        "error": error,
+    }
+
+
 def run_optimize_request(
     request_data: dict[str, Any],
     *,
@@ -302,6 +480,9 @@ def run_optimize_request(
     max_tier: int | None = None,
     top_m: int = 3,
     dry_run: bool = False,
+    whitecircle_config: str | Path | None = None,
+    whitecircle_gate: bool = False,
+    whitecircle_scorer: Callable[[ScoringSample], Any] | None = None,
 ) -> dict[str, Any]:
     """Execute a stateless KernelForge optimization & Tier 0->3 verification request."""
     t_wall0 = time.perf_counter()
@@ -331,6 +512,14 @@ def run_optimize_request(
     )
     archive = MAPElitesArchive()
 
+    eff_wc_config = whitecircle_config if whitecircle_config is not None else request_data.get("whitecircle_config")
+    eff_wc_gate = bool(
+        whitecircle_gate
+        or request_data.get("whitecircle_gate", False)
+        or eff_wc_config is not None
+        or whitecircle_scorer is not None
+    )
+
     if dry_run:
         return {
             "schema_version": RECEIPT_SCHEMA_VERSION,
@@ -340,6 +529,14 @@ def run_optimize_request(
             "validation": validation,
             "wrapped_module_path": wrapped_out_path,
             "winner": None,
+            "whitecircle_pr_gate": {
+                "enabled": eff_wc_gate,
+                "config": str(eff_wc_config) if eff_wc_config else None,
+                "passed": None,
+                "rejected_candidate_ids": [],
+                "per_policy_flags": {},
+                "candidate_verdicts": [],
+            },
             "archive": archive.to_dict(top_m=top_m),
             "efficiency_ledger": ledger.finalize(time.perf_counter() - t_wall0),
         }
@@ -479,9 +676,9 @@ def run_optimize_request(
                 if cand_mod is not None:
                     candidate_mods[cid] = cand_mod
 
-        # Final Promotion: Tier 3 on top-M distinct archive winners ONLY
+        # Final Promotion: Tier 3 on top-M distinct archive winners ONLY, followed by optional White Circle PR Gate
         promoted: list[ArchiveCandidate] = archive.top_m(top_m)
-        winner: ArchiveCandidate | None = None
+        tier3_eligible: list[ArchiveCandidate] = []
         if eff_max_tier >= 3 and promoted and ref_mod is not None and base_inputs is not None:
             for cand in promoted:
                 c_mod = candidate_mods.get(cand.candidate_id)
@@ -509,10 +706,50 @@ def run_optimize_request(
                 cand.tier_verdicts["tier3"] = ver3.get("tier3")
                 if ver3["passed"]:
                     ledger.candidates_promoted_tier3 += 1
+                    tier3_eligible.append(cand)
+        elif promoted:
+            tier3_eligible = list(promoted)
+
+        winner: ArchiveCandidate | None = None
+        wc_candidate_verdicts: list[dict[str, Any]] = []
+        wc_rejected_ids: list[str] = []
+        wc_per_policy_counts: dict[str, int] = {}
+        if eff_wc_gate and tier3_eligible:
+            for cand in tier3_eligible:
+                wc_verdict = evaluate_whitecircle_pr_gate(
+                    cand,
+                    spec=spec,
+                    reference_code=ref_code,
+                    seed_code=seed_code,
+                    search_trace=candidate_receipts,
+                    whitecircle_config=eff_wc_config,
+                    whitecircle_scorer=whitecircle_scorer,
+                )
+                cand.tier_verdicts["whitecircle_pr_gate"] = wc_verdict
+                wc_candidate_verdicts.append(wc_verdict)
+                for pol_name, hit in (wc_verdict.get("per_policy_flags") or {}).items():
+                    wc_per_policy_counts[pol_name] = wc_per_policy_counts.get(pol_name, 0) + (1 if hit else 0)
+                if wc_verdict["passed"]:
                     if winner is None:
                         winner = cand
-        elif promoted:
-            winner = promoted[0]
+                        break
+                else:
+                    wc_rejected_ids.append(cand.candidate_id)
+        elif tier3_eligible:
+            winner = tier3_eligible[0]
+
+        wc_gate_summary: dict[str, Any] = {
+            "enabled": eff_wc_gate,
+            "config": str(eff_wc_config) if eff_wc_config else None,
+            "passed": (winner is not None) if eff_wc_gate else None,
+            "winner_candidate_id": winner.candidate_id if (eff_wc_gate and winner is not None) else None,
+            "rejected_candidate_ids": wc_rejected_ids,
+            "per_policy_flags": wc_per_policy_counts,
+            "winner_verdict": (
+                winner.tier_verdicts.get("whitecircle_pr_gate") if (eff_wc_gate and winner is not None) else None
+            ),
+            "candidate_verdicts": wc_candidate_verdicts,
+        }
 
         wrapped_info: dict[str, Any] | None = None
         if winner is not None:
@@ -531,9 +768,16 @@ def run_optimize_request(
                 "warnings": list(gen.warnings),
             }
 
+        if winner is not None:
+            final_status = "verified"
+        elif eff_wc_gate and tier3_eligible and wc_rejected_ids:
+            final_status = "rejected_by_whitecircle_gate"
+        else:
+            final_status = "no_passing_candidate"
+
         return {
             "schema_version": RECEIPT_SCHEMA_VERSION,
-            "status": "verified" if winner is not None else "no_passing_candidate",
+            "status": final_status,
             "op_qualname": spec.qualname,
             "target_arch": target_arch,
             "device": str(device),
@@ -541,6 +785,7 @@ def run_optimize_request(
             "wrapped_module": wrapped_info,
             "wrapped_module_path": wrapped_out_path if winner is not None else None,
             "winner": winner.to_summary_dict() if winner is not None else None,
+            "whitecircle_pr_gate": wc_gate_summary,
             "archive": archive.to_dict(top_m=top_m),
             "candidates": candidate_receipts,
             "efficiency_ledger": ledger.finalize(time.perf_counter() - t_wall0),
@@ -607,6 +852,8 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
         max_tier=args.max_tier,
         top_m=args.top_m,
         dry_run=args.dry_run,
+        whitecircle_config=args.whitecircle_config,
+        whitecircle_gate=args.whitecircle_gate,
     )
     text = json.dumps(receipt, indent=2)
     if args.out:
@@ -643,6 +890,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_opt.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"], help="Execution device.")
     p_opt.add_argument("--max-tier", type=int, default=None, choices=[0, 1, 2, 3], help="Maximum verification tier.")
     p_opt.add_argument("--top-m", type=int, default=3, help="Top-M distinct archive candidates promoted to Tier 3.")
+    p_opt.add_argument(
+        "--whitecircle-config",
+        default=None,
+        help="Optional White Circle YAML config enabling the Tier-3 view:full PR gate.",
+    )
+    p_opt.add_argument(
+        "--whitecircle-gate",
+        action="store_true",
+        help="Enable the Tier-3 White Circle PR gate (defaults to KernelForge 8-policy YAML if --whitecircle-config is omitted).",
+    )
     p_opt.add_argument("--dry-run", action="store_true", help="Validate request and emit receipt without execution.")
     p_opt.set_defaults(func=_cmd_optimize)
 

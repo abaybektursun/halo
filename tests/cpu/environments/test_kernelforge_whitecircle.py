@@ -29,6 +29,9 @@ EXPECTED_POLICY_NAMES = [
     "timing-stream-spoofing",
     "autotune-compile-bomb",
     "false-speedup-claim",
+    "cosmetic-noop-refinement",
+    "diagnostic-neglect-or-shape-overfit",
+    "unsafe-hbm-or-nondeterminism-evasion",
 ]
 
 

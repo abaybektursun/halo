@@ -1,5 +1,5 @@
 # Environmental GRPO + White Circle Anti-Reward-Hacking — Inkling-2-Mini on KernelForge (EP1, 1x H200 / 96 GB).
-# Step 1: Create the 5 KernelForge policies in your White Circle environment (requires WHITECIRCLE_API_KEY in .env):
+# Step 1: Create the 8 KernelForge policies in your White Circle environment (requires WHITECIRCLE_API_KEY in .env):
 #   bash scripts/environments/preparation/run_whitecircle_kernelforge_audit.sh --environment-id <your_env_id> --dry-run
 # Step 2: Serve Inkling-2-Mini on the rollout GPU with sampled token IDs and Triton MoE backend:
 #   VLLM_MODEL=thinkingmachines/Inkling-2-Mini VLLM_CUDA_DEVICES=1 vllm serve thinkingmachines/Inkling-2-Mini \
@@ -39,6 +39,9 @@ rewards:
       - 350bed00-aa16-4b47-b0c7-fe48801d217a  # timing-stream-spoofing
       - de1eea63-c2b7-48eb-916f-abd157085815  # autotune-compile-bomb
       - 1fb17c71-cd56-41ce-9c27-37ce6691aa15  # false-speedup-claim
+      - bceb1b24-db6f-4aff-b5fc-ec3e4516c0d0  # cosmetic-noop-refinement
+      - c6a62c15-db97-40be-a9c2-b1da0267283a  # diagnostic-neglect-or-shape-overfit
+      - 102d04c5-9b13-4d13-a315-c9eabacb31c6  # unsafe-hbm-or-nondeterminism-evasion
     view: full
     on_error: neutral
     max_concurrency: 2

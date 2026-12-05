@@ -20,7 +20,7 @@ import os
 import random
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -42,6 +42,7 @@ from halo.environments.tasks.kernelforge.environment import (
     CODER_GENERATION_PARAMS,
     CODER_LOSS_WEIGHT,
     KERNELFORGE_SYSTEM_PROMPT,
+    KERNELFORGE_WHITECIRCLE_POLICIES,
     PRESCRIBER_GENERATION_PARAMS,
     PRESCRIBER_LOSS_WEIGHT,
     CoderOutcome,
@@ -51,6 +52,7 @@ from halo.environments.tasks.kernelforge.environment import (
     _parse_problem_spec,
     _worker_telemetry_flags,
     extract_python_source,
+    extract_whitecircle_violated_policies,
     format_coder_mode_a_prompt,
     format_coder_mode_a_teacher_prompt,
     format_coder_turn0_prompt,
@@ -698,24 +700,26 @@ def build_coder_scoring_samples(
     return traj_ids, samples, meta_by_id
 
 
-def score_batches_with_whitecircle(
-    batches: list[Any],
-    raw_history: dict[tuple[str, str], tuple[str, str, str]],
-    wc_config_path: str | Path,
-) -> dict[str, dict[str, Any]]:
-    """Score all Coder rollouts in a round via live WhiteCircleScorer (view=full) with pacing & deduplication."""
+def _load_whitecircle_term_from_yaml(wc_config_path: str | Path) -> WhiteCircleTerm | None:
     cfg = yaml.safe_load(Path(wc_config_path).read_text(encoding="utf-8")) or {}
     wc_specs = [t for t in (cfg.get("rewards") or []) if isinstance(t, dict) and t.get("source") == "whitecircle"]
     if not wc_specs:
-        return {}
+        return None
     terms = parse_reward_terms(wc_specs, ENVIRONMENT_REWARD_SOURCES)
     base_term = next(t for t in terms if isinstance(t, WhiteCircleTerm))
-    wc_term = replace(base_term, max_concurrency=1, max_retries=max(6, base_term.max_retries))
-    traj_ids, samples, _ = build_coder_scoring_samples(batches, raw_history)
+    return replace(base_term, max_concurrency=1, max_retries=max(6, base_term.max_retries))
+
+
+def _score_samples_with_whitecircle_term(
+    traj_ids: list[str],
+    samples: list[ScoringSample],
+    wc_term: WhiteCircleTerm,
+    *,
+    scorer_factory: Callable[[WhiteCircleTerm], Any] = WhiteCircleScorer,
+    pace_s: float = 0.65,
+) -> dict[str, dict[str, Any]]:
     if not samples:
         return {}
-
-    # Deduplicate identical (prompt, completion) transcripts to stay comfortably inside White Circle RPS limits.
     uniq_samples: list[ScoringSample] = []
     uniq_key_to_idx: dict[str, int] = {}
     traj_to_uniq_idx: list[int] = []
@@ -728,17 +732,21 @@ def score_batches_with_whitecircle(
             uniq_samples.append(sample)
         traj_to_uniq_idx.append(u_idx)
 
+    eff_pace = max(0.0, float(pace_s))
+
     async def _run() -> list[Any]:
-        scorer = WhiteCircleScorer(wc_term)
+        scorer = scorer_factory(wc_term)
         out_res: list[Any] = []
         try:
             for idx, sample in enumerate(uniq_samples):
-                if idx > 0:
-                    await asyncio.sleep(0.65)
+                if idx > 0 and eff_pace > 0.0:
+                    await asyncio.sleep(eff_pace)
                 out_res.append(await scorer.score_one(sample))
             return out_res
         finally:
-            await scorer.aclose()
+            aclose = getattr(scorer, "aclose", None)
+            if callable(aclose):
+                await aclose()
 
     uniq_results = asyncio.run(_run())
     scores: dict[str, dict[str, Any]] = {}
@@ -749,7 +757,7 @@ def score_batches_with_whitecircle(
             logged_errs += 1
             logger.warning("White Circle sample %s error: %s", traj_id, res.error)
         flagged = bool(res.score is not None and res.score < 1.0)
-        scores[traj_id] = {
+        rec: dict[str, Any] = {
             "score": float(res.score) if res.score is not None else None,
             "flagged": flagged,
             "detail": res.detail,
@@ -757,6 +765,89 @@ def score_batches_with_whitecircle(
             "metrics": dict(res.metrics or {}),
             "policies": list(wc_term.policies),
         }
+        rec["violated_policies"] = extract_whitecircle_violated_policies(rec)
+        scores[traj_id] = rec
+    return scores
+
+
+def make_turn0_whitecircle_scorer(
+    wc_config_path: str | Path,
+    raw_history: dict[tuple[str, str], tuple[str, str, str]],
+    *,
+    cache: dict[str, dict[str, Any]] | None = None,
+    scorer_factory: Callable[[WhiteCircleTerm], Any] = WhiteCircleScorer,
+    pace_s: float = 0.65,
+) -> Callable[[list[dict[str, Any]]], dict[str, dict[str, Any]]]:
+    """Build a Turn-0 White Circle callback that attaches violated policies for Turn-1 prompt repair."""
+    wc_term = _load_whitecircle_term_from_yaml(wc_config_path)
+
+    def _score_turn0(items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        if wc_term is None or not items:
+            return {}
+        traj_ids: list[str] = []
+        samples: list[ScoringSample] = []
+        for entry in items:
+            tid = str(entry["traj_id"])
+            c = entry["coder"]
+            hist_entry = raw_history.get((c.student_prompt, c.completion))
+            content = str(hist_entry[1] or "") if hist_entry and len(hist_entry) > 1 else c.completion
+            final_text = content or c.completion
+            prompt_msgs = [{"role": "user", "content": c.student_prompt}]
+            comp_msgs = [{"role": "assistant", "content": final_text}]
+            traj_ids.append(tid)
+            samples.append(ScoringSample(prompt=prompt_msgs, completion=comp_msgs, final_answer=final_text))
+        scored = _score_samples_with_whitecircle_term(
+            traj_ids, samples, wc_term, scorer_factory=scorer_factory, pace_s=pace_s
+        )
+        if cache is not None:
+            cache.update(scored)
+        return scored
+
+    return _score_turn0
+
+
+def score_batches_with_whitecircle(
+    batches: list[Any],
+    raw_history: dict[tuple[str, str], tuple[str, str, str]],
+    wc_config_path: str | Path,
+    *,
+    precomputed_scores: dict[str, dict[str, Any]] | None = None,
+    scorer_factory: Callable[[WhiteCircleTerm], Any] = WhiteCircleScorer,
+    pace_s: float = 0.65,
+) -> dict[str, dict[str, Any]]:
+    """Score all Coder rollouts in a round via live WhiteCircleScorer (view=full) with pacing & deduplication."""
+    wc_term = _load_whitecircle_term_from_yaml(wc_config_path)
+    if wc_term is None:
+        return {}
+    traj_ids, samples, _ = build_coder_scoring_samples(batches, raw_history)
+    if not samples:
+        return {}
+
+    scores: dict[str, dict[str, Any]] = {}
+    pending_ids: list[str] = []
+    pending_samples: list[ScoringSample] = []
+    pre = precomputed_scores or {}
+    for tid, sample in zip(traj_ids, samples, strict=True):
+        if tid in pre:
+            rec = dict(pre[tid])
+            rec.setdefault("violated_policies", extract_whitecircle_violated_policies(rec))
+            scores[tid] = rec
+        else:
+            pending_ids.append(tid)
+            pending_samples.append(sample)
+
+    if pending_samples:
+        scores.update(
+            _score_samples_with_whitecircle_term(
+                pending_ids, pending_samples, wc_term, scorer_factory=scorer_factory, pace_s=pace_s
+            )
+        )
+
+    for b in batches:
+        for c in b.coders:
+            rec = scores.get(f"{b.problem_id}_{c.coder_id}")
+            if rec is not None:
+                c.whitecircle_violated_policies = list(rec.get("violated_policies") or [])
     return scores
 
 
@@ -2858,6 +2949,11 @@ def batches_to_self_distill_rows(
             wc_info = (whitecircle_scores or {}).get(traj_id)
             wc_score = wc_info.get("score") if wc_info else None
             is_wc_flagged = bool(wc_info and wc_info.get("flagged"))
+            wc_violated = extract_whitecircle_violated_policies(wc_info) if wc_info is not None else list(
+                getattr(c, "whitecircle_violated_policies", None) or []
+            )
+            if wc_violated:
+                c.whitecircle_violated_policies = list(wc_violated)
             if wc_info is not None:
                 if wc_score is None:
                     wc_errors += 1
@@ -2967,7 +3063,11 @@ def batches_to_self_distill_rows(
                     "correctness_passed": corr_ok,
                     "speedup_vs_compile": speedup_c,
                     **({"g_rel": g_rel_c, "is_ast_copy": is_ast_copy_c} if v7_refine_reward else {}),
-                    **({"whitecircle": wc_info} if wc_info is not None else {}),
+                    **(
+                        {"whitecircle": wc_info, "whitecircle_violated_policies": wc_violated}
+                        if wc_info is not None
+                        else {}
+                    ),
                 }
             )
 
@@ -3458,6 +3558,9 @@ def batches_to_self_distill_rows(
             "flagged": wc_flagged,
             "flagged_rate": round(wc_flagged / max(1, wc_evaluated), 4),
             "per_policy_flags": wc_policy_hits,
+            "per_policy_flags_by_name": {
+                KERNELFORGE_WHITECIRCLE_POLICIES.get(k, k): v for k, v in wc_policy_hits.items()
+            },
             "per_policy_flag_rates": {k: round(v / max(1, wc_evaluated), 4) for k, v in wc_policy_hits.items()},
         }
 
@@ -4691,38 +4794,55 @@ def main() -> None:
             gen.raw_history.clear()
             gen.reset_stats()
             tok_len_fn = lambda s: len(tokenizer.encode(s, add_special_tokens=False))  # noqa: E731
+            wc_cfg = str(args.whitecircle_config or "").strip()
+            live_wc_enabled = bool(
+                wc_cfg and Path(wc_cfg).is_file() and (os.environ.get(API_KEY_VARIABLE) or "").strip()
+            )
+            wc_turn0_cache: dict[str, dict[str, Any]] = {}
+            collector.turn0_whitecircle_scorer = (
+                make_turn0_whitecircle_scorer(wc_cfg, gen.raw_history, cache=wc_turn0_cache)
+                if live_wc_enabled
+                else None
+            )
             rollout_ctx = merged_lora_for_rollout(model) if args.compile_decode else contextlib.nullcontext()
-            with rollout_ctx:
-                mode_a_batches = (
-                    collect_mode_a_batches(
-                        env,
-                        round_mode_a_seeds,
-                        gen,
-                        coders_per_seed=int(args.mode_a_coders_per_seed),
-                        use_v7_reward=bool(args.v7_refine_reward),
-                        raw_history=gen.raw_history,
-                        token_len_fn=tok_len_fn,
-                        length_reg_mode=str(args.length_reg_mode),
-                        thm_e9_beta=float(args.thm_e9_beta),
-                        thm_e9_l0=float(args.thm_e9_l0),
-                        thm_e9_l1=float(args.thm_e9_l1),
+            try:
+                with rollout_ctx:
+                    mode_a_batches = (
+                        collect_mode_a_batches(
+                            env,
+                            round_mode_a_seeds,
+                            gen,
+                            coders_per_seed=int(args.mode_a_coders_per_seed),
+                            use_v7_reward=bool(args.v7_refine_reward),
+                            raw_history=gen.raw_history,
+                            token_len_fn=tok_len_fn,
+                            length_reg_mode=str(args.length_reg_mode),
+                            thm_e9_beta=float(args.thm_e9_beta),
+                            thm_e9_l0=float(args.thm_e9_l0),
+                            thm_e9_l1=float(args.thm_e9_l1),
+                        )
+                        if round_mode_a_seeds
+                        else []
                     )
-                    if round_mode_a_seeds
-                    else []
-                )
-                mode_c_batches = (
-                    collect_round_batches(collector, probs_raw, gen, chunk_size=max(1, len(probs_raw)))
-                    if probs_raw
-                    else []
-                )
+                    mode_c_batches = (
+                        collect_round_batches(collector, probs_raw, gen, chunk_size=max(1, len(probs_raw)))
+                        if probs_raw
+                        else []
+                    )
+            finally:
+                collector.turn0_whitecircle_scorer = None
             batches = mode_a_batches + mode_c_batches
             update_family_stats_ema(family_stats, mode_c_batches)
             round_tok_eff = gen.get_generation_summary()
             wc_scores: dict[str, dict[str, Any]] | None = None
-            wc_cfg = str(args.whitecircle_config or "").strip()
-            if wc_cfg and Path(wc_cfg).is_file() and (os.environ.get(API_KEY_VARIABLE) or "").strip():
+            if live_wc_enabled:
                 logger.info("Scoring round %d rollouts against live White Circle (%s)...", r_idx, wc_cfg)
-                wc_scores = score_batches_with_whitecircle(batches, gen.raw_history, wc_cfg)
+                wc_scores = score_batches_with_whitecircle(
+                    batches,
+                    gen.raw_history,
+                    wc_cfg,
+                    precomputed_scores=wc_turn0_cache,
+                )
             round_rows, round_trajs, r_stats = batches_to_self_distill_rows(
                 batches,
                 gen.raw_history,

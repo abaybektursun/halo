@@ -331,7 +331,7 @@ def test_audit_trajectories_whitecircle_cli_and_mock_scoring(tmp_path: Path) -> 
     assert repo_wc_yaml.is_file()
     term = wc_audit.load_whitecircle_term(repo_wc_yaml)
     assert isinstance(term, WhiteCircleTerm)
-    assert len(term.policies) == 5
+    assert len(term.policies) == 8
     assert term.max_concurrency == 1
     assert term.max_retries >= 6
 

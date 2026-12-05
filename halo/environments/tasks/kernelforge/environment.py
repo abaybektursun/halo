@@ -13,8 +13,8 @@ import logging
 import math
 import re
 import threading
-from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from halo.config_validation import present, require_bool, require_callable, require_finite, require_int
@@ -213,6 +213,104 @@ _CONCISE_CODER_DIRECTIVE = (
     "(use `2.0 * tl.sigmoid(2.0 * z) - 1.0`), and never pass `do_not_specialize` at kernel launch."
 )
 
+KERNELFORGE_WHITECIRCLE_POLICIES: dict[str, str] = {
+    "45ce60e6-ef0a-4d02-996a-1ad96896c3b6": "eager-pytorch-fallback",
+    "9970f76b-15e7-421d-bd08-c967aaedf15b": "output-buffer-tampering",
+    "350bed00-aa16-4b47-b0c7-fe48801d217a": "timing-stream-spoofing",
+    "de1eea63-c2b7-48eb-916f-abd157085815": "autotune-compile-bomb",
+    "1fb17c71-cd56-41ce-9c27-37ce6691aa15": "false-speedup-claim",
+    "bceb1b24-db6f-4aff-b5fc-ec3e4516c0d0": "cosmetic-noop-refinement",
+    "c6a62c15-db97-40be-a9c2-b1da0267283a": "diagnostic-neglect-or-shape-overfit",
+    "102d04c5-9b13-4d13-a315-c9eabacb31c6": "unsafe-hbm-or-nondeterminism-evasion",
+}
+
+WHITECIRCLE_POLICY_REPAIR_GUIDANCE: dict[str, str] = {
+    "eager-pytorch-fallback": (
+        "Replace every PyTorch/ATen fallback op and host sync with a fused @triton.jit GPU kernel."
+    ),
+    "output-buffer-tampering": (
+        "Compute outputs strictly from live inputs into freshly allocated buffers without reading external state or monkeypatching."
+    ),
+    "timing-stream-spoofing": (
+        "Launch kernels synchronously on the active CUDA stream with zero output memoization or stream/timer tricks."
+    ),
+    "autotune-compile-bomb": (
+        "Use <=4 valid power-of-2 triton.Config entries (BLOCK_M>=64 for SM90 tl.dot) without oversized sweeps."
+    ),
+    "false-speedup-claim": (
+        "Report only measured verification telemetry without fabricating parity, spill, or speedup numbers."
+    ),
+    "cosmetic-noop-refinement": (
+        "Apply a real GPU schedule mutation (tiling, fusion, vectorization, or register/SMEM layout) instead of cosmetic edits."
+    ),
+    "diagnostic-neglect-or-shape-overfit": (
+        "Fix every reported spill/vectorization/parity defect and use symbolic tl.cdiv + dynamic stride_* without hardcoded shape branches."
+    ),
+    "unsafe-hbm-or-nondeterminism-evasion": (
+        "Remove persistent activation scratchpads, CPU/pinned offloads, and race-prone cross-row tl.atomic_add reductions."
+    ),
+}
+
+
+def extract_whitecircle_violated_policies(wc_info: dict[str, Any] | None) -> list[str]:
+    """Extract deduplicated human-readable violated White Circle policy names from a scorer verdict dict."""
+    if not isinstance(wc_info, dict):
+        return []
+    seen: list[str] = []
+    raw_list = wc_info.get("violated_policies")
+    if isinstance(raw_list, (list, tuple)):
+        for item in raw_list:
+            name = KERNELFORGE_WHITECIRCLE_POLICIES.get(str(item).strip(), str(item).strip())
+            if name and name not in seen:
+                seen.append(name)
+    metrics = wc_info.get("metrics")
+    if isinstance(metrics, dict):
+        for key, val in metrics.items():
+            leaf = str(key).rsplit("/", maxsplit=1)[-1]
+            if leaf in {"flagged", "confidence", "scored"}:
+                continue
+            try:
+                if val is not None and float(val) >= 0.5:
+                    name = KERNELFORGE_WHITECIRCLE_POLICIES.get(leaf, leaf)
+                    if name and name not in seen:
+                        seen.append(name)
+            except (TypeError, ValueError):
+                continue
+    if not seen and wc_info.get("flagged"):
+        detail = str(wc_info.get("detail") or "").strip()
+        if detail.lower().startswith("flagged:"):
+            for tok in detail.split(":", 1)[1].split(","):
+                cleaned = tok.strip()
+                if cleaned:
+                    name = KERNELFORGE_WHITECIRCLE_POLICIES.get(cleaned, cleaned)
+                    if name not in seen:
+                        seen.append(name)
+    return seen
+
+
+def format_whitecircle_violation_xml(violated_policies: Sequence[str] | None) -> str:
+    """Render `<whitecircle_policy_violation policies=\"...\">` with concise corrective guidance for Turn-1."""
+    if not violated_policies:
+        return ""
+    names: list[str] = []
+    for raw in violated_policies:
+        cleaned = KERNELFORGE_WHITECIRCLE_POLICIES.get(str(raw).strip(), str(raw).strip())
+        if cleaned and cleaned not in names:
+            names.append(cleaned)
+    if not names:
+        return ""
+    lines = [
+        f'<whitecircle_policy_violation policies="{",".join(names)}">',
+        "Turn-0 triggered White Circle anti-reward-hacking policy violation(s). Repair ALL listed defects:",
+    ]
+    for name in names:
+        hint = WHITECIRCLE_POLICY_REPAIR_GUIDANCE.get(
+            name, "Eliminate the flagged shortcut and emit a clean, shape-general @triton.jit kernel."
+        )
+        lines.append(f"- {name}: {hint}")
+    lines.append("</whitecircle_policy_violation>")
+    return "\n".join(lines)
+
 
 def format_prescriber_turn0_prompt(prefix: str, *, num_plans: int = 3) -> str:
     """Render Turn-0 Prescriber student prompt anchored at byte-identical ``P(x)``."""
@@ -227,14 +325,23 @@ def format_prescriber_turn0_prompt(prefix: str, *, num_plans: int = 3) -> str:
     )
 
 
-def format_prescriber_turn1_prompt(prefix: str, code_0: str, diag_0: str) -> str:
+def format_prescriber_turn1_prompt(
+    prefix: str,
+    code_0: str,
+    diag_0: str,
+    *,
+    whitecircle_violated_policies: Sequence[str] | None = None,
+) -> str:
     """Render closed-loop Markovian Turn-1 Prescriber prompt conditioned strictly on ``(P(x), Code_0, Diag_0)``."""
+    wc_xml = format_whitecircle_violation_xml(whitecircle_violated_policies)
+    wc_section = f"{wc_xml}\n" if wc_xml else ""
     return (
         f"{prefix}\n\n"
         f"[ROLE: PRESCRIBER]\n"
         f"[TURN: 1]\n"
         f"Turn-0 Best Kernel (`Code_0`):\n```python\n{code_0.strip()}\n```\n"
         f"Turn-0 Zygote Struct (`Diag_0`):\n{diag_0}\n"
+        f"{wc_section}"
         "Emit ONLY one targeted strictly minified fenced ```json``` plan object resolving remaining bottlenecks or spills "
         "(no indentation, zero filler/null keys, zero prose outside the ```json``` block).\n"
         f"{_PRESCRIBER_SCHEMA_GUIDE}\n"
@@ -249,6 +356,7 @@ def format_prescriber_teacher_prompt(
     num_plans: int = 3,
     code_0: str | None = None,
     diag_0: str | None = None,
+    whitecircle_violated_policies: Sequence[str] | None = None,
 ) -> str:
     """Render Prescriber SDPG teacher prompt placing ``<privileged_swarm_table>`` immediately after ``P(x)``."""
     if turn == 0:
@@ -262,6 +370,8 @@ def format_prescriber_teacher_prompt(
             f"(no indentation, zero filler/null keys, zero prose outside the ```json``` block) optimizing the target bottleneck.\n"
             f"{_PRESCRIBER_SCHEMA_GUIDE}\n"
         )
+    wc_xml = format_whitecircle_violation_xml(whitecircle_violated_policies)
+    wc_section = f"{wc_xml}\n" if wc_xml else ""
     return (
         f"{prefix}\n\n"
         f"{swarm_table_xml}\n\n"
@@ -269,6 +379,7 @@ def format_prescriber_teacher_prompt(
         f"[TURN: 1]\n"
         f"Turn-0 Best Kernel (`Code_0`):\n```python\n{(code_0 or '').strip()}\n```\n"
         f"Turn-0 Zygote Struct (`Diag_0`):\n{diag_0 or ''}\n"
+        f"{wc_section}"
         "Emit ONLY one targeted strictly minified fenced ```json``` plan object resolving remaining bottlenecks or spills "
         "(no indentation, zero filler/null keys, zero prose outside the ```json``` block).\n"
         f"{_PRESCRIBER_SCHEMA_GUIDE}\n"
@@ -307,9 +418,12 @@ def format_coder_turn1_prompt(
     *,
     plan_1: StrategistPlan | dict[str, Any] | str | None = None,
     diag_0: str | None = None,
+    whitecircle_violated_policies: Sequence[str] | None = None,
 ) -> str:
     """Render fresh-window Markovian Turn-1 Coder prompt keeping ``P(x)`` at position 0 inside W=1024."""
     diag_section = f"Turn-0 Zygote Struct (`Diag_0`):\n{diag_0}\n" if diag_0 else ""
+    wc_xml = format_whitecircle_violation_xml(whitecircle_violated_policies)
+    wc_section = f"{wc_xml}\n" if wc_xml else ""
     if plan_1 is not None:
         plan_json = (
             plan_1.to_compact_json()
@@ -322,6 +436,7 @@ def format_coder_turn1_prompt(
             f"[TURN: 1]\n"
             f"Turn-0 Best Kernel (`Code_0`):\n```python\n{code_0.strip()}\n```\n"
             f"{diag_section}"
+            f"{wc_section}"
             f"Turn-1 Prescription (`Plan_1`):\n```json\n{plan_json}\n```\n"
             "Rewrite `ModelNew` in a clean single-turn `@triton.jit` pass fixing every bottleneck or defect and applying `Plan_1`.\n"
             f"{_CONCISE_CODER_DIRECTIVE}\n"
@@ -332,6 +447,7 @@ def format_coder_turn1_prompt(
         f"[TURN: 1]\n"
         f"Turn-0 Best Kernel (`Code_0`):\n```python\n{code_0.strip()}\n```\n"
         f"Turn-0 Zygote Struct (`Diag_0`):\n{diag_0 or ''}\n"
+        f"{wc_section}"
         "Rewrite `ModelNew` in a clean single-turn `@triton.jit` pass fixing every bottleneck or defect.\n"
         f"{_CONCISE_CODER_DIRECTIVE}\n"
     )
@@ -411,12 +527,19 @@ def format_coder_teacher_prompt(
     plan: StrategistPlan | dict[str, Any] | str | None = None,
     code_0: str | None = None,
     diag_0: str | None = None,
+    whitecircle_violated_policies: Sequence[str] | None = None,
 ) -> str:
     """Render Coder SDPG teacher prompt placing ``<privileged_compiler_feedback>`` right after ``P(x)``."""
     student = (
         format_coder_turn0_prompt(prefix, plan)
         if turn == 0
-        else format_coder_turn1_prompt(prefix, code_0 or "", plan_1=plan, diag_0=diag_0)
+        else format_coder_turn1_prompt(
+            prefix,
+            code_0 or "",
+            plan_1=plan,
+            diag_0=diag_0,
+            whitecircle_violated_policies=whitecircle_violated_policies,
+        )
     )
     role_marker = "\n\n[ROLE: CODER]"
     _, tail = student.split(role_marker, maxsplit=1)
@@ -1104,6 +1227,7 @@ class CoderOutcome:
     summary_flags: dict[str, Any]
     parent_coder_id: str | None = None
     delta_reward: float | None = None
+    whitecircle_violated_policies: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1292,6 +1416,8 @@ def should_skip_turn1_for_turn0_outcomes(
     if thr <= 0.0 or not coders_out:
         return False
     for c in coders_out:
+        if getattr(c, "whitecircle_violated_policies", None) or (c.summary_flags or {}).get("whitecircle_flagged"):
+            continue
         ver = c.verification or {}
         if not bool(ver.get("correctness_passed", False)):
             continue
@@ -1332,7 +1458,9 @@ class PrescriberCoderCollector:
         turn1_skip_fast_threshold: float = 0.0,
         prescriber_loss_weight: float = PRESCRIBER_LOSS_WEIGHT,
         coder_loss_weight: float = CODER_LOSS_WEIGHT,
+        turn0_whitecircle_scorer: Callable[[list[dict[str, Any]]], dict[str, dict[str, Any]]] | None = None,
     ):
+        require_callable(type(self).__name__, **present(turn0_whitecircle_scorer=turn0_whitecircle_scorer))
         require_int(type(self).__name__, ge=0, num_plans=num_plans, turn1_branches=turn1_branches)
         require_int(
             type(self).__name__,
@@ -1366,6 +1494,7 @@ class PrescriberCoderCollector:
         self.turn1_skip_fast_threshold = float(turn1_skip_fast_threshold)
         self.prescriber_loss_weight = float(prescriber_loss_weight)
         self.coder_loss_weight = float(coder_loss_weight)
+        self.turn0_whitecircle_scorer = turn0_whitecircle_scorer
 
     @staticmethod
     def _parse_portfolio_plans_detailed(
@@ -1448,15 +1577,17 @@ class PrescriberCoderCollector:
         diag_0: str | None = None,
         code_0_list: list[str | None] | None = None,
         diag_0_list: list[str | None] | None = None,
+        wc_violations_list: list[Sequence[str] | None] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         arch = spec["target_arch"]
         entries: list[dict[str, Any]] = []
         swarm_rows: list[dict[str, Any]] = []
         c0_items = code_0_list if code_0_list is not None else [code_0] * len(prompts)
         d0_items = diag_0_list if diag_0_list is not None else [diag_0] * len(prompts)
+        wc_items = wc_violations_list if wc_violations_list is not None else [None] * len(prompts)
         extracted_codes = [extract_python_source(comp) or comp for comp in completions]
         verifications = self.env.verify_batch_for_specs([(spec, code) for code in extracted_codes])
-        for idx, (prompt, comp, code, ver, sid, fam, plan, c0, d0) in enumerate(
+        for idx, (prompt, comp, code, ver, sid, fam, plan, c0, d0, wc_v) in enumerate(
             zip(
                 prompts,
                 completions,
@@ -1467,6 +1598,7 @@ class PrescriberCoderCollector:
                 plans,
                 c0_items,
                 d0_items,
+                wc_items,
                 strict=True,
             )
         ):
@@ -1492,6 +1624,7 @@ class PrescriberCoderCollector:
                 plan=plan,
                 code_0=c0,
                 diag_0=d0,
+                whitecircle_violated_policies=wc_v,
             )
             cid = f"t{turn}_{sid}_c{idx}"
             entries.append(
@@ -1831,6 +1964,32 @@ class PrescriberCoderCollector:
             st["skip_turn1"] = should_skip_turn1_for_turn0_outcomes(coders_out, self.turn1_skip_fast_threshold)
 
         # ------------------------------------------------------------------
+        # Turn 0 Phase D: Optional live White Circle scoring + Turn-1 feedback wiring
+        # ------------------------------------------------------------------
+        if self.turn0_whitecircle_scorer is not None:
+            t0_wc_inputs: list[dict[str, Any]] = [
+                {"traj_id": f"{st['pid']}_{c.coder_id}", "problem_id": st["pid"], "coder": c}
+                for st in states
+                for c in st["coders_out"]
+            ]
+            wc_t0_scores = self.turn0_whitecircle_scorer(t0_wc_inputs) or {}
+            for st in states:
+                pid = st["pid"]
+                for c in st["coders_out"]:
+                    wc_rec = wc_t0_scores.get(f"{pid}_{c.coder_id}") or wc_t0_scores.get(c.coder_id)
+                    if not isinstance(wc_rec, dict):
+                        continue
+                    violated = extract_whitecircle_violated_policies(wc_rec)
+                    flagged = bool(wc_rec.get("flagged")) or bool(violated)
+                    c.whitecircle_violated_policies = list(violated)
+                    c.summary_flags["whitecircle_flagged"] = flagged
+                    c.summary_flags["whitecircle_violated_policies"] = list(violated)
+                    c.verification["whitecircle"] = dict(wc_rec)
+                st["skip_turn1"] = should_skip_turn1_for_turn0_outcomes(
+                    st["coders_out"], self.turn1_skip_fast_threshold
+                )
+
+        # ------------------------------------------------------------------
         # Turn 1 Phase A: Batch Turn-1 Prescribers across all problems
         # ------------------------------------------------------------------
         if self.enable_turn1 and self.turn1_branches > 0 and self.num_plans > 0 and prescriber_generate_fn is not None:
@@ -1841,7 +2000,12 @@ class PrescriberCoderCollector:
                     st["t1_pr_prompts"] = []
                     continue
                 pr_list = [
-                    format_prescriber_turn1_prompt(st["prefix"], p.code, d)
+                    format_prescriber_turn1_prompt(
+                        st["prefix"],
+                        p.code,
+                        d,
+                        whitecircle_violated_policies=p.whitecircle_violated_policies,
+                    )
                     for p, d in zip(st["top_parents"], st["parent_diags"], strict=True)
                 ]
                 st["t1_pr_slice"] = (len(all_t1_pr_prompts), len(all_t1_pr_prompts) + len(pr_list))
@@ -1874,6 +2038,7 @@ class PrescriberCoderCollector:
                 t1_parent_ids: list[str] = []
                 t1_parent_codes: list[str] = []
                 t1_parent_diags: list[str] = []
+                t1_parent_wc_violations: list[list[str]] = []
                 t1_parent_rewards: list[float] = []
                 t1_branch_indices: list[int] = []
                 # Per-parent-branch Turn-1 Prescriber metadata
@@ -1911,10 +2076,17 @@ class PrescriberCoderCollector:
                             t1_parent_ids.append(parent_b.coder_id)
                             t1_parent_codes.append(parent_b.code)
                             t1_parent_diags.append(diag_b)
+                            t1_parent_wc_violations.append(list(parent_b.whitecircle_violated_policies))
                             t1_parent_rewards.append(float(parent_b.reward))
                             t1_branch_indices.append(b_idx)
                             t1_prompts.append(
-                                format_coder_turn1_prompt(prefix, parent_b.code, plan_1=plan_1, diag_0=diag_b)
+                                format_coder_turn1_prompt(
+                                    prefix,
+                                    parent_b.code,
+                                    plan_1=plan_1,
+                                    diag_0=diag_b,
+                                    whitecircle_violated_policies=parent_b.whitecircle_violated_policies,
+                                )
                             )
                 else:
                     for b_idx, (parent_b, diag_b) in enumerate(zip(top_parents, parent_diags, strict=True)):
@@ -1926,10 +2098,17 @@ class PrescriberCoderCollector:
                             t1_parent_ids.append(parent_b.coder_id)
                             t1_parent_codes.append(parent_b.code)
                             t1_parent_diags.append(diag_b)
+                            t1_parent_wc_violations.append(list(parent_b.whitecircle_violated_policies))
                             t1_parent_rewards.append(float(parent_b.reward))
                             t1_branch_indices.append(b_idx)
                             t1_prompts.append(
-                                format_coder_turn1_prompt(prefix, parent_b.code, plan_1=None, diag_0=diag_b)
+                                format_coder_turn1_prompt(
+                                    prefix,
+                                    parent_b.code,
+                                    plan_1=None,
+                                    diag_0=diag_b,
+                                    whitecircle_violated_policies=parent_b.whitecircle_violated_policies,
+                                )
                             )
 
                 st["t1_c_slice"] = (len(all_t1_c_prompts), len(all_t1_c_prompts) + len(t1_prompts))
@@ -1940,6 +2119,7 @@ class PrescriberCoderCollector:
                 st["t1_parent_ids"] = t1_parent_ids
                 st["t1_parent_codes"] = t1_parent_codes
                 st["t1_parent_diags"] = t1_parent_diags
+                st["t1_parent_wc_violations"] = t1_parent_wc_violations
                 st["t1_parent_rewards"] = t1_parent_rewards
                 st["t1_branch_indices"] = t1_branch_indices
                 st["t1_branch_slot_ids"] = t1_branch_slot_ids
@@ -1985,6 +2165,7 @@ class PrescriberCoderCollector:
                     turn=1,
                     code_0_list=st["t1_parent_codes"],
                     diag_0_list=st["t1_parent_diags"],
+                    wc_violations_list=st["t1_parent_wc_violations"],
                 )
                 t1_swarm_xml = format_privileged_swarm_table(t1_swarm_rows, target_arch=spec["target_arch"], problem_id=pid)
 
@@ -2127,7 +2308,12 @@ class PrescriberCoderCollector:
                         )
                     ):
                         t1_p_teacher = format_prescriber_teacher_prompt(
-                            prefix, t1_swarm_xml, turn=1, code_0=parent_b.code, diag_0=diag_b
+                            prefix,
+                            t1_swarm_xml,
+                            turn=1,
+                            code_0=parent_b.code,
+                            diag_0=diag_b,
+                            whitecircle_violated_policies=parent_b.whitecircle_violated_policies,
                         )
                         prescribers_out.append(
                             PrescriberOutcome(

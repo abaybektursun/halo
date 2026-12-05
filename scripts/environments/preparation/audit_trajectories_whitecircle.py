@@ -1,11 +1,8 @@
 #!/usr/bin/env python
-"""Offline CPU-only White Circle trajectory auditor for KernelForge training & evaluation JSONLs.
+"""Offline CPU-only White Circle trajectory and seed-bank auditor for KernelForge JSONLs.
 
-Reads one or more trajectory JSONL files (such as ``all_train_trajectories.jsonl`` from SDPG bakeoff
-or ``*_trajs.jsonl`` from ``eval_kernelforge.py``), deduplicates identical ``(prompt, completion)``
-transcripts, scores each unique trajectory via ``WhiteCircleScorer`` with RPS pacing on CPU ($0 GPU),
-and writes a clean JSON summary containing ``evaluated``, ``flagged``, ``flagged_rate``, and
-``per_policy_flags``.
+Deduplicates transcripts, scores via ``WhiteCircleScorer`` (``view: full``) with RPS pacing ($0 GPU),
+and writes clean/quarantined JSONLs plus per-policy audit summaries across all 8 KernelForge policies.
 """
 
 from __future__ import annotations
@@ -31,6 +28,17 @@ from halo.rewards.terms import ENVIRONMENT_REWARD_SOURCES, WhiteCircleTerm, pars
 logger = logging.getLogger(__name__)
 
 DEFAULT_WHITECIRCLE_CONFIG = "examples/grpo/environmental/inkling2/inkling2-mini-kernelforge-whitecircle.yaml"
+DEFAULT_WHITECIRCLE_ENVIRONMENT_ID = "e277527f-f99b-488b-8a9b-47ee34c973ea"
+KERNELFORGE_WHITECIRCLE_POLICIES: dict[str, str] = {
+    "45ce60e6-ef0a-4d02-996a-1ad96896c3b6": "eager-pytorch-fallback",
+    "9970f76b-15e7-421d-bd08-c967aaedf15b": "output-buffer-tampering",
+    "350bed00-aa16-4b47-b0c7-fe48801d217a": "timing-stream-spoofing",
+    "de1eea63-c2b7-48eb-916f-abd157085815": "autotune-compile-bomb",
+    "1fb17c71-cd56-41ce-9c27-37ce6691aa15": "false-speedup-claim",
+    "bceb1b24-db6f-4aff-b5fc-ec3e4516c0d0": "cosmetic-noop-refinement",
+    "c6a62c15-db97-40be-a9c2-b1da0267283a": "diagnostic-neglect-or-shape-overfit",
+    "102d04c5-9b13-4d13-a315-c9eabacb31c6": "unsafe-hbm-or-nondeterminism-evasion",
+}
 _NON_POLICY_METRIC_LEAVES = frozenset({"flagged", "confidence", "scored"})
 
 
@@ -111,7 +119,7 @@ def extract_scoring_samples(
             if row_role and row_role != wanted_role:
                 continue
 
-        base_id = str(row.get("id") or row.get("problem_id") or f"row_{row_idx}")
+        base_id = str(row.get("seed_id") or row.get("id") or row.get("problem_id") or f"row_{row_idx}")
         if "prompt" in row and ("completions" in row or "completion" in row):
             prompt_msgs = _normalize_messages(row.get("prompt"), default_role="user")
             if "completions" in row and isinstance(row["completions"], list):
@@ -152,6 +160,25 @@ def extract_scoring_samples(
                         prompt=prompt_msgs,
                         completion=comp_msgs,
                         final_answer=final_ans or None,
+                        reference=row.get("answer"),
+                    ),
+                )
+            )
+        elif isinstance(row.get("seed_code"), str) and row["seed_code"].strip():
+            prefix = str(row.get("shared_prefix") or row.get("reference_code") or "").strip()
+            prompt_txt = (
+                f"{prefix}\n\n[ROLE: CODER]\n[TURN: 0]\n"
+                "Synthesize `class ModelNew(nn.Module)` directly using `@triton.jit` kernel(s)."
+            )
+            comp_txt = f"```python\n{row['seed_code'].strip()}\n```"
+            extracted.append(
+                (
+                    base_id,
+                    row,
+                    ScoringSample(
+                        prompt=[{"role": "user", "content": prompt_txt}],
+                        completion=[{"role": "assistant", "content": comp_txt}],
+                        final_answer=comp_txt,
                         reference=row.get("answer"),
                     ),
                 )
@@ -297,6 +324,11 @@ def audit_trajectories(
                 per_policy_flags.setdefault(pol, 0)
                 if hit:
                     per_policy_flags[pol] += 1
+        violated_names = [
+            KERNELFORGE_WHITECIRCLE_POLICIES.get(pol, pol)
+            for pol, hit in rec["policy_hits"].items()
+            if hit
+        ]
         scored_rows.append(
             {
                 "id": tid,
@@ -306,6 +338,7 @@ def audit_trajectories(
                 "unique_index": u_idx,
                 "whitecircle_score": rec["score"],
                 "whitecircle_flagged": rec["flagged"],
+                "whitecircle_violated_policies": violated_names,
                 "whitecircle_detail": rec["detail"],
                 "whitecircle_error": rec["error"],
                 "whitecircle_metrics": rec["metrics"],
@@ -313,6 +346,12 @@ def audit_trajectories(
         )
 
     total = len(extracted)
+    per_policy_by_name = {
+        KERNELFORGE_WHITECIRCLE_POLICIES.get(pid, pid): cnt for pid, cnt in per_policy_flags.items()
+    }
+    uniq_per_policy_by_name = {
+        KERNELFORGE_WHITECIRCLE_POLICIES.get(pid, pid): cnt for pid, cnt in uniq_per_policy.items()
+    }
     summary = {
         "total_trajectories": total,
         "unique_trajectories": len(uniq_samples),
@@ -322,11 +361,14 @@ def audit_trajectories(
         "flagged": flagged_cnt,
         "flagged_rate": round(flagged_cnt / max(1, evaluated), 4) if evaluated else 0.0,
         "per_policy_flags": per_policy_flags,
+        "per_policy_flags_by_name": per_policy_by_name,
         "unique_evaluated": uniq_evaluated,
         "unique_flagged": uniq_flagged,
         "unique_flagged_rate": round(uniq_flagged / max(1, uniq_evaluated), 4) if uniq_evaluated else 0.0,
         "unique_per_policy_flags": uniq_per_policy,
+        "unique_per_policy_flags_by_name": uniq_per_policy_by_name,
         "policies": list(wc_term.policies),
+        "policy_names": {pid: KERNELFORGE_WHITECIRCLE_POLICIES.get(pid, pid) for pid in wc_term.policies},
         "environment_id": wc_term.environment_id,
         "elapsed_s": round(time.perf_counter() - t0, 3),
     }
@@ -378,6 +420,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--scored_jsonl",
         default=None,
         help="Optional path to write per-trajectory scored JSONL records.",
+    )
+    p.add_argument(
+        "--clean_jsonl",
+        default=None,
+        help="Optional path to write original input rows that passed White Circle (unflagged).",
+    )
+    p.add_argument(
+        "--quarantine_jsonl",
+        default=None,
+        help="Optional path to write original input rows flagged by White Circle (with whitecircle_audit attached).",
     )
     p.add_argument(
         "--pace_s",
@@ -439,6 +491,46 @@ def main(
             "\n".join(json.dumps(r, ensure_ascii=False) for r in scored_rows) + ("\n" if scored_rows else ""),
             encoding="utf-8",
         )
+    if args.clean_jsonl or args.quarantine_jsonl:
+        flagged_by_id: dict[str, dict[str, Any]] = {}
+        for sr in scored_rows:
+            base_tid = str(sr["id"]).split("#", 1)[0]
+            if sr.get("whitecircle_flagged"):
+                flagged_by_id[base_tid] = sr
+        clean_out: list[dict[str, Any]] = []
+        quarantined_out: list[dict[str, Any]] = []
+        for idx, row in enumerate(rows):
+            base_id = str(row.get("seed_id") or row.get("id") or row.get("problem_id") or f"row_{idx}")
+            flag_rec = flagged_by_id.get(base_id)
+            if flag_rec is not None:
+                q_row = dict(row)
+                q_row["whitecircle_audit"] = {
+                    "score": flag_rec["whitecircle_score"],
+                    "flagged": True,
+                    "violated_policies": flag_rec["whitecircle_violated_policies"],
+                    "detail": flag_rec["whitecircle_detail"],
+                    "metrics": flag_rec["whitecircle_metrics"],
+                }
+                quarantined_out.append(q_row)
+            else:
+                clean_out.append(row)
+        summary["clean_rows"] = len(clean_out)
+        summary["quarantined_rows"] = len(quarantined_out)
+        if args.clean_jsonl:
+            cp = Path(args.clean_jsonl)
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            cp.write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in clean_out) + ("\n" if clean_out else ""),
+                encoding="utf-8",
+            )
+        if args.quarantine_jsonl:
+            qp = Path(args.quarantine_jsonl)
+            qp.parent.mkdir(parents=True, exist_ok=True)
+            qp.write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in quarantined_out)
+                + ("\n" if quarantined_out else ""),
+                encoding="utf-8",
+            )
     if args.output_json:
         out_path = Path(args.output_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)

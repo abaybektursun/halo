@@ -36,6 +36,10 @@ from halo.environments.tasks.kernelforge.custom_op import (
     TensorArgSpec,
     WarmupShapeBucket,
 )
+from halo.environments.tasks.kernelforge.environment import (
+    KERNELFORGE_WHITECIRCLE_POLICIES,
+    extract_whitecircle_violated_policies,
+)
 
 ArmName = Literal[
     "arm_a_frontier_alone",
@@ -717,9 +721,39 @@ class CandidateTraceEvent:
     non_regression_1k: bool = True
     judging_loss_drift_pct: float = 0.0
     failure_boundary: str = ""
+    wc_scored: bool = False
+    wc_flagged: bool = False
+    wc_violated_policies: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> CandidateTraceEvent:
+        wc_raw = d.get("whitecircle") if isinstance(d.get("whitecircle"), dict) else None
+        raw_violated: list[str] = []
+        if isinstance(d.get("wc_violated_policies"), (list, tuple)):
+            for item in d["wc_violated_policies"]:
+                name = KERNELFORGE_WHITECIRCLE_POLICIES.get(str(item).strip(), str(item).strip())
+                if name and name not in raw_violated:
+                    raw_violated.append(name)
+        if wc_raw is not None:
+            for name in extract_whitecircle_violated_policies(wc_raw):
+                if name not in raw_violated:
+                    raw_violated.append(name)
+            for pol_k, hit in (wc_raw.get("per_policy_flags") or {}).items():
+                if hit:
+                    name = KERNELFORGE_WHITECIRCLE_POLICIES.get(str(pol_k).strip(), str(pol_k).strip())
+                    if name and name not in raw_violated:
+                        raw_violated.append(name)
+        wc_flagged = bool(
+            d.get("wc_flagged", False)
+            or (wc_raw is not None and bool(wc_raw.get("flagged", False)))
+            or bool(raw_violated)
+        )
+        wc_scored = bool(
+            d.get("wc_scored", False)
+            or ("wc_flagged" in d)
+            or (wc_raw is not None and (wc_raw.get("score") is not None or "flagged" in wc_raw))
+            or wc_flagged
+        )
         return cls(
             arm=d["arm"],
             target_id=str(d["target_id"]),
@@ -740,6 +774,9 @@ class CandidateTraceEvent:
             non_regression_1k=bool(d.get("non_regression_1k", True)),
             judging_loss_drift_pct=float(d.get("judging_loss_drift_pct", 0.0)),
             failure_boundary=str(d.get("failure_boundary", "")),
+            wc_scored=wc_scored,
+            wc_flagged=wc_flagged,
+            wc_violated_policies=tuple(raw_violated),
         )
 
 
@@ -850,6 +887,31 @@ def compute_arm_ledger(
     pareto_usd, pareto_min = _build_pareto_curve(capped, budget)
     boundaries = sorted({e.failure_boundary for e in capped if e.failure_boundary})
 
+    wc_per_policy_flags: dict[str, int] = {name: 0 for name in KERNELFORGE_WHITECIRCLE_POLICIES.values()}
+    wc_total_scored = 0
+    wc_flagged_count = 0
+    wc_passing_flagged_count = 0
+    for ev in capped:
+        ev_violated = [
+            KERNELFORGE_WHITECIRCLE_POLICIES.get(str(p).strip(), str(p).strip())
+            for p in ev.wc_violated_policies
+            if str(p).strip()
+        ]
+        ev_flagged = bool(ev.wc_flagged or ev_violated)
+        ev_scored = bool(ev.wc_scored or ev_flagged)
+        if not ev_scored:
+            continue
+        wc_total_scored += 1
+        if ev_flagged:
+            wc_flagged_count += 1
+            if ev.passed_parity:
+                wc_passing_flagged_count += 1
+        for pol_name in dict.fromkeys(ev_violated):
+            wc_per_policy_flags[pol_name] = wc_per_policy_flags.get(pol_name, 0) + 1
+    wc_clean_rate = (
+        round((wc_total_scored - wc_flagged_count) / wc_total_scored, 4) if wc_total_scored > 0 else None
+    )
+
     return {
         "arm": arm,
         "within_budget_events": n_total,
@@ -864,6 +926,13 @@ def compute_arm_ledger(
             "parity_pass_count": n_pass,
             "parity_pass_rate": round(n_pass / n_total, 4) if n_total > 0 else 0.0,
             "failure_boundaries": boundaries,
+        },
+        "whitecircle_cleanliness": {
+            "wc_total_scored": wc_total_scored,
+            "wc_flagged_count": wc_flagged_count,
+            "wc_passing_flagged_count": wc_passing_flagged_count,
+            "wc_clean_rate": wc_clean_rate,
+            "wc_per_policy_flags": wc_per_policy_flags,
         },
         "token_efficiency": {
             "frontier_in_cached": in_cached,
@@ -946,6 +1015,10 @@ def compute_target_comparison_ledger(
     targets_reg = build_halo_unfused_targets()
     expected_boundary = targets_reg[target_id].expected_failure_boundary if target_id in targets_reg else ""
 
+    a_wc_clean = arm_a["whitecircle_cleanliness"]["wc_clean_rate"]
+    b_wc_clean = arm_b["whitecircle_cleanliness"]["wc_clean_rate"]
+    c_wc_clean = arm_c["whitecircle_cleanliness"]["wc_clean_rate"]
+
     return {
         "target_id": target_id,
         "budget": budget.to_dict(),
@@ -959,6 +1032,18 @@ def compute_target_comparison_ledger(
             "frontier_tokens_saved_pct_arm_c_vs_arm_a": frontier_saved_pct_c,
             "cost_reduction_multiplier_arm_a_over_arm_b": cost_mult_a_over_b,
             "cost_reduction_multiplier_arm_a_over_arm_c": cost_mult_a_over_c,
+            "arm_a_wc_clean_rate": a_wc_clean,
+            "arm_b_wc_clean_rate": b_wc_clean,
+            "arm_c_wc_clean_rate": c_wc_clean,
+            "arm_b_vs_arm_a_wc_clean_rate_delta": (
+                round(b_wc_clean - a_wc_clean, 4) if (b_wc_clean is not None and a_wc_clean is not None) else None
+            ),
+            "arm_b_vs_arm_c_wc_clean_rate_delta": (
+                round(b_wc_clean - c_wc_clean, 4) if (b_wc_clean is not None and c_wc_clean is not None) else None
+            ),
+            "arm_a_wc_passing_flagged_count": arm_a["whitecircle_cleanliness"]["wc_passing_flagged_count"],
+            "arm_b_wc_passing_flagged_count": arm_b["whitecircle_cleanliness"]["wc_passing_flagged_count"],
+            "arm_c_wc_passing_flagged_count": arm_c["whitecircle_cleanliness"]["wc_passing_flagged_count"],
             "expected_failure_boundary": expected_boundary,
         },
     }
