@@ -1329,6 +1329,7 @@ class LocalInklingCandidateGenerator:
         max_tokens: int = 2048,
         max_cache_len: int = 7168,
         compile_decode_mode: str | None = None,
+        think_cap: int | None = 384,
         use_base_via_disable_adapter: bool = False,
         shared_from: LocalInklingCandidateGenerator | None = None,
         loader_fn: Callable[..., tuple[Any, Any]] | None = None,
@@ -1344,6 +1345,7 @@ class LocalInklingCandidateGenerator:
         self.max_tokens = int(max_tokens)
         self.max_cache_len = int(max_cache_len)
         self.compile_decode_mode = compile_decode_mode
+        self.think_cap = int(think_cap) if think_cap is not None and int(think_cap) > 0 else None
         self.use_base_via_disable_adapter = bool(use_base_via_disable_adapter)
         self.shared_from = shared_from
         self._loader_fn = loader_fn
@@ -1374,16 +1376,19 @@ class LocalInklingCandidateGenerator:
                 merge_adapter=self.merge_adapter,
                 device=self.device,
             )
-            self._generator = gen_cls(
-                model,
-                tokenizer,
-                batch_size=1,
-                temperature=self.temperature,
-                top_p=self.top_p,
-                max_tokens_override=self.max_tokens,
-                max_cache_len=self.max_cache_len,
-                compile_decode_mode=self.compile_decode_mode,
-            )
+            gen_kwargs: dict[str, Any] = {
+                "batch_size": 1,
+                "temperature": self.temperature,
+                "top_p": self.top_p,
+                "max_tokens_override": self.max_tokens,
+                "max_cache_len": self.max_cache_len,
+                "compile_decode_mode": self.compile_decode_mode,
+            }
+            if self.think_cap is not None:
+                gen_kwargs["training_think_cap"] = True
+                gen_kwargs["coder_think_cap"] = self.think_cap
+                gen_kwargs["prescriber_think_cap"] = self.think_cap
+            self._generator = gen_cls(model, tokenizer, **gen_kwargs)
         return self._generator
 
     @staticmethod
