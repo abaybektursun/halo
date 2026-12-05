@@ -1388,6 +1388,8 @@ class LocalInklingCandidateGenerator:
                 gen_kwargs["training_think_cap"] = True
                 gen_kwargs["coder_think_cap"] = self.think_cap
                 gen_kwargs["prescriber_think_cap"] = self.think_cap
+                gen_kwargs["coder_code_cap"] = max(1024, self.max_tokens - self.think_cap)
+                gen_kwargs["prescriber_code_cap"] = max(512, self.max_tokens - self.think_cap)
             self._generator = gen_cls(model, tokenizer, **gen_kwargs)
         return self._generator
 

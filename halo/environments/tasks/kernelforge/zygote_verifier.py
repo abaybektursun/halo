@@ -2692,7 +2692,7 @@ def run_tier3_promotion_checks(
     t0 = time.perf_counter()
     mad_timings: dict[str, dict[str, float]] = {}
     first_inputs: list[Any] | None = None
-    timing_ref = compiled_ref_mod or ref_mod
+    timing_ref = ref_mod if compiled_ref_mod is None else compiled_ref_mod
 
     for label, inp in shape_inputs_map.items():
         if first_inputs is None:
@@ -3000,7 +3000,7 @@ def verify_tiered(
             cand_mod,
             base_inputs,
             seed_fn=seed_mod,
-            ref_fn=compiled_ref_mod or ref_mod,
+            ref_fn=ref_mod if compiled_ref_mod is None else compiled_ref_mod,
             candidate_source=candidate_code,
             l2_flush_buf=l2_flush_buf,
             warmup=warmup_iters,

@@ -712,5 +712,36 @@ class ModelNew(nn.Module):
     assert k_other_mode != k_default_explicit
 
 
+def test_verify_tiered_never_calls_len_on_compiled_ref_mod() -> None:
+    """PyTorch 2.11 OptimizedModule.__len__ raises TypeError when Model has no __len__; avoid bool(compiled_ref_mod)."""
+
+    class _NoLenCompiledProxy:
+        def __init__(self, mod: nn.Module) -> None:
+            self._mod = mod
+
+        def __len__(self) -> int:
+            raise TypeError("Model does not support len()")
+
+        def __call__(self, *args: torch.Tensor) -> torch.Tensor:
+            return self._mod(*args)
+
+    ref_mod = nn.Identity()
+    cand_mod = nn.Identity()
+    x = [torch.randn(16, 16)]
+    res = zv.verify_tiered(
+        candidate_code="import torch\nclass ModelNew(torch.nn.Module):\n    def forward(self, x): return x\n",
+        ref_mod=ref_mod,
+        cand_mod=cand_mod,
+        base_inputs=x,
+        compiled_ref_mod=_NoLenCompiledProxy(ref_mod),
+        max_tier=2,
+        bypass_ast_gate=True,
+        warmup_iters=1,
+        bench_iters=2,
+        require_cuda_hbm=False,
+    )
+    assert res["passed"] is True
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
