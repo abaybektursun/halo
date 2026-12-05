@@ -4312,10 +4312,20 @@ def _masked_flatten_activations(tensor: torch.Tensor, mask: torch.Tensor | None)
 
 
 def _cpu_fp64_top_k_eigvecs(gram: torch.Tensor, rank_k: int, *, target_device: torch.device) -> torch.Tensor | None:
-    """Compute top-k eigenvectors on CPU in fp64 to avoid GPU fp32 cancellation and 1:64 fp64 GPU cliffs."""
+    """Compute top-k eigenvectors in fp64 (on native-FP64 datacenter GPUs when available, else CPU fp64)."""
     k_eff = min(int(rank_k), int(gram.shape[0]) - 1)
     if k_eff <= 0:
         return None
+    use_gpu_fp64 = False
+    if target_device.type == "cuda" and torch.cuda.is_available():
+        with contextlib.suppress(Exception):
+            cap = torch.cuda.get_device_capability(target_device)
+            use_gpu_fp64 = cap in {(8, 0), (9, 0), (10, 0), (10, 3)}
+    if use_gpu_fp64:
+        gram64 = gram.detach().to(device=target_device, dtype=torch.float64)
+        gram64 = 0.5 * (gram64 + gram64.T)
+        _, eigvecs = torch.linalg.eigh(gram64)
+        return eigvecs[:, -k_eff:].to(device=target_device, dtype=torch.float32).contiguous()
     gram_cpu64 = gram.detach().to(device="cpu", dtype=torch.float64)
     gram_cpu64 = 0.5 * (gram_cpu64 + gram_cpu64.T)
     _, eigvecs = torch.linalg.eigh(gram_cpu64)
@@ -5008,14 +5018,15 @@ def main() -> None:
 
     eff_bs_sched = max(1, int(args.train_micro_batch_size)) * max(1, int(args.grad_accum_steps))
     if args.max_epochs_per_round is not None:
-        est_rows_per_round = max(eff_bs_sched, int(args.problems_per_round) * 4)
+        # Include replay + DPO pairs (~6 rows/problem) so cosine LR never decays to 0 before final round.
+        est_rows_per_round = max(eff_bs_sched, int(args.problems_per_round) * 6)
         est_steps_per_round = max(
             1, int(math.ceil(float(args.max_epochs_per_round) * float(est_rows_per_round) / float(eff_bs_sched)))
         )
         eff_steps_per_round = min(int(args.steps_per_round), est_steps_per_round)
     else:
         eff_steps_per_round = int(args.steps_per_round)
-    total_steps = max(2, int(args.num_rounds) * eff_steps_per_round)
+    total_steps = max(4, int(args.num_rounds) * eff_steps_per_round)
     effective_lr = resolve_learning_rate(args.optimizer, args.learning_rate)
     logger.info(
         "Resolved optimizer=%s learning_rate=%.6g total_steps=%d (est_steps_per_round=%d)",
@@ -5043,7 +5054,7 @@ def main() -> None:
                 max_prompts=args.sst_num_prompts,
                 calib_path=sst_calib_path,
                 allow_eval_path_for_test=args.sst_allow_eval_path_for_test,
-                project_weights=True,
+                project_weights=not bool(args.resume_adapter_path),
             )
         else:
             sst_hooks = _install_thm_b3_sst_lora_guard(
