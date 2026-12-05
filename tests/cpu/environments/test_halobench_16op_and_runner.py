@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import torch
 
+from halo.environments.tasks.kernelforge.trajectory_dataset import OptimizationTrajectoryStore
 from scripts.environments.evaluation.benchmark_frontier_vs_kernelforge import (
     ABSTAIN_SENTINEL,
     ARM_NAMES,
@@ -29,6 +30,7 @@ from scripts.environments.evaluation.benchmark_frontier_vs_kernelforge import (
     OpenAIFrontierGenerator,
     ZygoteCandidateEvaluator,
     assert_rediscovery_isolation,
+    build_halobench_prompts,
     main,
     run_halobench_3arm,
     select_tier_b_promotions,
@@ -763,6 +765,437 @@ def test_zygote_evaluator_local_generator_and_cpu_doc_bleed_integration() -> Non
         budget=TIER_A_BUDGET_SPEC,
     )
     assert ok_fla.passed_parity is True
+
+
+# ---------------------------------------------------------------------------
+# 6. v2 Paired Batched 3-Arm Engine Tests: Incumbent Preservation,
+#    Zero-Noise Shared Outer Seed, Parallel Batch Decode & Prompt Alignment
+# ---------------------------------------------------------------------------
+
+
+def test_v2_incumbent_preservation_contrastive_prompt_and_no_tool_alignment() -> None:
+    targets = build_halo_unfused_targets()
+    target = targets["muse_spark_residual_gate"]
+    base_code = target.reference_code.replace("class Model(", "class ModelNew(")
+
+    # 1. Prompt alignment: explicitly forbids tool calls & Triton 3.x API pitfalls while preserving isolation
+    sys_p, usr_p = build_halobench_prompts(
+        targets["inkling2_message_gate"],
+        budget=TIER_A_BUDGET_SPEC,
+        round_idx=0,
+        role="outer_seed",
+    )
+    assert "Do NOT call any tools" in sys_p
+    assert "validate_strategist_plan" not in sys_p
+    assert "tl.tanh" in sys_p and "tl.relu" in sys_p and ".float()" in sys_p
+    assert "Do NOT call any tools" in usr_p
+
+    # 2. Incumbent preservation: passing Round 0 (0.93x) is NEVER clobbered by crashing Round 1 or slower Round 2
+    def _frontier_fn(_t, _seed, _role, _call_idx):
+        code = f"# ROUND0_PASSING_INCUMBENT\n{base_code}"
+        return GenerationResult(
+            text=f"```python\n{code}\n```",
+            code=code,
+            in_uncached=1000,
+            out_tokens=400,
+            latency_s=1.0,
+        )
+
+    def _local_fn(_t, _seed, _arm, call_idx):
+        if call_idx == 0:
+            code = f"# ROUND1_BROKEN_CRASH\n{base_code}"
+        elif call_idx == 1:
+            code = f"# ROUND2_SLOWER_PASS\n{base_code}"
+        elif call_idx == 2:
+            code = f"# ROUND3_FASTER_WINNER\n{base_code}"
+        else:
+            code = f"# ROUND4_FOLLOWUP\n{base_code}"
+        return GenerationResult(
+            text=f"```python\n{code}\n```",
+            code=code,
+            local_tokens=500,
+            latency_s=0.3,
+        )
+
+    def _eval_fn(_t, cand_code, _seed, _call_idx):
+        if "ROUND0_PASSING_INCUMBENT" in cand_code:
+            return EvaluationResult(
+                passed_parity=True,
+                speedup=0.93,
+                verify_s=0.2,
+                diagnostic_xml="<privileged_compiler_feedback>ROUND0_DIAG_0_93X</privileged_compiler_feedback>",
+            )
+        if "ROUND1_BROKEN_CRASH" in cand_code:
+            return EvaluationResult(
+                passed_parity=False,
+                speedup=0.0,
+                verify_s=0.2,
+                diagnostic_xml="<privileged_compiler_feedback>CRASHED_TL_TANH_BUG</privileged_compiler_feedback>",
+                failure_boundary="AttributeError: tl.tanh",
+            )
+        if "ROUND2_SLOWER_PASS" in cand_code:
+            return EvaluationResult(
+                passed_parity=True,
+                speedup=0.80,
+                verify_s=0.2,
+                diagnostic_xml="<privileged_compiler_feedback>SLOWER_0_80X_DIAG</privileged_compiler_feedback>",
+            )
+        return EvaluationResult(
+            passed_parity=True,
+            speedup=1.45,
+            verify_s=0.2,
+            diagnostic_xml="<privileged_compiler_feedback>WINNER_1_45X_DIAG</privileged_compiler_feedback>",
+        )
+
+    local_gen = MockLocalGenerator(_local_fn)
+    ledger = run_halobench_3arm(
+        targets={"muse_spark_residual_gate": target},
+        budget=TIER_A_BUDGET_SPEC,
+        seeds=(42,),
+        arms=("arm_b_frontier_plus_kernelforge_ft",),
+        frontier_generator=MockFrontierGenerator(_frontier_fn),
+        local_ft_generator=local_gen,
+        evaluator=MockCandidateEvaluator(_eval_fn),
+        max_rounds=5,
+    )
+
+    assert len(local_gen.calls) == 4
+    # Round 1 (call 0): refines Round 0 incumbent (0.93x)
+    assert "ROUND0_PASSING_INCUMBENT" in local_gen.calls[0]["user_prompt"]
+    assert "ROUND0_DIAG_0_93X" in local_gen.calls[0]["user_prompt"]
+
+    # Round 2 (call 1): MUST still refine Round 0 incumbent (NEVER clobbered by Round 1 crash!)
+    # AND must include contrastive failure note from Round 1's crash diagnostic.
+    r2_prompt = local_gen.calls[1]["user_prompt"]
+    assert "ROUND0_PASSING_INCUMBENT" in r2_prompt
+    assert "ROUND1_BROKEN_CRASH" not in r2_prompt
+    assert "ROUND0_DIAG_0_93X" in r2_prompt
+    assert "CRASHED_TL_TANH_BUG" in r2_prompt
+    assert "DO NOT repeat this mistake" in r2_prompt
+
+    # Round 3 (call 2): slower Round 2 (0.80x) MUST NOT clobber Round 0 (0.93x) incumbent!
+    r3_prompt = local_gen.calls[2]["user_prompt"]
+    assert "ROUND0_PASSING_INCUMBENT" in r3_prompt
+    assert "ROUND2_SLOWER_PASS" not in r3_prompt
+    assert "SLOWER_0_80X_DIAG" in r3_prompt
+
+    # Round 4 (call 3): faster Round 3 (1.45x) MUST promote to become the new incumbent!
+    r4_prompt = local_gen.calls[3]["user_prompt"]
+    assert "ROUND3_FASTER_WINNER" in r4_prompt
+    assert "WINNER_1_45X_DIAG" in r4_prompt
+    assert "DO NOT repeat this mistake" not in r4_prompt
+
+    arm_b = ledger["targets"]["muse_spark_residual_gate"]["arms"]["arm_b_frontier_plus_kernelforge_ft"]
+    assert arm_b["outcome_quality"]["best_speedup"] == pytest.approx(1.45)
+
+
+def test_v2_share_outer_seed_replays_round0_once_across_all_three_arms(tmp_path: Path) -> None:
+    targets = build_halo_unfused_targets()
+    target = targets["inkling2_topk_router"]
+    base_code = target.reference_code.replace("class Model(", "class ModelNew(")
+
+    def _frontier_fn(_t, seed, role, call_idx):
+        code = f"# FRONTIER_{role}_seed={seed}_call={call_idx}\n{base_code}"
+        return GenerationResult(
+            text=f"```python\n{code}\n```",
+            code=code,
+            in_cached=500 if role == "inner_refine" else 0,
+            in_uncached=4000 if role == "outer_seed" else 1500,
+            out_tokens=900,
+            latency_s=2.5,
+        )
+
+    def _eval_fn(_t, cand_code, _seed, call_idx):
+        if "FRONTIER_outer_seed" in cand_code:
+            return EvaluationResult(
+                passed_parity=True,
+                speedup=1.07 + 0.01 * call_idx,
+                hbm_saved_gib=0.75,
+                verify_s=0.45,
+                diagnostic_xml=f"<diagnostics>R0_EVAL_CALL_{call_idx}</diagnostics>",
+            )
+        return EvaluationResult(
+            passed_parity=True,
+            speedup=1.55,
+            hbm_saved_gib=1.2,
+            verify_s=0.35,
+            diagnostic_xml="<diagnostics>INNER_OK</diagnostics>",
+        )
+
+    fg = MockFrontierGenerator(_frontier_fn)
+    ev = MockCandidateEvaluator(_eval_fn)
+    ann_path = tmp_path / "paired_annotated.jsonl"
+
+    ledger = run_halobench_3arm(
+        targets={"inkling2_topk_router": target},
+        budget=TIER_A_BUDGET_SPEC,
+        seeds=(42, 43),
+        frontier_generator=fg,
+        local_ft_generator=MockLocalGenerator(),
+        local_base_generator=MockLocalGenerator(),
+        evaluator=ev,
+        max_rounds=2,
+        annotated_jsonl_path=ann_path,
+        share_outer_seed=True,
+    )
+
+    assert ledger["runner_metadata"]["share_outer_seed"] is True
+    # Frontier outer_seed called ONCE per seed (2 total across 3 arms!), plus 2 inner_refine calls for Arm A = 4 total.
+    outer_calls = [c for c in fg.calls if c["role"] == "outer_seed"]
+    inner_calls = [c for c in fg.calls if c["role"] == "inner_refine"]
+    assert len(outer_calls) == 2
+    assert len(inner_calls) == 2
+    # Evaluator called ONCE for Round 0 per seed (2) + 1 inner per arm per seed (6) = 8 total (not 12).
+    assert len(ev.calls) == 8
+
+    # Verify all 3 arms received bit-identical Round-0 code, timing, API cost, speedup, and diagnostics per seed.
+    recs = OptimizationTrajectoryStore(ann_path).load_all()
+    for seed_i in (42, 43):
+        r0_recs = [r for r in recs if r.seed == seed_i and r.round_idx == 0]
+        assert len(r0_recs) == 3
+        assert {r.arm for r in r0_recs} == set(ARM_NAMES)
+        assert len({r.candidate_code for r in r0_recs}) == 1
+        assert len({r.speedup_vs_compile for r in r0_recs}) == 1
+        assert len({r.api_usd for r in r0_recs}) == 1
+        assert len({r.api_wait_s for r in r0_recs}) == 1
+        assert len({r.verify_s for r in r0_recs}) == 1
+        assert len({r.elapsed_wall_s for r in r0_recs}) == 1
+        assert len({r.diagnostic_xml for r in r0_recs}) == 1
+
+
+def test_v2_batched_local_search_wallclock_raw_history_and_promotion(tmp_path: Path) -> None:
+    targets = build_halo_unfused_targets()
+    target = targets["muse_spark_residual_gate"]
+    base_code = target.reference_code.replace("class Model(", "class ModelNew(")
+
+    # 1. Direct unit test of LocalInklingCandidateGenerator.generate_batch()
+    class _FakeBatchedLocalGen:
+        def __init__(self) -> None:
+            self.batch_size = 1
+            self.seed = 0
+            self.system_prompt = ""
+            self._toks = 0
+            self.raw_history: dict[tuple[str, str], tuple[str, str, str, dict[str, Any]]] = {}
+            self.seen_batch_sizes: list[int] = []
+
+        def get_generation_summary(self) -> dict[str, Any]:
+            return {"overall": {"total_gen_tokens": self._toks}}
+
+        def __call__(self, prompts: list[str]) -> list[str]:
+            self.seen_batch_sizes.append(self.batch_size)
+            assert self.batch_size == len(prompts)
+            self._toks += 1200
+            outs: list[str] = []
+            for idx, p in enumerate(prompts):
+                out_txt = f"```python\n# BATCH_SLOT_{idx}\n{base_code}\n```"
+                raw_txt = f"<|content_thinking|>Reasoning for slot {idx}<|end_message|><|content_text|>{out_txt}"
+                self.raw_history[(p, out_txt)] = (f"Reasoning for slot {idx}", out_txt, raw_txt, {})
+                outs.append(out_txt)
+            return outs
+
+    fake_gen = _FakeBatchedLocalGen()
+    local_wrap = LocalInklingCandidateGenerator(generator=fake_gen)
+    batch_res = local_wrap.generate_batch(
+        system_prompt="sys",
+        user_prompts=["prompt_0", "prompt_1", "prompt_2", "prompt_3"],
+        seeds=[10, 11, 12, 13],
+        arm="arm_b_frontier_plus_kernelforge_ft",
+        target=target,
+    )
+    assert fake_gen.seen_batch_sizes == [4]
+    assert len(batch_res) == 4
+    assert sum(r.local_tokens for r in batch_res) == 1200
+    batch_lat = batch_res[0].raw_metadata["batch_latency_s"]
+    assert sum(r.latency_s for r in batch_res) == pytest.approx(batch_lat)
+    for idx, res in enumerate(batch_res):
+        assert f"<|content_thinking|>Reasoning for slot {idx}" in res.text
+        assert res.code is not None and f"BATCH_SLOT_{idx}" in res.code
+
+    # 2. End-to-end batched run_halobench_3arm with local_candidates_per_round=4
+    # Round 0 FAILS parity -> Round 1 must run slot 0 as cold-start and slots 1..3 as repairs;
+    # Slot 2 wins at 1.75x -> Round 2 must refine slot 2's winning code across all 4 slots!
+    def _failing_r0_frontier(_t, _seed, _role, _call_idx):
+        code = f"# R0_BROKEN_SEED\n{base_code}"
+        return GenerationResult(
+            text=f"```python\n{code}\n```",
+            code=code,
+            in_uncached=2000,
+            out_tokens=500,
+            latency_s=3.0,
+        )
+
+    class _CountingBatchedLocalGen:
+        def __init__(self) -> None:
+            self.batch_calls: list[dict[str, Any]] = []
+
+        def generate(self, **_kwargs: Any) -> GenerationResult:
+            raise AssertionError("generate() must not be called when generate_batch() is available")
+
+        def generate_batch(
+            self,
+            *,
+            system_prompt: str,
+            user_prompts: list[str],
+            seeds: list[int],
+            arm: str,
+            target: Any,
+        ) -> list[GenerationResult]:
+            call_num = len(self.batch_calls)
+            self.batch_calls.append(
+                {
+                    "system_prompt": system_prompt,
+                    "user_prompts": list(user_prompts),
+                    "seeds": list(seeds),
+                    "arm": arm,
+                }
+            )
+            n = len(user_prompts)
+            batch_decode_s = 2.0  # Single parallel decode batch = 2.0s total (0.5s amortized per slot)
+            out: list[GenerationResult] = []
+            for slot_i in range(n):
+                code = f"# LOCAL_BATCH{call_num}_SLOT{slot_i}\n{base_code}"
+                out.append(
+                    GenerationResult(
+                        text=f"<|content_thinking|>b{call_num}_s{slot_i}<|end_message|>\n```python\n{code}\n```",
+                        code=code,
+                        local_tokens=400,
+                        latency_s=batch_decode_s / n,
+                        raw_metadata={"batch_latency_s": batch_decode_s, "batch_size": n, "batch_slot": slot_i},
+                    )
+                )
+            return out
+
+    def _eval_fn(_t, cand_code, _seed, _call_idx):
+        if "R0_BROKEN_SEED" in cand_code:
+            return EvaluationResult(
+                passed_parity=False,
+                speedup=0.0,
+                verify_s=0.4,
+                diagnostic_xml="<diagnostics>R0_PARITY_FAIL</diagnostics>",
+                failure_boundary="failed_tier=1 parity_fail",
+            )
+        if "LOCAL_BATCH0_SLOT2" in cand_code:
+            return EvaluationResult(
+                passed_parity=True,
+                speedup=1.75,
+                hbm_saved_gib=1.8,
+                verify_s=0.3,
+                diagnostic_xml="<diagnostics>SLOT2_WIN_1_75X</diagnostics>",
+            )
+        if "LOCAL_BATCH0_SLOT1" in cand_code:
+            return EvaluationResult(
+                passed_parity=True,
+                speedup=1.10,
+                hbm_saved_gib=0.5,
+                verify_s=0.3,
+                diagnostic_xml="<diagnostics>SLOT1_PASS_1_10X</diagnostics>",
+            )
+        if "LOCAL_BATCH1_SLOT3" in cand_code:
+            return EvaluationResult(
+                passed_parity=True,
+                speedup=2.05,
+                hbm_saved_gib=2.2,
+                verify_s=0.3,
+                diagnostic_xml="<diagnostics>BATCH1_SLOT3_2_05X</diagnostics>",
+            )
+        return EvaluationResult(
+            passed_parity=False,
+            speedup=0.0,
+            verify_s=0.3,
+            diagnostic_xml="<diagnostics>SLOT_FAIL</diagnostics>",
+            failure_boundary="failed_tier=1 parity_fail",
+        )
+
+    batch_local = _CountingBatchedLocalGen()
+    trace_path = tmp_path / "batched_traces.jsonl"
+    ann_path = tmp_path / "batched_annotated.jsonl"
+    ledger = run_halobench_3arm(
+        targets={"muse_spark_residual_gate": target},
+        budget=TIER_A_BUDGET_SPEC,
+        seeds=(42,),
+        arms=("arm_b_frontier_plus_kernelforge_ft",),
+        frontier_generator=MockFrontierGenerator(_failing_r0_frontier),
+        local_ft_generator=batch_local,
+        evaluator=MockCandidateEvaluator(_eval_fn),
+        max_rounds=3,
+        trace_jsonl_path=trace_path,
+        annotated_jsonl_path=ann_path,
+        local_candidates_per_round=4,
+    )
+
+    assert ledger["runner_metadata"]["local_candidates_per_round"] == 4
+    assert len(batch_local.batch_calls) == 2
+
+    # Round 1 (no passing incumbent yet): slot 0 is cold-start (no Previous candidate), slots 1..3 repair R0_BROKEN_SEED
+    r1_prompts = batch_local.batch_calls[0]["user_prompts"]
+    assert len(r1_prompts) == 4
+    assert "Previous candidate:" not in r1_prompts[0]
+    assert "Cold-Start" in r1_prompts[0]
+    for p in r1_prompts[1:]:
+        assert "R0_BROKEN_SEED" in p
+        assert "R0_PARITY_FAIL" in p
+    assert len(set(r1_prompts)) == 4  # distinct hints per slot
+
+    # Round 2 (slot 2 promoted at 1.75x): ALL 4 slots refine LOCAL_BATCH0_SLOT2 with distinct mutation hints!
+    r2_prompts = batch_local.batch_calls[1]["user_prompts"]
+    assert len(r2_prompts) == 4
+    assert len(set(r2_prompts)) == 4
+    for p in r2_prompts:
+        assert "LOCAL_BATCH0_SLOT2" in p
+        assert "SLOT2_WIN_1_75X" in p
+
+    # All 1 (R0) + 4 (R1) + 4 (R2) = 9 candidates recorded in BOTH trace_jsonl AND annotated_jsonl!
+    trace_events = [
+        json.loads(line)["event"]
+        for line in trace_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line).get("record_type") == "event"
+    ]
+    ann_records = OptimizationTrajectoryStore(ann_path).load_all()
+    assert len(trace_events) == 9
+    assert len(ann_records) == 9
+
+    # Wall-clock charged ONCE per parallel decode batch:
+    # R0: 3.0s api + 0.4s verify = 3.4s
+    # R1: 2.0s batch decode + 4 * 0.3s verify = 3.2s -> cumulative 6.6s
+    # R2: 2.0s batch decode + 4 * 0.3s verify = 3.2s -> cumulative 9.8s
+    arm_b = ledger["targets"]["muse_spark_residual_gate"]["arms"]["arm_b_frontier_plus_kernelforge_ft"]
+    assert arm_b["wall_clock_breakdown"]["candidates_explored"] == 9
+    assert arm_b["wall_clock_breakdown"]["local_decode_s"] == pytest.approx(4.0)  # 2 batches * 2.0s (NOT 16.0s!)
+    assert arm_b["wall_clock_breakdown"]["total_wall_s"] == pytest.approx(9.8)
+    assert arm_b["outcome_quality"]["best_speedup"] == pytest.approx(2.05)
+
+    # 3. CLI flags --share-outer-seed and --local-candidates-per-round 4 work cleanly in --dry-run
+    out_cli = tmp_path / "v2_cli_dry.json"
+    assert (
+        main(
+            [
+                "--run-benchmark",
+                "--dry-run",
+                "--target-ids",
+                "muse_spark_residual_gate",
+                "--seeds",
+                "42",
+                "--max-rounds",
+                "2",
+                "--share-outer-seed",
+                "--local-candidates-per-round",
+                "4",
+                "--out",
+                str(out_cli),
+            ]
+        )
+        == 0
+    )
+    cli_ledger = json.loads(out_cli.read_text(encoding="utf-8"))
+    assert cli_ledger["runner_metadata"]["share_outer_seed"] is True
+    assert cli_ledger["runner_metadata"]["local_candidates_per_round"] == 4
+    # Arm B has 1 (R0) + 4 (R1) = 5 candidates explored
+    assert (
+        cli_ledger["targets"]["muse_spark_residual_gate"]["arms"]["arm_b_frontier_plus_kernelforge_ft"][
+            "wall_clock_breakdown"
+        ]["candidates_explored"]
+        == 5
+    )
 
 
 if __name__ == "__main__":

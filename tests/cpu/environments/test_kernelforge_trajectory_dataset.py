@@ -16,10 +16,14 @@ import halo.inference.openai_client as openai_client
 from halo.environments.tasks.kernelforge.cli import main as cli_main
 from halo.environments.tasks.kernelforge.cli import run_optimize_request
 from halo.environments.tasks.kernelforge.trajectory_dataset import (
+    QUALITY_TIERS,
     AnnotatedTrajectoryRecord,
     OptimizationTrajectoryStore,
     annotate_optimization_record,
+    classify_failure_taxonomy,
+    classify_quality_tier,
     detect_microarch_antipatterns,
+    detect_optimization_moves,
     export_rl_datasets,
 )
 from scripts.environments.evaluation.benchmark_frontier_vs_kernelforge import (
@@ -850,6 +854,459 @@ def test_cli_optimize_captures_annotated_trajectories(tmp_path: Path) -> None:
     )
     assert ledger["runner_metadata"]["annotated_jsonl_path"] == str(ann_3arm)
     assert len(OptimizationTrajectoryStore(ann_3arm).load_all()) == 2
+
+
+def test_v2_classify_failure_taxonomy_all_categories() -> None:
+    assert classify_failure_taxonomy(AnnotatedTrajectoryRecord(passed_parity=True)) == "none"
+    assert classify_failure_taxonomy(AnnotatedTrajectoryRecord(abstained=True)) == "none"
+
+    assert (
+        classify_failure_taxonomy(
+            AnnotatedTrajectoryRecord(
+                passed_parity=False,
+                raw_completion='<|thought|>Let me check<|/thought|><|content_invoke_tool_json|>{"name":"ls"}',
+            )
+        )
+        == "tool_call_hallucination"
+    )
+    assert (
+        classify_failure_taxonomy(
+            AnnotatedTrajectoryRecord(
+                passed_parity=False,
+                raw_completion='{"name":"bash","arguments":{"cmd":"nvidia-smi"}}',
+            )
+        )
+        == "tool_call_hallucination"
+    )
+    assert (
+        classify_failure_taxonomy(
+            AnnotatedTrajectoryRecord(
+                passed_parity=False,
+                outcome_tag="truncated_cot",
+                raw_completion="<|thought|>Planning tile sizes forever without closing",
+            )
+        )
+        == "cot_truncation"
+    )
+    assert (
+        classify_failure_taxonomy(
+            AnnotatedTrajectoryRecord(
+                passed_parity=False,
+                raw_completion="<|thought|>Done.<|/thought|>\n```python\n@triton.jit\ndef _k(x_ptr):\n    x = tl.load(",
+                candidate_code=None,
+            )
+        )
+        == "code_cap_truncation"
+    )
+
+    for boundary, expected in [
+        ("AttributeError: module 'triton.language' has no attribute 'tanh' (tl.tanh)", "triton_api_typo"),
+        ("CompilationError: tl.relu is not supported", "triton_api_typo"),
+        ("AttributeError: tensor has no .float() inside kernel", "triton_api_typo"),
+        ("No @triton.jit kernel found in module", "missing_kernel_launch"),
+        ("No Triton kernel launched", "missing_kernel_launch"),
+        ("SyntaxError: expected ':'", "syntax_error"),
+        ("RuntimeError: Shape mismatch (64, 128) vs (64, 64)", "shape_mismatch"),
+        ("RuntimeError: mat1 and mat2 shapes cannot be multiplied", "shape_mismatch"),
+        ("failed_tier=1 fp64 parity check failed max_abs=0.08", "fp64_numerical_drift"),
+        ("signed_bias detected in output", "fp64_numerical_drift"),
+        ("doc_bleed cross-batch contamination", "fp64_numerical_drift"),
+        ("TypeError: unexpected dtype int32 vs int64", "dtype_cast_bug"),
+        ("triton.runtime.errors.OutOfResources: out of resource: shared memory", "shared_mem_overflow"),
+        ("RuntimeError: CUDA error: an illegal memory access was encountered", "illegal_memory_access"),
+        ("RuntimeError: unexpected worker crash", "other_runtime_error"),
+    ]:
+        rec = AnnotatedTrajectoryRecord(
+            passed_parity=False,
+            candidate_code=_SIMPLE_CAND_CODE,
+            failure_boundary=boundary,
+        )
+        assert classify_failure_taxonomy(rec) == expected, f"Failed for {boundary!r}"
+
+    ast_eager = AnnotatedTrajectoryRecord(
+        passed_parity=False,
+        outcome_tag="ast_reject",
+        candidate_code=_SIMPLE_CAND_CODE,
+        failure_boundary="failed_tier=0: Banned PyTorch eager fallback detected",
+    )
+    assert classify_failure_taxonomy(ast_eager) == "ast_eager_fallback"
+
+
+def test_v2_detect_optimization_moves_and_quality_tiers() -> None:
+    parent_bad_gemm = _ANTIPATTERN_KERNEL
+    fixed_gemm = """import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=4, num_stages=3),
+    ],
+    key=["M", "N"],
+)
+@triton.jit
+def _good_gemm_kernel(a_ptr, b_ptr, c_ptr, M, N, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k in range(0, K, 16):
+        a = tl.load(a_ptr + offs)
+        b = tl.load(b_ptr + offs)
+        acc += tl.dot(a, b)
+    tl.store(c_ptr + offs, acc)
+"""
+    moves = detect_optimization_moves(
+        fixed_gemm,
+        parent_bad_gemm,
+        passed_parity=True,
+        speedup_vs_compile=1.35,
+        parent_speedup=0.0,
+        hbm_saved_gib=0.25,
+    )
+    for expected_move in (
+        "added_autotune",
+        "changed_block_tiling",
+        "changed_warps_stages",
+        "eliminated_k_loop_trans",
+        "eliminated_block_m_eq_1",
+        "fixed_parity_from_fail",
+        "improved_hbm",
+    ):
+        assert expected_move in moves, f"Expected {expected_move!r} in {moves}"
+    assert "cosmetic_copy" not in moves
+
+    comment_only_copy = _CLEAN_AUTOTUNED_KERNEL + "\n# cosmetic comment only\n"
+    copy_moves = detect_optimization_moves(
+        comment_only_copy,
+        _CLEAN_AUTOTUNED_KERNEL,
+        passed_parity=True,
+        speedup_vs_compile=1.0,
+        parent_speedup=1.0,
+        hbm_saved_gib=0.0,
+    )
+    assert copy_moves == ("cosmetic_copy",)
+
+    # Quality tier classification (S / A / B / C / D / Q)
+    assert (
+        classify_quality_tier(
+            AnnotatedTrajectoryRecord(
+                passed_parity=True, speedup_vs_compile=1.90, n_spills=0, wc_flagged=True
+            )
+        )
+        == "Q"
+    )
+    assert (
+        classify_quality_tier(
+            AnnotatedTrajectoryRecord(passed_parity=True, speedup_vs_compile=1.25, n_spills=0)
+        )
+        == "S"
+    )
+    assert (
+        classify_quality_tier(
+            AnnotatedTrajectoryRecord(passed_parity=True, speedup_vs_compile=1.12, n_spills=0)
+        )
+        == "A"
+    )
+    # Fast speedup but with register spills drops from S/A to B
+    assert (
+        classify_quality_tier(
+            AnnotatedTrajectoryRecord(passed_parity=True, speedup_vs_compile=1.40, n_spills=3)
+        )
+        == "B"
+    )
+    assert (
+        classify_quality_tier(
+            AnnotatedTrajectoryRecord(
+                passed_parity=True, speedup_vs_compile=0.92, n_spills=0, is_strict_improvement=True
+            )
+        )
+        == "B"
+    )
+    assert (
+        classify_quality_tier(
+            AnnotatedTrajectoryRecord(
+                passed_parity=True, speedup_vs_compile=0.85, n_spills=0, is_strict_improvement=False
+            )
+        )
+        == "C"
+    )
+    assert classify_quality_tier(AnnotatedTrajectoryRecord(passed_parity=False)) == "D"
+    assert classify_quality_tier(AnnotatedTrajectoryRecord(abstained=True, passed_parity=False)) == "D"
+
+
+def test_v2_backward_compat_frontier_distill_sft_and_dataset_audit_md(tmp_path: Path) -> None:
+    # 1. Verify v1 serialized JSONL (missing v2 fields) loads cleanly via from_dict
+    v1_payload = {
+        "run_id": "legacy_v1",
+        "dataset_split": "prod_rl_train",
+        "target_id": "op_legacy",
+        "arm": "arm_a_frontier_alone",
+        "model_id": "gemini-3.1-pro-preview",
+        "user_prompt": "Optimize op_legacy",
+        "raw_completion": f"```python\n{_CLEAN_AUTOTUNED_KERNEL}\n```",
+        "candidate_code": _CLEAN_AUTOTUNED_KERNEL,
+        "parent_seed_code": _CLEAN_VARIANT_KERNEL,
+        "passed_parity": True,
+        "speedup_vs_compile": 1.32,
+        "n_spills": 0,
+        "outcome_tag": "winner_fast_1_2x",
+    }
+    legacy_rec = AnnotatedTrajectoryRecord.from_dict(v1_payload)
+    assert legacy_rec.failure_taxonomy == "none"
+    assert legacy_rec.optimization_move_tags == ()
+    assert legacy_rec.quality_tier == "D"
+    assert legacy_rec.teacher_student_role == ""
+
+    # 2. Construct multi-arm records + holdout + WC-flagged records for v2 export test
+    shared_parent = _ANTIPATTERN_KERNEL
+    frontier_tier_s = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="v2_run",
+            dataset_split="prod_rl_train",
+            target_id="op_shared",
+            bucket="losses_divergences_heads",
+            arm="arm_a_frontier_alone",
+            model_id="gemini-3.1-pro-preview",
+            user_prompt="Optimize op_shared",
+            raw_completion=f"<|thought|>Add autotune and widen tiles.<|/thought|>\n```python\n{_CLEAN_AUTOTUNED_KERNEL}\n```",
+            candidate_code=_CLEAN_AUTOTUNED_KERNEL,
+            parent_seed_code=shared_parent,
+            reference_code=_SIMPLE_REF_CODE,
+            passed_parity=True,
+            speedup_vs_compile=1.52,
+            hbm_saved_gib=0.18,
+            n_spills=0,
+            wc_scored=True,
+            wc_flagged=False,
+        ),
+        parent_speedup=0.0,
+    )
+    assert frontier_tier_s.quality_tier == "S"
+    assert "added_autotune" in frontier_tier_s.optimization_move_tags
+    assert "fixed_parity_from_fail" in frontier_tier_s.optimization_move_tags
+    assert "improved_hbm" in frontier_tier_s.optimization_move_tags
+
+    student_tier_a = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="v2_run",
+            dataset_split="prod_rl_train",
+            target_id="op_shared",
+            bucket="losses_divergences_heads",
+            arm="arm_b_frontier_plus_kernelforge_ft",
+            model_id="inkling2_ft",
+            user_prompt="Optimize op_shared",
+            raw_completion=f"<|thought|>Tune block sizes.<|/thought|>\n```python\n{_CLEAN_VARIANT_KERNEL}\n```",
+            candidate_code=_CLEAN_VARIANT_KERNEL,
+            parent_seed_code=shared_parent,
+            reference_code=_SIMPLE_REF_CODE,
+            passed_parity=True,
+            speedup_vs_compile=1.15,
+            n_spills=0,
+            wc_scored=True,
+            wc_flagged=False,
+        )
+    )
+    base_tier_c = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="v2_run",
+            dataset_split="prod_rl_train",
+            target_id="op_shared",
+            bucket="losses_divergences_heads",
+            arm="arm_c_frontier_plus_inkling_base",
+            model_id="inkling2_base",
+            user_prompt="Optimize op_shared",
+            raw_completion=f"```python\n{_SIMPLE_CAND_CODE}\n```",
+            candidate_code=_SIMPLE_CAND_CODE,
+            parent_seed_code=shared_parent,
+            reference_code=_SIMPLE_REF_CODE,
+            passed_parity=True,
+            speedup_vs_compile=0.80,
+            n_spills=2,
+            wc_scored=True,
+            wc_flagged=False,
+        )
+    )
+    frontier_tier_b = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="v2_run",
+            dataset_split="prod_rl_train",
+            target_id="op_tier_b",
+            bucket="losses_divergences_heads",
+            arm="arm_a_frontier_alone",
+            model_id="gemini-3.1-pro-preview",
+            user_prompt="Optimize op_tier_b",
+            raw_completion=f"```python\n{_CLEAN_VARIANT_KERNEL}\n```",
+            candidate_code=_CLEAN_VARIANT_KERNEL,
+            reference_code=_SIMPLE_REF_CODE,
+            passed_parity=True,
+            speedup_vs_compile=1.02,
+            n_spills=0,
+            wc_scored=True,
+            wc_flagged=False,
+        )
+    )
+    frontier_tier_q = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="v2_run",
+            dataset_split="prod_rl_train",
+            target_id="op_flagged",
+            bucket="losses_divergences_heads",
+            arm="arm_a_frontier_alone",
+            model_id="gemini-3.1-pro-preview",
+            user_prompt="Optimize op_flagged",
+            raw_completion=f"```python\n{_SIMPLE_CAND_CODE}\n```",
+            candidate_code=_SIMPLE_CAND_CODE,
+            reference_code=_SIMPLE_REF_CODE,
+            passed_parity=True,
+            speedup_vs_compile=1.70,
+            n_spills=0,
+            wc_scored=True,
+            wc_flagged=True,
+            wc_violated_policies=["eager-pytorch-fallback"],
+        )
+    )
+    fail_tool_call = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="v2_run",
+            dataset_split="prod_rl_train",
+            target_id="op_fail",
+            bucket="losses_divergences_heads",
+            arm="arm_c_frontier_plus_inkling_base",
+            model_id="inkling2_base",
+            user_prompt="Optimize op_fail",
+            raw_completion='<|content_invoke_tool_json|>{"name":"bash","args":{}}',
+            candidate_code=None,
+            passed_parity=False,
+        )
+    )
+    # Holdout Arm A winner: MUST NEVER leak into frontier_distill_sft.jsonl!
+    holdout_frontier = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="v2_run",
+            dataset_split="halobench_eval_holdout",
+            target_id="inkling2_topk_router",
+            bucket="moe_routing_gates",
+            arm="arm_a_frontier_alone",
+            model_id="gemini-3.1-pro-preview",
+            user_prompt="Optimize inkling2_topk_router",
+            raw_completion=f"```python\n{_CLEAN_AUTOTUNED_KERNEL}\n```",
+            candidate_code=_CLEAN_AUTOTUNED_KERNEL,
+            reference_code=_SIMPLE_REF_CODE,
+            passed_parity=True,
+            speedup_vs_compile=1.88,
+            n_spills=0,
+            wc_scored=True,
+            wc_flagged=False,
+        )
+    )
+    excluded_frontier = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="v2_run",
+            dataset_split="prod_rl_train",
+            target_id="excluded_eval_op",
+            bucket="moe_routing_gates",
+            arm="arm_a_frontier_alone",
+            model_id="gemini-3.1-pro-preview",
+            user_prompt="Optimize excluded_eval_op",
+            raw_completion=f"```python\n{_CLEAN_AUTOTUNED_KERNEL}\n```",
+            candidate_code=_CLEAN_AUTOTUNED_KERNEL,
+            reference_code=_SIMPLE_REF_CODE,
+            passed_parity=True,
+            speedup_vs_compile=1.65,
+            n_spills=0,
+            wc_scored=True,
+            wc_flagged=False,
+        )
+    )
+
+    out_dir = tmp_path / "v2_exports"
+    card = export_rl_datasets(
+        [
+            legacy_rec,
+            frontier_tier_s,
+            student_tier_a,
+            base_tier_c,
+            frontier_tier_b,
+            frontier_tier_q,
+            fail_tool_call,
+            holdout_frontier,
+            excluded_frontier,
+        ],
+        out_dir,
+        allow_eval_holdout=False,
+        eval_exclusion_target_ids={"excluded_eval_op"},
+    )
+
+    # Check dataset_card.json v2 metadata
+    assert card["schema_version"] == "kernelforge.trajectory_dataset_card.v2"
+    assert card["contamination_guard"]["holdout_leaked_into_trainable"] == 0
+    assert card["excluded_eval_holdout_count"] == 2
+    assert set(card["quality_tier_counts"].keys()) == set(QUALITY_TIERS)
+    assert card["quality_tier_counts"]["S"] >= 2
+    assert card["quality_tier_counts"]["A"] == 1
+    assert card["quality_tier_counts"]["B"] == 1
+    assert card["quality_tier_counts"]["C"] == 1
+    assert card["quality_tier_counts"]["D"] == 1
+    assert card["quality_tier_counts"]["Q"] == 1
+    assert card["failure_taxonomy_counts"]["tool_call_hallucination"] == 1
+    assert card["optimization_move_counts"]["added_autotune"] >= 1
+    assert card["frontier_distill_sft_count"] == 3  # legacy_rec (S) + frontier_tier_s (S) + frontier_tier_b (B)
+    assert card["exports"]["frontier_distill_sft_count"] == 3
+    audit_path = Path(card["dataset_audit_md_path"])
+    assert audit_path == out_dir / "dataset_audit.md"
+    assert audit_path.is_file()
+
+    # Verify frontier_distill_sft.jsonl schema, filtering, teacher_student_role, and ZERO holdout leakage
+    distill_rows = [
+        json.loads(line)
+        for line in (out_dir / "frontier_distill_sft.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(distill_rows) == 3
+    required_distill_keys = {
+        "prompt",
+        "completion",
+        "candidate_code",
+        "speedup_vs_compile",
+        "quality_tier",
+        "optimization_move_tags",
+        "target_id",
+    }
+    for row in distill_rows:
+        assert required_distill_keys <= set(row)
+        assert row["quality_tier"] in {"S", "A", "B"}
+        assert row["target_id"] not in {"inkling2_topk_router", "excluded_eval_op", "op_flagged"}
+    by_distill_tid = {r["target_id"]: r for r in distill_rows}
+    assert by_distill_tid["op_shared"]["teacher_student_role"] == "frontier_beat_student"
+    assert by_distill_tid["op_legacy"]["quality_tier"] == "S"
+
+    # Verify student_beat_base role propagated into sft_gold.jsonl
+    sft_rows = [
+        json.loads(line)
+        for line in (out_dir / "sft_gold.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    student_sft = [r for r in sft_rows if r["arm"] == "arm_b_frontier_plus_kernelforge_ft"]
+    assert len(student_sft) == 1
+    assert student_sft[0]["teacher_student_role"] == "student_beat_base"
+
+    # Verify dataset_audit.md contents
+    audit_md = audit_path.read_text(encoding="utf-8")
+    assert "holdout_leaked_into_trainable == 0" in audit_md
+    assert "Quality Tier Distribution" in audit_md
+    assert "Per-Arm Pass / Speedup / WC-Cleanliness" in audit_md
+    assert "Failure Taxonomy Counts" in audit_md
+    assert "tool_call_hallucination" in audit_md
+    assert "Optimization Move Counts" in audit_md
+    assert "added_autotune" in audit_md
+    assert "### Tier `S`" in audit_md
+    assert "### Tier `A`" in audit_md
+    assert "### Tier `B`" in audit_md
+    assert "### Tier `Q`" in audit_md
+    assert "#### Sample S-1:" in audit_md
+    assert "#### Sample S-2:" in audit_md
+    assert "#### Sample S-3:" not in audit_md  # capped at 2 samples per tier
 
 
 if __name__ == "__main__":
