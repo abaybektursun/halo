@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import inspect
 import json
 import logging
@@ -905,6 +906,40 @@ class LocalInklingGenerator:
     def set_seed(self, seed: int) -> None:
         self.seed = int(seed)
 
+    def release_decode_caches(self) -> int:
+        """Explicitly tear down any StaticCache / decode caches attached to the model before SDPG backward (v2.1 #18)."""
+        released = 0
+        seen_ids: set[int] = set()
+        roots: list[Any] = [self, self.model]
+        if hasattr(self.model, "base_model"):
+            roots.append(self.model.base_model)
+            if hasattr(self.model.base_model, "model"):
+                roots.append(self.model.base_model.model)
+        if hasattr(self.model, "get_base_model") and callable(self.model.get_base_model):
+            with contextlib.suppress(Exception):
+                roots.append(self.model.get_base_model())
+        cache_attrs = ("_cache", "_static_cache", "static_cache", "past_key_values")
+        for obj in roots:
+            if obj is None or id(obj) in seen_ids:
+                continue
+            seen_ids.add(id(obj))
+            for attr in cache_attrs:
+                val = getattr(obj, attr, None)
+                if val is not None:
+                    with contextlib.suppress(Exception):
+                        if hasattr(val, "reset") and callable(val.reset):
+                            val.reset()
+                    with contextlib.suppress(Exception):
+                        delattr(obj, attr)
+                    if getattr(obj, attr, None) is not None:
+                        with contextlib.suppress(Exception):
+                            setattr(obj, attr, None)
+                    released += 1
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return released
+
     def reset_stats(self) -> None:
         self._role_stats = {
             role: {
@@ -1673,13 +1708,17 @@ def evaluate_general_check(
     mean_acc = (arc_acc + hs_acc) / 2.0
     return {
         "arc_challenge_acc_norm": round(arc_acc, 4),
+        "arc_acc": round(arc_acc, 4),
         "arc_challenge_n": len(mc_results["arc_challenge"]),
         "hellaswag_acc_norm": round(hs_acc, 4),
+        "hellaswag_acc": round(hs_acc, 4),
         "hellaswag_n": len(mc_results["hellaswag"]),
         "gsm8k_heldout_nll": round(gsm_nll, 4),
+        "gsm8k_nll": round(gsm_nll, 4),
         "gsm8k_acc": round(gsm_acc, 4) if gsm_acc is not None else None,
         "gsm8k_n": len(gsm_items),
         "general_check_acc_mean": round(mean_acc, 4),
+        "arc_hs_mean": round(mean_acc, 4),
     }
 
 

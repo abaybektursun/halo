@@ -42,12 +42,26 @@ from halo.environments.tasks.kernelforge.environment import (
     KERNELFORGE_SYSTEM_PROMPT,
     PRESCRIBER_GENERATION_PARAMS,
     PRESCRIBER_LOSS_WEIGHT,
+    CoderOutcome,
     KernelForgeEnvironment,
     PrescriberCoderCollector,
+    PrescriberCoderRolloutBatch,
     _parse_problem_spec,
+    _worker_telemetry_flags,
+    extract_python_source,
+    format_coder_mode_a_prompt,
+    format_coder_mode_a_teacher_prompt,
     format_coder_turn0_prompt,
+    loo_group_advantages,
 )
-from halo.environments.tasks.kernelforge.search_space import NULL_PLAN_ID
+from halo.environments.tasks.kernelforge.search_space import NULL_PLAN_ID, build_prescriber_coder_prefix
+from halo.environments.tasks.kernelforge.v7_reward import (
+    apply_sign_safe_eff_multiplier,
+    compute_complexity_eff_multiplier,
+    compute_v7_refine_reward,
+    compute_v7_sdpg_gate,
+    count_reference_ops,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows
 from halo.log import configure_cli_logging
 from halo.models.gradient_checkpointing_plan import apply_checkpointing_policy
@@ -150,6 +164,415 @@ def collect_round_batches(
             )
         )
     return batches
+
+
+def sample_mode_a_seeds(
+    seed_rows: list[dict[str, Any]],
+    *,
+    count: int,
+    used_seed_ids: set[str],
+    seed: int = 0,
+) -> list[dict[str, Any]]:
+    """Sample ``count`` Mode A seed records stratified across families without immediate repeats."""
+    target_n = max(0, int(count))
+    if target_n == 0 or not seed_rows:
+        return []
+    rng = random.Random(int(seed))
+
+    def _sid(r: dict[str, Any], idx: int) -> str:
+        return str(r.get("seed_id") or r.get("problem_id") or f"seed_{idx}")
+
+    unused = [r for i, r in enumerate(seed_rows) if _sid(r, i) not in used_seed_ids]
+    pool = unused if len(unused) >= target_n else list(seed_rows)
+    if len(unused) < target_n:
+        used_seed_ids.clear()
+
+    by_fam: dict[str, list[dict[str, Any]]] = {}
+    for r in pool:
+        fam = str(r.get("family") or _extract_problem_family(r) or "unknown")
+        by_fam.setdefault(fam, []).append(r)
+    for fam_rows in by_fam.values():
+        rng.shuffle(fam_rows)
+
+    chosen: list[dict[str, Any]] = []
+    fams = sorted(by_fam.keys())
+    rng.shuffle(fams)
+    while len(chosen) < target_n and fams:
+        next_fams: list[str] = []
+        for fam in fams:
+            if len(chosen) >= target_n:
+                break
+            bucket = by_fam[fam]
+            if bucket:
+                rec = bucket.pop()
+                chosen.append(rec)
+                used_seed_ids.add(str(rec.get("seed_id") or rec.get("problem_id") or ""))
+            if bucket:
+                next_fams.append(fam)
+        fams = next_fams
+    return chosen
+
+
+def _estimate_think_tokens(reasoning: str, token_len_fn: Any | None = None) -> int:
+    text = (reasoning or "").strip()
+    if not text:
+        return 0
+    if token_len_fn is not None:
+        with contextlib.suppress(Exception):
+            return int(token_len_fn(text))
+    return max(1, (len(text) + 3) // 4)
+
+
+def collect_mode_a_batches(
+    env: KernelForgeEnvironment,
+    seed_records: list[dict[str, Any]],
+    coder_generate_fn: Any,
+    *,
+    coders_per_seed: int = 4,
+    use_v7_reward: bool = True,
+    raw_history: dict[tuple[str, str], tuple[Any, ...]] | None = None,
+    token_len_fn: Any | None = None,
+) -> list[PrescriberCoderRolloutBatch]:
+    """Collect V7.0-MVP Mode A (Seed-to-Speed) rollouts in V5.1's native standalone ``@triton.jit`` format."""
+    if not seed_records:
+        return []
+    n_c = max(1, int(coders_per_seed))
+    arch = env.target_arch
+
+    prepared: list[dict[str, Any]] = []
+    all_prompts: list[str] = []
+    for idx, rec in enumerate(seed_records):
+        spec = _row_to_problem_dict(rec, arch, idx)
+        pid = str(rec.get("problem_id") or spec.get("problem_id") or f"mode_a_{idx}")
+        prefix = str(rec.get("shared_prefix") or "").strip() or build_prescriber_coder_prefix(spec)
+        seed_code = str(rec.get("seed_code") or "").strip()
+        seed_speedup = float(rec.get("seed_speedup_vs_compile", 0.0) or 0.0)
+        seed_n_spills = int(rec.get("seed_n_spills", 0) or 0)
+        seed_tel = str(rec.get("seed_telemetry_xml") or "").strip()
+        seed_ptx = rec.get("seed_ptx_summary") if isinstance(rec.get("seed_ptx_summary"), dict) else {}
+        ref_code = str(rec.get("reference_code") or spec.get("reference_code") or "")
+        n_ops = int(rec.get("n_ops") or count_reference_ops(ref_code))
+
+        prompt = format_coder_mode_a_prompt(
+            prefix,
+            seed_code,
+            seed_telemetry=seed_tel or None,
+            seed_speedup=seed_speedup if seed_speedup > 0.0 else None,
+            seed_n_spills=seed_n_spills,
+            plan=None,
+        )
+        lo = len(all_prompts)
+        all_prompts.extend([prompt] * n_c)
+        prepared.append(
+            {
+                "rec": rec,
+                "spec": spec,
+                "pid": pid,
+                "prefix": prefix,
+                "seed_code": seed_code,
+                "seed_speedup": seed_speedup,
+                "seed_n_spills": seed_n_spills,
+                "seed_tel": seed_tel,
+                "seed_ptx": seed_ptx,
+                "n_ops": n_ops,
+                "prompt": prompt,
+                "slice": (lo, lo + n_c),
+            }
+        )
+
+    all_comps = list(coder_generate_fn(all_prompts)) if all_prompts else []
+    if len(all_comps) != len(all_prompts):
+        raise ValueError(f"Expected {len(all_prompts)} Mode A Coder outputs, got {len(all_comps)}")
+
+    batches: list[PrescriberCoderRolloutBatch] = []
+    for st in prepared:
+        lo, hi = st["slice"]
+        comps = all_comps[lo:hi]
+        spec = st["spec"]
+        pid = st["pid"]
+        prefix = st["prefix"]
+        seed_code = st["seed_code"]
+        seed_speedup = st["seed_speedup"]
+        seed_n_spills = st["seed_n_spills"]
+        seed_tel = st["seed_tel"]
+        seed_ptx = st["seed_ptx"]
+        n_ops = st["n_ops"]
+        prompt = st["prompt"]
+
+        entries: list[dict[str, Any]] = []
+        for j, comp in enumerate(comps):
+            code = extract_python_source(comp) or comp
+            ver = env.verify_source_for_spec(spec, code)
+            rb = dict(env._compute_breakdown_from_result(spec, ver))
+            _, flags = _worker_telemetry_flags(ver, arch)
+
+            ast_ok = bool(ver.get("ast_passed", False))
+            corr_ok = bool(ver.get("correctness_passed", False))
+            crashed = bool(ver.get("crashed", False) or ver.get("timed_out", False))
+            kms = ver.get("kernels_metadata") or []
+            n_spills = sum(int(km.get("n_spills", 0) or 0) for km in kms) if kms else int(flags.get("n_spills", 0))
+            has_v4_ld = any(
+                int((km.get("ptx") or {}).get("ld_global_v4_count", 0) or 0) > 0
+                or float((km.get("ptx") or {}).get("vec4_load_ratio", 0.0) or 0.0) >= 0.25
+                for km in kms
+            )
+
+            cand_ms = (ver.get("candidate_timing") or {}).get("median_ms")
+            compile_ms = (ver.get("compile_timing") or {}).get("median_ms")
+            eager_ms = (ver.get("eager_timing") or {}).get("median_ms")
+            base_candidates = [float(t) for t in (compile_ms, eager_ms) if t is not None and float(t) > 0.0]
+            base_ms = min(base_candidates) if base_candidates else None
+            if base_ms is not None and cand_ms is not None and float(cand_ms) > 0.0:
+                speedup_vs_base = base_ms / float(cand_ms)
+            else:
+                speedup_vs_base = float(rb.get("speedup_vs_compile", 0.0))
+
+            seed_ms = ver.get("seed_median_ms") or seed_ptx.get("candidate_ms")
+            if seed_ms is None and compile_ms is not None and float(compile_ms) > 0.0 and seed_speedup > 0.0:
+                seed_ms = float(compile_ms) / float(seed_speedup)
+            seed_speedup_vs_base = (
+                (base_ms / float(seed_ms))
+                if (base_ms is not None and seed_ms is not None and float(seed_ms) > 0.0)
+                else seed_speedup
+            )
+
+            hist_val = (raw_history or {}).get((prompt, comp))
+            reasoning_txt = str(hist_val[0] or "") if hist_val else ""
+            think_toks = _estimate_think_tokens(reasoning_txt, token_len_fn=token_len_fn)
+
+            if use_v7_reward:
+                v7_bd = compute_v7_refine_reward(
+                    ast_passed=ast_ok,
+                    correctness_passed=corr_ok,
+                    crashed=crashed,
+                    timed_out=bool(ver.get("timed_out", False)),
+                    cand_code=code,
+                    seed_code=seed_code,
+                    paired_log2_speedups=ver.get("paired_log2_speedups"),
+                    seed_times_ms=ver.get("seed_times_ms"),
+                    cand_times_ms=ver.get("cand_times_ms"),
+                    seed_ms=float(seed_ms) if seed_ms is not None else None,
+                    cand_ms=float(cand_ms) if cand_ms is not None else None,
+                    speedup_vs_base=speedup_vs_base,
+                    seed_speedup_vs_base=seed_speedup_vs_base,
+                    s_min_cand=ver.get("s_min_cand"),
+                    s_min_seed=ver.get("s_min_seed"),
+                    hbm_ref_bytes=ver.get("hbm_ref_bytes"),
+                    hbm_cand_bytes=ver.get("hbm_cand_bytes"),
+                    n_spills=n_spills,
+                    has_v4_ld=has_v4_ld,
+                    n_ops=n_ops,
+                    think_tokens=think_toks,
+                    mode="A",
+                )
+                eff_reward = float(v7_bd.r_final)
+                rb.update(
+                    {
+                        "v7_reward": True,
+                        "task_mode": "mode_a",
+                        "r_refine": v7_bd.r_refine,
+                        "r_final": v7_bd.r_final,
+                        "m_eff": v7_bd.m_eff,
+                        "g_rel": v7_bd.g_rel,
+                        "median_d": v7_bd.median_d,
+                        "delta_noise": v7_bd.delta_noise,
+                        "is_ast_copy": v7_bd.is_ast_copy,
+                        "v7_status": v7_bd.status,
+                        "n_ops": n_ops,
+                        "think_tokens": think_toks,
+                    }
+                )
+                flags["g_rel"] = v7_bd.g_rel
+                flags["is_ast_copy"] = v7_bd.is_ast_copy
+                flags["m_eff"] = v7_bd.m_eff
+            else:
+                eff_reward = float(rb.get("reward", 0.0))
+
+            flags["task_mode"] = "mode_a"
+            flags["n_ops"] = n_ops
+            feedback_xml = str(ver.get("privileged_feedback", "")).strip()
+            if not feedback_xml:
+                feedback_xml = (
+                    f"<privileged_compiler_feedback arch={arch!r}>\n"
+                    f"status={flags['bottleneck_regime']}\n"
+                    "</privileged_compiler_feedback>"
+                )
+            teacher_prompt = format_coder_mode_a_teacher_prompt(
+                prefix,
+                feedback_xml,
+                seed_code,
+                seed_telemetry=seed_tel or None,
+                seed_speedup=seed_speedup if seed_speedup > 0.0 else None,
+                seed_n_spills=seed_n_spills,
+                plan=None,
+            )
+            entries.append(
+                {
+                    "coder_id": f"ma_t0_c{j}",
+                    "comp": comp,
+                    "code": code,
+                    "ver": ver,
+                    "rb": rb,
+                    "flags": flags,
+                    "teacher_prompt": teacher_prompt,
+                    "reward": eff_reward,
+                }
+            )
+
+        advs, _ = loo_group_advantages([e["reward"] for e in entries])
+        coders_out: list[CoderOutcome] = []
+        for e, adv in zip(entries, advs, strict=True):
+            ast_ok = bool(e["ver"].get("ast_passed", False))
+            corr_ok = bool(e["ver"].get("correctness_passed", False))
+            if use_v7_reward:
+                g_rel = float(e["rb"].get("g_rel", 0.0))
+                is_copy = bool(e["rb"].get("is_ast_copy", False))
+                gate = 1 if compute_v7_sdpg_gate(adv, g_rel, passed=(ast_ok and corr_ok), is_ast_copy=is_copy) else 0
+            else:
+                gate = 1 if (adv > 0.0 and ast_ok and corr_ok) else 0
+            coders_out.append(
+                CoderOutcome(
+                    coder_id=e["coder_id"],
+                    slot_id=f"mode_a_{NULL_PLAN_ID}",
+                    turn=0,
+                    layout_family="mode_a_seed_to_speed",
+                    norm_group=(pid, "mode_a", "coder", 0),  # type: ignore[arg-type]
+                    loss_weight=CODER_LOSS_WEIGHT,
+                    student_prompt=prompt,
+                    teacher_prompt=e["teacher_prompt"],
+                    completion=e["comp"],
+                    code=e["code"],
+                    reward=float(e["reward"]),
+                    advantage=float(adv),
+                    sdpg_gate=gate,
+                    is_null_plan=True,
+                    verification=e["ver"],
+                    reward_breakdown=e["rb"],
+                    summary_flags=e["flags"],
+                    parent_coder_id=str(st["rec"].get("seed_id") or ""),
+                    delta_reward=round(float(e["reward"]) - float(st["rec"].get("seed_reward", 0.0) or 0.0), 6),
+                )
+            )
+
+        batches.append(
+            PrescriberCoderRolloutBatch(
+                problem_id=pid,
+                shared_prefix=prefix,
+                mode="mode_a",
+                null_plan_mean_reward=sum(c.reward for c in coders_out) / max(1, len(coders_out)),
+                null_plan_best_reward=max((c.reward for c in coders_out), default=-1.0),
+                compile_baseline_reward=0.20,
+                best_turn0_code=seed_code,
+                best_turn0_reward=float(st["rec"].get("seed_reward", 0.0) or 0.0),
+                diag_0=seed_tel or f"seed_speedup={seed_speedup:.3f}x spills={seed_n_spills}",
+                turn1_parent_codes=[seed_code],
+                turn1_parent_rewards=[float(st["rec"].get("seed_reward", 0.0) or 0.0)],
+                turn0_swarm_table_xml="",
+                turn1_swarm_table_xml=None,
+                prescribers=[],
+                coders=coders_out,
+                metrics={
+                    "task_mode": 1.0,
+                    "num_coders": float(len(coders_out)),
+                    "coder_pass_rate": sum(1.0 for c in coders_out if c.verification.get("correctness_passed"))
+                    / max(1, len(coders_out)),
+                    "coder_positive_gate_rate": sum(float(c.sdpg_gate) for c in coders_out) / max(1, len(coders_out)),
+                },
+                parents_have_distinct_rewards=False,
+            )
+        )
+    return batches
+
+
+def normalize_confidence_per_mode(
+    rows: list[dict[str, Any]],
+    *,
+    mode_weights: dict[str, float] | None = None,
+) -> list[dict[str, Any]]:
+    """Normalize active positive ``confidence`` independently per ``task_mode`` to mean ``1.0`` before mode weights.
+
+    Prevents Mode A / Mode B from being starved 4x-16x under a shared global ``confidence_normalizer`` (v2.1 §3.2).
+    """
+    by_mode: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        if float(r.get("sft_weight", 1.0)) <= 0.0 or float(r.get("confidence", 0.0)) <= 0.0:
+            continue
+        mode = str(r.get("task_mode") or "mode_c")
+        by_mode.setdefault(mode, []).append(r)
+
+    weights = mode_weights or {}
+    for mode, m_rows in by_mode.items():
+        mean_c = sum(float(r["confidence"]) for r in m_rows) / max(1, len(m_rows))
+        if mean_c <= 0.0:
+            continue
+        scale = float(weights.get(mode, 1.0)) / mean_c
+        for r in m_rows:
+            r["confidence"] = round(float(r["confidence"]) * scale, 6)
+    return rows
+
+
+def format_step0_debug_report(
+    train_ds: Any,
+    raw_rows: list[dict[str, Any]],
+    tokenizer: Any,
+    *,
+    max_preview_rows: int = 4,
+    max_chars: int = 240,
+) -> str:
+    """Format Step-0 decoded batch & per-(mode, role) weight inspection report (AGENTS.md §5)."""
+    lines: list[str] = []
+    lines.append("=" * 80)
+    lines.append("STEP-0 TRAINING BATCH DEBUG INSPECTION (--print_step0_debug, AGENTS.md §5)")
+    lines.append("=" * 80)
+    n_ds = len(train_ds) if train_ds is not None else 0
+    lines.append(f"Encoded dataset rows: {n_ds} | Raw candidate rows: {len(raw_rows)}")
+
+    # Per-(mode, role) loss weight & confidence breakdown.
+    mr_buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for r in raw_rows:
+        tm = str(r.get("task_mode") or "mode_c")
+        role = str(r.get("role") or "coder")
+        mr_buckets.setdefault((tm, role), []).append(r)
+    lines.append("Per-(mode, role) summary:")
+    for (tm, role), b_rows in sorted(mr_buckets.items()):
+        confs = [float(r.get("confidence", 0.0)) for r in b_rows]
+        lws = [float(r.get("loss_weight", 0.0)) for r in b_rows]
+        gates = sum(1 for r in b_rows if int(r.get("sdpg_gate", 0)) == 1)
+        lines.append(
+            f"  ({tm}, {role}): n={len(b_rows)} gates={gates} "
+            f"conf_mean={sum(confs)/max(1,len(confs)):.4f} conf_range=[{min(confs):.4f},{max(confs):.4f}] "
+            f"loss_weight_mean={sum(lws)/max(1,len(lws)):.4f}"
+        )
+
+    lines.append("-" * 80)
+    n_prev = min(max_preview_rows, n_ds)
+    for i in range(n_prev):
+        row_enc = train_ds[i]
+        inp_ids = list(row_enc.get("input_ids") or [])
+        labels = list(row_enc.get("labels") or [])
+        active_label_ids = [int(t) for t in labels if int(t) != LABEL_IGNORE_INDEX]
+        raw_meta = raw_rows[i] if i < len(raw_rows) else {}
+        try:
+            inp_preview = tokenizer.decode(inp_ids[:96], skip_special_tokens=False)
+            lbl_preview = tokenizer.decode(active_label_ids[:96], skip_special_tokens=False)
+        except Exception:
+            inp_preview = str(inp_ids[:24])
+            lbl_preview = str(active_label_ids[:24])
+        inp_preview = inp_preview.replace("\n", "\\n")[:max_chars]
+        lbl_preview = lbl_preview.replace("\n", "\\n")[:max_chars]
+        lines.append(
+            f"[Row {i}] id={raw_meta.get('id', '?')} mode={raw_meta.get('task_mode', 'mode_c')} "
+            f"role={raw_meta.get('role', '?')} turn={raw_meta.get('turn', 0)} "
+            f"adv={float(raw_meta.get('advantage', 0.0)):.4f} sdpg_gate={raw_meta.get('sdpg_gate', '?')} "
+            f"conf={float(row_enc.get('confidence', raw_meta.get('confidence', 0.0))):.4f} "
+            f"opd_w={float(row_enc.get('opd_weight', 1.0)):.2f} sft_w={float(row_enc.get('sft_weight', 1.0)):.2f} "
+            f"pair_role={int(row_enc.get('pair_role', 0))}"
+        )
+        lines.append(f"  input_ids_len={len(inp_ids)} | labels!=-100_count={len(active_label_ids)}")
+        lines.append(f"  input_preview:  {inp_preview}")
+        lines.append(f"  labels_preview: {lbl_preview}")
+    lines.append("=" * 80)
+    return "\n".join(lines)
 
 
 def _coder_ver_summary(c: Any) -> dict[str, Any]:
@@ -993,8 +1416,9 @@ def role_stratified_energy_is_subsample(
     min_total_rows: int = 4,
     min_rows_to_subsample: int = 16,
     seed: int = 0,
+    stratify_by_mode: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Role-stratified Energy-IS subsampling weighted by ``|advantage|`` independently across Prescriber and Coder,
+    """(Mode, Role)-stratified Energy-IS subsampling weighted by ``|advantage|`` independently across strata,
     preserving any ``(pair_role=+1, pair_role=-1)`` DPO pairs atomically."""
     # Separate DPO losers so sampling acts on positive rows and keeps paired losers attached to kept winners.
     dpo_losers_by_pid: dict[str, list[dict[str, Any]]] = {}
@@ -1006,54 +1430,74 @@ def role_stratified_energy_is_subsample(
         else:
             positive_rows.append(r)
 
+    distinct_modes = {str(r.get("task_mode") or "mode_c") for r in positive_rows if r.get("task_mode")}
+    use_mode_strata = bool(stratify_by_mode or len(distinct_modes) >= 2)
+
+    def _stratum_key(r: dict[str, Any]) -> str:
+        role = str(r.get("role", "coder"))
+        if use_mode_strata:
+            tm = str(r.get("task_mode") or "mode_c")
+            return f"{tm}:{role}"
+        return role
+
     n_in = len(positive_rows)
     frac = float(keep_frac)
     if n_in == 0 or frac >= 1.0 or n_in < int(min_rows_to_subsample) or n_in <= int(min_total_rows):
         by_role: dict[str, dict[str, int]] = {}
+        by_mode_role: dict[str, dict[str, int]] = {}
         for r in rows:
             role = str(r.get("role", "coder"))
             entry = by_role.setdefault(role, {"input": 0, "kept": 0})
             entry["input"] += 1
             entry["kept"] += 1
-        return list(rows), {
+            if use_mode_strata:
+                sk = _stratum_key(r)
+                me = by_mode_role.setdefault(sk, {"input": 0, "kept": 0})
+                me["input"] += 1
+                me["kept"] += 1
+        out_stats: dict[str, Any] = {
             "keep_frac": frac,
             "input_rows": len(rows),
             "kept_rows": len(rows),
             "bypassed": True,
             "by_role": by_role,
         }
+        if use_mode_strata:
+            out_stats["by_mode_role"] = by_mode_role
+        return list(rows), out_stats
     if frac <= 0.0:
         raise ValueError(f"energy_is_keep_frac must be in (0, 1], got {keep_frac}")
 
     grouped: dict[str, list[dict[str, Any]]] = {}
     for r in positive_rows:
-        grouped.setdefault(str(r.get("role", "coder")), []).append(r)
+        grouped.setdefault(_stratum_key(r), []).append(r)
 
-    # Determine per-role keep targets with per-role floor and overall min_total_rows floor.
+    # Determine per-stratum keep targets with per-stratum floor and overall min_total_rows floor.
     targets: dict[str, int] = {}
-    for role, r_rows in grouped.items():
+    for stratum, r_rows in grouped.items():
         n_r = len(r_rows)
         floor_r = min(n_r, max(1, int(min_rows_per_role)))
-        targets[role] = min(n_r, max(floor_r, int(math.ceil(n_r * frac))))
+        targets[stratum] = min(n_r, max(floor_r, int(math.ceil(n_r * frac))))
 
     min_tot = min(n_in, max(1, int(min_total_rows)))
     while sum(targets.values()) < min_tot:
-        candidates = [role for role, r_rows in grouped.items() if targets[role] < len(r_rows)]
+        candidates = [st for st, r_rows in grouped.items() if targets[st] < len(r_rows)]
         if not candidates:
             break
-        # Top up the role with the most remaining slack first.
-        best_role = max(candidates, key=lambda role: len(grouped[role]) - targets[role])
-        targets[best_role] += 1
+        # Top up the stratum with the most remaining slack first.
+        best_st = max(candidates, key=lambda st: len(grouped[st]) - targets[st])
+        targets[best_st] += 1
 
     kept_rows: list[dict[str, Any]] = []
+    by_stratum_stats: dict[str, dict[str, int]] = {}
     by_role_stats: dict[str, dict[str, int]] = {}
-    for role_idx, role in enumerate(sorted(grouped)):
-        r_rows = grouped[role]
-        k = targets[role]
+    for s_idx, stratum in enumerate(sorted(grouped)):
+        r_rows = grouped[stratum]
+        k = targets[stratum]
         if k >= len(r_rows):
             chosen = list(r_rows)
         else:
-            rng = random.Random(int(seed) + 10007 * (role_idx + 1))
+            rng = random.Random(int(seed) + 10007 * (s_idx + 1))
             energies = [abs(float(r.get("advantage", 0.0))) for r in r_rows]
             if max(energies, default=0.0) <= 0.0:
                 weights = [max(1e-6, float(r.get("confidence", 1.0))) for r in r_rows]
@@ -1068,7 +1512,11 @@ def role_stratified_energy_is_subsample(
             chosen_indices = sorted(idx for _, idx in scored[:k])
             chosen = [r_rows[idx] for idx in chosen_indices]
         kept_rows.extend(chosen)
-        by_role_stats[role] = {"input": len(r_rows), "kept": len(chosen)}
+        by_stratum_stats[stratum] = {"input": len(r_rows), "kept": len(chosen)}
+        role_name = stratum.split(":", 1)[1] if (use_mode_strata and ":" in stratum) else stratum
+        re_entry = by_role_stats.setdefault(role_name, {"input": 0, "kept": 0})
+        re_entry["input"] += len(r_rows)
+        re_entry["kept"] += len(chosen)
 
     # Re-attach DPO loser rows whose paired winner survived subsampling.
     if dpo_losers_by_pid:
@@ -1082,13 +1530,16 @@ def role_stratified_energy_is_subsample(
                     used_loser_keys.add(key)
         kept_rows.extend(attached)
 
-    return kept_rows, {
+    res_stats: dict[str, Any] = {
         "keep_frac": frac,
         "input_rows": len(rows),
         "kept_rows": len(kept_rows),
         "bypassed": False,
         "by_role": by_role_stats,
     }
+    if use_mode_strata:
+        res_stats["by_mode_role"] = by_stratum_stats
+    return kept_rows, res_stats
 
 
 def assemble_round_training_rows(
@@ -1098,6 +1549,7 @@ def assemble_round_training_rows(
     energy_is_keep_frac: float = 0.5,
     max_replay_fraction: float = 0.30,
     seed: int = 0,
+    stratify_by_mode: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """Run Energy-IS subsampling on on-policy ``round_rows`` FIRST, then sample replay against the
     surviving ``kept_round_rows`` (before admitting ``round_rows``) so final replay fraction stays
@@ -1106,6 +1558,7 @@ def assemble_round_training_rows(
         round_rows,
         keep_frac=energy_is_keep_frac,
         seed=seed,
+        stratify_by_mode=stratify_by_mode,
     )
     replay_rows = replay_buffer.sample(kept_round_rows, max_fraction=max_replay_fraction, seed=seed)
     replay_admitted = replay_buffer.add_many(round_rows)
@@ -1892,9 +2345,15 @@ def batches_to_self_distill_rows(
     enable_dpo_pairs: bool = False,
     concise_dpo: bool = True,
     concise_rc_bonus: float = 1.20,
+    v7_refine_reward: bool = False,
+    mode_weights: dict[str, float] | None = None,
+    token_len_fn: Any | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Build strictly-verified Halo self_distill rows + offline trajectories with ZERO failure/fallback leakage."""
     del min_fallback_rows  # Retained in signature for CLI/API compatibility; failed/un-gated rows are NEVER injected.
+    # Under v2.1 V7.0-MVP reward, fixed-char Concise-DPO and fixed-char concise bonus are ALWAYS OFF.
+    eff_concise_dpo = False if v7_refine_reward else bool(concise_dpo)
+    eff_concise_rc_bonus = 1.0 if v7_refine_reward else float(concise_rc_bonus)
     selected: list[dict[str, Any]] = []
     offline_trajs: list[dict[str, Any]] = []
     _, _, sample_msgs_by_id = build_coder_scoring_samples(batches, raw_history)
@@ -1919,6 +2378,8 @@ def batches_to_self_distill_rows(
     concise_dpo_pairs_created = 0
     isdpo_zero_opd_rows = 0
     rejected_failed_coders = 0
+    v7_ast_copy_rejected = 0
+    v7_zero_g_rel_rejected = 0
     fast_1_0 = 0
     fast_1_2 = 0
     rewards_all: list[float] = []
@@ -1938,6 +2399,9 @@ def batches_to_self_distill_rows(
         return r_txt, c_txt, raw_t, forced
 
     for b in batches:
+        batch_mode_raw = str(getattr(b, "mode", "") or "").strip().lower()
+        task_mode = "mode_a" if batch_mode_raw == "mode_a" else ("mode_b" if batch_mode_raw == "mode_b" else "mode_c")
+        mode_letter = "A" if task_mode == "mode_a" else ("B" if task_mode == "mode_b" else "C")
         # Prescriber rows: strictly require sdpg_gate == 1, valid raw JSON, non-fallback, plan_valid, advantage > 0.
         for p in b.prescribers:
             total_prescribers += 1
@@ -1985,7 +2449,11 @@ def batches_to_self_distill_rows(
             gate_wins += 1
             prescriber_gate_wins += 1
             prescriber_selected += 1
-            eos_bonus_p = _natural_eos_concise_bonus(reasoning, final_text, raw_txt, forced_think_cap=forced_cap)
+            eos_bonus_p = (
+                1.0
+                if v7_refine_reward
+                else _natural_eos_concise_bonus(reasoning, final_text, raw_txt, forced_think_cap=forced_cap)
+            )
             conf = _compute_role_confidence(
                 PRESCRIBER_LOSS_WEIGHT,
                 float(p.advantage),
@@ -2008,10 +2476,12 @@ def batches_to_self_distill_rows(
                         "problem_id": b.problem_id,
                         "role": "prescriber",
                         "turn": p.turn,
+                        "task_mode": task_mode,
                         "raw_reward": p.raw_reward,
                         "null_mean": b.null_plan_mean_reward,
                     },
                     meta={
+                        "task_mode": task_mode,
                         "sdpg_gate": int(p.sdpg_gate),
                         "advantage": float(p.advantage),
                         "reward": float(p.raw_reward),
@@ -2106,7 +2576,7 @@ def batches_to_self_distill_rows(
             if not final_text.strip():
                 if (
                     enable_dpo_pairs
-                    and concise_dpo
+                    and eff_concise_dpo
                     and not (is_wc_flagged and whitecircle_filter)
                     and reasoning.strip()
                     and len(reasoning) <= _MAX_DPO_LOSER_COMPLETION_CHARS
@@ -2122,12 +2592,31 @@ def batches_to_self_distill_rows(
                 "prompt": [{"role": "user", "content": c.student_prompt}],
                 "completion": [{"role": "assistant", "content": final_text}],
             }
-            eff_gate = 0 if (is_wc_flagged and whitecircle_filter) or (not passed) else int(c.sdpg_gate)
+            g_rel_c = float(c.reward_breakdown.get("g_rel", 0.0) or 0.0)
+            is_ast_copy_c = bool(c.reward_breakdown.get("is_ast_copy", False))
+            if v7_refine_reward and task_mode == "mode_a":
+                if is_ast_copy_c:
+                    v7_ast_copy_rejected += 1
+                elif passed and g_rel_c <= 0.0:
+                    v7_zero_g_rel_rejected += 1
+                eff_gate = (
+                    1
+                    if (
+                        not (is_wc_flagged and whitecircle_filter)
+                        and compute_v7_sdpg_gate(
+                            float(c.advantage), g_rel_c, passed=passed, is_ast_copy=is_ast_copy_c
+                        )
+                    )
+                    else 0
+                )
+            else:
+                eff_gate = 0 if (is_wc_flagged and whitecircle_filter) or (not passed) else int(c.sdpg_gate)
 
             offline_trajs.append(
                 {
                     "id": traj_id,
                     "problem_id": b.problem_id,
+                    "task_mode": task_mode,
                     "num_plans": num_plans,
                     "role": "coder",
                     "turn": c.turn,
@@ -2137,6 +2626,7 @@ def batches_to_self_distill_rows(
                     "answer": json.dumps(
                         {
                             "problem_id": b.problem_id,
+                            "task_mode": task_mode,
                             "r_compile": b.compile_baseline_reward,
                             "reward": c.reward,
                         }
@@ -2147,6 +2637,7 @@ def batches_to_self_distill_rows(
                     "ast_passed": ast_ok,
                     "correctness_passed": corr_ok,
                     "speedup_vs_compile": speedup_c,
+                    **({"g_rel": g_rel_c, "is_ast_copy": is_ast_copy_c} if v7_refine_reward else {}),
                     **({"whitecircle": wc_info} if wc_info is not None else {}),
                 }
             )
@@ -2164,7 +2655,7 @@ def batches_to_self_distill_rows(
             # Track all non-empty, bounded-length Coder rollouts for V6 Concise-Kernel DPO pairing.
             if (
                 enable_dpo_pairs
-                and concise_dpo
+                and eff_concise_dpo
                 and not (is_wc_flagged and whitecircle_filter)
                 and (reasoning.strip() or loser_content.strip())
                 and (len(reasoning) + len(loser_content)) <= _MAX_DPO_LOSER_COMPLETION_CHARS
@@ -2184,20 +2675,49 @@ def batches_to_self_distill_rows(
             gate_wins += 1
             coder_gate_wins += 1
             coder_selected += 1
-            speed_mult = _coder_speed_tier_multiplier(speedup_c, n_spills=n_spills)
-            eos_bonus = _natural_eos_concise_bonus(reasoning, final_text, raw_txt, forced_think_cap=forced_cap)
-            concise_mult = _coder_conciseness_multiplier(
-                reasoning,
-                raw_txt,
-                n_spills=n_spills,
-                forced_think_cap=forced_cap,
-                concise_rc_bonus=concise_rc_bonus,
-            )
+            if v7_refine_reward:
+                n_ops_c = int(
+                    c.reward_breakdown.get("n_ops")
+                    or (getattr(c, "summary_flags", None) or {}).get("n_ops")
+                    or count_reference_ops(str(getattr(b, "shared_prefix", "") or ""))
+                )
+                think_toks_c = int(
+                    c.reward_breakdown.get("think_tokens")
+                    if c.reward_breakdown.get("think_tokens") is not None
+                    else _estimate_think_tokens(reasoning, token_len_fn=token_len_fn)
+                )
+                m_eff_c = float(
+                    c.reward_breakdown.get("m_eff")
+                    if c.reward_breakdown.get("m_eff") is not None
+                    else compute_complexity_eff_multiplier(n_ops_c, think_toks_c, mode=mode_letter)
+                )
+                if task_mode == "mode_a":
+                    speed_mult = 1.0 + 0.75 * max(0.0, g_rel_c)
+                    eos_bonus = 1.0
+                    concise_mult = 1.0
+                else:
+                    speed_mult = _coder_speed_tier_multiplier(speedup_c, n_spills=n_spills)
+                    eos_bonus = 1.0
+                    # Sign-safe complexity ratio replaces fixed-char concise multiplier for Mode C.
+                    concise_mult = m_eff_c if adj_reward > 0.0 else 1.0
+                    adj_reward = apply_sign_safe_eff_multiplier(adj_reward, m_eff_c) if "m_eff" not in c.reward_breakdown else adj_reward
+            else:
+                m_eff_c = 1.0
+                speed_mult = _coder_speed_tier_multiplier(speedup_c, n_spills=n_spills)
+                eos_bonus = _natural_eos_concise_bonus(reasoning, final_text, raw_txt, forced_think_cap=forced_cap)
+                concise_mult = _coder_conciseness_multiplier(
+                    reasoning,
+                    raw_txt,
+                    n_spills=n_spills,
+                    forced_think_cap=forced_cap,
+                    concise_rc_bonus=eff_concise_rc_bonus,
+                )
 
             is_plan_coder = (
                 (not bool(getattr(c, "is_null_plan", False)))
                 and slot_key != NULL_PLAN_ID
                 and (not slot_key.startswith(f"turn1_{NULL_PLAN_ID}"))
+                and task_mode == "mode_c"
             )
             beats_null = null_failed or (
                 null_best_reward is not None and adj_reward >= float(null_best_reward) + 0.05
@@ -2212,7 +2732,7 @@ def batches_to_self_distill_rows(
                 confidence_power=confidence_power,
                 tier_multiplier=native_tier,
             )
-            if isdpo_routing and int(c.turn) == 0 and speedup_c >= 1.0 and int(n_spills) == 0:
+            if isdpo_routing and int(c.turn) == 0 and speedup_c >= 1.0 and int(n_spills) == 0 and task_mode == "mode_c":
                 native_opd_weight = 0.0
                 isdpo_zero_opd_rows += 1
             else:
@@ -2234,11 +2754,13 @@ def batches_to_self_distill_rows(
                     "problem_id": b.problem_id,
                     "role": "coder",
                     "turn": c.turn,
+                    "task_mode": task_mode,
                     "r_compile": b.compile_baseline_reward,
                     "reward": adj_reward,
                     "speedup_vs_compile": speedup_c,
                 },
                 meta={
+                    "task_mode": task_mode,
                     "sdpg_gate": eff_gate,
                     "advantage": float(c.advantage),
                     "reward": adj_reward,
@@ -2246,6 +2768,8 @@ def batches_to_self_distill_rows(
                     "speed_tier_multiplier": float(speed_mult),
                     "natural_eos_bonus": float(eos_bonus),
                     "concise_rc_multiplier": float(concise_mult),
+                    "m_eff": float(m_eff_c),
+                    "g_rel": float(g_rel_c),
                     "reasoning_chars": len(reasoning),
                     "n_spills": int(n_spills),
                     "speedup_vs_compile": float(speedup_c),
@@ -2451,7 +2975,7 @@ def batches_to_self_distill_rows(
         # zero-spill passing winner against a same-prompt Priority-1 truncated AST-fail or Priority-2 verbose loser.
         if (
             enable_dpo_pairs
-            and concise_dpo
+            and eff_concise_dpo
             and (not problem_has_dpo_pair)
             and batch_native_coder_winners
             and batch_concise_dpo_candidates
@@ -2588,6 +3112,9 @@ def batches_to_self_distill_rows(
                 paired_coder_ids.add(str(c_w.coder_id))
                 paired_coder_ids.add(str(c_l.coder_id))
 
+    if v7_refine_reward:
+        normalize_confidence_per_mode(selected, mode_weights=mode_weights)
+
     wc_summary: dict[str, Any] | None = None
     if whitecircle_scores is not None:
         wc_summary = {
@@ -2598,6 +3125,13 @@ def batches_to_self_distill_rows(
             "per_policy_flags": wc_policy_hits,
             "per_policy_flag_rates": {k: round(v / max(1, wc_evaluated), 4) for k, v in wc_policy_hits.items()},
         }
+
+    by_task_mode: dict[str, int] = {}
+    for r in selected:
+        if int(r.get("pair_role", 0)) == -1:
+            continue
+        tm = str(r.get("task_mode") or "mode_c")
+        by_task_mode[tm] = by_task_mode.get(tm, 0) + 1
 
     stats: dict[str, Any] = {
         "problems": len(batches),
@@ -2637,6 +3171,13 @@ def batches_to_self_distill_rows(
         "coder_gate_wins": coder_gate_wins,
         "selected_train_rows": len(selected),
     }
+    if v7_refine_reward:
+        stats["v7_refine"] = {
+            "enabled": True,
+            "by_task_mode": by_task_mode,
+            "ast_copy_rejected": v7_ast_copy_rejected,
+            "zero_g_rel_rejected": v7_zero_g_rel_rejected,
+        }
     if wc_summary is not None:
         stats["whitecircle"] = wc_summary
     return selected, offline_trajs, stats
@@ -2867,7 +3408,9 @@ def compute_thm_b3_sst_subspaces(
         if hasattr(mod, "lora_A") and "default" in getattr(mod, "lora_A", {}):
             lora_a = mod.lora_A["default"]
             lora_modules.append((name, lora_a))
-            hook_handles.append(lora_a.register_forward_pre_hook(_make_cov_hook(name)))
+            # Hook parent LoRA wrapper module (NOT lora_a) so inputs are still captured under
+            # `model.disable_adapter()`, where PEFT bypasses lora_A and calls base_layer(x) directly.
+            hook_handles.append(mod.register_forward_pre_hook(_make_cov_hook(name)))
 
     orig_side = tokenizer.padding_side
     orig_use_cache = getattr(getattr(model, "config", None), "use_cache", True)
@@ -2883,8 +3426,13 @@ def compute_thm_b3_sst_subspaces(
             sample_texts.append(txt)
 
     step_bs = max(1, int(batch_size))
+    disable_adapter_ctx = (
+        model.disable_adapter()
+        if hasattr(model, "disable_adapter") and callable(model.disable_adapter)
+        else contextlib.nullcontext()
+    )
     try:
-        with torch.inference_mode():
+        with torch.inference_mode(), disable_adapter_ctx:
             for start in range(0, len(sample_texts), step_bs):
                 enc = tokenizer(
                     sample_texts[start : start + step_bs],
@@ -2986,10 +3534,13 @@ def _prepare_tokenized_train_dataset(
     confidence_power: float,
     micro_batch_size: int = 2,
     seed: int = 0,
+    per_mode_norm: bool = False,
 ) -> tuple[datasets.Dataset | None, _KernelForgeSelfDistillCollator | None]:
     if not raw_rows:
         return None, None
     ordered_rows = order_rows_problem_grouped(raw_rows, micro_batch_size=micro_batch_size, seed=seed)
+    if per_mode_norm:
+        ordered_rows = normalize_confidence_per_mode([dict(r) for r in ordered_rows])
     pos_rows = [r for r in ordered_rows if float(r.get("sft_weight", 1.0)) > 0.0 and float(r.get("confidence", 0.0)) > 0.0]
     norm_src = datasets.Dataset.from_list([{"confidence": float(r["confidence"])} for r in (pos_rows or ordered_rows)])
     norm = confidence_normalizer(norm_src, None, "confidence", confidence_power)
@@ -3035,6 +3586,7 @@ def _prepare_tokenized_train_dataset(
                 "dpo_pair_id": str(row.get("dpo_pair_id", "")),
                 "problem_id": str(row.get("problem_id", "")),
                 "role": str(row.get("role", "")),
+                "task_mode": str(row.get("task_mode", "mode_c")),
                 "turn": int(row.get("turn", 0)),
                 "id": str(row.get("id", "")),
             }
@@ -3052,6 +3604,8 @@ def _prepare_tokenized_train_dataset(
     grouped_encoded = order_rows_problem_grouped(kept_encoded, micro_batch_size=micro_batch_size, seed=seed)
     if not grouped_encoded:
         return None, collator
+    if per_mode_norm:
+        grouped_encoded = normalize_confidence_per_mode(grouped_encoded)
     # Recompute exact normalizer over surviving positive-SFT rows so active mean weight == 1.0.
     surviving_pos = [
         {"confidence": float(r["confidence"])}
@@ -3071,7 +3625,7 @@ def _prepare_tokenized_train_dataset(
             pid_int = dpo_pair_int_map[pkey]
         else:
             pid_int = 0
-        row_clean = {k: v for k, v in r.items() if k not in ("problem_id", "role", "turn", "id", "dpo_pair_id")}
+        row_clean = {k: v for k, v in r.items() if k not in ("problem_id", "role", "task_mode", "turn", "id", "dpo_pair_id")}
         row_clean["dpo_pair_id"] = pid_int
         ds_rows.append(row_clean)
     surviving_ds = datasets.Dataset.from_list(ds_rows)
@@ -3272,6 +3826,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional JSON string mapping family -> initial pass_rate (or {pass_rate, fast12_rate}) for curriculum seeding on resume.",
     )
+    p.add_argument(
+        "--v7_refine_reward",
+        action="store_true",
+        default=False,
+        help="Enable V7.0-MVP v2.1 copy-proof/noise-proof R_refine reward, sign-safe complexity m_eff, per-mode norm, and (mode, role) Energy-IS (forces fixed-char --concise_dpo OFF).",
+    )
+    p.add_argument(
+        "--mode_a_seed_jsonl",
+        default=None,
+        help="Optional harvested Mode A (Seed-to-Speed) seed bank JSONL for V7.0-MVP mixed Mode A + Mode C training.",
+    )
+    p.add_argument(
+        "--mode_a_ratio",
+        type=float,
+        default=0.65,
+        help="Fraction of each round's problems sampled from --mode_a_seed_jsonl (default: 0.65; remainder is Mode C cold replay).",
+    )
+    p.add_argument(
+        "--mode_a_coders_per_seed",
+        type=int,
+        default=4,
+        help="Number of Mode A candidate refinements sampled per seed per round (default: 4).",
+    )
+    p.add_argument(
+        "--print_step0_debug",
+        action="store_true",
+        default=False,
+        help="Print decoded Step-0 input_ids, labels!=-100 preview, advantages, sdpg_gate, and per-(mode, role) loss weights (AGENTS.md §5).",
+    )
     p.add_argument("--seed", type=int, default=100)
     p.add_argument("--output_dir", required=True)
     args = p.parse_args(argv)
@@ -3280,6 +3863,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.null_plan_coders = 2
     if args.plan_to_1shot is None:
         args.plan_to_1shot = bool(args.num_plans > 0)
+    if args.v7_refine_reward:
+        # Locked v2.1 §3.2: fixed-char concise DPO & concise_rc_bonus MUST be OFF when v7 complexity m_eff is active.
+        args.concise_dpo = False
+        args.concise_rc_bonus = 1.0
     return args
 
 
@@ -3422,6 +4009,16 @@ def main() -> None:
         else None
     )
     replay_buffer = VerifiedReplayBuffer(max_reasoning_chars=replay_max_rc)
+    mode_a_seed_rows: list[dict[str, Any]] = load_jsonl_rows(args.mode_a_seed_jsonl) if args.mode_a_seed_jsonl else []
+    used_mode_a_seed_ids: set[str] = set()
+    if mode_a_seed_rows:
+        logger.info(
+            "Loaded %d Mode A (Seed-to-Speed) seeds from %s (mode_a_ratio=%.2f, coders_per_seed=%d).",
+            len(mode_a_seed_rows),
+            args.mode_a_seed_jsonl,
+            float(args.mode_a_ratio),
+            int(args.mode_a_coders_per_seed),
+        )
     family_stats: dict[str, dict[str, float]] = parse_initial_family_stats(args.initial_family_pass_rates)
     resumed_replay, used_problem_ids = seed_resume_replay_and_used_ids(
         replay_buffer,
@@ -3544,6 +4141,9 @@ def main() -> None:
                     with contextlib.suppress(RuntimeError):
                         apply_checkpointing_policy(model, gc_every_n)
                 t_cs = time.perf_counter()
+                gen.release_decode_caches()
+                if args.print_step0_debug:
+                    print(format_step0_debug_report(cold_ds, cold_rows, tokenizer))
                 cold_trainer.train()
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
@@ -3595,10 +4195,30 @@ def main() -> None:
 
         for local_r_idx in range(args.num_rounds):
             r_idx = int(args.round_offset) + local_r_idx
-            if args.adaptive_family_sampling:
+            n_mode_a_target = (
+                int(round(float(args.problems_per_round) * max(0.0, min(1.0, float(args.mode_a_ratio)))))
+                if mode_a_seed_rows
+                else 0
+            )
+            n_mode_c_target = max(0, int(args.problems_per_round) - n_mode_a_target)
+            round_mode_a_seeds = (
+                sample_mode_a_seeds(
+                    mode_a_seed_rows,
+                    count=n_mode_a_target,
+                    used_seed_ids=used_mode_a_seed_ids,
+                    seed=args.seed + r_idx * 1009,
+                )
+                if n_mode_a_target > 0
+                else []
+            )
+            if n_mode_c_target == 0:
+                probs_raw = []
+                family_sampling_weights = {}
+                sampled_family_counts = {}
+            elif args.adaptive_family_sampling:
                 round_train_rows, family_sampling_weights, sampled_family_counts = sample_adaptive_round_problems(
                     train_rows,
-                    count=args.problems_per_round,
+                    count=n_mode_c_target,
                     used_ids=used_problem_ids,
                     family_stats=family_stats,
                     seed=args.seed + r_idx * 997,
@@ -3608,10 +4228,10 @@ def main() -> None:
                     for j, row in enumerate(round_train_rows)
                 ]
             else:
-                start_i = (int(args.problem_offset) + local_r_idx * args.problems_per_round) % len(train_rows)
+                start_i = (int(args.problem_offset) + local_r_idx * max(1, n_mode_c_target)) % len(train_rows)
                 probs_raw = [
                     _row_to_problem_dict(train_rows[(start_i + j) % len(train_rows)], args.target_arch, start_i + j)
-                    for j in range(args.problems_per_round)
+                    for j in range(n_mode_c_target)
                 ]
                 family_sampling_weights = {}
                 sampled_family_counts = {}
@@ -3621,8 +4241,27 @@ def main() -> None:
             gen.set_seed(args.seed + r_idx * 1000)
             gen.raw_history.clear()
             gen.reset_stats()
-            batches = collect_round_batches(collector, probs_raw, gen, chunk_size=len(probs_raw))
-            update_family_stats_ema(family_stats, batches)
+            tok_len_fn = lambda s: len(tokenizer.encode(s, add_special_tokens=False))  # noqa: E731
+            mode_a_batches = (
+                collect_mode_a_batches(
+                    env,
+                    round_mode_a_seeds,
+                    gen,
+                    coders_per_seed=int(args.mode_a_coders_per_seed),
+                    use_v7_reward=bool(args.v7_refine_reward),
+                    raw_history=gen.raw_history,
+                    token_len_fn=tok_len_fn,
+                )
+                if round_mode_a_seeds
+                else []
+            )
+            mode_c_batches = (
+                collect_round_batches(collector, probs_raw, gen, chunk_size=max(1, len(probs_raw)))
+                if probs_raw
+                else []
+            )
+            batches = mode_a_batches + mode_c_batches
+            update_family_stats_ema(family_stats, mode_c_batches)
             round_tok_eff = gen.get_generation_summary()
             wc_scores: dict[str, dict[str, Any]] | None = None
             wc_cfg = str(args.whitecircle_config or "").strip()
@@ -3645,6 +4284,8 @@ def main() -> None:
                 enable_dpo_pairs=float(args.dpo_margin_coef) > 0.0,
                 concise_dpo=bool(args.concise_dpo),
                 concise_rc_bonus=float(args.concise_rc_bonus),
+                v7_refine_reward=bool(args.v7_refine_reward),
+                token_len_fn=tok_len_fn,
             )
             all_trajectories.extend(round_trajs)
             candidate_rows, replay_rows, energy_is_stats, replay_stats = assemble_round_training_rows(
@@ -3653,7 +4294,10 @@ def main() -> None:
                 energy_is_keep_frac=args.energy_is_keep_frac,
                 max_replay_fraction=0.30,
                 seed=args.seed + r_idx,
+                stratify_by_mode=bool(args.v7_refine_reward or mode_a_batches),
             )
+            r_stats["mode_a_seeds_sampled"] = len(round_mode_a_seeds)
+            r_stats["mode_c_problems_sampled"] = len(probs_raw)
             r_stats["replay"] = replay_stats
             r_stats["energy_is"] = energy_is_stats
             r_stats["family_sampling_weights"] = family_sampling_weights
@@ -3683,6 +4327,7 @@ def main() -> None:
                 confidence_power=args.confidence_power,
                 micro_batch_size=max(1, int(args.train_micro_batch_size)),
                 seed=args.seed + r_idx,
+                per_mode_norm=bool(args.v7_refine_reward),
             )
             encoded_rows_cnt = len(train_ds) if train_ds is not None else 0
             flush_pretrain_rollout_telemetry(
@@ -3715,6 +4360,17 @@ def main() -> None:
                     len(candidate_rows),
                 )
             else:
+                # Explicitly tear down StaticCache / decode caches + gc + CUDA empty_cache before SDPG backward (v2.1 #18).
+                released_caches = gen.release_decode_caches()
+                logger.info(
+                    "Round %d pre-SDPG decode cache teardown released %d cache object(s).",
+                    r_idx,
+                    released_caches,
+                )
+                if args.print_step0_debug and local_r_idx == 0:
+                    step0_report = format_step0_debug_report(train_ds, candidate_rows, tokenizer)
+                    logger.info("\n%s", step0_report)
+                    print(step0_report)
                 tokenizer.padding_side = "right"
                 if hasattr(model, "config"):
                     model.config.use_cache = False
@@ -3873,6 +4529,11 @@ def main() -> None:
                 "dpo_gamma": float(args.dpo_gamma),
                 "concise_dpo": bool(args.concise_dpo),
                 "concise_rc_bonus": float(args.concise_rc_bonus),
+                "v7_refine_reward": bool(args.v7_refine_reward),
+                "mode_a_seed_jsonl": args.mode_a_seed_jsonl,
+                "mode_a_ratio": float(args.mode_a_ratio),
+                "mode_a_coders_per_seed": int(args.mode_a_coders_per_seed),
+                "print_step0_debug": bool(args.print_step0_debug),
                 "replay_max_reasoning_chars": int(args.replay_max_reasoning_chars),
                 "cold_start_jsonl": args.cold_start_jsonl,
                 "cold_start_summary": cold_start_summary,

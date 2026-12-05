@@ -109,6 +109,72 @@ def summarize_kernelforge_outcomes(records: list[dict[str, Any]]) -> dict[str, A
     }
 
 
+def _normalize_dtype_str(raw: Any) -> str:
+    s = str(raw or "").strip().lower().replace("torch.", "")
+    if s in ("bf16", "bfloat16"):
+        return "bfloat16"
+    if s in ("fp32", "float32", "float"):
+        return "float32"
+    if s in ("fp16", "float16", "half"):
+        return "float16"
+    return s
+
+
+def _is_gemm_record(rec: dict[str, Any]) -> bool:
+    bc = str(rec.get("bottleneck_class") or "").strip().lower()
+    if bc == "grouped_gemm_epilogue":
+        return True
+    pid = str(rec.get("id") or rec.get("problem_id") or "").lower()
+    fam = str(rec.get("family") or "").lower()
+    gemm_tokens = ("gemm", "matmul", "matrix_multiplication", "swizzled_gemm", "dual_proj_swiglu")
+    return any(tok in pid or tok in fam for tok in gemm_tokens)
+
+
+def _is_fp32_gemm_record(rec: dict[str, Any]) -> bool:
+    if not _is_gemm_record(rec):
+        return False
+    dt = _normalize_dtype_str(rec.get("dtype"))
+    if dt:
+        return dt == "float32"
+    # KernelBench Ring-1 GEMM records are FP32 by default when dtype is omitted.
+    pid = str(rec.get("id") or rec.get("problem_id") or "").lower()
+    fam = str(rec.get("family") or "").lower()
+    return pid.startswith("kb_") or "kernelbench" in fam
+
+
+def summarize_dual_ring1(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute Dual Ring-1 summary separating Full, Memory-Bound / Non-GEMM, and FP32 GEMM subsets."""
+    non_gemm = [r for r in records if not _is_gemm_record(r)]
+    fp32_gemm = [r for r in records if _is_fp32_gemm_record(r)]
+    other_gemm = [r for r in records if _is_gemm_record(r) and not _is_fp32_gemm_record(r)]
+    out: dict[str, Any] = {
+        "full": summarize_kernelforge_outcomes(records),
+        "non_gemm_memory_bound": summarize_kernelforge_outcomes(non_gemm),
+        "fp32_gemm": summarize_kernelforge_outcomes(fp32_gemm),
+    }
+    if other_gemm:
+        out["other_gemm"] = summarize_kernelforge_outcomes(other_gemm)
+    return out
+
+
+def format_gate4_summary(gc: dict[str, Any]) -> dict[str, Any]:
+    """Return Gate #4 general-check dict with explicit unambiguous keys for all 3 subtasks + NLL + ARC/HS mean."""
+    out = dict(gc)
+    arc_acc = gc.get("arc_challenge_acc_norm", gc.get("arc_acc"))
+    hs_acc = gc.get("hellaswag_acc_norm", gc.get("hellaswag_acc"))
+    gsm_acc = gc.get("gsm8k_acc")
+    gsm_nll = gc.get("gsm8k_heldout_nll", gc.get("gsm8k_nll"))
+    arc_hs_mean = gc.get("general_check_acc_mean", gc.get("arc_hs_mean"))
+    if arc_hs_mean is None and arc_acc is not None and hs_acc is not None:
+        arc_hs_mean = round((float(arc_acc) + float(hs_acc)) / 2.0, 4)
+    out["arc_acc"] = arc_acc
+    out["hellaswag_acc"] = hs_acc
+    out["gsm8k_acc"] = gsm_acc
+    out["gsm8k_nll"] = gsm_nll
+    out["arc_hs_mean"] = arc_hs_mean
+    return out
+
+
 def _extract_n_spills(ver: dict[str, Any]) -> int:
     """Extract total register spills from ``kernels_metadata`` (with fallback to legacy keys)."""
     kms = ver.get("kernels_metadata") or []
@@ -171,9 +237,13 @@ def evaluate_predictions_offline(
             info = traj.info
             ver = info.get("submitted_verification") or {}
             rb = info.get("reward_breakdown") or {}
+            raw_spec_i = _row_to_spec(row, env.target_arch, idx)
             records.append(
                 {
                     "id": pid,
+                    "family": str(raw_spec_i.get("family") or ""),
+                    "bottleneck_class": str(raw_spec_i.get("bottleneck_class") or ""),
+                    "dtype": _normalize_dtype_str(raw_spec_i.get("dtype")),
                     "reward": float(traj.total_reward),
                     "solve_rate": float(info.get(SOLVE_RATE_KEY, 0.0)),
                     "ast_passed": bool(ver.get("ast_passed", False)),
@@ -188,6 +258,7 @@ def evaluate_predictions_offline(
         finally:
             env.cleanup(episode_ids)
     summary = summarize_kernelforge_outcomes(records)
+    summary["dual_ring1"] = summarize_dual_ring1(records)
     summary["timing_s"] = {
         "zygote_eval_s": round(zygote_eval_s, 3),
         "total_s": round(time.perf_counter() - t_start, 3),
@@ -230,6 +301,9 @@ def _evaluate_worker_candidate(
     )
     rec = {
         "id": pid,
+        "family": str(spec.get("family") or ""),
+        "bottleneck_class": str(spec.get("bottleneck_class") or ""),
+        "dtype": _normalize_dtype_str(spec.get("dtype")),
         "reward": float(rb.get("reward", 0.0)),
         "solve_rate": 1.0 if solved else 0.0,
         "ast_passed": bool(ver.get("ast_passed", False)),
@@ -294,6 +368,7 @@ def evaluate_prescriber_coder_mode(
     prompt_batch_size: int = 16,
     seed: int = 42,
     swarm_refine_turn1: bool = True,
+    swarm_speed_threshold: float = 0.0,
     trajectories_out: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Zero-confound Prescriber-Coder evaluation: ``oneshot`` (0 retries) vs ``swarm`` (k plans + NULL_PLAN + optional Turn-1)."""
@@ -313,6 +388,8 @@ def evaluate_prescriber_coder_mode(
     for idx, row in enumerate(dataset_rows):
         raw_spec = _row_to_spec(row, env.target_arch, idx)
         parsed_spec = _parse_problem_spec({ANSWER_KEY: raw_spec}, env.target_arch)
+        if raw_spec.get("dtype") and not parsed_spec.get("dtype"):
+            parsed_spec["dtype"] = raw_spec["dtype"]
         pid = str(raw_spec["problem_id"])
         prefix = build_prescriber_coder_prefix(raw_spec)
         prepared.append((idx, row, pid, parsed_spec, prefix))
@@ -392,6 +469,9 @@ def evaluate_prescriber_coder_mode(
         if lo == hi:
             fail_rec = {
                 "id": pid,
+                "family": str(parsed_spec.get("family") or ""),
+                "bottleneck_class": str(parsed_spec.get("bottleneck_class") or ""),
+                "dtype": _normalize_dtype_str(parsed_spec.get("dtype")),
                 "reward": -1.0,
                 "solve_rate": 0.0,
                 "ast_passed": False,
@@ -420,6 +500,7 @@ def evaluate_prescriber_coder_mode(
                     "best_prompt": "",
                     "best_reply": "",
                     "needs_repair": True,
+                    "speed_triggered": False,
                 }
             )
             continue
@@ -450,7 +531,13 @@ def evaluate_prescriber_coder_mode(
         zygote_eval_s += time.perf_counter() - t_zev
         best["eval_mode"] = tag_mode
         records.append(best)
-        needs_repair, _ = _worker_telemetry_flags(best_ver, env.target_arch)
+        needs_repair, tflags = _worker_telemetry_flags(
+            best_ver,
+            env.target_arch,
+            speed_repair_threshold=float(swarm_speed_threshold),
+            speedup_vs_compile=float(best.get("speedup_vs_compile", 0.0)),
+        )
+        speed_triggered = bool(tflags.get("below_speed_threshold", False))
         best_state_by_pos.append(
             {
                 "pos": pos,
@@ -466,17 +553,29 @@ def evaluate_prescriber_coder_mode(
                 "best_prompt": c_prompts_i[best_idx],
                 "best_reply": c_replies_i[best_idx],
                 "needs_repair": needs_repair,
+                "speed_triggered": speed_triggered,
             }
         )
 
-    # Phase 4: Optional Turn-1 Markovian refinement in swarm mode when Turn-0 fails compile/parity or spills.
+    # Phase 4: Optional Turn-1 Markovian refinement in swarm mode when Turn-0 fails compile/parity, spills,
+    # or passes below `swarm_speed_threshold` (monotonically preserving best Turn-0 kernel on regression/tie).
     turn1_attempted = 0
     turn1_improved = 0
+    turn1_speed_triggered = 0
     if mode == "swarm" and swarm_refine_turn1:
         repair_states = [st for st in best_state_by_pos if st["needs_repair"]]
         if repair_states:
             turn1_attempted = len(repair_states)
-            diags = [format_zygote_repair_diag(st["best_ver"], max_chars=200) for st in repair_states]
+            turn1_speed_triggered = sum(1 for st in repair_states if st.get("speed_triggered"))
+            diags: list[str] = []
+            for st in repair_states:
+                d0 = format_zygote_repair_diag(st["best_ver"], max_chars=200)
+                if st.get("speed_triggered") and float(swarm_speed_threshold) > 0.0:
+                    d0 = (
+                        f"{d0}\nspeed_target: passed parity at {float(st['best'].get('speedup_vs_compile', 0.0)):.3f}x "
+                        f"(< {float(swarm_speed_threshold):.2f}x target); optimize for speed while preserving parity and 0 spills."
+                    )
+                diags.append(d0)
             t1_plans: list[StrategistPlan | None] = [None] * len(repair_states)
             if not direct_single_agent:
                 t1_pr_prompts = [
@@ -544,12 +643,15 @@ def evaluate_prescriber_coder_mode(
 
     total_eval_s = time.perf_counter() - t_eval_start
     summary_out = summarize_kernelforge_outcomes(records)
+    summary_out["dual_ring1"] = summarize_dual_ring1(records)
     if not direct_single_agent and prepared:
         summary_out["prescriber_parse_rate"] = round(prescriber_parsed / len(prepared), 4)
         summary_out["prescriber_strict_valid_rate"] = round(prescriber_valid / len(prepared), 4)
     if mode == "swarm":
         summary_out["swarm_refine_turn1"] = bool(swarm_refine_turn1)
+        summary_out["swarm_speed_threshold"] = float(swarm_speed_threshold)
         summary_out["turn1_refine_attempted"] = turn1_attempted
+        summary_out["turn1_speed_triggered"] = turn1_speed_triggered
         summary_out["turn1_refine_improved"] = turn1_improved
     summary_out["timing_s"] = {
         "prescriber_gen_s": round(prescriber_gen_s, 3),
@@ -557,8 +659,15 @@ def evaluate_prescriber_coder_mode(
         "zygote_eval_s": round(zygote_eval_s, 3),
         "total_s": round(total_eval_s, 3),
     }
+    dr1 = summary_out["dual_ring1"]
+    ng = dr1["non_gemm_memory_bound"]
+    fg = dr1["fp32_gemm"]
     logger.info(
-        "KernelForge eval timing (mode=%s seed=%d): prescriber_gen=%.2fs coder_gen=%.2fs zygote_eval=%.2fs total=%.2fs | prescriber_strict_valid_rate=%s | turn1=%d/%d",
+        "KernelForge eval timing (mode=%s seed=%d): prescriber_gen=%.2fs coder_gen=%.2fs zygote_eval=%.2fs total=%.2fs | "
+        "prescriber_strict_valid_rate=%s | turn1=%d/%d (speed_triggered=%d) | "
+        "Full[n=%d corr=%.4f f1.0=%.4f f1.2=%.4f geo=%.4f] | "
+        "NonGEMM[n=%d corr=%.4f f1.0=%.4f f1.2=%.4f geo=%.4f] | "
+        "FP32_GEMM[n=%d corr=%.4f f1.0=%.4f f1.2=%.4f geo=%.4f]",
         mode,
         seed,
         prescriber_gen_s,
@@ -568,6 +677,22 @@ def evaluate_prescriber_coder_mode(
         summary_out.get("prescriber_strict_valid_rate", "n/a"),
         turn1_improved,
         turn1_attempted,
+        turn1_speed_triggered,
+        summary_out["count"],
+        summary_out["correctness_rate"],
+        summary_out["fast_1_0"],
+        summary_out["fast_1_2"],
+        summary_out["geomean_speedup_vs_compile"],
+        ng["count"],
+        ng["correctness_rate"],
+        ng["fast_1_0"],
+        ng["fast_1_2"],
+        ng["geomean_speedup_vs_compile"],
+        fg["count"],
+        fg["correctness_rate"],
+        fg["fast_1_0"],
+        fg["fast_1_2"],
+        fg["geomean_speedup_vs_compile"],
     )
     return summary_out, records
 
@@ -672,6 +797,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="In --mode swarm, run Turn-1 Markovian refinement when Turn-0 best fails compile/parity or spills (default: True).",
     )
     p.add_argument(
+        "--swarm_speed_threshold",
+        type=float,
+        default=0.0,
+        help="Optional opt-in speedup_vs_compile threshold triggering Turn-1 speed refinement in swarm mode (default: 0.0 = off; 1.15 for v2.1).",
+    )
+    p.add_argument(
         "--portfolio_size",
         "--num_plans",
         dest="portfolio_size",
@@ -724,6 +855,29 @@ def _aggregate_seed_summaries(per_seed: dict[int, dict[str, Any]]) -> dict[str, 
             var = sum((v - mu) ** 2 for v in vals) / len(vals)
             agg[f"{k}_mean"] = round(mu, 4)
             agg[f"{k}_std"] = round(math.sqrt(var), 4)
+    # Aggregate Dual Ring-1 subsets across seeds when present.
+    dual_agg: dict[str, Any] = {}
+    for subset_key in ("full", "non_gemm_memory_bound", "fp32_gemm", "other_gemm"):
+        sub_per_seed = {
+            sd: s["dual_ring1"][subset_key]
+            for sd, s in per_seed.items()
+            if isinstance(s.get("dual_ring1"), dict) and subset_key in s["dual_ring1"]
+        }
+        if sub_per_seed:
+            sub_agg: dict[str, Any] = {
+                "num_seeds": len(sub_per_seed),
+                "count": int(next(iter(sub_per_seed.values())).get("count", 0)),
+            }
+            for k in keys[:9]:
+                vals = [float(sv[k]) for sv in sub_per_seed.values() if k in sv]
+                if vals:
+                    mu = sum(vals) / len(vals)
+                    var = sum((v - mu) ** 2 for v in vals) / len(vals)
+                    sub_agg[f"{k}_mean"] = round(mu, 4)
+                    sub_agg[f"{k}_std"] = round(math.sqrt(var), 4)
+            dual_agg[subset_key] = sub_agg
+    if dual_agg:
+        agg["dual_ring1"] = dual_agg
     return agg
 
 
@@ -816,6 +970,7 @@ def main() -> None:
                 "mode": args.mode,
                 "num_plans": args.portfolio_size,
                 "swarm_refine_turn1": bool(args.swarm_refine_turn1),
+                "swarm_speed_threshold": float(args.swarm_speed_threshold),
                 "seeds": [int(s) for s in args.seeds],
                 "generation_params": {
                     "prescriber": {
@@ -846,6 +1001,7 @@ def main() -> None:
                         prompt_batch_size=(len(dataset_rows) * 5) if local_gen is not None else 16,
                         seed=int(eval_seed),
                         swarm_refine_turn1=bool(args.swarm_refine_turn1),
+                        swarm_speed_threshold=float(args.swarm_speed_threshold),
                         trajectories_out=all_trajectories if args.save_trajectories else None,
                     )
                     ts = summary_s.get("timing_s") or {}
@@ -884,11 +1040,25 @@ def main() -> None:
                     logger.info("Finished mode=%s seed=%d: %s", m, int(eval_seed), json.dumps(summary_s))
             if args.general_check_jsonl and hf_model_obj is not None and hf_tokenizer is not None:
                 gc_rows = _load_jsonl(Path(args.general_check_jsonl))
-                payload["general_check"] = evaluate_general_check(
+                gc_raw = evaluate_general_check(
                     hf_model_obj,
                     hf_tokenizer,
                     gc_rows,
                     batch_size=max(1, args.batch_size),
+                )
+                gc_fmt = format_gate4_summary(gc_raw)
+                payload["general_check"] = gc_fmt
+                logger.info(
+                    "Gate #4 General Check Summary: arc_acc=%s (n=%s) | hellaswag_acc=%s (n=%s) | "
+                    "gsm8k_acc=%s (n=%s) | gsm8k_nll=%s | arc_hs_mean=%s",
+                    gc_fmt.get("arc_acc"),
+                    gc_fmt.get("arc_challenge_n"),
+                    gc_fmt.get("hellaswag_acc"),
+                    gc_fmt.get("hellaswag_n"),
+                    gc_fmt.get("gsm8k_acc"),
+                    gc_fmt.get("gsm8k_n"),
+                    gc_fmt.get("gsm8k_nll"),
+                    gc_fmt.get("arc_hs_mean"),
                 )
             payload["timing_s"] = {
                 "model_load_s": round(model_load_s, 3),

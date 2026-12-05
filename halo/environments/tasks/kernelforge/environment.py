@@ -336,6 +336,72 @@ def format_coder_turn1_prompt(
     )
 
 
+def format_coder_mode_a_prompt(
+    prefix: str,
+    seed_code: str,
+    *,
+    seed_telemetry: str | None = None,
+    seed_speedup: float | None = None,
+    seed_n_spills: int = 0,
+    plan: StrategistPlan | dict[str, Any] | str | None = None,
+) -> str:
+    """Render V7.0-MVP Mode A (Seed-to-Speed) Coder prompt in V5.1's native standalone ``@triton.jit`` format."""
+    tel_lines: list[str] = []
+    if seed_speedup is not None and float(seed_speedup) > 0.0:
+        tel_lines.append(f"seed_speedup_vs_compile={float(seed_speedup):.3f}x spills={int(seed_n_spills)}")
+    elif int(seed_n_spills) > 0:
+        tel_lines.append(f"spills={int(seed_n_spills)}")
+    if seed_telemetry and seed_telemetry.strip():
+        tel_lines.append(seed_telemetry.strip())
+    tel_block = "\n".join(tel_lines) if tel_lines else "speedup=suboptimal (optimize HBM traffic, vectorization, and occupancy)"
+    if plan is not None:
+        plan_json = (
+            plan.to_compact_json()
+            if isinstance(plan, StrategistPlan)
+            else (plan if isinstance(plan, str) else json.dumps(plan, separators=(",", ":")))
+        )
+        plan_section = f"Prescription:\n```json\n{plan_json}\n```\n"
+    else:
+        plan_section = f"[PRESCRIPTION: {NULL_PLAN_ID}]\n"
+    return (
+        f"{prefix}\n\n"
+        f"[ROLE: CODER]\n"
+        f"[MODE: SEED_TO_SPEED]\n"
+        f"[TURN: 0]\n"
+        f"{plan_section}"
+        f"Seed Triton Kernel (`ModelNew`):\n```python\n{seed_code.strip()}\n```\n"
+        f"Seed Telemetry:\n{tel_block}\n"
+        "Optimize the seed into a strictly faster, zero-spill standalone `class ModelNew(nn.Module)` "
+        "using `@triton.jit` kernel(s). Do NOT return a copy of the seed; eliminate register spills, "
+        "scalar loads, and redundant HBM passes while preserving exact numerical parity.\n"
+        f"{_CONCISE_CODER_DIRECTIVE}\n"
+    )
+
+
+def format_coder_mode_a_teacher_prompt(
+    prefix: str,
+    compiler_feedback_xml: str,
+    seed_code: str,
+    *,
+    seed_telemetry: str | None = None,
+    seed_speedup: float | None = None,
+    seed_n_spills: int = 0,
+    plan: StrategistPlan | dict[str, Any] | str | None = None,
+) -> str:
+    """Render Mode A Coder SDPG teacher prompt placing ``<privileged_compiler_feedback>`` right after ``P(x)``."""
+    student = format_coder_mode_a_prompt(
+        prefix,
+        seed_code,
+        seed_telemetry=seed_telemetry,
+        seed_speedup=seed_speedup,
+        seed_n_spills=seed_n_spills,
+        plan=plan,
+    )
+    role_marker = "\n\n[ROLE: CODER]"
+    _, tail = student.split(role_marker, maxsplit=1)
+    return f"{prefix}\n\n{compiler_feedback_xml}{role_marker}{tail}"
+
+
 def format_coder_teacher_prompt(
     prefix: str,
     compiler_feedback_xml: str,
@@ -896,8 +962,14 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
         return EpisodeGrade(objective, {"ast_gate": ast_shaping, "silicon_hygiene": hygiene_shaping})
 
 
-def _worker_telemetry_flags(ver: dict[str, Any], target_arch: TargetHardware) -> tuple[bool, dict[str, Any]]:
-    """Inspect verification telemetry for compile/parity fails, spills, v4 drop, or SM90 wgmma fallback."""
+def _worker_telemetry_flags(
+    ver: dict[str, Any],
+    target_arch: TargetHardware,
+    *,
+    speed_repair_threshold: float = 0.0,
+    speedup_vs_compile: float | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Inspect verification telemetry for compile/parity fails, spills, v4 drop, SM90 wgmma fallback, or slow speed."""
     hw = resolve_hardware_spec(target_arch)
     ast_ok = bool(ver.get("ast_passed", False))
     corr_ok = bool(ver.get("correctness_passed", False))
@@ -910,13 +982,38 @@ def _worker_telemetry_flags(ver: dict[str, Any], target_arch: TargetHardware) ->
     has_wgmma = any((km.get("ptx") or {}).get("wgmma_count", 0) > 0 for km in kms)
     dropped_wgmma = hw.supports_wgmma and has_mma and not has_wgmma
     dropped_v4 = bool(kms) and min_v4 < 0.25 and not (has_wgmma or has_mma)
-    needs_repair = (not ast_ok) or (not corr_ok) or crashed or (n_spills > 0) or dropped_wgmma or dropped_v4
+    if speedup_vs_compile is not None:
+        eff_speedup = float(speedup_vs_compile)
+    elif isinstance(ver.get("reward_breakdown"), dict) and ver["reward_breakdown"].get("speedup_vs_compile") is not None:
+        eff_speedup = float(ver["reward_breakdown"]["speedup_vs_compile"])
+    else:
+        cand_ms = (ver.get("candidate_timing") or {}).get("median_ms")
+        comp_ms = (ver.get("compile_timing") or {}).get("median_ms")
+        eff_speedup = (float(comp_ms) / float(cand_ms)) if (cand_ms and comp_ms and float(cand_ms) > 0.0) else 0.0
+    below_speed_threshold = bool(
+        float(speed_repair_threshold) > 0.0
+        and ast_ok
+        and corr_ok
+        and (not crashed)
+        and eff_speedup < float(speed_repair_threshold)
+    )
+    needs_repair = (
+        (not ast_ok)
+        or (not corr_ok)
+        or crashed
+        or (n_spills > 0)
+        or dropped_wgmma
+        or dropped_v4
+        or below_speed_threshold
+    )
     summary = {
         "n_spills": n_spills,
         "n_regs": max_regs,
         "min_v4_ratio": round(min_v4, 3),
         "dropped_wgmma": dropped_wgmma,
         "dropped_v4": dropped_v4,
+        "below_speed_threshold": below_speed_threshold,
+        "speedup_vs_compile": round(eff_speedup, 4),
         "ptx_status": f"regs={max_regs},spills={n_spills},v4={min_v4:.2f},wgmma={int(has_wgmma)}",
         "bottleneck_regime": (
             "ast_reject"
@@ -931,6 +1028,8 @@ def _worker_telemetry_flags(ver: dict[str, Any], target_arch: TargetHardware) ->
             if dropped_wgmma
             else "scalar_mem"
             if dropped_v4
+            else "slow_vs_compile"
+            if below_speed_threshold
             else "healthy"
         ),
     }
