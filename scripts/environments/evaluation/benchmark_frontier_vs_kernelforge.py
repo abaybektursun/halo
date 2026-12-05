@@ -1230,6 +1230,10 @@ class OpenAIFrontierGenerator:
         else:
             self.api_key = None
         self.max_tokens = int(max_tokens)
+        if self._is_gemini and self.max_tokens < 16384:
+            # Gemini 2.5/3.x thinking models count internal reasoning tokens against max_tokens.
+            self.max_tokens = 16384
+        self.reasoning_effort: str | None = "medium" if self._is_gemini else None
         self.temperature = temperature
         self.request_timeout = float(request_timeout)
 
@@ -1247,6 +1251,8 @@ class OpenAIFrontierGenerator:
                 "timeout": self.request_timeout,
                 "seed": int(seed),
             }
+            if self.reasoning_effort is not None:
+                req["reasoning_effort"] = self.reasoning_effort
             if self.temperature is not None:
                 req["temperature"] = self.temperature
             try:
@@ -1261,7 +1267,11 @@ class OpenAIFrontierGenerator:
                     or "invalid" in err_lower
                 ):
                     req_no_seed = {k: v for k, v in req.items() if k != "seed"}
-                    completion = await openai_client.chat_completion(client, **req_no_seed)
+                    try:
+                        completion = await openai_client.chat_completion(client, **req_no_seed)
+                    except Exception:
+                        req_min = {k: v for k, v in req_no_seed.items() if k != "reasoning_effort"}
+                        completion = await openai_client.chat_completion(client, **req_min)
                 else:
                     raise
         finally:
@@ -1411,12 +1421,38 @@ class LocalInklingCandidateGenerator:
         if hasattr(gen, "max_tokens_override"):
             gen.max_tokens_override = self.max_tokens
         t0 = time.perf_counter()
+        model_obj = getattr(gen, "model", None)
         disable_fn = (
-            getattr(getattr(gen, "model", None), "disable_adapter", None)
+            getattr(model_obj, "disable_adapter", None)
             if self.use_base_via_disable_adapter
             else None
         )
-        if callable(disable_fn):
+        # When torch.compile decode is active on a PEFT model, merge adapter for FT (Arm B)
+        # and unmerge+disable for Base (Arm C) so both execute identical compiled base_layer graphs!
+        merge_fn = getattr(model_obj, "merge_adapter", None)
+        unmerge_fn = getattr(model_obj, "unmerge_adapter", None)
+        use_merged_toggle = bool(
+            self.compile_decode_mode
+            and callable(merge_fn)
+            and callable(unmerge_fn)
+        )
+        if use_merged_toggle:
+            is_merged = bool(getattr(model_obj, "_halo_kf_merged_state", False))
+            if self.use_base_via_disable_adapter:
+                if is_merged:
+                    unmerge_fn()
+                    model_obj._halo_kf_merged_state = False
+                if callable(disable_fn):
+                    with disable_fn():
+                        outputs = gen([user_prompt])
+                else:
+                    outputs = gen([user_prompt])
+            else:
+                if not is_merged:
+                    merge_fn()
+                    model_obj._halo_kf_merged_state = True
+                outputs = gen([user_prompt])
+        elif callable(disable_fn):
             with disable_fn():
                 outputs = gen([user_prompt])
         else:
