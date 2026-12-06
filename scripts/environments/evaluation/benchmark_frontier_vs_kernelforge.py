@@ -1686,6 +1686,7 @@ def build_halobench_prompts(
     best_speedup: float = 0.0,
     contrastive_failure_xml: str = "",
     mutation_hint: str = "",
+    hardware_diagnosis: str | None = None,
 ) -> tuple[str, str]:
     """Build identical, neutral prompts for Arm A, Arm B, and Arm C (zero negative-control prompt leak + isolation guard)."""
     sys_prompt = _build_halobench_system_prompt()
@@ -1732,6 +1733,23 @@ def build_halobench_prompts(
         )
         if diagnostic_xml:
             lines.extend(["", "Verifier & Compiler Diagnostics:", diagnostic_xml.strip()])
+        eff_hw_diag = hardware_diagnosis
+        if eff_hw_diag is None and previous_code.strip():
+            from halo.environments.tasks.kernelforge.hardware_diagnoser import (  # noqa: PLC0415
+                diagnose_kernel_deterministic,
+            )
+
+            eff_hw_diag = diagnose_kernel_deterministic(
+                previous_code,
+                {
+                    "passed": best_speedup > 0.0,
+                    "speedup": best_speedup,
+                    "diagnostic_xml": diagnostic_xml,
+                },
+                target_arch=budget.target_arch,
+            )
+        if eff_hw_diag:
+            lines.extend(["", "Deterministic Hardware & AST Diagnosis:", eff_hw_diag.strip()])
         if contrastive_failure_xml:
             lines.extend(
                 [

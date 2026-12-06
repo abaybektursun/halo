@@ -1,0 +1,417 @@
+# Copyright 2026 Halo Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Zero-LLM deterministic AST and PTX hardware diagnoser for Triton kernel refinement."""
+
+from __future__ import annotations
+
+import ast
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+_DO_NOT_SPEC_RE = re.compile(r"do_not_specialize\s*=\s*[\[\(\{]([^\]\)\}]+)[\]\)\}]")
+_INNER_DIM_NAMES = frozenset({"n", "v", "d", "h", "k", "c", "dim", "cols", "vocab", "hidden", "n_cols", "d_model"})
+
+
+def _extract_attr_or_key(obj: Any, *names: str, default: Any = None) -> Any:
+    for name in names:
+        if isinstance(obj, Mapping):
+            if name in obj and obj[name] is not None:
+                return obj[name]
+        else:
+            val = getattr(obj, name, None)
+            if val is not None:
+                return val
+    return default
+
+
+def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
+    """Normalize dict (CUDAZygotePool) or EvaluationResult into a uniform telemetry dict."""
+    if eval_dict_or_obj is None:
+        return {
+            "passed": False,
+            "speedup": 0.0,
+            "cand_ms": None,
+            "comp_ms": None,
+            "n_spills": 0,
+            "vec4_load_ratio": None,
+            "has_vec4_metric": False,
+            "n_regs_max": 0,
+            "n_compiled_kernels": 0,
+            "triton_executed": True,
+            "ast_passed": True,
+            "error": "missing_eval_result",
+        }
+
+    is_map = isinstance(eval_dict_or_obj, Mapping)
+    if is_map:
+        raw = eval_dict_or_obj
+        if "passed" in raw:
+            passed = bool(raw["passed"])
+        elif "passed_parity" in raw:
+            passed = bool(raw["passed_parity"])
+        else:
+            passed = bool(
+                raw.get("ast_passed")
+                and raw.get("correctness_passed")
+                and raw.get("triton_executed", True)
+                and not raw.get("crashed")
+            )
+    else:
+        raw = {}
+        passed = bool(_extract_attr_or_key(eval_dict_or_obj, "passed_parity", "passed", default=False))
+
+    cand_ms = _extract_attr_or_key(eval_dict_or_obj, "cand_ms", "candidate_ms", default=None)
+    comp_ms = _extract_attr_or_key(eval_dict_or_obj, "comp_ms", "compile_ms", default=None)
+    if is_map:
+        ct = raw.get("candidate_timing") if isinstance(raw.get("candidate_timing"), Mapping) else {}
+        bt = raw.get("compile_timing") if isinstance(raw.get("compile_timing"), Mapping) else {}
+        t2 = raw.get("tier2") if isinstance(raw.get("tier2"), Mapping) else {}
+        if cand_ms is None:
+            cand_ms = ct.get("median_ms", t2.get("cand_median_ms"))
+        if comp_ms is None:
+            comp_ms = bt.get("median_ms", t2.get("baseline_median_ms"))
+    cand_ms_f = float(cand_ms) if (cand_ms is not None and float(cand_ms) > 0.0) else None
+    comp_ms_f = float(comp_ms) if (comp_ms is not None and float(comp_ms) > 0.0) else None
+
+    speedup = float(_extract_attr_or_key(eval_dict_or_obj, "speedup", "speedup_vs_compile", default=0.0) or 0.0)
+    if speedup <= 0.0 and passed and cand_ms_f and comp_ms_f:
+        speedup = comp_ms_f / cand_ms_f
+
+    kms = _extract_attr_or_key(eval_dict_or_obj, "kernels_metadata", default=None)
+    if not isinstance(kms, Sequence) or isinstance(kms, (str, bytes)):
+        kms = []
+    if is_map and not kms and isinstance(raw.get("tier2"), Mapping):
+        t2_kms = raw["tier2"].get("kernels_metadata")
+        if isinstance(t2_kms, Sequence) and not isinstance(t2_kms, (str, bytes)):
+            kms = t2_kms
+
+    n_compiled_kernels = len(kms)
+    n_regs_max = int(_extract_attr_or_key(eval_dict_or_obj, "n_regs_max", default=0) or 0)
+    if kms:
+        n_spills = sum(int(km.get("n_spills", 0) or 0) for km in kms if isinstance(km, Mapping))
+        regs_list = [int(km.get("n_regs", 0) or 0) for km in kms if isinstance(km, Mapping)]
+        if regs_list:
+            n_regs_max = max(n_regs_max, max(regs_list))
+        vec_vals = [
+            float((km.get("ptx") or {}).get("vec4_load_ratio", 0.0) or 0.0)
+            for km in kms
+            if isinstance(km, Mapping) and isinstance(km.get("ptx"), Mapping)
+        ]
+        if vec_vals:
+            vec4_ratio: float | None = min(vec_vals)
+            has_vec4 = True
+        else:
+            raw_v4 = _extract_attr_or_key(eval_dict_or_obj, "vec4_load_ratio", default=None)
+            vec4_ratio = float(raw_v4) if raw_v4 is not None else None
+            has_vec4 = raw_v4 is not None
+    else:
+        n_spills = int(_extract_attr_or_key(eval_dict_or_obj, "n_spills", "spills", default=0) or 0)
+        raw_v4 = _extract_attr_or_key(eval_dict_or_obj, "vec4_load_ratio", default=None)
+        vec4_ratio = float(raw_v4) if raw_v4 is not None else None
+        has_vec4 = raw_v4 is not None
+
+    no_triton = bool(_extract_attr_or_key(eval_dict_or_obj, "no_triton_kernel_executed", default=False))
+    triton_exec_raw = _extract_attr_or_key(eval_dict_or_obj, "triton_executed", default=None)
+    triton_executed = (not no_triton) and (True if triton_exec_raw is None else bool(triton_exec_raw))
+
+    ast_passed_raw = _extract_attr_or_key(eval_dict_or_obj, "ast_passed", default=None)
+    failed_tier = _extract_attr_or_key(eval_dict_or_obj, "failed_tier", default=None)
+    ast_passed = (failed_tier != 0) and (True if ast_passed_raw is None else bool(ast_passed_raw))
+
+    err = str(_extract_attr_or_key(eval_dict_or_obj, "error", "failure_boundary", default="") or "").strip()
+    if not err and not passed:
+        diag_xml = str(_extract_attr_or_key(eval_dict_or_obj, "diagnostic_xml", default="") or "")
+        if not ast_passed:
+            viols = []
+            if is_map:
+                ast_res = raw.get("ast_result") or raw.get("tier0") or {}
+                if isinstance(ast_res, Mapping):
+                    viols = list(ast_res.get("violations") or [])[:2]
+            err = f"ast_violation: {viols}" if viols else "ast_violation"
+        elif not triton_executed:
+            err = "no_triton_kernel_executed"
+        elif is_map and raw.get("case_reports"):
+            fails = [
+                c.get("error") or f"max_abs={c.get('max_abs')}"
+                for c in (raw.get("case_reports") or [])
+                if isinstance(c, Mapping) and not c.get("passed")
+            ]
+            err = "parity_fail: " + "; ".join(str(x) for x in fails[:2])
+        elif diag_xml:
+            clean_xml = re.sub(r"<[^>]+>", " ", diag_xml)
+            err = " ".join(clean_xml.split())[:180]
+        else:
+            err = "verification_failed"
+
+    return {
+        "passed": passed,
+        "speedup": speedup,
+        "cand_ms": cand_ms_f,
+        "comp_ms": comp_ms_f,
+        "n_spills": n_spills,
+        "vec4_load_ratio": vec4_ratio,
+        "has_vec4_metric": has_vec4,
+        "n_regs_max": n_regs_max,
+        "n_compiled_kernels": n_compiled_kernels,
+        "triton_executed": triton_executed,
+        "ast_passed": ast_passed,
+        "error": err[:220],
+    }
+
+
+def _decorator_name(dec: ast.AST) -> str:
+    node = dec.func if isinstance(dec, ast.Call) else dec
+    if isinstance(node, ast.Attribute):
+        return f"{_decorator_name(node.value)}.{node.attr}".lstrip(".")
+    if isinstance(node, ast.Name):
+        return node.id
+    return ""
+
+
+def inspect_triton_ast(code: str) -> dict[str, Any]:
+    """Static AST inspection of candidate Triton kernel source."""
+    info: dict[str, Any] = {
+        "empty": not bool(code and code.strip()),
+        "syntax_ok": False,
+        "syntax_error": "",
+        "likely_truncated": False,
+        "has_model_new": False,
+        "jit_funcs": [],
+        "n_jit_funcs": 0,
+        "n_launches": 0,
+        "has_autotune": False,
+        "has_multiple_of": False,
+        "do_not_specialize_args": [],
+        "has_python_collapse_loop": False,
+        "fwd_reduction_loops": 0,
+        "uses_tl_dot": False,
+    }
+    if info["empty"]:
+        info["likely_truncated"] = True
+        return info
+
+    info["has_multiple_of"] = ("multiple_of" in code) or ("max_contiguous" in code)
+    info["has_autotune"] = ("triton.autotune" in code) or ("@autotune" in code)
+    info["uses_tl_dot"] = "tl.dot(" in code
+
+    dns_args: list[str] = []
+    for m in _DO_NOT_SPEC_RE.finditer(code):
+        for tok in re.findall(r"['\"]([A-Za-z0-9_]+)['\"]", m.group(1)):
+            if tok not in dns_args:
+                dns_args.append(tok)
+
+    lines = code.splitlines()
+    try:
+        tree = ast.parse(code)
+        info["syntax_ok"] = True
+    except SyntaxError as exc:
+        info["syntax_error"] = f"SyntaxError at line {exc.lineno}: {exc.msg}"
+        msg_l = (exc.msg or "").lower()
+        near_eof = (exc.lineno or 0) >= max(1, len(lines) - 2)
+        if near_eof or any(k in msg_l for k in ("eof", "never closed", "unterminated", "expected an indented")):
+            info["likely_truncated"] = True
+        info["do_not_specialize_args"] = dns_args
+        return info
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "ModelNew":
+            info["has_model_new"] = True
+
+    jit_func_names: list[str] = []
+    fwd_red_loops = 0
+    n_launches = 0
+    has_collapse_loop = False
+
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        dec_names = [_decorator_name(d) for d in node.decorator_list]
+        is_jit = any(dn.endswith("jit") or dn == "triton.jit" for dn in dec_names)
+
+        if is_jit:
+            jit_func_names.append(node.name)
+            for d in node.decorator_list:
+                if isinstance(d, ast.Call):
+                    for kw in d.keywords:
+                        if kw.arg == "do_not_specialize" and isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
+                            for elt in kw.value.elts:
+                                if (
+                                    isinstance(elt, ast.Constant)
+                                    and isinstance(elt.value, str)
+                                    and elt.value not in dns_args
+                                ):
+                                    dns_args.append(elt.value)
+            for_nodes = [sub for sub in ast.walk(node) if isinstance(sub, ast.For)]
+            is_bwd = ("bwd" in node.name.lower()) or ("backward" in node.name.lower())
+            if not is_bwd:
+                loop_cnt = sum(1 for fn in for_nodes if "range(" in ast.unparse(fn.iter))
+                fwd_red_loops = max(fwd_red_loops, loop_cnt)
+        else:
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Subscript):
+                    n_launches += 1
+            fname_l = node.name.lower()
+            if any(k in fname_l for k in ("collapse_dim", "flatten_dim", "merge_dim", "broadcast_stride")):
+                has_collapse_loop = True
+            else:
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.For) and any(
+                        k in ast.unparse(sub.iter).lower() for k in ("shape", "stride", "ndim")
+                    ):
+                        has_collapse_loop = True
+                        break
+
+    info["jit_funcs"] = jit_func_names
+    info["n_jit_funcs"] = len(jit_func_names)
+    info["n_launches"] = n_launches
+    info["do_not_specialize_args"] = dns_args
+    info["has_python_collapse_loop"] = has_collapse_loop
+    info["fwd_reduction_loops"] = fwd_red_loops
+    return info
+
+
+def diagnose_kernel_deterministic(
+    code: str,
+    eval_dict_or_obj: Any,
+    *,
+    target_arch: str = "SM90",
+) -> str:
+    """Pure deterministic ($0 LLM) hardware + AST diagnosis returning 1-4 actionable bullets."""
+    ev = _normalize_eval_info(eval_dict_or_obj)
+    ast_info = inspect_triton_ast(code or "")
+    vec4_val = ev["vec4_load_ratio"]
+    vec4_str = f"{vec4_val:.2f}" if vec4_val is not None else "N/A"
+    timing_str = (
+        f" (cand={ev['cand_ms']:.4f}ms vs compile={ev['comp_ms']:.4f}ms)"
+        if (ev["cand_ms"] is not None and ev["comp_ms"] is not None)
+        else ""
+    )
+    regs_str = f" | max_regs={ev['n_regs_max']}" if ev["n_regs_max"] > 0 else ""
+
+    bullets: list[str] = []
+    if not ev["passed"]:
+        header = f"STATUS: FAILED | speedup=0.0000x | spills={ev['n_spills']} | error={ev['error']}"
+        if ast_info["empty"]:
+            bullets.append(
+                "- EMPTY/MISSING CODE: No Python kernel block extracted. Emit a complete standalone "
+                "`class ModelNew(nn.Module)` backed by `@triton.jit` inside a single ```python ... ``` fence."
+            )
+        elif not ast_info["syntax_ok"]:
+            if ast_info["likely_truncated"]:
+                bullets.append(
+                    f"- TRUNCATED / SYNTAX ERROR ({ast_info['syntax_error']}): Generation cut off before closing "
+                    "the module. Keep reasoning concise (<220 tokens) and emit a complete `class ModelNew`."
+                )
+            else:
+                bullets.append(
+                    f"- SYNTAX ERROR ({ast_info['syntax_error']}): Fix the Python/Triton syntax error so "
+                    "`class ModelNew` compiles cleanly."
+                )
+        elif not ast_info["has_model_new"]:
+            bullets.append(
+                "- MISSING `class ModelNew`: Define `class ModelNew(nn.Module)` matching the reference signature."
+            )
+        elif not ev["ast_passed"] or "ast_" in ev["error"].lower() or "failed_tier=0" in ev["error"].lower():
+            bullets.append(
+                f"- AST GATE VIOLATION ({ev['error']}): Remove forbidden eager PyTorch fallbacks, ensure "
+                "`BLOCK_M >= 64` for `tl.dot` autotune configs on Hopper/Blackwell, and launch `@triton.jit` directly."
+            )
+        elif not ev["triton_executed"] or "no_triton" in ev["error"].lower():
+            bullets.append(
+                "- NO TRITON KERNEL EXECUTED: `ModelNew.forward` fell back to PyTorch eager ops. Launch your "
+                "`@triton.jit` kernel via `kernel[grid](...)` for the core computation."
+            )
+        else:
+            bullets.append(
+                f"- PARITY / RUNTIME FAILURE ({ev['error']}): Verify fp32 accumulation, out-of-bounds masking "
+                "(`other=0.0` or `-float('inf')` for max), exact broadcasting/strides, and output dtype."
+            )
+        if ast_info["do_not_specialize_args"]:
+            bullets.append(
+                f"- VECTORIZATION HINT: Remove `do_not_specialize={ast_info['do_not_specialize_args']}` on the "
+                "contiguous inner dim and use `tl.multiple_of` / power-of-2 BLOCK sizes for 128-bit vectorized loads."
+            )
+        return header + "\n" + "\n".join(bullets[:4])
+
+    header = (
+        f"STATUS: PASS | speedup={ev['speedup']:.4f}x vs torch.compile{timing_str} "
+        f"| spills={ev['n_spills']} | vec4_load_ratio={vec4_str}{regs_str}"
+    )
+
+    if ev["n_spills"] > 0:
+        bullets.append(
+            f"- REGISTER SPILLS (n_spills={ev['n_spills']}{regs_str}): Reduce tile sizes (BLOCK_N/BLOCK_M/BLOCK_V), "
+            "lower `num_stages` to 2, adjust `num_warps` (4/8), or split live fp32 accumulators to hit 0 spills."
+        )
+    elif ev["n_regs_max"] >= 240:
+        bullets.append(
+            f"- HIGH REGISTER PRESSURE (max_regs={ev['n_regs_max']}): Shrink BLOCK tile size or `num_stages` "
+            f"to cut register pressure and raise SM occupancy on {target_arch}."
+        )
+
+    dns_args = ast_info["do_not_specialize_args"]
+    dns_inner = [a for a in dns_args if a.lower() in _INNER_DIM_NAMES or len(a) == 1]
+    low_vec4 = ev["has_vec4_metric"] and (vec4_val is not None) and (vec4_val < 0.25)
+    if dns_inner or dns_args or low_vec4:
+        parts = []
+        if low_vec4:
+            parts.append(f"vec4_load_ratio={vec4_val:.2f} < 0.25")
+        if dns_args:
+            parts.append(f"do_not_specialize={dns_args}")
+        bullets.append(
+            f"- VECTORIZATION BOTTLENECK ({', '.join(parts)}): Remove `do_not_specialize` on the contiguous "
+            "inner dim and add `tl.multiple_of` / aligned power-of-2 BLOCK sizes for 128-bit vectorized loads."
+        )
+
+    if ast_info["fwd_reduction_loops"] >= 2:
+        bullets.append(
+            f"- MULTI-PASS REDUCTION DETECTED ({ast_info['fwd_reduction_loops']} inner range loops): Check if "
+            "online rescaling (single-pass online softmax/moments or collapsed 2-pass LSE) can eliminate a full "
+            "HBM read pass while preserving exact fp32 stability."
+        )
+
+    many_kernels = (
+        ast_info["n_jit_funcs"] >= 3 or ast_info["n_launches"] >= 3 or ev["n_compiled_kernels"] >= 3
+    )
+    if many_kernels or ast_info["has_python_collapse_loop"]:
+        detail = (
+            f"jit_defs={ast_info['n_jit_funcs']}, launches={ast_info['n_launches']}"
+            + (", python_dim_collapse_loop=True" if ast_info["has_python_collapse_loop"] else "")
+        )
+        bullets.append(
+            f"- HOST LAUNCH / DIM-COLLAPSE OVERHEAD ({detail}): Fuse into 1-2 Triton kernels and add a fast "
+            "contiguous path (avoiding Python shape/stride loops) to cut launch overhead and unlock vec4 loads."
+        )
+
+    if len(bullets) < 3 and not ast_info["has_autotune"]:
+        dot_note = " (with BLOCK_M >= 64 for tl.dot Tensor Cores)" if ast_info["uses_tl_dot"] else ""
+        bullets.append(
+            f"- AUTOTUNE MISSING: Add a focused 3-4 config `@triton.autotune` over power-of-2 BLOCK sizes, "
+            f"`num_warps` (4/8), and `num_stages` (2/3) targeting {target_arch}{dot_note} with 0 spills."
+        )
+    if len(bullets) < 3:
+        if ev["speedup"] < 1.15:
+            bullets.append(
+                f"- MICROARCH GAP ({ev['speedup']:.3f}x vs torch.compile): Hoist scalar reciprocals/invariants "
+                "outside inner loops, use `tl.multiple_of` for coalesced loads, and keep reductions in fp32."
+            )
+        else:
+            bullets.append(
+                f"- PUSH FURTHER ({ev['speedup']:.3f}x vs torch.compile): Explore multi-row CTA tiling, wider "
+                "BLOCK_N/BLOCK_V, or removing remaining intermediate HBM writes while maintaining 0 spills."
+            )
+
+    return header + "\n" + "\n".join(bullets[:4])
