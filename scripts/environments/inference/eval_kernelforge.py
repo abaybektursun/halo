@@ -926,6 +926,7 @@ def main() -> None:
         allow_hybrid_cublas_triton=bool(args.allow_hybrid_cublas_triton),
         **(({"max_turns": args.max_turns}) if args.max_turns is not None else {}),
     )
+    loop_cd_alpha = float(getattr(args, "loop_cd_alpha", 0.0))
     hf_model_obj = None
     hf_tokenizer = None
     model_load_s = 0.0
@@ -941,6 +942,7 @@ def main() -> None:
                 "mode": "offline_predictions",
                 "allow_tf32": bool(args.allow_tf32),
                 "allow_hybrid_cublas_triton": bool(args.allow_hybrid_cublas_triton),
+                "loop_cd_alpha": loop_cd_alpha,
                 "summary": summary,
                 "records": records,
                 "timing_s": {
@@ -1004,6 +1006,7 @@ def main() -> None:
                 "mode": args.mode,
                 "allow_tf32": bool(args.allow_tf32),
                 "allow_hybrid_cublas_triton": bool(args.allow_hybrid_cublas_triton),
+                "loop_cd_alpha": loop_cd_alpha,
                 "num_plans": args.portfolio_size,
                 "swarm_refine_turn1": bool(args.swarm_refine_turn1),
                 "swarm_speed_threshold": float(args.swarm_speed_threshold),
@@ -1167,6 +1170,7 @@ def main() -> None:
                 "mode": "endpoint_rollouts",
                 "allow_tf32": bool(args.allow_tf32),
                 "allow_hybrid_cublas_triton": bool(args.allow_hybrid_cublas_triton),
+                "loop_cd_alpha": loop_cd_alpha,
                 "per_seed": per_seed,
             }
         if args.output_path:

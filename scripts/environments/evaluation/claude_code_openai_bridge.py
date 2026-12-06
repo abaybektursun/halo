@@ -86,7 +86,7 @@ def run_agy_completion(
     model: str = "gemini-4-neon-high",
     agy_bin: str | None = None,
     effort: str | None = None,
-    timeout_s: float = 300.0,
+    timeout_s: float = 360.0,
 ) -> dict[str, Any]:
     """Invoke local `agy` CLI in print JSON mode using the logged-in agy subscription (never GEMINI_API_KEY)."""
     bin_path = resolve_agy_bin(agy_bin)
@@ -150,6 +150,13 @@ def run_agy_completion(
     in_uncached = max(0, in_total - in_cached)
     out_tokens = int(usage.get("output_tokens") or 0)
     thinking_tokens = int(usage.get("thinking_tokens") or 0)
+    raw_total = int(usage.get("total_tokens") or 0)
+    thinking_included = bool(
+        thinking_tokens > 0
+        and raw_total > 0
+        and raw_total == in_total + out_tokens
+        and raw_total != in_total + out_tokens + thinking_tokens
+    )
     dur_s = float(payload.get("duration_seconds") or elapsed_s)
 
     return {
@@ -161,6 +168,7 @@ def run_agy_completion(
         "total_cost_usd": 0.0,
         "cache_creation_input_tokens": 0,
         "thinking_tokens": thinking_tokens,
+        "thinking_included_in_out_tokens": thinking_included,
         "duration_api_ms": dur_s * 1000.0,
         "latency_s": elapsed_s,
     }
@@ -173,7 +181,7 @@ def run_claude_code_completion(
     model: str = "fable",
     claude_bin: str | None = None,
     effort: str | None = None,
-    timeout_s: float = 240.0,
+    timeout_s: float = 360.0,
 ) -> dict[str, Any]:
     """Invoke local Claude Code CLI in lean print mode (no tools, no CLAUDE.md/MCP bloat)."""
     bin_path = resolve_claude_bin(claude_bin)
@@ -241,6 +249,7 @@ def run_claude_code_completion(
         "total_cost_usd": float(payload.get("total_cost_usd") or 0.0),
         "cache_creation_input_tokens": int(usage.get("cache_creation_input_tokens") or 0),
         "thinking_tokens": int((usage.get("output_tokens_details") or {}).get("thinking_tokens") or 0),
+        "thinking_included_in_out_tokens": True,
         "duration_api_ms": float(payload.get("duration_api_ms") or 0.0),
         "latency_s": elapsed_s,
     }
@@ -271,7 +280,15 @@ def _messages_to_prompts(messages: list[dict[str, Any]]) -> tuple[str, str]:
 
 def build_openai_response(res: dict[str, Any]) -> dict[str, Any]:
     prompt_tokens = int(res["in_uncached"]) + int(res["in_cached"])
-    completion_tokens = int(res["out_tokens"])
+    out_tokens = int(res["out_tokens"])
+    thinking_tokens = max(0, int(res.get("thinking_tokens") or 0))
+    thinking_included = bool(res.get("thinking_included_in_out_tokens", False))
+    if thinking_included:
+        billable_completion_tokens = out_tokens
+        visible_output_tokens = max(0, out_tokens - thinking_tokens)
+    else:
+        billable_completion_tokens = out_tokens + thinking_tokens
+        visible_output_tokens = out_tokens
     return {
         "id": f"chatcmpl-cc-{int(time.time() * 1000)}",
         "object": "chat.completion",
@@ -286,14 +303,16 @@ def build_openai_response(res: dict[str, Any]) -> dict[str, Any]:
         ],
         "usage": {
             "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
+            "completion_tokens": billable_completion_tokens,
+            "total_tokens": prompt_tokens + billable_completion_tokens,
             "prompt_tokens_details": {"cached_tokens": int(res["in_cached"])},
+            "completion_tokens_details": {"reasoning_tokens": thinking_tokens},
         },
         "claude_code_meta": {
             "total_cost_usd": res["total_cost_usd"],
             "cache_creation_input_tokens": res["cache_creation_input_tokens"],
-            "thinking_tokens": res["thinking_tokens"],
+            "thinking_tokens": thinking_tokens,
+            "visible_output_tokens": visible_output_tokens,
             "duration_api_ms": res["duration_api_ms"],
         },
     }
@@ -306,7 +325,7 @@ def create_server(
     default_model: str = "fable",
     claude_bin: str | None = None,
     effort: str | None = None,
-    timeout_s: float = 240.0,
+    timeout_s: float = 360.0,
 ) -> ThreadingHTTPServer:
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError(f"Refusing non-loopback bind host {host!r}; use SSH reverse tunneling instead.")
@@ -344,7 +363,15 @@ def create_server(
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 messages = body.get("messages") or []
                 req_model = str(body.get("model") or default_model)
-                req_effort = body.get("reasoning_effort") or effort
+                raw_effort = body.get("reasoning_effort")
+                if raw_effort is None or (isinstance(raw_effort, str) and not raw_effort.strip()):
+                    raw_effort = body.get("effort")
+                if isinstance(raw_effort, str):
+                    req_effort: str | None = raw_effort.strip() or effort
+                elif raw_effort is not None:
+                    req_effort = str(raw_effort)
+                else:
+                    req_effort = effort
                 sys_prompt, user_prompt = _messages_to_prompts(messages)
                 if is_agy_model(req_model):
                     res = run_agy_completion(
@@ -371,15 +398,19 @@ def create_server(
     return ThreadingHTTPServer((host, port), _Handler)
 
 
-def main(argv: list[str] | None = None) -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Loopback OpenAI-compatible bridge backed by local Claude Code CLI.")
     parser.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1).")
     parser.add_argument("--port", type=int, default=18765, help="Loopback bind port (default: 18765).")
     parser.add_argument("--default-model", default="fable", help="Default Claude Code model alias (default: fable).")
     parser.add_argument("--claude-bin", default=None, help="Optional explicit path to claude binary.")
     parser.add_argument("--effort", default=None, help="Optional Claude Code --effort level (low/medium/high/xhigh/max).")
-    parser.add_argument("--timeout-s", type=float, default=240.0, help="Per-call subprocess timeout in seconds.")
-    args = parser.parse_args(argv)
+    parser.add_argument("--timeout-s", type=float, default=360.0, help="Per-call subprocess timeout in seconds.")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     server = create_server(

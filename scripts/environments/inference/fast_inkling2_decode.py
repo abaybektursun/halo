@@ -444,10 +444,15 @@ def disable_loop_cd_hidden(model: Any) -> bool:
     orig = getattr(exit_layer, "_loop_cd_orig_forward", None)
     if orig is None:
         return False
+    slot = getattr(exit_layer, "_loop_cd_pass0_slot", None)
+    if isinstance(slot, list) and slot:
+        slot[0] = None
     exit_layer.forward = orig
     delattr(exit_layer, "_loop_cd_orig_forward")
     if hasattr(exit_layer, "_loop_cd_alpha"):
         delattr(exit_layer, "_loop_cd_alpha")
+    if hasattr(exit_layer, "_loop_cd_pass0_slot"):
+        delattr(exit_layer, "_loop_cd_pass0_slot")
     return True
 
 
@@ -491,25 +496,30 @@ def enable_loop_cd_hidden(model: Any, *, alpha: float = 0.0) -> bool:
 
     @wraps(orig_forward)
     def _loop_cd_exit_forward(*args: Any, **kwargs: Any) -> Any:
-        out = orig_forward(*args, **kwargs)
         cache_offset = int(kwargs.get("cache_offset", 0) or 0)
+        if cache_offset == final_cache_offset:
+            try:
+                out = orig_forward(*args, **kwargs)
+                is_tuple = isinstance(out, tuple)
+                hidden = out[0] if is_tuple else out
+                h0 = pass0_slot[0]
+                if isinstance(hidden, torch.Tensor) and h0 is not None and h0.shape == hidden.shape:
+                    extrap = (hidden.float() + alpha_val * (hidden.float() - h0.float())).to(hidden.dtype)
+                    return (extrap, *out[1:]) if is_tuple else extrap
+                return out
+            finally:
+                pass0_slot[0] = None
+
+        out = orig_forward(*args, **kwargs)
         is_tuple = isinstance(out, tuple)
         hidden = out[0] if is_tuple else out
-        if not isinstance(hidden, torch.Tensor):
-            return out
-        if cache_offset == 0:
+        if cache_offset == 0 and isinstance(hidden, torch.Tensor):
             pass0_slot[0] = hidden
-            return out
-        if cache_offset == final_cache_offset:
-            h0 = pass0_slot[0]
-            pass0_slot[0] = None
-            if h0 is not None and h0.shape == hidden.shape:
-                extrap = (hidden.float() + alpha_val * (hidden.float() - h0.float())).to(hidden.dtype)
-                return (extrap, *out[1:]) if is_tuple else extrap
         return out
 
     exit_layer._loop_cd_orig_forward = orig_forward
     exit_layer._loop_cd_alpha = alpha_val
+    exit_layer._loop_cd_pass0_slot = pass0_slot
     exit_layer.forward = _loop_cd_exit_forward
     logger.info(
         "Enabled LoopCD-Hidden on looped exit layer %d (passes=%d, final_cache_offset=%d, alpha=%.3f)",

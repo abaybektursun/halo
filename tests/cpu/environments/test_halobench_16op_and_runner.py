@@ -53,6 +53,7 @@ from scripts.environments.evaluation.benchmark_frontier_vs_kernelforge import (
     assert_rediscovery_isolation,
     build_halobench_prompts,
     main,
+    parse_args,
     run_halobench_3arm,
     select_tier_b_promotions,
     summarize_benchmark_traces,
@@ -718,6 +719,7 @@ def test_zygote_evaluator_local_generator_and_cpu_doc_bleed_integration() -> Non
     assert res.speedup == pytest.approx(2.2)
     assert res.hbm_saved_gib == pytest.approx(2.0)
     assert res.cand_hbm_gib == pytest.approx(1.0)
+    assert res.ref_hbm_gib == pytest.approx(3.0)
     assert "<privileged_compiler_feedback" in res.diagnostic_xml
 
     # Failed Tier-1 receipt must surface worst_rel_l2 & failed_tier in failure_boundary and diagnostics.
@@ -2088,6 +2090,334 @@ def test_zygote_evaluator_prewarm_diff_mode_backward_flag_and_cli_seeds(tmp_path
     assert rc_comma == 0
     payload_comma = json.loads(out_comma.read_text(encoding="utf-8"))
     assert payload_comma["multiseed_summary"]["per_target"]["muse_spark_residual_gate"]["seeds"] == [42, 43]
+
+
+def test_cached_r0_arm_d_abstain_non_poisoning_and_resume_reconstruction(tmp_path: Path) -> None:
+    targets = build_halo_unfused_targets()
+    target = targets["muse_spark_residual_gate"]
+    base_code = target.reference_code.replace("class Model(", "class ModelNew(")
+
+    # 1. Arm D R0 abstain MUST NEVER poison cached_r0 for Arm A/B/C even when Arm D runs first!
+    def _abstain_arm_d(_t, _seed, _role, _call_idx):
+        return GenerationResult(
+            text=ABSTAIN_SENTINEL,
+            code=None,
+            in_uncached=500,
+            out_tokens=50,
+            latency_s=0.5,
+            abstained=True,
+        )
+
+    def _fable_r0(_t, _seed, _role, call_idx):
+        code = f"# FABLE_R0_CLEAN_{call_idx}\n{base_code}"
+        return GenerationResult(
+            text=f"```python\n{code}\n```",
+            code=code,
+            in_uncached=1000,
+            out_tokens=200,
+            latency_s=1.0,
+        )
+
+    def _local_r1(_t, _seed, _arm, call_idx):
+        code = f"# LOCAL_FT_R1_{call_idx}\n{base_code}"
+        return GenerationResult(
+            text=f"```python\n{code}\n```",
+            code=code,
+            local_tokens=400,
+            latency_s=0.3,
+        )
+
+    def _eval_fn(_t, cand_code, _seed, _call_idx):
+        spd = 1.65 if "LOCAL_FT_R1" in cand_code else 1.25
+        return EvaluationResult(
+            passed_parity=True,
+            speedup=spd,
+            hbm_saved_gib=1.0,
+            verify_s=0.2,
+            diagnostic_xml=f"<diag>{'LOCAL' if 'LOCAL_FT_R1' in cand_code else 'FABLE_R0_DIAG'}</diag>",
+            cand_hbm_gib=1.5,
+            ref_hbm_gib=2.5,
+        )
+
+    fable_gen = MockFrontierGenerator(_fable_r0)
+    neon_gen = MockFrontierGenerator(_abstain_arm_d)
+    local_gen = MockLocalGenerator(_local_r1)
+    ledger = run_halobench_3arm(
+        targets={target.target_id: target},
+        budget=TIER_A_BUDGET_SPEC,
+        seeds=(42,),
+        arms=(
+            "arm_d_compare_frontier_alone",
+            "arm_a_frontier_alone",
+            "arm_b_frontier_plus_kernelforge_ft",
+        ),
+        frontier_generator=fable_gen,
+        compare_frontier_generator=neon_gen,
+        local_ft_generator=local_gen,
+        evaluator=MockCandidateEvaluator(_eval_fn),
+        max_rounds=2,
+        share_round0_seed=True,
+    )
+    t_arms = ledger["targets"][target.target_id]["arms"]
+    assert t_arms["arm_d_compare_frontier_alone"]["outcome_quality"]["abstained"] is True
+    assert t_arms["arm_a_frontier_alone"]["outcome_quality"]["abstained"] is False
+    assert t_arms["arm_a_frontier_alone"]["outcome_quality"]["best_speedup"] == pytest.approx(1.25)
+    assert t_arms["arm_b_frontier_plus_kernelforge_ft"]["outcome_quality"]["abstained"] is False
+    assert t_arms["arm_b_frontier_plus_kernelforge_ft"]["outcome_quality"]["best_speedup"] == pytest.approx(1.65)
+    assert "FABLE_R0_CLEAN_0" in local_gen.calls[0]["user_prompt"]
+
+    # 2. Resume reconstruction: Run 1 completes Arm A only; Run 2 resumes with Arm A + Arm B ->
+    #    Arm B reconstructs Arm A's R0 seed WITHOUT calling frontier_generator again!
+    trace_path = tmp_path / "resume_r0_traces.jsonl"
+    ann_path = tmp_path / "resume_r0_ann.jsonl"
+    fg_run1 = MockFrontierGenerator(_fable_r0)
+    run_halobench_3arm(
+        targets={target.target_id: target},
+        budget=TIER_A_BUDGET_SPEC,
+        seeds=(42,),
+        arms=("arm_a_frontier_alone",),
+        frontier_generator=fg_run1,
+        evaluator=MockCandidateEvaluator(_eval_fn),
+        max_rounds=2,
+        trace_jsonl_path=trace_path,
+        annotated_jsonl_path=ann_path,
+        resume=True,
+        share_round0_seed=True,
+    )
+    assert len(fg_run1.calls) == 2
+
+    # 2a. Resume using persisted r0_cache in trace_jsonl_path (even without passing annotated_jsonl_path)
+    fg_run2 = MockFrontierGenerator(_fable_r0)
+    local_run2 = MockLocalGenerator(_local_r1)
+    ledger2 = run_halobench_3arm(
+        targets={target.target_id: target},
+        budget=TIER_A_BUDGET_SPEC,
+        seeds=(42,),
+        arms=("arm_a_frontier_alone", "arm_b_frontier_plus_kernelforge_ft"),
+        frontier_generator=fg_run2,
+        local_ft_generator=local_run2,
+        evaluator=MockCandidateEvaluator(_eval_fn),
+        max_rounds=2,
+        trace_jsonl_path=trace_path,
+        resume=True,
+        share_round0_seed=True,
+    )
+    assert len(fg_run2.calls) == 0, "Resumed Arm B must reuse Arm A R0 seed without calling Frontier again!"
+    assert "FABLE_R0_CLEAN_0" in local_run2.calls[0]["user_prompt"]
+    assert "FABLE_R0_DIAG" in local_run2.calls[0]["user_prompt"]
+    assert ledger2["targets"][target.target_id]["arms"]["arm_b_frontier_plus_kernelforge_ft"]["outcome_quality"][
+        "best_speedup"
+    ] == pytest.approx(1.65)
+
+    # 2b. Resume from legacy trace_jsonl (strip r0_cache lines) + annotated_jsonl_path -> still reconstructs Arm A R0!
+    legacy_trace = tmp_path / "legacy_trace.jsonl"
+    kept_lines = [
+        ln
+        for ln in trace_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+        and json.loads(ln).get("record_type") != "r0_cache"
+        and json.loads(ln).get("arm") != "arm_b_frontier_plus_kernelforge_ft"
+        and (json.loads(ln).get("event") or {}).get("arm") != "arm_b_frontier_plus_kernelforge_ft"
+    ]
+    legacy_trace.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
+
+    fg_run3 = MockFrontierGenerator(_fable_r0)
+    local_run3 = MockLocalGenerator(_local_r1)
+    run_halobench_3arm(
+        targets={target.target_id: target},
+        budget=TIER_A_BUDGET_SPEC,
+        seeds=(42,),
+        arms=("arm_a_frontier_alone", "arm_b_frontier_plus_kernelforge_ft"),
+        frontier_generator=fg_run3,
+        local_ft_generator=local_run3,
+        evaluator=MockCandidateEvaluator(_eval_fn),
+        max_rounds=2,
+        trace_jsonl_path=legacy_trace,
+        annotated_jsonl_path=ann_path,
+        resume=True,
+        share_round0_seed=True,
+    )
+    assert len(fg_run3.calls) == 0, "Resumed Arm B must reconstruct Arm A R0 from annotated_jsonl_path!"
+    assert "FABLE_R0_CLEAN_0" in local_run3.calls[0]["user_prompt"]
+
+
+def test_arm_b_warmup_before_resumed_targets_local_max_tokens_4096_api_error_and_trace_observability(
+    tmp_path: Path,
+) -> None:
+    # 1. Defaults raised from 2560 -> 4096 on both CLI parse_args and LocalInklingCandidateGenerator
+    assert parse_args([]).local_max_tokens == 4096
+    assert LocalInklingCandidateGenerator().max_tokens == 4096
+
+    all_targets = build_halo_unfused_targets()
+    t1 = all_targets["muse_spark_residual_gate"]
+    t2 = all_targets["inkling2_topk_router"]
+    trace_path = tmp_path / "warmup_resume.jsonl"
+
+    # Seed t1 as already completed on Arm A & Arm B; t2 is pending!
+    done_ev_a = CandidateTraceEvent(
+        arm="arm_a_frontier_alone",
+        target_id=t1.target_id,
+        candidate_id="t1_a",
+        elapsed_wall_s=5.0,
+        passed_parity=True,
+        speedup=1.2,
+        seed=42,
+    )
+    done_ev_b = CandidateTraceEvent(
+        arm="arm_b_frontier_plus_kernelforge_ft",
+        target_id=t1.target_id,
+        candidate_id="t1_b",
+        elapsed_wall_s=4.0,
+        passed_parity=True,
+        speedup=1.5,
+        seed=42,
+    )
+    trace_path.write_text(
+        "\n".join(
+            [
+                json.dumps({"record_type": "event", "event": done_ev_a.to_dict()}),
+                json.dumps({"record_type": "arm_done", "target_id": t1.target_id, "seed": 42, "arm": "arm_a_frontier_alone"}),
+                json.dumps({"record_type": "event", "event": done_ev_b.to_dict()}),
+                json.dumps(
+                    {
+                        "record_type": "arm_done",
+                        "target_id": t1.target_id,
+                        "seed": 42,
+                        "arm": "arm_b_frontier_plus_kernelforge_ft",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    timeline: list[str] = []
+
+    class _TimelineLocal:
+        def warmup(self, *, batch_size: int = 1) -> float:
+            timeline.append(f"local_warmup_bs={batch_size}")
+            return 0.01
+
+        def generate(self, *, target: Any, **kwargs: Any) -> GenerationResult:
+            timeline.append(f"local_gen:{target.target_id}")
+            code = target.reference_code.replace("class Model(", "class ModelNew(")
+            return GenerationResult(text=f"```python\n{code}\n```", code=code, local_tokens=300, latency_s=0.2)
+
+    class _TimelineFrontier:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def generate(self, *, target: Any, **kwargs: Any) -> GenerationResult:
+            self.n += 1
+            timeline.append(f"frontier_gen:{target.target_id}:{self.n}")
+            if self.n == 1:
+                # Simulate transient bridge/API error on round 0 of Arm A — MUST NOT crash the loop!
+                raise RuntimeError("bridge 502 gateway timeout")
+            code = target.reference_code.replace("class Model(", "class ModelNew(")
+            return GenerationResult(
+                text=f"```python\n{code}\n```",
+                code=code,
+                in_uncached=500,
+                out_tokens=150,
+                latency_s=0.4,
+            )
+
+    class _TimelineEval:
+        def prewarm_target(self, target: Any, budget: MatchedBudgetSpec) -> None:
+            timeline.append(f"prewarm:{target.target_id}")
+
+        def evaluate(self, *, target: Any, **kwargs: Any) -> EvaluationResult:
+            timeline.append(f"eval:{target.target_id}")
+            return EvaluationResult(
+                passed_parity=True,
+                speedup=1.75,
+                hbm_saved_gib=1.25,
+                verify_s=0.15,
+                cand_hbm_gib=0.75,
+                ref_hbm_gib=2.0,
+            )
+
+    obs_budget = MatchedBudgetSpec(
+        max_wall_clock_s=180.0,
+        max_total_usd=1.0,
+        allow_tf32=False,
+        compiled_ref_mode="default",
+    )
+    ledger = run_halobench_3arm(
+        targets={t1.target_id: t1, t2.target_id: t2},
+        budget=obs_budget,
+        seeds=(42,),
+        arms=("arm_a_frontier_alone", "arm_b_frontier_plus_kernelforge_ft"),
+        frontier_generator=_TimelineFrontier(),
+        local_ft_generator=_TimelineLocal(),
+        evaluator=_TimelineEval(),
+        max_rounds=2,
+        trace_jsonl_path=trace_path,
+        resume=True,
+    )
+
+    # 2. local_generator.warmup() MUST run FIRST at startup BEFORE prewarm / frontier / local_gen on resumed target t2!
+    assert timeline[0] == "local_warmup_bs=1"
+    assert timeline.index("local_warmup_bs=1") < timeline.index(f"prewarm:{t2.target_id}")
+    assert timeline.index("local_warmup_bs=1") < timeline.index(f"local_gen:{t2.target_id}")
+
+    # 3. frontier_api_error was caught cleanly without crashing, recorded on Arm A, and Arm B still completed!
+    t2_arm_a = ledger["targets"][t2.target_id]["arms"]["arm_a_frontier_alone"]
+    assert any(
+        b.startswith("frontier_api_error: RuntimeError: bridge 502 gateway timeout")
+        for b in t2_arm_a["outcome_quality"]["failure_boundaries"]
+    )
+    assert t2_arm_a["outcome_quality"]["best_speedup"] == pytest.approx(1.75)
+    assert ledger["targets"][t2.target_id]["arms"]["arm_b_frontier_plus_kernelforge_ft"]["outcome_quality"][
+        "best_speedup"
+    ] == pytest.approx(1.75)
+
+    # 4. Trace observability fields populated on live events AND backward-compatible in from_dict()!
+    persisted_events = [
+        CandidateTraceEvent.from_dict(json.loads(line)["event"])
+        for line in trace_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line).get("record_type") == "event"
+    ]
+    t2_passing = [ev for ev in persisted_events if ev.target_id == t2.target_id and ev.passed_parity]
+    assert len(t2_passing) >= 2
+    for ev in t2_passing:
+        assert ev.allow_tf32 is False
+        assert ev.compiled_ref_mode == "default"
+        assert ev.cand_hbm_gib == pytest.approx(0.75)
+        assert ev.ref_hbm_gib == pytest.approx(2.0)
+
+    # Old trace dict without observability fields parses cleanly with safe defaults
+    legacy_ev = CandidateTraceEvent.from_dict(
+        {
+            "arm": "arm_a_frontier_alone",
+            "target_id": t1.target_id,
+            "candidate_id": "legacy_0",
+            "elapsed_wall_s": 1.0,
+            "passed_parity": True,
+            "speedup": 1.1,
+        }
+    )
+    assert legacy_ev.allow_tf32 is None
+    assert legacy_ev.compiled_ref_mode == ""
+    assert legacy_ev.cand_hbm_gib == 0.0
+    assert legacy_ev.ref_hbm_gib == 0.0
+
+    # 5. Re-running once ALL targets are completed must NOT call warmup() unnecessarily!
+    timeline.clear()
+    run_halobench_3arm(
+        targets={t1.target_id: t1, t2.target_id: t2},
+        budget=obs_budget,
+        seeds=(42,),
+        arms=("arm_a_frontier_alone", "arm_b_frontier_plus_kernelforge_ft"),
+        frontier_generator=_TimelineFrontier(),
+        local_ft_generator=_TimelineLocal(),
+        evaluator=_TimelineEval(),
+        max_rounds=2,
+        trace_jsonl_path=trace_path,
+        resume=True,
+    )
+    assert timeline == []
 
 
 if __name__ == "__main__":

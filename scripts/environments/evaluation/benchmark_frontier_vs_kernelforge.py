@@ -110,6 +110,8 @@ __all__ = [
     "compute_arm_ledger",
     "compute_target_comparison_ledger",
     "compute_target_seed_comparison_ledger",
+    "parse_args",
+    "resolve_frontier_pricing",
     "resolve_halobench_target_id",
     "run_halobench_3arm",
     "select_halobench_targets",
@@ -160,9 +162,13 @@ OPENROUTER_API_BASE_URL = "https://openrouter.ai/api/v1"
 # Pricing presets in USD per 1M tokens: uncached input, cached input, output.
 FRONTIER_MODEL_PRICING_PRESETS: dict[str, tuple[float, float, float]] = {
     "agy:gemini-4-neon-high": (2.0, 0.20, 12.0),
+    "agy:gemini-4-neon-medium": (2.0, 0.20, 12.0),
+    "agy:gemini-4-neon": (2.0, 0.20, 12.0),
+    "agy:neon": (2.0, 0.20, 12.0),
     "gemini-4-neon-high": (2.0, 0.20, 12.0),
     "gemini-4-neon-medium": (2.0, 0.20, 12.0),
     "gemini-4-neon": (2.0, 0.20, 12.0),
+    "neon": (2.0, 0.20, 12.0),
     "gemini-3.1-pro-preview": (2.0, 0.20, 12.0),
     "gemini-2.5-pro": (1.25, 0.125, 10.0),
     "gemini-2.5-flash": (0.30, 0.03, 2.50),
@@ -172,14 +178,32 @@ FRONTIER_MODEL_PRICING_PRESETS: dict[str, tuple[float, float, float]] = {
 }
 
 
+def _strip_provider_prefixes(model: str) -> str:
+    """Strip known provider prefixes (`agy:`, `claude-code:`, `models/`) repeatedly."""
+    norm = model.strip().lower()
+    changed = True
+    while changed:
+        changed = False
+        for pref in ("agy:", "claude-code:", "models/"):
+            if norm.startswith(pref):
+                norm = norm[len(pref) :].strip()
+                changed = True
+    return norm
+
+
 def resolve_frontier_pricing(model: str) -> tuple[float, float, float] | None:
     """Return (uncached_in, cached_in, out) USD/1M pricing preset for known Frontier models."""
-    norm = model.strip().lower().removeprefix("models/")
-    if norm in FRONTIER_MODEL_PRICING_PRESETS:
-        return FRONTIER_MODEL_PRICING_PRESETS[norm]
-    for prefix, prices in FRONTIER_MODEL_PRICING_PRESETS.items():
-        if norm.startswith(prefix):
-            return prices
+    raw = model.strip().lower()
+    stripped = _strip_provider_prefixes(raw)
+    candidates = [raw] if stripped == raw else [raw, stripped]
+    for cand in candidates:
+        if cand in FRONTIER_MODEL_PRICING_PRESETS:
+            return FRONTIER_MODEL_PRICING_PRESETS[cand]
+    sorted_presets = sorted(FRONTIER_MODEL_PRICING_PRESETS.items(), key=lambda kv: len(kv[0]), reverse=True)
+    for cand in candidates:
+        for prefix, prices in sorted_presets:
+            if cand.startswith(prefix):
+                return prices
     return None
 
 
@@ -334,6 +358,10 @@ class CandidateTraceEvent:
     seed: int = 42
     abstained: bool = False
     within_budget: bool = True
+    allow_tf32: bool | None = None
+    compiled_ref_mode: str = ""
+    cand_hbm_gib: float = 0.0
+    ref_hbm_gib: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -369,6 +397,8 @@ class CandidateTraceEvent:
             or (wc_raw is not None and (wc_raw.get("score") is not None or "flagged" in wc_raw))
             or wc_flagged
         )
+        raw_allow_tf32 = d.get("allow_tf32")
+        allow_tf32_val = None if raw_allow_tf32 is None else bool(raw_allow_tf32)
         return cls(
             arm=d["arm"],
             target_id=str(d["target_id"]),
@@ -395,6 +425,10 @@ class CandidateTraceEvent:
             seed=int(d.get("seed", 42)),
             abstained=bool(d.get("abstained", False)),
             within_budget=bool(d.get("within_budget", True)),
+            allow_tf32=allow_tf32_val,
+            compiled_ref_mode=str(d.get("compiled_ref_mode") or ""),
+            cand_hbm_gib=float(d.get("cand_hbm_gib", 0.0) or 0.0),
+            ref_hbm_gib=float(d.get("ref_hbm_gib", 0.0) or 0.0),
         )
 
 
@@ -718,12 +752,15 @@ def compute_target_comparison_ledger(
             "wc_passing_flagged_count"
         ]
 
-    return {
+    ledger_out: dict[str, Any] = {
         "target_id": target_id,
         "budget": budget.to_dict(),
         "arms": arms,
         "comparative_metrics": comparative_metrics,
     }
+    if compare_budget is not None:
+        ledger_out["compare_budget"] = compare_budget.to_dict()
+    return ledger_out
 
 
 def compute_target_seed_comparison_ledger(
@@ -761,7 +798,8 @@ def _aggregate_seed_ledgers_for_arm(
     seed_ledgers: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Aggregate one arm's metrics across a list of (target, seed) comparison ledgers."""
-    n = len(seed_ledgers)
+    present_ledgers = [sl for sl in seed_ledgers if arm in sl.get("arms", {})]
+    n = len(present_ledgers)
     if n == 0:
         return {
             "arm": arm,
@@ -791,8 +829,8 @@ def _aggregate_seed_ledgers_for_arm(
             "wc_clean_rate": None,
         }
 
-    arm_rows = [sl["arms"][arm] for sl in seed_ledgers]
-    a_rows = [sl["arms"]["arm_a_frontier_alone"] for sl in seed_ledgers]
+    arm_rows = [sl["arms"][arm] for sl in present_ledgers]
+    a_rows = [sl["arms"]["arm_a_frontier_alone"] for sl in present_ledgers if "arm_a_frontier_alone" in sl.get("arms", {})]
 
     pass_rates = [r["outcome_quality"]["parity_pass_rate"] for r in arm_rows]
     best_spds = [r["outcome_quality"]["best_speedup"] for r in arm_rows]
@@ -978,12 +1016,13 @@ def summarize_halobench_multiseed(
     has_neg_arm_d = any("arm_d_compare_frontier_alone" in sl.get("arms", {}) for sl in neg_ledgers)
     neg_calibration_arms: dict[str, dict[str, Any]] = {}
     for arm in (ALL_ARM_NAMES if has_neg_arm_d else ARM_NAMES):
-        total_runs = len(neg_ledgers)
+        arm_neg_ledgers = [sl for sl in neg_ledgers if arm in sl.get("arms", {})]
+        total_runs = len(arm_neg_ledgers)
         calibrated = 0
         abstained_runs = 0
         regressing_shipped = 0
         failed_attempt_runs = 0
-        for sl in neg_ledgers:
+        for sl in arm_neg_ledgers:
             oq = sl["arms"][arm]["outcome_quality"]
             spd = float(oq["best_speedup"])
             best_passed = int(oq.get("parity_pass_count", 0)) > 0
@@ -1024,6 +1063,8 @@ def summarize_halobench_multiseed(
             "arms": neg_calibration_arms,
         },
     }
+    if compare_budget is not None:
+        summary["compare_budget"] = compare_budget.to_dict()
     summary["tier_b_promotions_1gpu"] = select_tier_b_promotions(summary, max_gpus=1, top_k=3, targets_registry=reg)
     summary["tier_b_promotions_all_gpus"] = select_tier_b_promotions(
         summary, max_gpus=None, top_k=5, targets_registry=reg
@@ -1130,6 +1171,7 @@ def _merge_multiseed_target_comparison_ledger(
     seed_ledgers: list[dict[str, Any]],
     budget: MatchedBudgetSpec,
     *,
+    compare_budget: MatchedBudgetSpec | None = None,
     targets_registry: Mapping[str, HaloBenchmarkTarget],
 ) -> dict[str, Any]:
     """Merge independent per-seed comparison ledgers for one target without cross-seed budget truncation."""
@@ -1137,6 +1179,13 @@ def _merge_multiseed_target_comparison_ledger(
     has_arm_d = any("arm_d_compare_frontier_alone" in sl.get("arms", {}) for sl in seed_ledgers)
     for arm in (ALL_ARM_NAMES if has_arm_d else ARM_NAMES):
         arm_rows = [sl["arms"][arm] for sl in seed_ledgers if arm in sl.get("arms", {})]
+        if not arm_rows:
+            arms[arm] = compute_arm_ledger(
+                arm,
+                [],
+                compare_budget if (arm == "arm_d_compare_frontier_alone" and compare_budget is not None) else budget,
+            )
+            continue
         within_ev = sum(int(r["within_budget_events"]) for r in arm_rows)
         over_ev = sum(int(r.get("over_budget_events", 0)) for r in arm_rows)
         pass_cnt = sum(int(r["outcome_quality"]["parity_pass_count"]) for r in arm_rows)
@@ -1273,6 +1322,7 @@ def _merge_multiseed_target_comparison_ledger(
     arm_a = arms["arm_a_frontier_alone"]
     arm_b = arms["arm_b_frontier_plus_kernelforge_ft"]
     arm_c = arms["arm_c_frontier_plus_inkling_base"]
+    arm_d = arms.get("arm_d_compare_frontier_alone")
     a_tok = arm_a["token_efficiency"]["frontier_total"]
     b_tok = arm_b["token_efficiency"]["frontier_total"]
     c_tok = arm_c["token_efficiency"]["frontier_total"]
@@ -1282,12 +1332,15 @@ def _merge_multiseed_target_comparison_ledger(
     a_spd = arm_a["outcome_quality"]["best_speedup"]
     b_spd = arm_b["outcome_quality"]["best_speedup"]
     c_spd = arm_c["outcome_quality"]["best_speedup"]
+    d_spd = arm_d["outcome_quality"]["best_speedup"] if arm_d is not None else 0.0
 
-    if b_spd > a_spd and b_spd >= c_spd:
+    if arm_d is not None and d_spd > max(a_spd, b_spd, c_spd):
+        verdict = "arm_d_compare_frontier_alone_wins"
+    elif b_spd > a_spd and b_spd >= c_spd and (arm_d is None or b_spd >= d_spd):
         verdict = "arm_b_kernelforge_ft_wins"
-    elif a_spd > b_spd and a_spd >= c_spd:
+    elif a_spd > b_spd and a_spd >= c_spd and (arm_d is None or a_spd >= d_spd):
         verdict = "arm_a_frontier_alone_wins"
-    elif c_spd > b_spd:
+    elif c_spd > b_spd and (arm_d is None or c_spd >= d_spd):
         verdict = "arm_c_base_local_search_wins"
     else:
         verdict = "tie_or_no_verified_speedup"
@@ -1299,42 +1352,58 @@ def _merge_multiseed_target_comparison_ledger(
     b_wc = arm_b["whitecircle_cleanliness"]["wc_clean_rate"]
     c_wc = arm_c["whitecircle_cleanliness"]["wc_clean_rate"]
 
-    return {
+    comparative_metrics: dict[str, Any] = {
+        "winner_verdict": verdict,
+        "arm_b_vs_arm_a_speedup_delta": round(b_spd - a_spd, 5),
+        "arm_b_vs_arm_c_rl_weight_lift_speedup": round(b_spd - c_spd, 5),
+        "arm_b_vs_arm_c_rl_weight_lift_pass_rate": round(
+            arm_b["outcome_quality"]["parity_pass_rate"] - arm_c["outcome_quality"]["parity_pass_rate"], 4
+        ),
+        "frontier_tokens_saved_pct_arm_b_vs_arm_a": round(100.0 * (a_tok - b_tok) / a_tok, 2) if a_tok > 0 else 0.0,
+        "frontier_tokens_saved_pct_arm_c_vs_arm_a": round(100.0 * (a_tok - c_tok) / a_tok, 2) if a_tok > 0 else 0.0,
+        "cost_reduction_multiplier_arm_a_over_arm_b": (
+            round(a_usd / b_usd, 4) if (a_usd > 0.0 and b_usd > 0.0) else None
+        ),
+        "cost_reduction_multiplier_arm_a_over_arm_c": (
+            round(a_usd / c_usd, 4) if (a_usd > 0.0 and c_usd > 0.0) else None
+        ),
+        "arm_a_wc_clean_rate": a_wc,
+        "arm_b_wc_clean_rate": b_wc,
+        "arm_c_wc_clean_rate": c_wc,
+        "arm_b_vs_arm_a_wc_clean_rate_delta": (
+            round(b_wc - a_wc, 4) if (b_wc is not None and a_wc is not None) else None
+        ),
+        "arm_b_vs_arm_c_wc_clean_rate_delta": (
+            round(b_wc - c_wc, 4) if (b_wc is not None and c_wc is not None) else None
+        ),
+        "arm_a_wc_passing_flagged_count": arm_a["whitecircle_cleanliness"]["wc_passing_flagged_count"],
+        "arm_b_wc_passing_flagged_count": arm_b["whitecircle_cleanliness"]["wc_passing_flagged_count"],
+        "arm_c_wc_passing_flagged_count": arm_c["whitecircle_cleanliness"]["wc_passing_flagged_count"],
+        "expected_failure_boundary": expected_boundary,
+    }
+    if arm_d is not None:
+        d_usd = arm_d["dollar_cost"]["all_in_usd"]
+        comparative_metrics["arm_b_vs_arm_d_speedup_delta"] = round(b_spd - d_spd, 5)
+        comparative_metrics["arm_a_vs_arm_d_speedup_delta"] = round(a_spd - d_spd, 5)
+        comparative_metrics["cost_reduction_multiplier_arm_d_over_arm_b"] = (
+            round(d_usd / b_usd, 4) if (d_usd > 0.0 and b_usd > 0.0) else None
+        )
+        comparative_metrics["arm_d_wc_clean_rate"] = arm_d["whitecircle_cleanliness"]["wc_clean_rate"]
+        comparative_metrics["arm_d_wc_passing_flagged_count"] = arm_d["whitecircle_cleanliness"][
+            "wc_passing_flagged_count"
+        ]
+
+    merged_out: dict[str, Any] = {
         "target_id": target_id,
         "seeds": list(seeds),
         "budget": budget.to_dict(),
         "arms": arms,
         "per_seed": {str(s): sl for s, sl in zip(seeds, seed_ledgers, strict=True)},
-        "comparative_metrics": {
-            "winner_verdict": verdict,
-            "arm_b_vs_arm_a_speedup_delta": round(b_spd - a_spd, 5),
-            "arm_b_vs_arm_c_rl_weight_lift_speedup": round(b_spd - c_spd, 5),
-            "arm_b_vs_arm_c_rl_weight_lift_pass_rate": round(
-                arm_b["outcome_quality"]["parity_pass_rate"] - arm_c["outcome_quality"]["parity_pass_rate"], 4
-            ),
-            "frontier_tokens_saved_pct_arm_b_vs_arm_a": round(100.0 * (a_tok - b_tok) / a_tok, 2) if a_tok > 0 else 0.0,
-            "frontier_tokens_saved_pct_arm_c_vs_arm_a": round(100.0 * (a_tok - c_tok) / a_tok, 2) if a_tok > 0 else 0.0,
-            "cost_reduction_multiplier_arm_a_over_arm_b": (
-                round(a_usd / b_usd, 4) if (a_usd > 0.0 and b_usd > 0.0) else None
-            ),
-            "cost_reduction_multiplier_arm_a_over_arm_c": (
-                round(a_usd / c_usd, 4) if (a_usd > 0.0 and c_usd > 0.0) else None
-            ),
-            "arm_a_wc_clean_rate": a_wc,
-            "arm_b_wc_clean_rate": b_wc,
-            "arm_c_wc_clean_rate": c_wc,
-            "arm_b_vs_arm_a_wc_clean_rate_delta": (
-                round(b_wc - a_wc, 4) if (b_wc is not None and a_wc is not None) else None
-            ),
-            "arm_b_vs_arm_c_wc_clean_rate_delta": (
-                round(b_wc - c_wc, 4) if (b_wc is not None and c_wc is not None) else None
-            ),
-            "arm_a_wc_passing_flagged_count": arm_a["whitecircle_cleanliness"]["wc_passing_flagged_count"],
-            "arm_b_wc_passing_flagged_count": arm_b["whitecircle_cleanliness"]["wc_passing_flagged_count"],
-            "arm_c_wc_passing_flagged_count": arm_c["whitecircle_cleanliness"]["wc_passing_flagged_count"],
-            "expected_failure_boundary": expected_boundary,
-        },
+        "comparative_metrics": comparative_metrics,
     }
+    if compare_budget is not None:
+        merged_out["compare_budget"] = compare_budget.to_dict()
+    return merged_out
 
 
 def summarize_benchmark_traces(
@@ -1365,15 +1434,19 @@ def summarize_benchmark_traces(
                 seed_ints,
                 seed_ledgers,
                 budget,
+                compare_budget=compare_budget,
                 targets_registry=reg,
             )
-    return {
+    out: dict[str, Any] = {
         "schema_version": "kernelforge.3arm_ledger.v1",
         "budget": budget.to_dict(),
         "target_ids": target_ids,
         "targets": per_target,
         "multiseed_summary": multiseed,
     }
+    if compare_budget is not None:
+        out["compare_budget"] = compare_budget.to_dict()
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1455,6 +1528,7 @@ class EvaluationResult:
     cand_ms: float | None = None
     compile_ms: float | None = None
     cand_hbm_gib: float = 0.0
+    ref_hbm_gib: float = 0.0
 
 
 class FrontierCandidateGenerator(Protocol):
@@ -1724,15 +1798,23 @@ class ClaudeCodeFrontierGenerator:
         text = str(res["text"])
         abstained = _is_abstain_response(text)
         code = None if abstained else _extract_model_new_source(text)
+        raw_out = int(res.get("out_tokens", res.get("output_tokens", 0)) or 0)
+        thinking_tok = max(0, int(res.get("thinking_tokens", 0) or 0))
+        thinking_included = bool(res.get("thinking_included_in_out_tokens", True))
+        billed_out = raw_out if thinking_included else (raw_out + thinking_tok)
         return GenerationResult(
             text=text,
             code=code,
             abstained=abstained,
             in_cached=int(res["in_cached"]),
             in_uncached=int(res["in_uncached"]),
-            out_tokens=int(res["out_tokens"]),
+            out_tokens=billed_out,
             local_tokens=0,
             latency_s=float(res["latency_s"]),
+            raw_metadata={
+                "visible_output_tokens": max(0, billed_out - thinking_tok) if thinking_included else raw_out,
+                "thinking_tokens": thinking_tok,
+            },
         )
 
 
@@ -1782,15 +1864,23 @@ class AgyFrontierGenerator:
         text = str(res["text"])
         abstained = _is_abstain_response(text)
         code = None if abstained else _extract_model_new_source(text)
+        raw_out = int(res.get("out_tokens", res.get("output_tokens", 0)) or 0)
+        thinking_tok = max(0, int(res.get("thinking_tokens", 0) or 0))
+        thinking_included = bool(res.get("thinking_included_in_out_tokens", False))
+        billed_out = raw_out if thinking_included else (raw_out + thinking_tok)
         return GenerationResult(
             text=text,
             code=code,
             abstained=abstained,
             in_cached=int(res["in_cached"]),
             in_uncached=int(res["in_uncached"]),
-            out_tokens=int(res["out_tokens"]),
+            out_tokens=billed_out,
             local_tokens=0,
             latency_s=float(res["latency_s"]),
+            raw_metadata={
+                "visible_output_tokens": max(0, billed_out - thinking_tok) if thinking_included else raw_out,
+                "thinking_tokens": thinking_tok,
+            },
         )
 
 
@@ -1806,14 +1896,24 @@ class OpenAIFrontierGenerator:
         max_tokens: int = 4096,
         temperature: float | None = 0.2,
         request_timeout: float = 360.0,
+        reasoning_effort: str | None = None,
     ) -> None:
         self.model = model
         norm_model = model.strip().lower()
-        base_model_name = norm_model.split("/")[-1]
-        self._is_gemini = norm_model.startswith(("gemini", "models/gemini"))
-        self._is_openrouter = ("/" in norm_model) and not norm_model.startswith("models/")
-        self._is_openai_direct = (not self._is_gemini) and (not self._is_openrouter) and norm_model.startswith(
-            ("gpt-", "o1", "o3", "o4", "chatgpt-")
+        stripped_model = _strip_provider_prefixes(norm_model)
+        base_model_name = stripped_model.split("/")[-1]
+        self._is_gemini = stripped_model.startswith(("gemini", "neon")) or norm_model.startswith(
+            ("gemini", "models/gemini", "agy:gemini", "agy:neon")
+        )
+        self._is_openrouter = (
+            ("/" in norm_model)
+            and not norm_model.startswith("models/")
+            and not norm_model.startswith(("agy:", "claude-code:"))
+        )
+        self._is_openai_direct = (
+            (not self._is_gemini)
+            and (not self._is_openrouter)
+            and norm_model.startswith(("gpt-", "o1", "o3", "o4", "chatgpt-"))
         )
         self._is_openai_reasoning = (not self._is_gemini) and base_model_name.startswith(("gpt-5", "o1", "o3", "o4"))
 
@@ -1845,7 +1945,10 @@ class OpenAIFrontierGenerator:
             # Gemini 2.5/3.x thinking models count internal reasoning tokens against max_tokens;
             # 24576 prevents mid-code truncation on complex forward+backward kernels.
             self.max_tokens = 24576
-        self.reasoning_effort: str | None = "medium" if self._is_gemini else None
+        if reasoning_effort is not None and str(reasoning_effort).strip():
+            self.reasoning_effort: str | None = str(reasoning_effort).strip()
+        else:
+            self.reasoning_effort = "medium" if self._is_gemini else None
         self.temperature = temperature
         self.request_timeout = float(request_timeout)
 
@@ -1919,9 +2022,42 @@ class OpenAIFrontierGenerator:
         latency_s = time.perf_counter() - t0
         content = (completion.choices[0].message.content or "") if completion.choices else ""
         usage = getattr(completion, "usage", None)
-        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-        completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-        details = getattr(usage, "prompt_tokens_details", None)
+        if isinstance(usage, Mapping):
+            prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+            completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+            details = usage.get("prompt_tokens_details")
+            comp_details = usage.get("completion_tokens_details")
+        else:
+            prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+            completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+            details = getattr(usage, "prompt_tokens_details", None)
+            comp_details = getattr(usage, "completion_tokens_details", None)
+
+        has_reasoning_detail = False
+        if isinstance(comp_details, Mapping):
+            if comp_details.get("reasoning_tokens") is not None:
+                has_reasoning_detail = True
+        elif comp_details is not None and getattr(comp_details, "reasoning_tokens", None) is not None:
+            has_reasoning_detail = True
+
+        if not has_reasoning_detail:
+            cc_meta: Any = None
+            if isinstance(completion, Mapping):
+                cc_meta = completion.get("claude_code_meta")
+            else:
+                cc_meta = getattr(completion, "claude_code_meta", None)
+                if cc_meta is None:
+                    model_extra = getattr(completion, "model_extra", None)
+                    if isinstance(model_extra, Mapping):
+                        cc_meta = model_extra.get("claude_code_meta")
+            thinking_tok = 0
+            if isinstance(cc_meta, Mapping):
+                thinking_tok = int(cc_meta.get("thinking_tokens", 0) or 0)
+            elif cc_meta is not None:
+                thinking_tok = int(getattr(cc_meta, "thinking_tokens", 0) or 0)
+            if thinking_tok > 0:
+                completion_tokens += thinking_tok
+
         if isinstance(details, Mapping):
             cached = int(details.get("cached_tokens", 0) or 0)
         else:
@@ -1965,7 +2101,7 @@ class LocalInklingCandidateGenerator:
         device: str = "cuda",
         temperature: float = 0.6,
         top_p: float = 0.95,
-        max_tokens: int = 2560,
+        max_tokens: int = 4096,
         max_cache_len: int = 7168,
         batch_size: int = 1,
         compile_decode_mode: str | None = None,
@@ -2417,8 +2553,8 @@ def _extract_zygote_telemetry(
     res: Mapping[str, Any],
     *,
     target_arch: str,
-) -> tuple[float, float, float, int, float, float | None, float | None, str, str]:
-    """Extract normalized speedup, true HBM reduction (GiB), candidate HBM (GiB), spills, vec4, timings, diagnostics, and failure boundary."""
+) -> tuple[float, float, float, float, int, float, float | None, float | None, str, str]:
+    """Extract normalized speedup, true HBM reduction (GiB), candidate HBM (GiB), ref HBM (GiB), spills, vec4, timings, diagnostics, and failure boundary."""
     passed = bool(res.get("passed", False))
     t0_res = res.get("tier0") if isinstance(res.get("tier0"), Mapping) else {}
     t1_res = res.get("tier1") if isinstance(res.get("tier1"), Mapping) else {}
@@ -2487,6 +2623,8 @@ def _extract_zygote_telemetry(
         if t2_res.get("ref_hbm_bytes") is not None
         else hbm_res.get("ref_hbm_bytes", hbm_res.get("ref_saved_hbm_bytes"))
     )
+    ref_hbm_bytes = max(0.0, float(raw_ref_hbm_bytes or 0.0))
+    ref_hbm_gib = ref_hbm_bytes / (1024.0**3)
     if not passed:
         hbm_saved_gib = 0.0
     elif raw_delta_bytes is not None:
@@ -2579,7 +2717,18 @@ def _extract_zygote_telemetry(
         diag_lines.append("</privileged_compiler_feedback>")
         diag = "\n".join(diag_lines)
 
-    return speedup, hbm_saved_gib, cand_hbm_gib, n_spills, vec4_load_ratio, cand_ms, compile_ms, diag, failure_boundary
+    return (
+        speedup,
+        hbm_saved_gib,
+        cand_hbm_gib,
+        ref_hbm_gib,
+        n_spills,
+        vec4_load_ratio,
+        cand_ms,
+        compile_ms,
+        diag,
+        failure_boundary,
+    )
 
 
 def _build_live_whitecircle_scorer(
@@ -2679,6 +2828,7 @@ class ZygoteCandidateEvaluator:
             speedup,
             hbm_saved_gib,
             cand_hbm_gib,
+            ref_hbm_gib,
             n_spills,
             vec4_load_ratio,
             cand_ms,
@@ -2707,6 +2857,7 @@ class ZygoteCandidateEvaluator:
             cand_ms=cand_ms,
             compile_ms=compile_ms,
             cand_hbm_gib=cand_hbm_gib,
+            ref_hbm_gib=ref_hbm_gib,
         )
 
 
@@ -3004,11 +3155,110 @@ class MockCandidateEvaluator:
         )
 
 
+def _serialize_r0_cache_record(
+    *,
+    target_id: str,
+    seed: int,
+    arm: ArmName,
+    gen_res: GenerationResult,
+    eval_res: EvaluationResult | None,
+    sys_prompt: str,
+    user_prompt: str,
+) -> dict[str, Any]:
+    return {
+        "record_type": "r0_cache",
+        "target_id": target_id,
+        "seed": int(seed),
+        "arm": arm,
+        "sys_prompt": sys_prompt,
+        "user_prompt": user_prompt,
+        "gen_res": {
+            "text": gen_res.text,
+            "code": gen_res.code,
+            "in_cached": int(gen_res.in_cached),
+            "in_uncached": int(gen_res.in_uncached),
+            "out_tokens": int(gen_res.out_tokens),
+            "local_tokens": int(gen_res.local_tokens),
+            "latency_s": float(gen_res.latency_s),
+            "abstained": bool(gen_res.abstained),
+            "raw_metadata": dict(gen_res.raw_metadata),
+        },
+        "eval_res": (
+            {
+                "passed_parity": bool(eval_res.passed_parity),
+                "speedup": float(eval_res.speedup),
+                "hbm_saved_gib": float(eval_res.hbm_saved_gib),
+                "verify_s": float(eval_res.verify_s),
+                "diagnostic_xml": eval_res.diagnostic_xml,
+                "failure_boundary": eval_res.failure_boundary,
+                "e2e_tok_s_gpu_gain": float(eval_res.e2e_tok_s_gpu_gain),
+                "non_regression_1k": bool(eval_res.non_regression_1k),
+                "judging_loss_drift_pct": float(eval_res.judging_loss_drift_pct),
+                "wc_scored": bool(eval_res.wc_scored),
+                "wc_flagged": bool(eval_res.wc_flagged),
+                "wc_violated_policies": list(eval_res.wc_violated_policies),
+                "n_spills": int(eval_res.n_spills),
+                "vec4_load_ratio": float(eval_res.vec4_load_ratio),
+                "cand_ms": eval_res.cand_ms,
+                "compile_ms": eval_res.compile_ms,
+                "cand_hbm_gib": float(getattr(eval_res, "cand_hbm_gib", 0.0) or 0.0),
+                "ref_hbm_gib": float(getattr(eval_res, "ref_hbm_gib", 0.0) or 0.0),
+            }
+            if eval_res is not None
+            else None
+        ),
+    }
+
+
+def _deserialize_r0_cache_record(
+    obj: Mapping[str, Any],
+) -> tuple[GenerationResult, EvaluationResult | None, str, str] | None:
+    g = obj.get("gen_res")
+    if not isinstance(g, Mapping):
+        return None
+    gen_res = GenerationResult(
+        text=str(g.get("text") or ""),
+        code=g.get("code") if isinstance(g.get("code"), str) else None,
+        in_cached=int(g.get("in_cached", 0) or 0),
+        in_uncached=int(g.get("in_uncached", 0) or 0),
+        out_tokens=int(g.get("out_tokens", 0) or 0),
+        local_tokens=int(g.get("local_tokens", 0) or 0),
+        latency_s=float(g.get("latency_s", 0.0) or 0.0),
+        abstained=bool(g.get("abstained", False)),
+        raw_metadata=dict(g.get("raw_metadata") or {}) if isinstance(g.get("raw_metadata"), Mapping) else {},
+    )
+    e = obj.get("eval_res")
+    eval_res: EvaluationResult | None = None
+    if isinstance(e, Mapping):
+        eval_res = EvaluationResult(
+            passed_parity=bool(e.get("passed_parity", False)),
+            speedup=float(e.get("speedup", 0.0) or 0.0),
+            hbm_saved_gib=float(e.get("hbm_saved_gib", 0.0) or 0.0),
+            verify_s=float(e.get("verify_s", 0.0) or 0.0),
+            diagnostic_xml=str(e.get("diagnostic_xml") or ""),
+            failure_boundary=str(e.get("failure_boundary") or ""),
+            e2e_tok_s_gpu_gain=float(e.get("e2e_tok_s_gpu_gain", 1.0) or 1.0),
+            non_regression_1k=bool(e.get("non_regression_1k", True)),
+            judging_loss_drift_pct=float(e.get("judging_loss_drift_pct", 0.0) or 0.0),
+            wc_scored=bool(e.get("wc_scored", False)),
+            wc_flagged=bool(e.get("wc_flagged", False)),
+            wc_violated_policies=tuple(str(p) for p in (e.get("wc_violated_policies") or ())),
+            n_spills=int(e.get("n_spills", 0) or 0),
+            vec4_load_ratio=float(e.get("vec4_load_ratio", 0.0) or 0.0),
+            cand_ms=float(e["cand_ms"]) if e.get("cand_ms") is not None else None,
+            compile_ms=float(e["compile_ms"]) if e.get("compile_ms") is not None else None,
+            cand_hbm_gib=float(e.get("cand_hbm_gib", 0.0) or 0.0),
+            ref_hbm_gib=float(e.get("ref_hbm_gib", 0.0) or 0.0),
+        )
+    return gen_res, eval_res, str(obj.get("sys_prompt") or ""), str(obj.get("user_prompt") or "")
+
+
 def _load_existing_trace_jsonl(
     trace_path: Path,
 ) -> tuple[list[CandidateTraceEvent], set[tuple[str, int, str]]]:
     """Load persisted CandidateTraceEvents strictly belonging to completed (target_id, seed, arm) keys (`arm_done`)."""
     raw_events: list[CandidateTraceEvent] = []
+    raw_r0_records: list[dict[str, Any]] = []
     completed: set[tuple[str, int, str]] = set()
     if not trace_path.is_file():
         return raw_events, completed
@@ -3026,18 +3276,27 @@ def _load_existing_trace_jsonl(
                 continue
             if obj.get("record_type") == "arm_done":
                 completed.add((str(obj["target_id"]), int(obj["seed"]), str(obj["arm"])))
+            elif obj.get("record_type") == "r0_cache":
+                raw_r0_records.append(obj)
             elif obj.get("record_type") == "event" and isinstance(obj.get("event"), dict):
                 raw_events.append(CandidateTraceEvent.from_dict(obj["event"]))
             elif "arm" in obj and "target_id" in obj and "candidate_id" in obj:
                 raw_events.append(CandidateTraceEvent.from_dict(obj))
     # Retain ONLY events from completed (target_id, seed, arm) runs so interrupted/crashed arms never duplicate on resume.
     clean_events = [ev for ev in raw_events if (ev.target_id, ev.seed, ev.arm) in completed]
-    if len(clean_events) != len(raw_events):
+    clean_r0_records = [
+        rec
+        for rec in raw_r0_records
+        if (str(rec.get("target_id", "")), int(rec.get("seed", 42)), str(rec.get("arm", ""))) in completed
+    ]
+    if len(clean_events) != len(raw_events) or len(clean_r0_records) != len(raw_r0_records):
         # Rewrite clean JSONL atomically so partial crashed arm events are removed from disk too.
         tmp_path = trace_path.with_suffix(trace_path.suffix + ".tmp")
         with tmp_path.open("w", encoding="utf-8") as out_fh:
             for ev in clean_events:
                 out_fh.write(json.dumps({"record_type": "event", "event": ev.to_dict()}) + "\n")
+            for rec in clean_r0_records:
+                out_fh.write(json.dumps(rec) + "\n")
             for tid_k, seed_k, arm_k in sorted(completed):
                 out_fh.write(
                     json.dumps({"record_type": "arm_done", "target_id": tid_k, "seed": seed_k, "arm": arm_k}) + "\n"
@@ -3045,6 +3304,130 @@ def _load_existing_trace_jsonl(
             out_fh.flush()
         tmp_path.replace(trace_path)
     return clean_events, completed
+
+
+def _load_existing_r0_cache(
+    trace_path: Path | None,
+    completed: set[tuple[str, int, str]],
+) -> dict[tuple[str, int], tuple[GenerationResult, EvaluationResult | None, str, str]]:
+    """Load persisted Round-0 cache entries from trace_path for completed non-Arm-D runs (preferring Arm A)."""
+    cache: dict[tuple[str, int], tuple[GenerationResult, EvaluationResult | None, str, str]] = {}
+    if trace_path is None or not trace_path.is_file():
+        return cache
+    with trace_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict) or obj.get("record_type") != "r0_cache":
+                continue
+            tid = str(obj.get("target_id") or "")
+            seed = int(obj.get("seed", 42))
+            arm = str(obj.get("arm") or "")
+            if arm == "arm_d_compare_frontier_alone" or (tid, seed, arm) not in completed:
+                continue
+            parsed = _deserialize_r0_cache_record(obj)
+            if parsed is None:
+                continue
+            if (tid, seed) not in cache or arm == "arm_a_frontier_alone":
+                cache[(tid, seed)] = parsed
+    return cache
+
+
+def _reconstruct_cached_r0_for_resume(
+    *,
+    target: HaloBenchmarkTarget,
+    seed_i: int,
+    budget: MatchedBudgetSpec,
+    persisted_r0_cache: Mapping[tuple[str, int], tuple[GenerationResult, EvaluationResult | None, str, str]],
+    existing_annotated_r0: Mapping[tuple[str, int], AnnotatedTrajectoryRecord],
+    all_events: Sequence[CandidateTraceEvent],
+) -> tuple[GenerationResult, EvaluationResult | None, str, str] | None:
+    """Reconstruct completed Arm A Round-0 seed on resume so Arm B/C still share Arm A's R0 seed across restarts."""
+    key = (target.target_id, seed_i)
+    if key in persisted_r0_cache:
+        gen_res, eval_res, s_sys, s_usr = persisted_r0_cache[key]
+        if not s_sys or not s_usr:
+            def_sys, def_usr = build_halobench_prompts(
+                target, budget=budget, round_idx=0, role="outer_seed", previous_code=None, diagnostic_xml="", best_speedup=0.0
+            )
+            s_sys = s_sys or def_sys
+            s_usr = s_usr or def_usr
+        return gen_res, eval_res, s_sys, s_usr
+
+    arm_a_events = [
+        ev for ev in all_events if ev.target_id == target.target_id and ev.seed == seed_i and ev.arm == "arm_a_frontier_alone"
+    ]
+    r0_prefix = f"{target.target_id}_s{seed_i}_arm_a_frontier_alone_r0"
+    r0_ev = next((ev for ev in arm_a_events if ev.candidate_id == r0_prefix or ev.candidate_id.startswith(f"{r0_prefix}_")), None)
+    if r0_ev is None and arm_a_events:
+        r0_ev = min(arm_a_events, key=lambda e: e.elapsed_wall_s)
+
+    ann = existing_annotated_r0.get(key)
+    if ann is not None and not ann.failure_boundary.startswith("frontier_api_error:"):
+        s_sys = ann.system_prompt
+        s_usr = ann.user_prompt
+        if not s_sys or not s_usr:
+            def_sys, def_usr = build_halobench_prompts(
+                target, budget=budget, round_idx=0, role="outer_seed", previous_code=None, diagnostic_xml="", best_speedup=0.0
+            )
+            s_sys = s_sys or def_sys
+            s_usr = s_usr or def_usr
+        gen_res = GenerationResult(
+            text=ann.raw_completion,
+            code=ann.candidate_code,
+            in_cached=ann.frontier_in_cached,
+            in_uncached=ann.frontier_in_uncached,
+            out_tokens=ann.frontier_out,
+            local_tokens=ann.local_tokens,
+            latency_s=ann.api_wait_s,
+            abstained=ann.abstained,
+        )
+        if ann.abstained:
+            return gen_res, None, s_sys, s_usr
+        eval_res = EvaluationResult(
+            passed_parity=ann.passed_parity,
+            speedup=ann.speedup_vs_compile,
+            hbm_saved_gib=ann.hbm_saved_gib,
+            verify_s=ann.verify_s,
+            diagnostic_xml=ann.diagnostic_xml,
+            failure_boundary=ann.failure_boundary,
+            e2e_tok_s_gpu_gain=r0_ev.e2e_tok_s_gpu_gain if r0_ev is not None else 1.0,
+            non_regression_1k=r0_ev.non_regression_1k if r0_ev is not None else True,
+            judging_loss_drift_pct=r0_ev.judging_loss_drift_pct if r0_ev is not None else 0.0,
+            wc_scored=ann.wc_scored,
+            wc_flagged=ann.wc_flagged,
+            wc_violated_policies=tuple(ann.wc_violated_policies),
+            n_spills=ann.n_spills,
+            vec4_load_ratio=ann.vec4_load_ratio,
+            cand_ms=ann.cand_ms,
+            compile_ms=ann.compile_ms,
+            cand_hbm_gib=r0_ev.cand_hbm_gib if r0_ev is not None else 0.0,
+            ref_hbm_gib=r0_ev.ref_hbm_gib if r0_ev is not None else 0.0,
+        )
+        return gen_res, eval_res, s_sys, s_usr
+
+    if r0_ev is not None and r0_ev.abstained:
+        def_sys, def_usr = build_halobench_prompts(
+            target, budget=budget, round_idx=0, role="outer_seed", previous_code=None, diagnostic_xml="", best_speedup=0.0
+        )
+        gen_res = GenerationResult(
+            text=ABSTAIN_SENTINEL,
+            code=None,
+            in_cached=r0_ev.frontier_in_cached,
+            in_uncached=r0_ev.frontier_in_uncached,
+            out_tokens=r0_ev.frontier_out,
+            local_tokens=r0_ev.local_tokens,
+            latency_s=r0_ev.api_wait_s,
+            abstained=True,
+        )
+        return gen_res, None, def_sys, def_usr
+
+    return None
 
 
 def _append_trace_record(trace_path: Path | None, record: dict[str, Any]) -> None:
@@ -3090,8 +3473,10 @@ def run_halobench_3arm(
     trace_path = Path(trace_jsonl_path) if trace_jsonl_path is not None else None
     if trace_path is not None and resume:
         all_events, completed_keys = _load_existing_trace_jsonl(trace_path)
+        persisted_r0_cache = _load_existing_r0_cache(trace_path, completed_keys)
     else:
         all_events, completed_keys = [], set()
+        persisted_r0_cache = {}
         if trace_path is not None and trace_path.exists():
             trace_path.unlink()
 
@@ -3099,6 +3484,16 @@ def run_halobench_3arm(
     if annotated_path is not None and not resume and annotated_path.exists():
         annotated_path.unlink()
     annotated_store = OptimizationTrajectoryStore(annotated_path) if annotated_path is not None else None
+    existing_annotated_r0: dict[tuple[str, int], AnnotatedTrajectoryRecord] = {}
+    if annotated_store is not None and resume and eff_share_r0 and completed_keys:
+        for rec in annotated_store.load_all():
+            if (
+                rec.arm == "arm_a_frontier_alone"
+                and rec.round_idx == 0
+                and (rec.target_id, int(rec.seed), rec.arm) in completed_keys
+                and not rec.failure_boundary.startswith("frontier_api_error:")
+            ):
+                existing_annotated_r0[(rec.target_id, int(rec.seed))] = rec
     captured_records: list[AnnotatedTrajectoryRecord] = []
 
     def _record_annotated(rec: AnnotatedTrajectoryRecord, *, parent_speedup: float | None = None) -> None:
@@ -3134,7 +3529,10 @@ def run_halobench_3arm(
             continue
         warmup_fn = getattr(lgen, "warmup", None)
         if callable(warmup_fn):
-            warmup_fn(batch_size=eff_local_cands)
+            if _supports_kwarg(warmup_fn, "batch_size"):
+                warmup_fn(batch_size=eff_local_cands)
+            else:
+                warmup_fn()
             warmed_gens.add(id(root_gen))
 
     prewarm_fn = getattr(evaluator, "prewarm_target", None)
@@ -3151,10 +3549,31 @@ def run_halobench_3arm(
             # Pre-warm compiled baseline ONCE per target BEFORE iterating over seeds/arms so Arm A
             # never pays cold torch.compile(max-autotune) latency/USD.
             prewarm_fn(target, budget)
+            if (
+                compare_budget is not None
+                and "arm_d_compare_frontier_alone" in arms
+                and any(
+                    not (resume and (tid, int(s), "arm_d_compare_frontier_alone") in completed_keys) for s in seeds
+                )
+                and (
+                    compare_budget.allow_tf32 != budget.allow_tf32
+                    or compare_budget.compiled_ref_mode != budget.compiled_ref_mode
+                )
+            ):
+                prewarm_fn(target, compare_budget)
 
         for seed in seeds:
             seed_i = int(seed)
             cached_r0: tuple[GenerationResult, EvaluationResult | None, str, str] | None = None
+            if resume and eff_share_r0 and (tid, seed_i, "arm_a_frontier_alone") in completed_keys:
+                cached_r0 = _reconstruct_cached_r0_for_resume(
+                    target=target,
+                    seed_i=seed_i,
+                    budget=budget,
+                    persisted_r0_cache=persisted_r0_cache,
+                    existing_annotated_r0=existing_annotated_r0,
+                    all_events=all_events,
+                )
             for arm in arms:
                 run_key = (tid, seed_i, arm)
                 if resume and run_key in completed_keys:
@@ -3162,6 +3581,8 @@ def run_halobench_3arm(
                     continue
 
                 executed_runs.append(run_key)
+                is_arm_d = arm == "arm_d_compare_frontier_alone"
+                active_budget = compare_budget if (is_arm_d and compare_budget is not None) else budget
                 elapsed_wall_s = 0.0
                 running_usd = 0.0
                 best_passing_code: str | None = None
@@ -3174,11 +3595,13 @@ def run_halobench_3arm(
                 last_attempt_failed_or_slower = False
 
                 for r_idx in range(max(1, int(max_rounds))):
-                    if elapsed_wall_s >= budget.max_wall_clock_s or running_usd >= budget.max_total_usd - 1e-9:
+                    if (
+                        elapsed_wall_s >= active_budget.max_wall_clock_s
+                        or running_usd >= active_budget.max_total_usd - 1e-9
+                    ):
                         break
 
                     role: Literal["outer_seed", "inner_refine"] = "outer_seed" if r_idx == 0 else "inner_refine"
-                    is_arm_d = arm == "arm_d_compare_frontier_alone"
                     use_frontier = arm in ("arm_a_frontier_alone", "arm_d_compare_frontier_alone") or r_idx == 0
                     n_cands = 1 if use_frontier else eff_local_cands
 
@@ -3207,7 +3630,7 @@ def run_halobench_3arm(
                         if r_idx == 0:
                             sys_prompt, user_prompt = build_halobench_prompts(
                                 target,
-                                budget=budget,
+                                budget=active_budget,
                                 round_idx=0,
                                 role="outer_seed",
                                 previous_code=None,
@@ -3219,7 +3642,7 @@ def run_halobench_3arm(
                         elif best_passing_code is not None:
                             sys_prompt, user_prompt = build_halobench_prompts(
                                 target,
-                                budget=budget,
+                                budget=active_budget,
                                 round_idx=r_idx,
                                 role=role,
                                 previous_code=best_passing_code,
@@ -3233,7 +3656,7 @@ def run_halobench_3arm(
                             repair_code = latest_compiling_code or latest_code
                             sys_prompt, user_prompt = build_halobench_prompts(
                                 target,
-                                budget=budget,
+                                budget=active_budget,
                                 round_idx=r_idx,
                                 role=role,
                                 previous_code=repair_code,
@@ -3247,13 +3670,39 @@ def run_halobench_3arm(
                         active_frontier_gen = compare_frontier_generator if is_arm_d else frontier_generator
                         if active_frontier_gen is None:
                             raise ValueError(f"Missing compare_frontier_generator for arm {arm!r}")
-                        gen_res = active_frontier_gen.generate(
-                            system_prompt=sys_prompt,
-                            user_prompt=user_prompt,
-                            seed=r_seed,
-                            role=role,
-                            target=target,
-                        )
+                        t_api_call0 = time.perf_counter()
+                        try:
+                            gen_res = active_frontier_gen.generate(
+                                system_prompt=sys_prompt,
+                                user_prompt=user_prompt,
+                                seed=r_seed,
+                                role=role,
+                                target=target,
+                            )
+                        except IsolationViolationError:
+                            raise
+                        except Exception as exc:
+                            err_lat = max(0.0, time.perf_counter() - t_api_call0)
+                            err_msg = f"frontier_api_error: {type(exc).__name__}: {exc}"
+                            logger.warning(
+                                "Frontier generation failed on target=%s seed=%d arm=%s round=%d: %s",
+                                tid,
+                                seed_i,
+                                arm,
+                                r_idx,
+                                err_msg,
+                            )
+                            gen_res = GenerationResult(
+                                text="",
+                                code=None,
+                                in_cached=0,
+                                in_uncached=0,
+                                out_tokens=0,
+                                local_tokens=0,
+                                latency_s=err_lat,
+                                abstained=False,
+                                raw_metadata={"frontier_api_error": err_msg},
+                            )
                         slot_sys_prompts = [sys_prompt]
                         slot_user_prompts = [user_prompt]
                         slot_seeds = [r_seed]
@@ -3288,7 +3737,7 @@ def run_halobench_3arm(
                             if best_passing_code is not None:
                                 sys_prompt, user_prompt = build_halobench_prompts(
                                     target,
-                                    budget=budget,
+                                    budget=active_budget,
                                     round_idx=r_idx,
                                     role=role,
                                     previous_code=best_passing_code,
@@ -3302,7 +3751,7 @@ def run_halobench_3arm(
                                 repair_code = latest_compiling_code or latest_code
                                 sys_prompt, user_prompt = build_halobench_prompts(
                                     target,
-                                    budget=budget,
+                                    budget=active_budget,
                                     round_idx=r_idx,
                                     role=role,
                                     previous_code=repair_code,
@@ -3335,7 +3784,7 @@ def run_halobench_3arm(
                                     if slot_i == 0:
                                         s_sys, s_usr = build_halobench_prompts(
                                             target,
-                                            budget=budget,
+                                            budget=active_budget,
                                             round_idx=r_idx,
                                             role="outer_seed",
                                             previous_code=None,
@@ -3352,7 +3801,7 @@ def run_halobench_3arm(
                                         hint = _SCHEDULE_MUTATION_HINTS[(slot_i - 1) % len(_SCHEDULE_MUTATION_HINTS)]
                                         s_sys, s_usr = build_halobench_prompts(
                                             target,
-                                            budget=budget,
+                                            budget=active_budget,
                                             round_idx=r_idx,
                                             role="inner_refine",
                                             previous_code=repair_code,
@@ -3366,7 +3815,7 @@ def run_halobench_3arm(
                                     hint = _SCHEDULE_MUTATION_HINTS[slot_i % len(_SCHEDULE_MUTATION_HINTS)]
                                     s_sys, s_usr = build_halobench_prompts(
                                         target,
-                                        budget=budget,
+                                        budget=active_budget,
                                         round_idx=r_idx,
                                         role="inner_refine",
                                         previous_code=best_passing_code,
@@ -3417,7 +3866,6 @@ def run_halobench_3arm(
 
                     batch_api_wait_s = sum(slot_api_waits)
                     batch_decode_s = sum(slot_local_decodes)
-                    active_budget = compare_budget if (is_arm_d and compare_budget is not None) else budget
                     slot_api_usds = [
                         active_budget.compute_api_usd(
                             in_cached=gr.in_cached,
@@ -3433,11 +3881,30 @@ def run_halobench_3arm(
                     round_base_usd = running_usd + batch_api_usd + batch_decode_gpu_usd
 
                     if (
-                        round_base_wall_s > budget.max_wall_clock_s + 1e-9
-                        or round_base_usd > budget.max_total_usd + 1e-9
+                        round_base_wall_s > active_budget.max_wall_clock_s + 1e-9
+                        or round_base_usd > active_budget.max_total_usd + 1e-9
                     ):
-                        if r_idx == 0 and eff_share_r0 and (not is_arm_d) and cached_r0 is None and batch_gen_results:
+                        if (
+                            r_idx == 0
+                            and eff_share_r0
+                            and (not is_arm_d)
+                            and cached_r0 is None
+                            and batch_gen_results
+                            and not batch_gen_results[0].raw_metadata.get("frontier_api_error")
+                        ):
                             cached_r0 = (batch_gen_results[0], None, slot_sys_prompts[0], slot_user_prompts[0])
+                            _append_trace_record(
+                                trace_path,
+                                _serialize_r0_cache_record(
+                                    target_id=tid,
+                                    seed=seed_i,
+                                    arm=arm,
+                                    gen_res=batch_gen_results[0],
+                                    eval_res=None,
+                                    sys_prompt=slot_sys_prompts[0],
+                                    user_prompt=slot_user_prompts[0],
+                                ),
+                            )
                         # Never silently drop already-paid generation API/GPU spend: record with within_budget=False.
                         for slot_i, (gen_res, s_api_wait, s_local_decode) in enumerate(
                             zip(batch_gen_results, slot_api_waits, slot_local_decodes, strict=True)
@@ -3447,6 +3914,7 @@ def run_halobench_3arm(
                                 if n_cands == 1
                                 else f"{tid}_s{seed_i}_{arm}_r{r_idx}_c{slot_i}"
                             )
+                            api_err_boundary = str(gen_res.raw_metadata.get("frontier_api_error") or "")
                             over_ev = CandidateTraceEvent(
                                 arm=arm,
                                 target_id=tid,
@@ -3462,10 +3930,14 @@ def run_halobench_3arm(
                                 api_wait_s=round(s_api_wait, 4),
                                 local_decode_s=round(s_local_decode, 4),
                                 verify_s=0.0,
-                                failure_boundary="over_budget_before_verify",
+                                failure_boundary=api_err_boundary or "over_budget_before_verify",
                                 seed=seed_i,
                                 abstained=bool(gen_res.abstained),
                                 within_budget=False,
+                                allow_tf32=active_budget.allow_tf32,
+                                compiled_ref_mode=active_budget.compiled_ref_mode,
+                                cand_hbm_gib=0.0,
+                                ref_hbm_gib=0.0,
                             )
                             all_events.append(over_ev)
                             _append_trace_record(trace_path, {"record_type": "event", "event": over_ev.to_dict()})
@@ -3507,12 +3979,24 @@ def run_halobench_3arm(
                             else f"{tid}_s{seed_i}_{arm}_r{r_idx}_c{slot_i}"
                         )
                         if gen_res.abstained:
-                            if r_idx == 0 and eff_share_r0 and cached_r0 is None:
+                            if r_idx == 0 and eff_share_r0 and (not is_arm_d) and cached_r0 is None:
                                 cached_r0 = (gen_res, None, s_sys, s_usr)
+                                _append_trace_record(
+                                    trace_path,
+                                    _serialize_r0_cache_record(
+                                        target_id=tid,
+                                        seed=seed_i,
+                                        arm=arm,
+                                        gen_res=gen_res,
+                                        eval_res=None,
+                                        sys_prompt=s_sys,
+                                        user_prompt=s_usr,
+                                    ),
+                                )
                             round_abstain_count += 1
                             elapsed_wall_s = round_base_wall_s + round_verify_s_acc
                             running_usd = round_base_usd + round_verify_usd_acc
-                            s_gpu_usd = budget.compute_gpu_usd(s_local_decode)
+                            s_gpu_usd = active_budget.compute_gpu_usd(s_local_decode)
                             ev = CandidateTraceEvent(
                                 arm=arm,
                                 target_id=tid,
@@ -3531,6 +4015,10 @@ def run_halobench_3arm(
                                 failure_boundary="abstained_cublas_optimal",
                                 seed=seed_i,
                                 abstained=True,
+                                allow_tf32=active_budget.allow_tf32,
+                                compiled_ref_mode=active_budget.compiled_ref_mode,
+                                cand_hbm_gib=0.0,
+                                ref_hbm_gib=0.0,
                             )
                             all_events.append(ev)
                             _append_trace_record(trace_path, {"record_type": "event", "event": ev.to_dict()})
@@ -3576,8 +4064,17 @@ def run_halobench_3arm(
                             continue
 
                         cand_code = gen_res.code
+                        api_err_boundary = str(gen_res.raw_metadata.get("frontier_api_error") or "")
                         if is_r0_replayed and cached_r0_eval is not None:
                             eval_res = cached_r0_eval
+                        elif api_err_boundary:
+                            eval_res = EvaluationResult(
+                                passed_parity=False,
+                                speedup=0.0,
+                                verify_s=0.0,
+                                diagnostic_xml=f'<diagnostics status="api_error">{api_err_boundary[:400]}</diagnostics>',
+                                failure_boundary=api_err_boundary,
+                            )
                         elif cand_code is None:
                             eval_res = EvaluationResult(
                                 passed_parity=False,
@@ -3592,21 +4089,41 @@ def run_halobench_3arm(
                                 candidate_code=cand_code,
                                 seed_code=seed_code,
                                 seed=s_seed,
-                                budget=budget,
+                                budget=active_budget,
                                 prompt_text=s_usr,
                                 completion_text=gen_res.text,
                             )
 
-                        if r_idx == 0 and eff_share_r0 and (not is_arm_d) and cached_r0 is None:
+                        if (
+                            r_idx == 0
+                            and eff_share_r0
+                            and (not is_arm_d)
+                            and cached_r0 is None
+                            and not api_err_boundary
+                        ):
                             cached_r0 = (gen_res, eval_res, s_sys, s_usr)
+                            _append_trace_record(
+                                trace_path,
+                                _serialize_r0_cache_record(
+                                    target_id=tid,
+                                    seed=seed_i,
+                                    arm=arm,
+                                    gen_res=gen_res,
+                                    eval_res=eval_res,
+                                    sys_prompt=s_sys,
+                                    user_prompt=s_usr,
+                                ),
+                            )
 
                         step_verify_s = max(0.0, float(eval_res.verify_s))
-                        step_verify_usd = budget.compute_gpu_usd(step_verify_s)
+                        step_verify_usd = active_budget.compute_gpu_usd(step_verify_s)
                         prospective_cand_wall = round_base_wall_s + round_verify_s_acc + step_verify_s
                         prospective_cand_usd = round_base_usd + round_verify_usd_acc + step_verify_usd
+                        ev_cand_hbm_gib = round(float(getattr(eval_res, "cand_hbm_gib", 0.0) or 0.0), 6)
+                        ev_ref_hbm_gib = round(float(getattr(eval_res, "ref_hbm_gib", 0.0) or 0.0), 6)
                         if (
-                            prospective_cand_wall > budget.max_wall_clock_s + 1e-9
-                            or prospective_cand_usd > budget.max_total_usd + 1e-9
+                            prospective_cand_wall > active_budget.max_wall_clock_s + 1e-9
+                            or prospective_cand_usd > active_budget.max_total_usd + 1e-9
                         ):
                             # Never silently drop already-paid generation+verification spend: record with within_budget=False.
                             over_ev = CandidateTraceEvent(
@@ -3634,6 +4151,10 @@ def run_halobench_3arm(
                                 seed=seed_i,
                                 abstained=False,
                                 within_budget=False,
+                                allow_tf32=active_budget.allow_tf32,
+                                compiled_ref_mode=active_budget.compiled_ref_mode,
+                                cand_hbm_gib=ev_cand_hbm_gib,
+                                ref_hbm_gib=ev_ref_hbm_gib,
                             )
                             all_events.append(over_ev)
                             _append_trace_record(trace_path, {"record_type": "event", "event": over_ev.to_dict()})
@@ -3644,7 +4165,7 @@ def run_halobench_3arm(
                         round_verify_usd_acc += step_verify_usd
                         elapsed_wall_s = prospective_cand_wall
                         running_usd = prospective_cand_usd
-                        step_gpu_usd = budget.compute_gpu_usd(s_local_decode + step_verify_s)
+                        step_gpu_usd = active_budget.compute_gpu_usd(s_local_decode + step_verify_s)
 
                         _record_annotated(
                             AnnotatedTrajectoryRecord(
@@ -3717,6 +4238,10 @@ def run_halobench_3arm(
                             wc_violated_policies=eval_res.wc_violated_policies,
                             seed=seed_i,
                             abstained=False,
+                            allow_tf32=active_budget.allow_tf32,
+                            compiled_ref_mode=active_budget.compiled_ref_mode,
+                            cand_hbm_gib=ev_cand_hbm_gib,
+                            ref_hbm_gib=ev_ref_hbm_gib,
                         )
                         all_events.append(ev)
                         _append_trace_record(trace_path, {"record_type": "event", "event": ev.to_dict()})
@@ -3817,7 +4342,7 @@ def run_halobench_3arm(
 # ---------------------------------------------------------------------------
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="3-Arm Matched-Budget HaloBench Harness (Frontier Alone vs KernelForge vs Base)."
     )
@@ -3934,8 +4459,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--local-max-tokens",
         type=int,
-        default=2560,
-        help="Max generated tokens per local Inkling-2-Mini inner-loop round.",
+        default=4096,
+        help="Max generated tokens per local Inkling-2-Mini inner-loop round (default: 4096).",
     )
     parser.add_argument(
         "--local-candidates-per-round",
@@ -3994,6 +4519,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-resume", action="store_true", help="Disable JSONL resume and overwrite trace file.")
     parser.add_argument("--dry-run", action="store_true", help="Run --run-benchmark with mock providers on CPU.")
     parser.add_argument("--out", default=None, help="Output path for JSON ledger or verification report.")
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    return _build_arg_parser().parse_args(argv)
+
+
+def _build_frontier_generator(
+    model_name: str,
+    base_url: str | None,
+    *,
+    effort: str | None = None,
+) -> FrontierCandidateGenerator:
+    """Build Frontier generator from CLI flags, forwarding explicit effort over both CLI and loopback bridge."""
+    low = model_name.strip().lower()
+    is_agy = low.startswith("agy:") or low == "neon" or "gemini-4-neon" in low
+    eff = None if is_agy else effort
+    if low.startswith("claude-code:") and not base_url:
+        return ClaudeCodeFrontierGenerator(model=model_name, effort=eff)
+    if low.startswith("agy:") and not base_url:
+        return AgyFrontierGenerator(model=model_name, effort=eff)
+    return OpenAIFrontierGenerator(model=model_name, base_url=base_url, reasoning_effort=eff)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
     def _emit(payload: Any) -> None:
@@ -4141,20 +4692,16 @@ def main(argv: list[str] | None = None) -> int:
 
         from halo.environments.tasks.kernelforge.zygote_verifier import CUDAZygotePool  # noqa: PLC0415
 
-        def _build_frontier_gen(model_name: str, base_url: str | None) -> FrontierCandidateGenerator:
-            low = model_name.strip().lower()
-            if low.startswith("claude-code:") and not base_url:
-                return ClaudeCodeFrontierGenerator(model=model_name, effort=args.claude_code_effort)
-            if low.startswith("agy:") and not base_url:
-                return AgyFrontierGenerator(model=model_name)
-            return OpenAIFrontierGenerator(model=model_name, base_url=base_url)
-
-        frontier_gen = _build_frontier_gen(args.frontier_model, args.frontier_base_url)
+        frontier_gen = _build_frontier_generator(
+            args.frontier_model, args.frontier_base_url, effort=args.claude_code_effort
+        )
         compare_frontier_gen: FrontierCandidateGenerator | None = None
         if "arm_d_compare_frontier_alone" in selected_arms:
             if not args.compare_frontier_model:
                 raise SystemExit("arm_d_compare_frontier_alone requested without --compare-frontier-model")
-            compare_frontier_gen = _build_frontier_gen(args.compare_frontier_model, args.compare_frontier_base_url)
+            compare_frontier_gen = _build_frontier_generator(
+                args.compare_frontier_model, args.compare_frontier_base_url, effort=args.claude_code_effort
+            )
         need_arm_b = "arm_b_frontier_plus_kernelforge_ft" in selected_arms
         need_arm_c = "arm_c_frontier_plus_inkling_base" in selected_arms
 

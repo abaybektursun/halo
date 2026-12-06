@@ -1143,10 +1143,10 @@ def test_tool_call_suppression_in_local_hf_generator_and_halobench_wrapper() -> 
     assert model_on_cap.recorded_scores[0][0, 9].item() == pytest.approx(2.0)
     assert model_on_cap.recorded_scores[1][0, 9].item() == pytest.approx(2.0)
 
-    # 3. LocalInklingCandidateGenerator defaults (max_tokens=2560, think_cap=256, suppress_tool_calls=True)
+    # 3. LocalInklingCandidateGenerator defaults (max_tokens=4096, think_cap=256, suppress_tool_calls=True)
     #    AND graceful guard for custom mock generator_cls without suppress_tool_calls
     default_wrap = LocalInklingCandidateGenerator(model_id="fake/model")
-    assert default_wrap.max_tokens == 2560
+    assert default_wrap.max_tokens == 4096
     assert default_wrap.think_cap == 256
     assert default_wrap.suppress_tool_calls is True
 
@@ -1165,8 +1165,8 @@ def test_tool_call_suppression_in_local_hf_generator_and_halobench_wrapper() -> 
             training_think_cap: bool = False,
             coder_think_cap: int = 256,
             prescriber_think_cap: int = 256,
-            coder_code_cap: int = 2304,
-            prescriber_code_cap: int = 2304,
+            coder_code_cap: int = 3840,
+            prescriber_code_cap: int = 3840,
         ) -> None:
             self.coder_think_cap = coder_think_cap
             self.coder_code_cap = coder_code_cap
@@ -1180,8 +1180,8 @@ def test_tool_call_suppression_in_local_hf_generator_and_halobench_wrapper() -> 
     inst = strict_wrap._ensure_generator()
     assert isinstance(inst, _StrictMockGenCls)
     assert inst.coder_think_cap == 256
-    assert inst.coder_code_cap == 2304
-    assert inst.max_tokens_override == 2560
+    assert inst.coder_code_cap == 3840
+    assert inst.max_tokens_override == 4096
 
     kwargs_seen: dict[str, Any] = {}
 
@@ -1197,7 +1197,7 @@ def test_tool_call_suppression_in_local_hf_generator_and_halobench_wrapper() -> 
     kw_wrap._ensure_generator()
     assert kwargs_seen["suppress_tool_calls"] is True
     assert kwargs_seen["coder_think_cap"] == 256
-    assert kwargs_seen["coder_code_cap"] == 2304
+    assert kwargs_seen["coder_code_cap"] == 3840
 
 
 # ---------------------------------------------------------------------------
