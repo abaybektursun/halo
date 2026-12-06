@@ -618,6 +618,7 @@ def compute_target_comparison_ledger(
     events: list[CandidateTraceEvent],
     budget: MatchedBudgetSpec,
     *,
+    compare_budget: MatchedBudgetSpec | None = None,
     targets_registry: Mapping[str, HaloBenchmarkTarget] | None = None,
 ) -> dict[str, Any]:
     """Compute side-by-side comparison ledger, cost multiplier, token savings, and causal RL lift."""
@@ -628,7 +629,14 @@ def compute_target_comparison_ledger(
         if ev.target_id == target_id and ev.arm in by_arm:
             by_arm[ev.arm].append(ev)
 
-    arms = {a: compute_arm_ledger(a, by_arm[a], budget) for a in active_arm_names}
+    arms = {
+        a: compute_arm_ledger(
+            a,
+            by_arm[a],
+            compare_budget if (a == "arm_d_compare_frontier_alone" and compare_budget is not None) else budget,
+        )
+        for a in active_arm_names
+    }
     arm_a = arms["arm_a_frontier_alone"]
     arm_b = arms["arm_b_frontier_plus_kernelforge_ft"]
     arm_c = arms["arm_c_frontier_plus_inkling_base"]
@@ -724,11 +732,14 @@ def compute_target_seed_comparison_ledger(
     events: list[CandidateTraceEvent],
     budget: MatchedBudgetSpec,
     *,
+    compare_budget: MatchedBudgetSpec | None = None,
     targets_registry: Mapping[str, HaloBenchmarkTarget] | None = None,
 ) -> dict[str, Any]:
     """Compute side-by-side 3-arm comparison ledger for a single (target_id, seed) run."""
     filtered = [ev for ev in events if ev.target_id == target_id and ev.seed == seed]
-    ledger = compute_target_comparison_ledger(target_id, filtered, budget, targets_registry=targets_registry)
+    ledger = compute_target_comparison_ledger(
+        target_id, filtered, budget, compare_budget=compare_budget, targets_registry=targets_registry
+    )
     ledger["seed"] = int(seed)
     return ledger
 
@@ -889,6 +900,7 @@ def summarize_halobench_multiseed(
     events: Sequence[CandidateTraceEvent],
     budget: MatchedBudgetSpec,
     *,
+    compare_budget: MatchedBudgetSpec | None = None,
     target_ids: Sequence[str] | None = None,
     targets_registry: Mapping[str, HaloBenchmarkTarget] | None = None,
 ) -> dict[str, Any]:
@@ -908,7 +920,9 @@ def summarize_halobench_multiseed(
         per_seed_map: dict[str, dict[str, Any]] = {}
         t_ledgers: list[dict[str, Any]] = []
         for s in seeds:
-            sl = compute_target_seed_comparison_ledger(tid, s, t_events, budget, targets_registry=reg)
+            sl = compute_target_seed_comparison_ledger(
+                tid, s, t_events, budget, compare_budget=compare_budget, targets_registry=reg
+            )
             per_seed_map[str(s)] = sl
             t_ledgers.append(sl)
             all_seed_ledgers.append(sl)
@@ -1328,16 +1342,22 @@ def summarize_benchmark_traces(
 ) -> dict[str, Any]:
     """Compute complete multi-target 3-arm comparison ledger (v1 compatible + per-seed budget slicing)."""
     budget = MatchedBudgetSpec(**traces_payload.get("budget", {}))
+    compare_budget_dict = traces_payload.get("compare_budget")
+    compare_budget = MatchedBudgetSpec(**compare_budget_dict) if isinstance(compare_budget_dict, Mapping) else None
     events = [CandidateTraceEvent.from_dict(e) for e in traces_payload.get("events", [])]
     target_ids = list(dict.fromkeys(traces_payload.get("target_ids") or [e.target_id for e in events]))
     reg = build_halo_unfused_targets()
-    multiseed = summarize_halobench_multiseed(events, budget, target_ids=target_ids, targets_registry=reg)
+    multiseed = summarize_halobench_multiseed(
+        events, budget, compare_budget=compare_budget, target_ids=target_ids, targets_registry=reg
+    )
     per_target: dict[str, dict[str, Any]] = {}
     for tid in target_ids:
         per_seed_map = multiseed["per_target_per_seed"].get(tid, {})
         seed_ints = sorted(int(s) for s in per_seed_map)
         if len(seed_ints) <= 1:
-            per_target[tid] = compute_target_comparison_ledger(tid, events, budget, targets_registry=reg)
+            per_target[tid] = compute_target_comparison_ledger(
+                tid, events, budget, compare_budget=compare_budget, targets_registry=reg
+            )
         else:
             seed_ledgers = [per_seed_map[str(s)] for s in seed_ints]
             per_target[tid] = _merge_multiseed_target_comparison_ledger(
@@ -1785,7 +1805,7 @@ class OpenAIFrontierGenerator:
         api_key: str | None = None,
         max_tokens: int = 4096,
         temperature: float | None = 0.2,
-        request_timeout: float = 180.0,
+        request_timeout: float = 360.0,
     ) -> None:
         self.model = model
         norm_model = model.strip().lower()
@@ -3040,6 +3060,7 @@ def run_halobench_3arm(
     *,
     targets: Mapping[str, HaloBenchmarkTarget],
     budget: MatchedBudgetSpec = TIER_A_BUDGET_SPEC,
+    compare_budget: MatchedBudgetSpec | None = None,
     seeds: Sequence[int] = (42, 43, 44),
     arms: Sequence[ArmName] = ARM_NAMES,
     frontier_generator: FrontierCandidateGenerator,
@@ -3396,8 +3417,9 @@ def run_halobench_3arm(
 
                     batch_api_wait_s = sum(slot_api_waits)
                     batch_decode_s = sum(slot_local_decodes)
+                    active_budget = compare_budget if (is_arm_d and compare_budget is not None) else budget
                     slot_api_usds = [
-                        budget.compute_api_usd(
+                        active_budget.compute_api_usd(
                             in_cached=gr.in_cached,
                             in_uncached=gr.in_uncached,
                             out_tokens=gr.out_tokens,
@@ -3405,7 +3427,7 @@ def run_halobench_3arm(
                         for gr in batch_gen_results
                     ]
                     batch_api_usd = sum(slot_api_usds)
-                    batch_decode_gpu_usd = budget.compute_gpu_usd(batch_decode_s)
+                    batch_decode_gpu_usd = active_budget.compute_gpu_usd(batch_decode_s)
 
                     round_base_wall_s = elapsed_wall_s + batch_api_wait_s + batch_decode_s
                     round_base_usd = running_usd + batch_api_usd + batch_decode_gpu_usd
@@ -3764,6 +3786,7 @@ def run_halobench_3arm(
     ledger = summarize_benchmark_traces(
         {
             "budget": budget.to_dict(),
+            "compare_budget": compare_budget.to_dict() if compare_budget is not None else None,
             "target_ids": list(targets.keys()),
             "events": [e.to_dict() for e in all_events],
         }
@@ -4077,10 +4100,22 @@ def main(argv: list[str] | None = None) -> int:
             gpu_hourly_usd=args.gpu_hourly_usd,
             target_arch=args.target_arch,
         )
+        compare_budget = (
+            MatchedBudgetSpec.for_frontier_model(
+                args.compare_frontier_model,
+                max_wall_clock_s=args.max_wall_clock_s,
+                max_total_usd=args.max_total_usd,
+                gpu_hourly_usd=args.gpu_hourly_usd,
+                target_arch=args.target_arch,
+            )
+            if args.compare_frontier_model
+            else None
+        )
         if args.dry_run:
             ledger = run_halobench_3arm(
                 targets=targets,
                 budget=budget,
+                compare_budget=compare_budget,
                 seeds=seeds,
                 arms=selected_arms,
                 frontier_generator=MockFrontierGenerator(),
@@ -4187,6 +4222,7 @@ def main(argv: list[str] | None = None) -> int:
             ledger = run_halobench_3arm(
                 targets=targets,
                 budget=budget,
+                compare_budget=compare_budget,
                 seeds=seeds,
                 arms=selected_arms,
                 frontier_generator=frontier_gen,
