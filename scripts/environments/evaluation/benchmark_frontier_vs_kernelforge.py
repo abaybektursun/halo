@@ -1687,6 +1687,7 @@ def build_halobench_prompts(
     contrastive_failure_xml: str = "",
     mutation_hint: str = "",
     hardware_diagnosis: str | None = None,
+    previous_eval: EvaluationResult | Mapping[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Build identical, neutral prompts for Arm A, Arm B, and Arm C (zero negative-control prompt leak + isolation guard)."""
     sys_prompt = _build_halobench_system_prompt()
@@ -1739,13 +1740,18 @@ def build_halobench_prompts(
                 diagnose_kernel_deterministic,
             )
 
-            eff_hw_diag = diagnose_kernel_deterministic(
-                previous_code,
-                {
+            diag_input: Any = (
+                previous_eval
+                if previous_eval is not None
+                else {
                     "passed": best_speedup > 0.0,
                     "speedup": best_speedup,
                     "diagnostic_xml": diagnostic_xml,
-                },
+                }
+            )
+            eff_hw_diag = diagnose_kernel_deterministic(
+                previous_code,
+                diag_input,
                 target_arch=budget.target_arch,
             )
         if eff_hw_diag:
@@ -3623,10 +3629,12 @@ def run_halobench_3arm(
                 best_passing_code: str | None = None
                 best_speedup = 0.0
                 best_diag = ""
+                best_eval: EvaluationResult | None = None
                 latest_code: str | None = None
                 latest_compiling_code: str | None = None
                 seed_code: str | None = None
                 last_diag = ""
+                last_eval: EvaluationResult | None = None
                 last_attempt_failed_or_slower = False
 
                 for r_idx in range(max(1, int(max_rounds))):
@@ -3684,6 +3692,7 @@ def run_halobench_3arm(
                                 diagnostic_xml=best_diag,
                                 best_speedup=best_speedup,
                                 contrastive_failure_xml=last_diag if last_attempt_failed_or_slower else "",
+                                previous_eval=best_eval,
                             )
                             p_code = best_passing_code
                             p_spd = best_speedup
@@ -3697,6 +3706,7 @@ def run_halobench_3arm(
                                 previous_code=repair_code,
                                 diagnostic_xml=last_diag,
                                 best_speedup=0.0,
+                                previous_eval=last_eval,
                             )
                             p_code = repair_code or seed_code
                             p_spd = None
@@ -3779,6 +3789,7 @@ def run_halobench_3arm(
                                     diagnostic_xml=best_diag,
                                     best_speedup=best_speedup,
                                     contrastive_failure_xml=last_diag if last_attempt_failed_or_slower else "",
+                                    previous_eval=best_eval,
                                 )
                                 p_code = best_passing_code
                                 p_spd = best_speedup
@@ -3792,6 +3803,7 @@ def run_halobench_3arm(
                                     previous_code=repair_code,
                                     diagnostic_xml=last_diag,
                                     best_speedup=0.0,
+                                    previous_eval=last_eval,
                                 )
                                 p_code = repair_code or seed_code
                                 p_spd = None
@@ -3843,6 +3855,7 @@ def run_halobench_3arm(
                                             diagnostic_xml=last_diag,
                                             best_speedup=0.0,
                                             mutation_hint=hint,
+                                            previous_eval=last_eval,
                                         )
                                         s_p_code = repair_code or seed_code
                                         s_p_spd = None
@@ -3858,6 +3871,7 @@ def run_halobench_3arm(
                                         best_speedup=best_speedup,
                                         contrastive_failure_xml=contrastive_xml,
                                         mutation_hint=hint,
+                                        previous_eval=best_eval,
                                     )
                                     s_p_code = best_passing_code
                                     s_p_spd = best_speedup
@@ -4305,10 +4319,13 @@ def run_halobench_3arm(
                                 best_passing_code = best_r_code
                                 best_speedup = best_r_eval.speedup
                                 best_diag = best_r_eval.diagnostic_xml
+                                best_eval = best_r_eval
                                 last_diag = best_r_eval.diagnostic_xml
+                                last_eval = best_r_eval
                                 last_attempt_failed_or_slower = False
                             else:
                                 last_diag = best_r_eval.diagnostic_xml
+                                last_eval = best_r_eval
                                 last_attempt_failed_or_slower = True
                         else:
                             rep_eval = next(
@@ -4321,6 +4338,7 @@ def run_halobench_3arm(
                                     round_evaluated[-1][1],
                                 )
                             last_diag = rep_eval.diagnostic_xml
+                            last_eval = rep_eval
                             last_attempt_failed_or_slower = True
 
                     if budget_exhausted or round_abstain_count == len(batch_gen_results):

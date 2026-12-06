@@ -43,8 +43,11 @@ class R3RoutingController:
         self.cur_bsz: int = 1
         self.recorded_steps: dict[int, list[torch.Tensor]] = {}
         self.replay_masks: dict[int, torch.Tensor] = {}  # call_idx -> [B, T, top_k] uint8
-        self.replay_stats: dict[str, float] = {"matched": 0.0, "total": 0.0}
+        self.replay_stats: dict[str, float] = {"matched": 0.0, "total": 0.0, "recompute_matched": 0.0}
+        self._recompute_stacks: dict[int, list[torch.Tensor]] = {}
+        self._expected_replay_calls: int = 0
         self._router_modules: list[nn.Module] = []
+        self._router_ids: dict[int, int] = {}
         self._orig_forwards: dict[int, tuple[nn.Module, Any, bool]] = {}
         self._pre_hook: Any = None
         self._installed: bool = False
@@ -58,6 +61,7 @@ class R3RoutingController:
         if not router_mods:
             raise RuntimeError("No TopKRouter modules found on model")
         self._router_modules = router_mods
+        self._router_ids = {id(mod): idx for idx, mod in enumerate(router_mods)}
         self._orig_forwards = {}
 
         def _r3_router_forward(router_self: Any, hidden_states: torch.Tensor):
@@ -75,6 +79,23 @@ class R3RoutingController:
                 weights = scores.gather(1, computed_indices)
                 weights = weights / (weights.sum(dim=-1, keepdim=True) + _TOPK_WEIGHT_NORM_EPS)
                 return logits, weights * router_self.routed_scaling_factor, computed_indices
+
+            rid = ctrl._router_ids.get(id(router_self), -1)
+
+            # Activation-checkpointing backward recomputation fires in reverse LIFO order after all
+            # forward router calls have completed without re-triggering the outer model pre-hook.
+            if (
+                ctrl.mode == "replay"
+                and ctrl._expected_replay_calls > 0
+                and ctrl.call_idx >= ctrl._expected_replay_calls
+                and rid in ctrl._recompute_stacks
+                and ctrl._recompute_stacks[rid]
+            ):
+                indices = ctrl._recompute_stacks[rid].pop().to(device=flat.device, dtype=torch.long)
+                ctrl.replay_stats["recompute_matched"] += 1.0
+                weights = scores.gather(1, indices)
+                weights = weights / (weights.sum(dim=-1, keepdim=True) + _TOPK_WEIGHT_NORM_EPS)
+                return logits, weights * router_self.routed_scaling_factor, indices
 
             cidx = ctrl.call_idx
             ctrl.call_idx += 1
@@ -96,6 +117,8 @@ class R3RoutingController:
                     ctrl.replay_stats["matched"] += float((c_sorted == r_sorted).all(dim=-1).sum().item())
                     ctrl.replay_stats["total"] += float(c_sorted.shape[0])
                 indices = rec_flat
+                if rid >= 0:
+                    ctrl._recompute_stacks.setdefault(rid, []).append(rec_flat.detach().to(torch.uint8).cpu())
             else:
                 indices = computed_indices
 
@@ -110,6 +133,7 @@ class R3RoutingController:
 
         def _reset_call_idx(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any] | None = None) -> None:
             ctrl.call_idx = 0
+            ctrl._recompute_stacks.clear()
             inp = None
             if kwargs and "input_ids" in kwargs and torch.is_tensor(kwargs["input_ids"]):
                 inp = kwargs["input_ids"]
@@ -168,10 +192,16 @@ class R3RoutingController:
 
     @contextlib.contextmanager
     def replay_batch(self, sample_masks: list[dict[int, torch.Tensor]], max_len: int):
-        """Context manager replaying right-padded uint8 masks for a training micro-batch."""
+        """Context manager replaying right-padded uint8 masks across forward and GC backward recompute.
+
+        Keep ``loss.backward()`` inside this context when gradient checkpointing is enabled so
+        reverse-order activation recomputation pops the exact LIFO per-router forward masks.
+        """
         prev_mode = self.mode
         self.replay_masks.clear()
-        self.replay_stats = {"matched": 0.0, "total": 0.0}
+        self._recompute_stacks.clear()
+        self._expected_replay_calls = 0
+        self.replay_stats = {"matched": 0.0, "total": 0.0, "recompute_matched": 0.0}
         if sample_masks and sample_masks[0]:
             bsz = len(sample_masks)
             cidxs = list(sample_masks[0].keys())
@@ -182,6 +212,7 @@ class R3RoutingController:
                     t = min(max_len, int(sm[cidx].shape[0]))
                     buf[b, :t, :] = sm[cidx][:t, :]
                 self.replay_masks[cidx] = buf
+            self._expected_replay_calls = len(self.replay_masks)
             self.mode = "replay"
         else:
             self.mode = "off"
@@ -190,6 +221,8 @@ class R3RoutingController:
         finally:
             self.mode = prev_mode
             self.replay_masks.clear()
+            self._recompute_stacks.clear()
+            self._expected_replay_calls = 0
 
 
 def compute_loo_advantages(rewards: list[float], eps: float = 1e-6) -> list[float]:
@@ -283,6 +316,16 @@ class FastAdapterSwitcher:
         self._snapshot_base()
 
     def _snapshot_base(self) -> None:
+        has_merged = any(
+            bool(getattr(mod, "merged_adapters", None))
+            for mod in self.model.modules()
+            if hasattr(mod, "get_base_layer") and callable(mod.get_base_layer)
+        )
+        if has_merged:
+            if hasattr(self.model, "unmerge_adapter"):
+                self.model.unmerge_adapter()
+            else:
+                raise RuntimeError("FastAdapterSwitcher requires unmerged PEFT base weights before snapshotting")
         for mod in self.model.modules():
             if hasattr(mod, "get_base_layer") and callable(mod.get_base_layer) and hasattr(mod, "merge"):
                 base = mod.get_base_layer()

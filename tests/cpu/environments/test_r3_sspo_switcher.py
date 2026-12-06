@@ -242,5 +242,75 @@ def test_merge_lora_orthogonal_soup_exact_fidelity() -> None:
     assert metrics["num_lora_pairs"] == 1.0
 
 
+def test_r3_routing_controller_gradient_checkpointing_looped_core() -> None:
+    from torch.utils.checkpoint import checkpoint  # noqa: PLC0415
+
+    class _LoopedMoEModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(32, 16)
+            self.router_a = _DummyTopKRouter(16, 8, 2)
+            self.router_b = _DummyTopKRouter(16, 8, 2)
+
+        def _loop_block(self, h: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
+            _, wa, _ = self.router_a(h + shift)
+            _, wb, _ = self.router_b(h - shift)
+            return h + 0.05 * (wa.sum() + wb.sum())
+
+        def forward(self, input_ids: torch.Tensor, shifts: list[torch.Tensor], use_gc: bool = False) -> torch.Tensor:
+            h = self.embed(input_ids)
+            for s in shifts:
+                h = checkpoint(self._loop_block, h, s, use_reentrant=False) if use_gc else self._loop_block(h, s)
+            return h.sum()
+
+    torch.manual_seed(11)
+    model = _LoopedMoEModel()
+    ids = torch.randint(0, 32, (2, 4))
+    rec_shifts = [torch.zeros(2, 4, 16), torch.ones(2, 4, 16) * 0.5]
+    rep_shifts = [torch.randn(2, 4, 16) * 2.0, torch.randn(2, 4, 16) * 2.0]
+
+    ctrl = R3RoutingController(model)
+    ctrl.install()
+    try:
+        ctrl.start_record()
+        with torch.no_grad():
+            model(ids, rec_shifts, use_gc=False)
+        per_sample = ctrl.stop_record_and_extract(left_pad_lens=[0, 0], seq_lens=[4, 4])
+        assert set(per_sample[0].keys()) == {0, 1, 2, 3}
+
+        # Reference gradients without gradient checkpointing
+        model.zero_grad(set_to_none=True)
+        with ctrl.replay_batch(per_sample, max_len=4):
+            loss_ref = model(ids, rep_shifts, use_gc=False)
+            loss_ref.backward()
+        grad_a_ref = model.router_a.weight.grad.detach().clone()
+        grad_b_ref = model.router_b.weight.grad.detach().clone()
+
+        # Gradients WITH gradient checkpointing (use_reentrant=False) MUST match bit-closely!
+        model.zero_grad(set_to_none=True)
+        with ctrl.replay_batch(per_sample, max_len=4):
+            loss_gc = model(ids, rep_shifts, use_gc=True)
+            loss_gc.backward()
+            recompute_hits = ctrl.replay_stats["recompute_matched"]
+        assert recompute_hits == 4.0
+        assert torch.allclose(model.router_a.weight.grad, grad_a_ref, atol=1e-6)
+        assert torch.allclose(model.router_b.weight.grad, grad_b_ref, atol=1e-6)
+    finally:
+        ctrl.uninstall()
+
+
+def test_fast_adapter_switcher_unmerges_premerged_model() -> None:
+    torch.manual_seed(5)
+    model = _FakePeftModel()
+    w_base_orig = model.proj.base_layer.weight.detach().clone()
+    model.merge_adapter()
+    assert not torch.equal(model.proj.base_layer.weight, w_base_orig)
+
+    switcher = FastAdapterSwitcher(model)
+    assert switcher.num_snapped_layers == 1
+    switcher.activate_base_for_compiled_decode()
+    assert torch.allclose(model.proj.base_layer.weight, w_base_orig, atol=1e-6)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

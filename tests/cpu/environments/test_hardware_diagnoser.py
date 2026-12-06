@@ -85,5 +85,52 @@ def test_diagnose_ast_gate_and_no_triton_executed() -> None:
     assert "NO TRITON KERNEL EXECUTED" in diag_notrit
 
 
+def test_diagnose_evaluation_result_and_xml_fallback() -> None:
+    from scripts.environments.evaluation.benchmark_frontier_vs_kernelforge import (  # noqa: PLC0415
+        EvaluationResult,
+        MatchedBudgetSpec,
+        build_halobench_prompts,
+        select_halobench_targets,
+    )
+
+    code = (
+        "import torch\nimport torch.nn as nn\nimport triton\nimport triton.language as tl\n"
+        "@triton.jit\ndef k(x_ptr): pass\nclass ModelNew(nn.Module):\n    def forward(self, x): return x\n"
+    )
+    ev = EvaluationResult(
+        passed_parity=True,
+        speedup=0.88,
+        n_spills=6,
+        vec4_load_ratio=0.0,
+        cand_ms=0.45,
+        compile_ms=0.396,
+        diagnostic_xml='<ptx spills="6" vec4_load_ratio="0.0" n_regs="196"/>',
+    )
+    target = select_halobench_targets("all")["inkling2_topk_router"]
+    budget = MatchedBudgetSpec(target_arch="SM90", allow_tf32=False)
+    _, usr = build_halobench_prompts(
+        target,
+        budget=budget,
+        round_idx=1,
+        role="inner_refine",
+        previous_code=code,
+        diagnostic_xml=ev.diagnostic_xml,
+        best_speedup=ev.speedup,
+        previous_eval=ev,
+    )
+    assert "REGISTER SPILLS (n_spills=6 | max_regs=196)" in usr
+    assert "VECTORIZATION BOTTLENECK (vec4_load_ratio=0.00" in usr
+    assert "cand=0.4500ms vs compile=0.3960ms" in usr
+
+    # XML-only fallback when EvaluationResult is not passed directly
+    diag_xml_only = diagnose_kernel_deterministic(
+        code,
+        {"passed": True, "speedup": 0.90, "diagnostic_xml": '<ptx n_spills="3" vec4_load_ratio="0.05" cand_ms="0.40" compile_ms="0.36"/>'},
+        target_arch="SM90",
+    )
+    assert "REGISTER SPILLS (n_spills=3" in diag_xml_only
+    assert "VECTORIZATION BOTTLENECK (vec4_load_ratio=0.05" in diag_xml_only
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

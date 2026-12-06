@@ -23,6 +23,11 @@ from typing import Any
 
 _DO_NOT_SPEC_RE = re.compile(r"do_not_specialize\s*=\s*[\[\(\{]([^\]\)\}]+)[\]\)\}]")
 _INNER_DIM_NAMES = frozenset({"n", "v", "d", "h", "k", "c", "dim", "cols", "vocab", "hidden", "n_cols", "d_model"})
+_XML_SPILLS_RE = re.compile(r"(?:n_?spills|register_spills)\s*=\s*['\"]?(\d+)['\"]?", re.IGNORECASE)
+_XML_VEC4_RE = re.compile(r"vec4(?:_load)?_ratio\s*=\s*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?", re.IGNORECASE)
+_XML_REGS_RE = re.compile(r"(?:n_?regs|registers)\s*=\s*['\"]?(\d+)['\"]?", re.IGNORECASE)
+_XML_CAND_MS_RE = re.compile(r"(?:cand|candidate)_ms\s*=\s*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?", re.IGNORECASE)
+_XML_COMP_MS_RE = re.compile(r"(?:comp|compile|baseline)_ms\s*=\s*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?", re.IGNORECASE)
 
 
 def _extract_attr_or_key(obj: Any, *names: str, default: Any = None) -> Any:
@@ -120,8 +125,36 @@ def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
     else:
         n_spills = int(_extract_attr_or_key(eval_dict_or_obj, "n_spills", "spills", default=0) or 0)
         raw_v4 = _extract_attr_or_key(eval_dict_or_obj, "vec4_load_ratio", default=None)
-        vec4_ratio = float(raw_v4) if raw_v4 is not None else None
-        has_vec4 = raw_v4 is not None
+        if raw_v4 is not None and (is_map or float(raw_v4) > 0.0 or (passed and cand_ms_f is not None)):
+            vec4_ratio = float(raw_v4)
+            has_vec4 = True
+        else:
+            vec4_ratio = None
+            has_vec4 = False
+
+    diag_xml_raw = str(_extract_attr_or_key(eval_dict_or_obj, "diagnostic_xml", default="") or "")
+    if diag_xml_raw:
+        if n_spills == 0:
+            m_sp = _XML_SPILLS_RE.findall(diag_xml_raw)
+            if m_sp:
+                n_spills = max(int(x) for x in m_sp)
+        if not has_vec4:
+            m_v4 = _XML_VEC4_RE.findall(diag_xml_raw)
+            if m_v4:
+                vec4_ratio = min(float(x) for x in m_v4)
+                has_vec4 = True
+        if n_regs_max == 0:
+            m_rg = _XML_REGS_RE.findall(diag_xml_raw)
+            if m_rg:
+                n_regs_max = max(int(x) for x in m_rg)
+        if cand_ms_f is None:
+            m_cm = _XML_CAND_MS_RE.search(diag_xml_raw)
+            if m_cm and float(m_cm.group(1)) > 0.0:
+                cand_ms_f = float(m_cm.group(1))
+        if comp_ms_f is None:
+            m_bm = _XML_COMP_MS_RE.search(diag_xml_raw)
+            if m_bm and float(m_bm.group(1)) > 0.0:
+                comp_ms_f = float(m_bm.group(1))
 
     no_triton = bool(_extract_attr_or_key(eval_dict_or_obj, "no_triton_kernel_executed", default=False))
     triton_exec_raw = _extract_attr_or_key(eval_dict_or_obj, "triton_executed", default=None)
