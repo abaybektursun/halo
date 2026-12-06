@@ -115,7 +115,7 @@ def _scatter_rows_kernel(
     tl.store(dst, val.to(dst_ptr.dtype.element_ty), mask=m)
 
 
-@triton.jit(do_not_specialize=["m_offset", "V"])
+@triton.jit(do_not_specialize=["m_offset", "M_chunk", "V"])
 def _pred_gemm_fwd_u_kernel(
     h_ptr,
     w_ptr,
@@ -123,6 +123,7 @@ def _pred_gemm_fwd_u_kernel(
     u_ptr,
     n_act_ptr,
     m_offset,
+    M_chunk,
     V,
     H: tl.constexpr,
     stride_hm,
@@ -141,7 +142,8 @@ def _pred_gemm_fwd_u_kernel(
 ):
     """Predicated forward GEMM: ``u = h_act @ W.T + bias``, skipping inactive rows without host sync."""
     n_active = tl.load(n_act_ptr)
-    if m_offset >= n_active:
+    n_act_chunk = tl.minimum(m_offset + M_chunk, n_active) - m_offset
+    if n_act_chunk <= 0:
         return
     grid_m = tl.program_id(0)
     grid_n = tl.program_id(1)
@@ -156,7 +158,7 @@ def _pred_gemm_fwd_u_kernel(
     pid_n = (linear % group_size) // group_size_m
 
     row0 = pid_m * BM
-    if m_offset + row0 >= n_active:
+    if row0 >= n_act_chunk:
         return
     col0 = pid_n * BN
     if col0 >= V:
@@ -164,7 +166,7 @@ def _pred_gemm_fwd_u_kernel(
 
     offs_m = row0 + tl.arange(0, BM)
     abs_m = m_offset + offs_m
-    mask_m = abs_m < n_active
+    mask_m = offs_m < n_act_chunk
     offs_n = col0 + tl.arange(0, BN)
     mask_n = offs_n < V
     offs_k_init = tl.arange(0, BK)
@@ -307,13 +309,14 @@ def _reduce_du_colsum_kernel(
     tl.store(db_ptr + offs_v, prev + acc, mask=mask_v)
 
 
-@triton.jit(do_not_specialize=["m_offset", "K_in"])
+@triton.jit(do_not_specialize=["m_offset", "M_chunk", "K_in"])
 def _pred_gemm_dh_kernel(
     a_ptr,
     b_ptr,
     c_ptr,
     n_act_ptr,
     m_offset,
+    M_chunk,
     K_in,
     N_out: tl.constexpr,
     stride_am,
@@ -331,7 +334,7 @@ def _pred_gemm_dh_kernel(
 ):
     """Predicated backward activation GEMM ``dh = du @ W``, keeping ``K_in=V`` unspecialized."""
     n_active = tl.load(n_act_ptr)
-    n_act_chunk = tl.minimum(m_offset + tl.num_programs(0) * BM, n_active) - m_offset
+    n_act_chunk = tl.minimum(m_offset + M_chunk, n_active) - m_offset
     if n_act_chunk <= 0:
         return
 
@@ -349,7 +352,7 @@ def _pred_gemm_dh_kernel(
     pid_n = (linear % group_size) // group_size_m
 
     row0 = pid_m * BM
-    if m_offset + row0 >= n_active:
+    if row0 >= n_act_chunk:
         return
     col0 = pid_n * BN
     if col0 >= N_out:
@@ -368,7 +371,7 @@ def _pred_gemm_dh_kernel(
 
     offs_m = row0 + tl.arange(0, BM)
     offs_n = col0 + tl.arange(0, BN)
-    mask_m = (m_offset + offs_m) < n_active
+    mask_m = offs_m < n_act_chunk
     mask_n = offs_n < N_out
     offs_k_init = tl.arange(0, BK)
 
@@ -632,6 +635,7 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
                     l_view,
                     n_act_dev,
                     start,
+                    n,
                     vocab_size,
                     H=hidden_dim,
                     stride_hm=h_act.stride(0),
@@ -676,6 +680,7 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
                         dh_act,
                         n_act_dev,
                         start,
+                        n,
                         vocab_size,
                         N_out=hidden_dim,
                         stride_am=l_view.stride(0),
