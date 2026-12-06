@@ -1758,9 +1758,13 @@ def benchmark_paired_interleaved(
         if use_cuda_events:
             torch.cuda.synchronize()
 
-        for _ in range(max(1, int(iters))):
-            seed_times.append(_time_one(seed_fn))
-            cand_times.append(_time_one(cand_fn))
+        for iter_idx in range(max(1, int(iters))):
+            if iter_idx % 2 == 0:
+                seed_times.append(_time_one(seed_fn))
+                cand_times.append(_time_one(cand_fn))
+            else:
+                cand_times.append(_time_one(cand_fn))
+                seed_times.append(_time_one(seed_fn))
 
     return compute_paired_speedup_stats(seed_times, cand_times)
 
@@ -4349,10 +4353,15 @@ def make_persistent_baseline_key(
     bench_iters: int = 15,
     l2_flush_mb: int = 160,
     compiled_ref_mode: str = "max-autotune-no-cudagraphs",
+    device_sku: str | None = None,
 ) -> str:
-    """Deterministic key for persistent baseline timings over (problem_hash, target_arch, dtype, allow_tf32, mode)."""
+    """Deterministic key for persistent baseline timings over (problem_hash, arch, sku, dtype, allow_tf32, mode)."""
     prob_hash = hashlib.sha256(reference_code.encode("utf-8")).hexdigest()[:24]
     arch_norm = resolve_verifier_hardware_spec(target_arch).arch_key
+    sku_norm = str(device_sku or "").strip().lower()
+    if not sku_norm and torch.cuda.is_available():
+        with contextlib.suppress(Exception):
+            sku_norm = re.sub(r"\s+", "_", torch.cuda.get_device_name(0).strip().lower())
     dtype_norm = str(dtype or "").strip().lower()
     if not dtype_norm or dtype_norm in ("auto", "none"):
         dtype_norm = f"eb{_infer_elem_bytes(reference_code)}"
@@ -4361,6 +4370,8 @@ def make_persistent_baseline_key(
         f"{prob_hash}|{arch_norm}|{dtype_norm}|tf32={int(bool(allow_tf32))}|"
         f"w={int(warmup_iters)}|i={int(bench_iters)}|l2={int(l2_flush_mb)}"
     )
+    if sku_norm:
+        raw = f"{raw}|sku={sku_norm}"
     if mode_norm != "max-autotune-no-cudagraphs":
         raw = f"{raw}|mode={mode_norm}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]

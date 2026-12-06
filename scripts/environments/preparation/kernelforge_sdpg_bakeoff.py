@@ -2353,7 +2353,8 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         )
         if self.use_compensated_opd and self.sdpg.sdpg_loss in ("reverse_kl", "forward_kl", "jensen_shannon"):
             opd_mode = str(self.sdpg.sdpg_loss)
-            opd_beta = float(getattr(self.sdpg, "sdpg_jsd_beta", 0.5) or 0.5)
+            raw_beta = getattr(self.sdpg, "sdpg_jsd_beta", None)
+            opd_beta = 0.5 if raw_beta is None else float(raw_beta)
             excl_ids = self._opd_exclude_token_ids
 
             def _compensated_opd_fn(

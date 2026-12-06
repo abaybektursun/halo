@@ -279,7 +279,7 @@ def test_paired_interleaved_math_and_thermal_drift_cancellation(monkeypatch):
     # Verify benchmark_paired_interleaved interleaves (seed_i, cand_i) with L2 flush & device sync before end_ev
     trace: list[str] = []
     ev_n = {"i": 0}
-    durations = [2.0, 1.0, 2.0, 1.0]  # 2 pairs: seed=2.0ms, cand=1.0ms -> 2.0x speedup
+    durations = [2.0, 1.0, 1.0, 2.0]  # 2 counterbalanced pairs: (seed=2.0, cand=1.0), (cand=1.0, seed=2.0) -> 2.0x speedup
 
     class _FakeEvent:
         def __init__(self, enable_timing: bool = True) -> None:
@@ -313,9 +313,9 @@ def test_paired_interleaved_math_and_thermal_drift_cancellation(monkeypatch):
     assert paired["iters"] == 2
     assert paired["median_d"] == pytest.approx(1.0, abs=1e-5)
     assert paired["median_speedup"] == pytest.approx(2.0, abs=1e-4)
-    # Interleaved launch order: seed -> cand -> seed -> cand
+    # Counterbalanced interleaved launch order: (seed, cand), (cand, seed)
     launches = [x for x in trace if x in ("seed", "cand")]
-    assert launches == ["seed", "cand", "seed", "cand"]
+    assert launches == ["seed", "cand", "cand", "seed"]
     # Every launch is followed immediately by dev_sync then end
     for pos, tok in enumerate(trace):
         if tok in ("seed", "cand"):
