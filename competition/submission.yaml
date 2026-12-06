@@ -7,7 +7,7 @@
 # are. Section 7 also says which submission is judged.
 #
 # You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 13, 2026. Pull requests are not submissions, and nothing replies when you push. The judges
+# Dec 10, 2026 22:59 UTC. Pull requests are not submissions, and nothing replies when you push. The judges
 # rerun and measure your submission after the cutoff.
 #
 # Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
@@ -19,56 +19,48 @@ schema: 1
 # 1. What this is                                                                               (every track)
 # ------------------------------------------------------------------------------------------------------------
 
-# Your track ID, for example opt-gemma or ft-gpt-oss. There are two kinds:
-#   optimization    opt-<model>   make Halo train that model faster or with less memory
-#   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
-# The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
 track: "ft-inkling"
 
-# Best-use tracks this project also enters, one per partner platform you used:
-#   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
-# They aren't separate projects. Each is judged on its own.
 partner_tracks:
   - "modal"
+  - "nebius"
   - "white-circle"
 
-# One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Prescriber-Coder SDPG (MPC-SDPG): Zero-ncu Counterfactual Self-Distillation, Loop Selective Checkpointing, Prefix KV Reuse, and Streaming Muon for Inkling-2-Mini"
+title: "KernelForge V7.5-Soup: Orthogonal Looped-Core LoRA Fusion, Counterfactual SDPG+EAFT-SDPO, R3 MoE Routing Replay, and LoopCD-Hidden for Inkling-2-Mini"
 
-# What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Implemented KernelForge Prescriber-Coder SDPG (MPC-SDPG) under halo/environments/tasks/kernelforge/ and Halo-core framework optimizations across halo/optimizers/, halo/models/, and halo/trainers/distillation/. Uses single-weight hierarchical roles ([ROLE: PRESCRIBER] high/1024 w=0.25, [ROLE: CODER] medium/2048 w=1.0) sharing a byte-identical >=512-token prefix P(x) to stay inside Inkling-2-Mini's W=1024 sliding window, a counterfactual NULL_PLAN slot (num_plans in {0, 3}) with unbiased TRLOO/LOO and non-canceling SDPG distillation gates (m_coder = 1[A>0 and R>R_compile], m_presc = 1[A>0 and R_bar>R_bar_null]), top-2 distinct-parent Turn-1 Delta R refinement, zero-ncu CUDAZygotePool PTX/spill teacher feedback, streaming chunked Muon + THM-B3 spectral polar, unrolled Inkling2Loop selective checkpointing DP, and shared-prefix KV cache deduplication."
+description: "Post-trained thinkingmachines/Inkling-2-Mini (26.4B total / 3.4B active 3-pass looped MoE) into a 34 MB standalone 576-key looped_core LoRA (V7.5-Soup) for zero-spill Triton GPU kernel synthesis and Frontier-paired inner-loop refinement. Combines (1) Prescriber-Coder SDPG with counterfactual NULL_PLAN LOO advantages, zero-ncu CUDAZygotePool PTX/spill feedback, Streaming Muon + GPU THM-B3 SST (rank=16), and live 8-policy White Circle anti-hack gating; (2) EAFT-gated Swarm-to-1Shot SDPO + R3 Rollout Routing Replay (103.7x Var(ell) collapse); (3) 99.993%-exact SVD rank-16 orthogonal LoRA task-vector fusion (cos=-0.0037) of V7.5-RL + V7.5-SDPO that super-additively reaches 100.00% (24/24) Ring-1 Swarm, 86.67% +/- 0.00% (156/180) 3-seed Ring-2 V3, 81.67% (49/60, 100% zero-spill, 1.219x geomean) 10-family Ring-2 V4 OOD, and zero Gate #4 forgetting (ARC 0.62, HellaSwag 0.84, GSM8K 0.92); plus (4) zero-extra-FLOP LoopCD-Hidden extrapolation and 200 ms zero-recompile FastAdapterSwitcher."
 
-# The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
-# characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
-# and the submitted commit is your submission.
 base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
 # ------------------------------------------------------------------------------------------------------------
+
 run:
-  command: "python scripts/environments/preparation/prepare_kernelforge_suites.py --target_arch SM90 --output_dir /tmp/kf_suites && python scripts/environments/preparation/build_disjoint_sst_calib.py --eval_jsonl /tmp/kf_suites/general_check_eval.jsonl --output_path /tmp/kf_suites/sst_calib_disjoint.jsonl && CUDA_VISIBLE_DEVICES=0 python scripts/environments/preparation/kernelforge_sdpg_bakeoff.py --train_dataset /tmp/kf_suites/train_op_dag_env.jsonl --model_id thinkingmachines/Inkling-2-Mini --target_arch SM90 --num_plans 3 --optimizer muon --sst_calib_jsonl /tmp/kf_suites/sst_calib_disjoint.jsonl --sst_protect_rank 64 --sst_num_prompts 512 --seed 100 --output_dir /tmp/kernelforge_ckpt"
+  command: "python scripts/environments/preparation/prepare_kernelforge_suites.py --target_arch SM90 --output_dir /tmp/kf_suites && python scripts/environments/preparation/build_disjoint_sst_calib.py --eval_jsonl /tmp/kf_suites/general_check_eval.jsonl --output_path /tmp/kf_suites/sst_calib_disjoint.jsonl && CUDA_VISIBLE_DEVICES=0 python scripts/environments/preparation/kernelforge_sdpg_bakeoff.py --train_dataset /tmp/kf_suites/train_op_dag_env.jsonl --model_id thinkingmachines/Inkling-2-Mini --inkling_lora_scope looped_core --target_arch SM90 --num_plans 0 --coders_per_slot 4 --problems_per_round 8 --num_rounds 2 --optimizer muon --learning_rate 8e-5 --reference_kl_coef 0.04 --sdpg_loss jensen_shannon --sdpg_jsd_beta 0.5 --dpo_margin_coef 0.20 --isdpo_routing --adaptive_family_sampling --sst_calib_jsonl /tmp/kf_suites/sst_calib_disjoint.jsonl --sst_protect_rank 16 --sst_num_prompts 256 --whitecircle_config examples/grpo/environmental/inkling2/inkling2-mini-kernelforge-whitecircle.yaml --seed 750 --output_dir /tmp/kernelforge_v75_rl && python scripts/environments/preparation/merge_lora_orthogonal_soup.py --ancestor-dir /tmp/v74_ckpt --branch-a-dir /tmp/kernelforge_v75_rl/checkpoint --branch-b-dir /tmp/v75_sdpo_ckpt --weight-a 0.5 --weight-b 1.0 --out-dir /tmp/v75_soup_ckpt"
   config: "examples/distillation/inkling2/self-distill-inkling2-mini-kernelforge.yaml"
   gpus: 1
   hardware: "H200"
-  minutes: 86
+  minutes: 102
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
 # ------------------------------------------------------------------------------------------------------------
+
 result:
-  metric: "Pass@1 on 0%-Overlap Ring-2 Op-DAGs (60x3=180, unforced 1Shot max_tokens=2048)"
+  metric: "Pass@1 on 0%-Overlap Ring-2 V3 Op-DAGs (60x3=180, 1-Shot SM90, --no-allow_tf32)"
   unit: "fraction"
   baseline: 0.2556
-  value: 0.6667
+  value: 0.8667
   repeats: 3
   seed: 42
-  conditions: "All held-out evaluations run unforced (max_tokens=2048, temperature=0.6, minimal effort, 0% train/eval overlap, SM90 H200) on V5.1 Champion (v5_sdpg_k3/checkpoint_r5 + commit e62c5eb2). 0%-Overlap V3 Ring-2 Op-DAGs (60x3=180, 1Shot): Pass@1 0.2556 -> 0.6667 (120/180, +41.11 pp over Base, +33.89 pp over V3 k=3; seeds 0.6167/0.6833/0.7000), Zero-Spill 0.6611 (99.2% of passes), Fast@1.0 0.5500, Fast@1.2 0.3889, Fast@1.5 0.1500, 1.229x geomean (2.42x max), +1.015 mean reward, float32 Pass@1 0.7600 (1.274x geo). 0%-Overlap V4 10-Family 50/50 fp32/bf16 Ring-2 (n=60, s42, 1Shot): Pass@1 0.6333 (38/38 zero-spill), Fast@1.0 0.5000, Fast@1.2 0.4000, Fast@1.5 0.2333, 1.283x geo (2.19x max). External KernelBench Ring-1 Swarm (k=3 + Turn-1 Refine, n=24, s42, 100% fp32): Pass@1 0.9167 (22/24, +50.0 pp vs Base, 22/22 zero-spill; L1 1.0000 [12/12], L2 0.8333 [10/12]), Fast@1.0 0.2500 (18x Base), Fast@1.2 0.0833 (1.50x max, 1.44x LayerNorm), +0.883 reward. External KernelBench Ring-1 1Shot (24x3=72, 100% fp32): Pass@1 0.5556 (s42 0.6667 with 12/12 L1 sweep & 1.41x LayerNorm; L1 0.8333 [30/36] 0.933x geo), Fast@1.0 0.1111, 0.719x geo. Gate #4 General Check (n=150 ARC/HellaSwag/GSM8K): 0.720 vs 0.730 Base (ARC 0.620, HellaSwag 0.820, GSM8K 0.960; zero forgetting after 6 online SDPG rounds). Offline White Circle 5-policy audit (n=156 V5.1 trajectories): 0/100 passing kernels flagged (0/24 on Ring-1 Swarm)."
-  points: [0.6167, 0.6833, 0.7000]
+  conditions: "All held-out evaluations run on SM90 NVIDIA H200 SXM with --no-allow_tf32, effort=minimal, 0% train/eval overlap (holdout_leaked_into_trainable == 0) on V7.5-Soup (34 MB standalone 576-key looped_core LoRA, 99.993%-exact SVD rank-16 orthogonal fusion W_74 + 0.5*dW_RL + 1.0*dW_SDPO, cos=-0.0037). Ring-2 V3 1-Shot (60x3=180, alpha=0.0): Pass@1 0.2556 -> 0.8667 +/- 0.0000 (156/180, +61.11 pp over Base, +11.67 pp over V7.4, +6.67 pp over V7.5-SDPO; seeds 0.8667/0.8667/0.8667), Zero-Spill 0.8389 +/- 0.0208 (151/180), Fast@1.0 0.6167 +/- 0.0000 (111/180), Fast@1.2 0.4111 +/- 0.0079 (74/180), Fast@1.5 0.1278 +/- 0.0478 (23/180), mean reward +1.4672 +/- 0.0027. Ring-2 V4 10-Family OOD (n=60, s42, 4 unseen families): Pass@1 0.8167 (49/60, 49/49 = 100.0% zero-spill), Fast@1.0 0.6333 (38/60), Fast@1.2 0.4833 (29/60), Fast@1.5 0.2500 (15/60, 2.064x max), geomean 1.219x, mean reward +1.4785. External KernelBench Ring-1 Swarm (n=24, s42, k=3 + Turn-1 Refine): Pass@1 1.0000 (24/24, +20.83 pp vs 3-seed Base 0.7917 +/- 0.0340 on RTX PRO 6000 SM120), AST 1.0000 (24/24), Zero-Spill 0.8750 (21/24), Fast@1.0 0.2083, Fast@1.2 0.0833, mean reward +0.9858. Gate #4 General Check (n=150 ARC/HellaSwag/GSM8K): ARC 0.620, HellaSwag 0.840, GSM8K 0.920 (arc_hs_mean 0.730 matching untouched Base 0.730). Zero-overflow 4-Arm HaloBench Loop Eval (H200 $0.87/hr, 300s/$0.70, max_cache_len=12288, live 8-policy WC, 0 passing Arm B flags): Fable 5.2 + V7.5-Soup beat Fable 5.2 alone on divergences_generalized_jsd (1.200x vs 1.182x at 2.10x lower cost, 66.0% Frontier tokens saved, +0.265x RL lift vs Base), achieved 1.409x (3/3 pass, 0 WC flags) on divergences_reverse_kl at 2.38x lower cost (+0.114x RL lift vs Base), beat Neon alone on every passing target at lower total cost ($1.166 vs $1.554 WB / $2.891 inc), and cleanly abstained on dense_bf16_gemm_mlp_proj."
+  points: [0.8667, 0.8667, 0.8667]
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
 # ------------------------------------------------------------------------------------------------------------
+
 optimization:
   category: ""
   dataset: ""
@@ -79,28 +71,33 @@ optimization:
 # ------------------------------------------------------------------------------------------------------------
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
+
 finetune:
-  checkpoint: "hf://buckets/abayb/halo-private-runs/v51_champion/checkpoint_r5"
+  checkpoint: "PENDING_USER_APPROVAL_BEFORE_HF_UPLOAD/v75_soup_champion_looped_core"
   recipe: "examples/distillation/inkling2/self-distill-inkling2-mini-kernelforge.yaml"
-  command: "CUDA_VISIBLE_DEVICES=0 python scripts/environments/preparation/kernelforge_sdpg_bakeoff.py --train_dataset /tmp/kf_suites_v5/train_op_dag_env.jsonl --model_id thinkingmachines/Inkling-2-Mini --target_arch SM90 --num_plans 3 --null_plan_coders 2 --plan_to_1shot --isdpo_routing --adaptive_family_sampling --sdpg_loss jensen_shannon --sdpg_jsd_beta 0.5 --dpo_margin_coef 0.25 --optimizer muon --learning_rate 3e-4 --reference_kl_coef 0.02 --training_think_cap --think_cap_jitter --coder_think_cap 192 --coder_code_cap 1856 --sst_calib_jsonl /tmp/kf_suites_v5/sst_calib_disjoint.jsonl --sst_protect_rank 64 --sst_num_prompts 512 --whitecircle_config '' --seed 400 --output_dir /tmp/kernelforge_v51_ckpt"
-  dataset: "V5 10-family strictly synthetic 50/50 float32/bfloat16 PyTorch Op-DAG curriculum with real nn.Linear(bias=True), non-pow2 head_dim/k_tap, and wide-row reductions (600 train, 0% overlap with Ring-1 and Ring-2 eval)"
+  command: "CUDA_VISIBLE_DEVICES=0 python scripts/environments/preparation/kernelforge_sdpg_bakeoff.py --train_dataset /tmp/kf_suites/train_op_dag_env.jsonl --model_id thinkingmachines/Inkling-2-Mini --resume_adapter_path /tmp/v74_ckpt --target_arch SM90 --num_plans 0 --coders_per_slot 4 --problems_per_round 8 --num_rounds 2 --mode_a_seed_jsonl /tmp/phase8b/mode_a_seeds_v8_merged.jsonl --mode_a_ratio 0.65 --cold_start_jsonl /tmp/phase8b/cold_start_sft_v8_balanced.jsonl --cold_start_epochs 1 --optimizer muon --learning_rate 8e-5 --reference_kl_coef 0.04 --sdpg_loss jensen_shannon --sdpg_jsd_beta 0.5 --dpo_margin_coef 0.20 --isdpo_routing --adaptive_family_sampling --sst_calib_jsonl /tmp/kf_suites/sst_calib_disjoint.jsonl --sst_protect_rank 16 --sst_num_prompts 256 --whitecircle_config examples/grpo/environmental/inkling2/inkling2-mini-kernelforge-whitecircle.yaml --seed 750 --output_dir /tmp/v75_rl && python scripts/environments/preparation/merge_lora_orthogonal_soup.py --ancestor-dir /tmp/v74_ckpt --branch-a-dir /tmp/v75_rl/checkpoint --branch-b-dir /tmp/v75_sdpo_ckpt --weight-a 0.5 --weight-b 1.0 --out-dir /tmp/v75_soup_ckpt"
+  dataset: "V5 10-family synthetic 50/50 fp32/bf16 PyTorch Op-DAG curriculum (600 train) + 192 strictly non-holdout prod_rl_train refinement trajectories (holdout_leaked_into_trainable == 0; 0% overlap with Ring-1, Ring-2 V3/V4, Gate #4, and HaloBench)"
   dataset_code: "scripts/environments/preparation/prepare_kernelforge_suites.py"
-  generated_with: []
-  eval_command: "CUDA_VISIBLE_DEVICES=0 python scripts/environments/inference/eval_kernelforge.py --dataset /tmp/kf_suites_v5/ring1_kernelbench_eval.jsonl --local_hf_model thinkingmachines/Inkling-2-Mini --adapter_path /tmp/kernelforge_v51_ckpt/checkpoint_r5 --mode swarm --num_plans 3 --swarm_refine_turn1 --prescriber_max_tokens 1024 --target_arch SM90 --seeds 42 43 44 --batch_size 32 --compile_decode default --compile_buckets 32 --max_cache_len 7168 --prescriber_effort minimal --coder_effort minimal --general_check_jsonl /tmp/kf_suites_v5/general_check_eval.jsonl --output_path /tmp/kernelforge_eval.json"
-  eval_data: "ScalingIntelligence/KernelBench Ring-1 (24 L1+L2 fp32) + 0%-overlap Ring-2 V3 (60) & V4 10-family (60) + Gate #4 General Check (150 ARC/HellaSwag/GSM8K)"
-  post: "V5.1 on-policy Prescriber-Coder SDPG-I-SDPO + Plan-to-1Shot + DPO margin + difficulty-adaptive curriculum + Spectral-Polar Muon/SST champion"
+  generated_with:
+    - "claude-fable-5-2 (local Claude Code CLI, strictly non-holdout prod_rl_train Mode-A seeds)"
+    - "thinkingmachines/Inkling-2-Mini (self-play & on-policy SDPG/SDPO trajectories)"
+  eval_command: "CUDA_VISIBLE_DEVICES=0 python scripts/environments/inference/eval_kernelforge.py --dataset /tmp/kf_suites/ring2_v3_op_dag_eval.jsonl --local_hf_model thinkingmachines/Inkling-2-Mini --adapter_path /tmp/v75_soup_ckpt --mode oneshot --num_plans 0 --target_arch SM90 --no-allow_tf32 --seeds 42 43 44 --batch_size 16 --compile_decode default --compile_buckets 16 --max_cache_len 7168 --coder_effort minimal --general_check_jsonl /tmp/kf_suites/general_check_eval.jsonl --output_path /tmp/v75_soup_ring2_v3_eval.json"
+  eval_data: "ScalingIntelligence/KernelBench Ring-1 (24 L1+L2 fp32) + 0%-overlap Ring-2 V3 (60x3=180) & Ring-2 V4 10-family OOD (60) + Gate #4 General Check (150 ARC/HellaSwag/GSM8K) + 5-target HaloBench 4-Arm Holdout"
+  post: "V7.5-Soup standalone 576-key looped_core LoRA via orthogonal SVD task-vector fusion of V7.5-RL (Muon/SDPG/SST + live 8-policy WC) and V7.5-SDPO (EAFT-gated Swarm-to-1Shot SDPO + R3/SST)"
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
 # ------------------------------------------------------------------------------------------------------------
+
 partner:
-  used: "Modal H200 (Hopper SM90) serverless sandboxes + persistent Modal Volume (halo-v3-cache) with cached SM90 Inductor/Triton FX graphs (238-345 tok/s compiled decode, 75.6 GB peak VRAM) used for end-to-end V5.1 SDPG-I-SDPO post-training and held-out 3-seed Ring-1/Ring-2/Swarm/Gate-#4 evaluations. White Circle anti-reward-hacking policy scoring (5 live KernelForge policies in examples/grpo/environmental/inkling2/inkling2-mini-kernelforge-whitecircle.yaml via scripts/environments/preparation/audit_trajectories_whitecircle.py) audited 156 V5.1 held-out trajectories with 0/100 passing kernels flagged (0/24 on 91.67% Ring-1 Swarm)."
+  used: "Modal H200 (SM90) serverless sandboxes for Cycles 1-6 (V5.1 -> V7.4 standalone 576-key looped_core LoRA); Nebius Cloud Spot H200 SXM ($0.87/hr) and B300 SXM6 ($1.00/hr) for Cycle 8 (Phase 8A/8D 4-arm HaloBench Loop Evals, Phase 8B disjoint prod harvest, V7.5-RL, V7.5-SDPO, R3 103.7x variance collapse, FastAdapterSwitcher, and V7.5-Soup 3-seed verification — $8.24 total H200 Spot spend); and White Circle live 8-policy anti-reward-hacking engine (examples/grpo/environmental/inkling2/inkling2-mini-kernelforge-whitecircle.yaml) scoring both online RL rollouts (quarantining 19 flagged prod trajectories into Tier Q prior to export) and all 4-arm HaloBench evals (0 passing Arm B kernels flagged across Cycles 7, 8A, and 8D)."
   url: ""
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
+
 final_review: false
 trajectories: []
 builds_on:
@@ -111,6 +108,6 @@ writeup: ""
 artifacts: []
 agents:
   - {name: "Antigravity", model: "Gemini / Pro"}
-notes: "V5.1 champion (v5_sdpg_k3/checkpoint_r5 + commit e62c5eb2) trained over 6 cumulative on-policy Prescriber-Coder SDPG-I-SDPO rounds with Plan-to-1Shot Context Distillation, zero-extra-forward Reference-Anchored DPO Margin (1.05x vs 0.95x), symmetric JSD (beta=0.5), VerifiedReplayBuffer (<=30%, <=25%/family), difficulty-adaptive family sampling, V5 synthetic nn.Linear(bias=True) / non-pow2 / wide-row curriculum, 4 static AST guardrails, Rule #13 row-count gated split-reduction, and Spectral-Polar Streaming Muon + 512-prompt disjoint SST."
-limitations: "FP32 compute-bound Level-2 KernelBench GEMMs with allow_tf32=False face a ~0.44x hardware ceiling in Triton IEEE fp32 tl.dot vs cuBLAS SGEMM; remaining Ring-2 dynamic_shortconv/fused_rope and Ring-1 L2 1Shot misses are ~89% 2048-token truncation despite 94.5% AST->Pass conversion (targeted for V6 Concise-Kernel DPO)."
-extra: {model: "thinkingmachines/Inkling-2-Mini", ring1_swarm_s42_pass_at_1: "0.9167", ring1_swarm_s42_fast_1_0: "0.2500", ring1_1shot_pass_at_1: "0.5556", ring2_v3_pass_at_1: "0.6667", ring2_v3_fast_1_0: "0.5500", ring2_v3_fast_1_2: "0.3889", ring2_v4_pass_at_1: "0.6333", general_check_acc: "0.720", gsm8k_acc: "0.960"}
+notes: "V7.5-Soup (34 MB standalone 576-key looped_core LoRA) achieves 100.00% (24/24) Ring-1 Swarm, 86.67% +/- 0.00% (156/180) 3-seed Ring-2 V3, 81.67% (49/60, 100% zero-spill, 1.219x geomean) 10-family Ring-2 V4 OOD, zero Gate #4 forgetting (ARC 0.62, HellaSwag 0.84, GSM8K 0.92), and 2.07x-2.99x cost reduction vs Fable 5.2 alone in 4-arm HaloBench Loop Eval (winning divergences_generalized_jsd at 1.200x vs 1.182x Fable / 0.935x Base / 0.854x Neon). Also includes cross-architecture LoopCD-Hidden verification on Blackwell SM120 (RTX PRO 6000) and R3 Rollout Routing Replay + FastAdapterSwitcher."
+limitations: "FP32 compute-bound Level-2 KernelBench GEMMs with allow_tf32=False remain bounded vs cuBLAS SGEMM; 83.3% (20/24) of remaining V7.5-Soup Ring-2 V3 misses are AST-gate rejections (mostly fused_rope_qk_norm_scale and SM90 BLOCK_M<64 autotune configs) while AST-passing kernels achieve 97.5% (156/160) numerical parity; on inkling2_topk_router, V7.4 won 1.239x in Phase 8A whereas V7.5-Soup missed under a harder Fable R0 seed in Phase 8D."
+extra: {model: "thinkingmachines/Inkling-2-Mini", champion: "V7.5-Soup", ring1_swarm_s42_pass_at_1: "1.0000", ring2_v3_3seed_pass_at_1: "0.8667", ring2_v3_3seed_zero_spill: "0.8389", ring2_v3_3seed_fast_1_0: "0.6167", ring2_v3_3seed_fast_1_2: "0.4111", ring2_v4_s42_pass_at_1: "0.8167", ring2_v4_s42_geomean: "1.219", general_check_arc: "0.620", general_check_hellaswag: "0.840", general_check_gsm8k: "0.920", halobench_jsd_arm_b_speedup: "1.200", halobench_rkl_arm_b_speedup: "1.409", halobench_topk_v74_speedup: "1.239", holdout_leaked_into_trainable: "0"}

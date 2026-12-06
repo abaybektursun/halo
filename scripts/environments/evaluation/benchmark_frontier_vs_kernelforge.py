@@ -2397,23 +2397,40 @@ class LocalInklingCandidateGenerator:
             and callable(unmerge_fn)
         )
         if use_merged_toggle:
-            is_merged = bool(getattr(model_obj, "_halo_kf_merged_state", False))
-            if self.use_base_via_disable_adapter:
-                if is_merged:
-                    unmerge_fn()
-                    self._restore_base_weight_snapshots(model_obj)
-                    model_obj._halo_kf_merged_state = False
-                if callable(disable_fn):
-                    with disable_fn():
+            switcher = getattr(model_obj, "_halo_kf_fast_switcher", None)
+            if switcher is None:
+                from halo.environments.tasks.kernelforge.r3_sspo_switcher import (  # noqa: PLC0415
+                    FastAdapterSwitcher,
+                )
+
+                switcher = FastAdapterSwitcher(model_obj)
+                model_obj._halo_kf_fast_switcher = switcher
+            # Only use zero-recompile FastAdapterSwitcher when real PEFT layers were snapped;
+            # otherwise fall back to legacy merge/disable hooks (e.g. lightweight mock models in tests).
+            if switcher.num_snapped_layers > 0:
+                if self.use_base_via_disable_adapter:
+                    switcher.activate_base_for_compiled_decode()
+                else:
+                    switcher.activate_current_lora_for_compiled_decode()
+                outputs = gen(prompt_list)
+            else:
+                is_merged = bool(getattr(model_obj, "_halo_kf_merged_state", False))
+                if self.use_base_via_disable_adapter:
+                    if is_merged:
+                        unmerge_fn()
+                        self._restore_base_weight_snapshots(model_obj)
+                        model_obj._halo_kf_merged_state = False
+                    if callable(disable_fn):
+                        with disable_fn():
+                            outputs = gen(prompt_list)
+                    else:
                         outputs = gen(prompt_list)
                 else:
+                    if not is_merged:
+                        self._ensure_base_weight_snapshots(model_obj)
+                        merge_fn()
+                        model_obj._halo_kf_merged_state = True
                     outputs = gen(prompt_list)
-            else:
-                if not is_merged:
-                    self._ensure_base_weight_snapshots(model_obj)
-                    merge_fn()
-                    model_obj._halo_kf_merged_state = True
-                outputs = gen(prompt_list)
         elif callable(disable_fn):
             with disable_fn():
                 outputs = gen(prompt_list)

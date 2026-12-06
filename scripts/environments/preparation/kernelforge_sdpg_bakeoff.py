@@ -4320,7 +4320,7 @@ def _cpu_fp64_top_k_eigvecs(gram: torch.Tensor, rank_k: int, *, target_device: t
     if target_device.type == "cuda" and torch.cuda.is_available():
         with contextlib.suppress(Exception):
             cap = torch.cuda.get_device_capability(target_device)
-            use_gpu_fp64 = cap in {(8, 0), (9, 0), (10, 0), (10, 3)}
+            use_gpu_fp64 = cap[0] >= 10 or cap in {(8, 0), (9, 0)}
     if use_gpu_fp64:
         gram64 = gram.detach().to(device=target_device, dtype=torch.float64)
         gram64 = 0.5 * (gram64 + gram64.T)
