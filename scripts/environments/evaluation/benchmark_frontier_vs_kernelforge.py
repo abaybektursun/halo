@@ -1636,6 +1636,9 @@ Hardware & Triton 3.x rules:
 - Never place stride/hidden-dim alignment args (`H`, `D`, `stride_*`) or `BLOCK_*` in `do_not_specialize`; keep vocab/dynamic row sizes in `do_not_specialize` rather than `tl.constexpr`.
 - Zero eager PyTorch fallbacks for elementwise/reduction/norm ops and zero host-CPU syncs (`.item()`, `.cpu()`, `.numpy()`).
 - Keep `@triton.autotune` configs <= 4. Avoid unrolled `tl.static_range` loads with `num_stages >= 2` or extra `[R] int64` pointer vectors inside loops.
+- Zero-spill loop init: unconditionally initialize all loop-carried fp32 accumulators BEFORE loops (`acc = tl.zeros(...)`, `m = -float('inf')`, `s = 0.0`); never branch-init (`if k == 0:`), which breaks live-range analysis and causes register spills.
+- Numerically safe online reductions: cast to `tl.float32` before `tl.exp`/`tl.log`/`tl.sum`/`tl.max`, guard online-max updates with `alpha = tl.where(m_old == -float('inf'), 0.0, tl.exp(m_old - m_new))`, and mask invalid/`-inf` lanes via `tl.where(valid, val, 0.0)` before multiplications/reductions so `0 * (-inf) = NaN` never occurs.
+- Vectorized loads & hybrid epilogues: use power-of-2 contiguous `BLOCK` sizes with `tl.multiple_of`/`tl.max_contiguous` and `eviction_policy='evict_first'` for 128-bit `vec4` loads (pass `reset_to_zero` on any `@triton.autotune` kernel using `tl.atomic_add`); for compute-bound multi-projection GEMM+epilogue patterns on SM90/SM100, prefer cuBLASLt (`F.linear` with concatenated weights) plus a single fused `@triton.jit` epilogue over spilling custom `tl.dot`.
 - Triton 3.x API: `tl.tanh`, `tl.math.tanh`, `tl.relu`, and tensor `.float()` inside `@triton.jit` do not exist; compute `tanh(z)` inline as `2.0 * tl.sigmoid(2.0 * z) - 1.0`, use `tl.maximum(z, 0.0)` for relu, use `.to(tl.float32)` for casts, and pass `do_not_specialize` only in `@triton.jit(...)`, never at kernel launch.
 
 {_HALOBENCH_NO_TOOLS_INSTRUCTION}"""
