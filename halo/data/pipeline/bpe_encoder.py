@@ -108,8 +108,41 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     return lib
 
 
+def _candidate_cache_roots() -> list[str]:
+    """Return candidate directories for compiling/dlopen'ing the shared library.
+
+    Tries TMPDIR first (preserving default temp-only hygiene when `/tmp` is
+    executable), then falls back to mounted writable volumes (`XDG_CACHE_HOME`,
+    `HALO_DATA_ROOT`, `HOME/.cache`, `HF_HOME`) when containerized reruns
+    (`docker run --read-only --tmpfs /tmp`) mount `/tmp` with `noexec`.
+    """
+    candidates: list[str] = []
+    explicit = os.environ.get("HALO_NATIVE_CACHE_DIR", "").strip()
+    if explicit:
+        candidates.append(explicit)
+    candidates.append(tempfile.gettempdir())
+    for env_key in ("XDG_CACHE_HOME", "HALO_DATA_ROOT"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            candidates.append(os.path.join(val, "halo_native"))
+    home = os.path.expanduser("~")
+    if home and home != "~":
+        candidates.append(os.path.join(home, ".cache", "halo_native"))
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if hf_home:
+        candidates.append(os.path.join(hf_home, "halo_native"))
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for path in candidates:
+        norm = os.path.abspath(path)
+        if norm not in seen:
+            seen.add(norm)
+            deduped.append(norm)
+    return deduped
+
+
 def _compile_and_load(cc: str | None = None) -> ctypes.CDLL | None:
-    """Compile the native C99 BPE shared library into system temp cache; return None if unavailable."""
+    """Compile the native C99 BPE shared library into an exec-capable cache dir; return None if unavailable."""
     compiler = (
         shutil.which(cc) if cc is not None else (shutil.which("gcc") or shutil.which("cc") or shutil.which("g++"))
     )
@@ -124,46 +157,63 @@ def _compile_and_load(cc: str | None = None) -> ctypes.CDLL | None:
     try:
         with open(_C_SOURCE_PATH, "rb") as handle:
             src_hash = hashlib.sha256(handle.read()).hexdigest()[:16]
-        cache_dir = os.path.join(tempfile.gettempdir(), f"halo_bpe_{os.getuid()}_{src_hash}")
-        so_path = os.path.join(cache_dir, "libhalo_bpe.so")
-        if not os.path.exists(so_path):
-            os.makedirs(cache_dir, exist_ok=True)
-            fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".so", dir=cache_dir)
-            os.close(fd)
-            try:
-                cmd = [compiler, "-O2", "-shared", "-fPIC", "-pthread", _C_SOURCE_PATH, "-o", tmp_path]
-                if os.path.basename(compiler) in ("g++", "clang++"):
-                    cmd = [
-                        compiler,
-                        "-O2",
-                        "-x",
-                        "c",
-                        "-std=c99",
-                        "-shared",
-                        "-fPIC",
-                        "-pthread",
-                        _C_SOURCE_PATH,
-                        "-o",
-                        tmp_path,
-                    ]
-                subprocess.run(cmd, check=True, capture_output=True, text=True)
-                os.chmod(tmp_path, 0o755)
-                os.replace(tmp_path, so_path)
-            except Exception:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
-                raise
-        return _configure_lib(ctypes.CDLL(so_path))
     except Exception as exc:
         warn_once(
             logger,
             _warned,
             "compile_failed",
-            "Failed to build native ByteLevel BPE encoder (%s: %s); falling back to HF tokenizers.",
+            "Failed to read native ByteLevel BPE C source (%s: %s); falling back to HF tokenizers.",
             type(exc).__name__,
             exc,
         )
         return None
+
+    last_exc: Exception | None = None
+    for root in _candidate_cache_roots():
+        try:
+            cache_dir = os.path.join(root, f"halo_bpe_{os.getuid()}_{src_hash}")
+            so_path = os.path.join(cache_dir, "libhalo_bpe.so")
+            if not os.path.exists(so_path):
+                os.makedirs(cache_dir, exist_ok=True)
+                fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".so", dir=cache_dir)
+                os.close(fd)
+                try:
+                    cmd = [compiler, "-O2", "-shared", "-fPIC", "-pthread", _C_SOURCE_PATH, "-o", tmp_path]
+                    if os.path.basename(compiler) in ("g++", "clang++"):
+                        cmd = [
+                            compiler,
+                            "-O2",
+                            "-x",
+                            "c",
+                            "-std=c99",
+                            "-shared",
+                            "-fPIC",
+                            "-pthread",
+                            _C_SOURCE_PATH,
+                            "-o",
+                            tmp_path,
+                        ]
+                    subprocess.run(cmd, check=True, capture_output=True, text=True)
+                    os.chmod(tmp_path, 0o755)
+                    os.replace(tmp_path, so_path)
+                except Exception:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_path)
+                    raise
+            return _configure_lib(ctypes.CDLL(so_path))
+        except Exception as exc:
+            last_exc = exc
+            continue
+
+    warn_once(
+        logger,
+        _warned,
+        "compile_failed",
+        "Failed to build native ByteLevel BPE encoder (%s: %s); falling back to HF tokenizers.",
+        type(last_exc).__name__ if last_exc is not None else "RuntimeError",
+        last_exc,
+    )
+    return None
 
 
 def warmup_native_bpe() -> bool:
