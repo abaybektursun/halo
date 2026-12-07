@@ -933,15 +933,15 @@ def test_build_bakeoff_optimizer_down_proj_stability_law():
                 }
             )
 
-    # 1. Freeze down_proj (down_proj_lr_mult=0.0) + damp loop_gate (0.25) under AdamW
+    # 1. Zero-LR down_proj (down_proj_lr_mult=0.0, keeping requires_grad=True for PEFT verify_adapters_trainable!)
     m_adam = _DummyLoopedCore()
     opt_adam = build_bakeoff_optimizer(
         m_adam, optimizer_name="adamw", lr=1e-3, down_proj_lr_mult=0.0, loop_gate_lr_mult=0.25
     )
-    assert m_adam.mlp_message_gate["down_proj"].weight.requires_grad is False
+    assert m_adam.mlp_message_gate["down_proj"].weight.requires_grad is True
     assert m_adam.mlp_message_gate["forget_gate_proj"].weight.requires_grad is True
     lrs = sorted(g["lr"] for g in opt_adam.param_groups)
-    assert lrs == pytest.approx([2.5e-4, 1e-3])
+    assert lrs == pytest.approx([0.0, 2.5e-4, 1e-3])
 
     # 2. Split per-group LR cleanly under scale-invariant Muon (0.05 on down_proj, 0.25 on loop_gate)
     m_muon = _DummyLoopedCore()

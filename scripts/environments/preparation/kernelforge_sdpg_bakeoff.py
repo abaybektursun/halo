@@ -2165,18 +2165,6 @@ def build_bakeoff_optimizer(
     if dp_mult < 0.0 or lg_mult < 0.0:
         raise ValueError(f"LR multipliers must be >= 0, got down_proj={dp_mult}, loop_gate={lg_mult}")
 
-    frozen_dp = 0
-    for name, p in model.named_parameters():
-        if not p.requires_grad:
-            continue
-        if dp_mult == 0.0 and "_message_gate.down_proj." in name:
-            p.requires_grad_(False)
-            frozen_dp += 1
-        elif lg_mult == 0.0 and ("forget_gate_proj." in name or "message_gate_proj." in name):
-            p.requires_grad_(False)
-    if frozen_dp:
-        logger.info("Looped-Core Stability Law: froze %d *_message_gate.down_proj LoRA parameter(s).", frozen_dp)
-
     trainable_named = [(name, p) for name, p in model.named_parameters() if p.requires_grad]
     if not trainable_named:
         raise ValueError("No trainable parameters found when building optimizer.")
@@ -2196,9 +2184,9 @@ def build_bakeoff_optimizer(
         if std_params:
             groups.append({"params": std_params, "lr": lr, "weight_decay": weight_decay})
         if dp_params:
-            groups.append({"params": dp_params, "lr": lr * dp_mult, "weight_decay": weight_decay})
+            groups.append({"params": dp_params, "lr": lr * dp_mult, "weight_decay": 0.0 if dp_mult == 0.0 else weight_decay})
         if lg_params:
-            groups.append({"params": lg_params, "lr": lr * lg_mult, "weight_decay": weight_decay})
+            groups.append({"params": lg_params, "lr": lr * lg_mult, "weight_decay": 0.0 if lg_mult == 0.0 else weight_decay})
         logger.info(
             "AdamW param groups: std=%d (lr=%.2e), down_proj=%d (lr=%.2e), loop_gate=%d (lr=%.2e)",
             len(std_params),
@@ -2255,6 +2243,8 @@ def build_bakeoff_optimizer(
                     if orig_names is not None and len(orig_names) == len(orig_params):
                         ng["param_names"] = [orig_names[i] for i in idxs]
                     ng["lr"] = base_lr * mult
+                    if mult == 0.0:
+                        ng["weight_decay"] = 0.0
                     new_groups.append(ng)
         if muon_groups is not None:
             scalar_groups = [g for g in opt.param_groups if g not in muon_groups]
