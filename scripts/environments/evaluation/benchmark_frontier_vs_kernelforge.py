@@ -2743,7 +2743,8 @@ def build_halobench_prompts(
                     "<<<END_EDIT>>>",
                     f"Available editable targets: {tgt_list}.",
                     "Include `@triton.autotune`/`@triton.jit` decorators ONLY if changing them; starting directly "
-                    "with `def` preserves existing decorators automatically.",
+                    "with `def` preserves existing decorators automatically. Always include the full `def ...:` "
+                    "signature and body inside each `<<<EDIT_FUNC>>>` block (never partial snippets).",
                 ]
             )
             lines.append(
@@ -5133,6 +5134,7 @@ def run_halobench_3arm(
     frontier_escalate_after_stalls: int = 0,
     frontier_escalate_max_calls: int = 1,
     frontier_escalate_mode: Literal["architect_plan", "full_code"] = "architect_plan",
+    frontier_escalate_min_rel_gain: float = 0.03,
     tandem_architect_r0: bool = False,
 ) -> dict[str, Any]:
     """Execute the live 3-arm matched-budget HaloBench/HaloTrain loop with strict budget caps, isolation, and JSONL resume."""
@@ -5205,6 +5207,7 @@ def run_halobench_3arm(
     eff_esc_mode: Literal["architect_plan", "full_code"] = (
         "full_code" if str(frontier_escalate_mode).strip().lower() == "full_code" else "architect_plan"
     )
+    eff_esc_min_rel_gain = max(0.0, float(frontier_escalate_min_rel_gain))
     eff_tandem_r0 = bool(tandem_architect_r0)
     tandem_stats: dict[str, int] = {
         "pregate_repairs": 0,
@@ -6785,8 +6788,9 @@ def run_halobench_3arm(
                             last_eval = rep_eval
                             last_attempt_failed_or_slower = True
 
+                        min_significant_speedup = prev_best_speedup * (1.0 + eff_esc_min_rel_gain)
                         improved_this_round = (not prev_best_exists and best_passing_code is not None) or (
-                            best_speedup > prev_best_speedup + 1e-6
+                            best_speedup > max(prev_best_speedup + 1e-6, min_significant_speedup)
                         )
                         if improved_this_round:
                             local_stall_streak = 0
@@ -6859,6 +6863,7 @@ def run_halobench_3arm(
             "frontier_escalate_after_stalls": eff_esc_stalls,
             "frontier_escalate_max_calls": eff_esc_max,
             "frontier_escalate_mode": eff_esc_mode,
+            "frontier_escalate_min_rel_gain": eff_esc_min_rel_gain,
             "tandem_architect_r0": eff_tandem_r0,
             "counters": dict(tandem_stats),
         },
@@ -7143,6 +7148,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Stall-escalation mode: 'architect_plan' (compact <=5-bullet Frontier diagnosis fed to local K-batch, "
             "default) or 'full_code' (single Frontier refinement round before handing back to local)."
+        ),
+    )
+    parser.add_argument(
+        "--frontier-escalate-min-rel-gain",
+        type=float,
+        default=0.03,
+        help=(
+            "Minimum relative speedup improvement (default 0.03 = 3%%) required to reset local_stall_streak "
+            "so <3%% micro-jitter does not suppress Frontier Architect stall escalation."
         ),
     )
     parser.add_argument(
@@ -7545,6 +7559,7 @@ def main(argv: list[str] | None = None) -> int:
                 frontier_escalate_after_stalls=args.frontier_escalate_after_stalls,
                 frontier_escalate_max_calls=args.frontier_escalate_max_calls,
                 frontier_escalate_mode=args.frontier_escalate_mode,
+                frontier_escalate_min_rel_gain=args.frontier_escalate_min_rel_gain,
                 tandem_architect_r0=args.tandem_architect_r0,
             )
             _write_markdown_if_requested(ledger)
@@ -7661,6 +7676,7 @@ def main(argv: list[str] | None = None) -> int:
                 frontier_escalate_after_stalls=args.frontier_escalate_after_stalls,
                 frontier_escalate_max_calls=args.frontier_escalate_max_calls,
                 frontier_escalate_mode=args.frontier_escalate_mode,
+                frontier_escalate_min_rel_gain=args.frontier_escalate_min_rel_gain,
                 tandem_architect_r0=args.tandem_architect_r0,
             )
         _write_markdown_if_requested(ledger)

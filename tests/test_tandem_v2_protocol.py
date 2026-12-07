@@ -403,3 +403,112 @@ def test_tandem_v2_architect_r0_isolates_arm_a_and_shares_bc_and_full_code_escal
     assert t_meta["counters"]["full_code_escalations"] == 2
     assert ledger["targets"][first_tid]["arms"]["arm_b_frontier_plus_kernelforge_ft"]["outcome_quality"]["best_speedup"] == 1.5
     assert ledger["targets"][first_tid]["arms"]["arm_c_frontier_plus_inkling_base"]["outcome_quality"]["best_speedup"] == 1.5
+
+
+def test_apply_function_patch_interleaved_thinking_last_write_wins_and_partial_guard() -> None:
+    from halo.environments.tasks.kernelforge.triton_lowering import apply_function_patch  # noqa: PLC0415
+
+    parent = """
+def helper(a):
+    return a + 1
+
+def kernel(x):
+    return helper(x)
+"""
+    interleaved_patch = (
+        "<|content_thinking|>Draft:\n"
+        "<<<EDIT_FUNC: helper>>>\n"
+        "def helper(a):\n"
+        "    return a + 999\n"
+        "<<<END_EDIT>>>\n"
+        "<|end_message|><|content_text|>"
+        "<<<EDIT_FUNC: helper>>>\n"
+        "def helper(a):\n"
+        "    return a + 2\n"
+        "<<<END_EDIT>>>\n"
+        "<|end_message|><|content_thinking|>Actually make it +3.<|end_message|><|content_text|>"
+        "<<<EDIT_FUNC: helper>>>\n"
+        "def helper(a):\n"
+        "    return a + 3\n"
+        "<<<END_EDIT>>>\n"
+        "<|end_message|><|content_text|>"
+        "<<<EDIT_FUNC: kernel>>>\n"
+        "return helper(x) * 2\n"
+        "<<<END_EDIT>>>\n"
+        "<|end_message|>"
+    )
+    patched, targets = apply_function_patch(parent, interleaved_patch, strict=False)
+    assert targets == ["helper"]
+    assert "return a + 3" in patched
+    assert "return a + 999" not in patched
+    assert "def kernel(x):" in patched
+
+
+def test_tandem_v22_micro_jitter_triggers_stall_escalation() -> None:
+    all_targets = build_halo_unfused_targets()
+    first_tid = next(iter(all_targets))
+    targets = {first_tid: all_targets[first_tid]}
+    budget = MatchedBudgetSpec(max_wall_clock_s=600.0, max_total_usd=5.0, target_arch="SM100")
+
+    class _FrontierMock:
+        model = "mock-fable"
+
+        def generate(self, **kwargs: Any) -> GenerationResult:
+            if "FRONTIER ARCHITECT STALL DIAGNOSIS" in kwargs["user_prompt"]:
+                return GenerationResult(
+                    text="- Fuse backward reduction too.",
+                    code=None,
+                    in_uncached=200,
+                    out_tokens=30,
+                    latency_s=1.0,
+                )
+            code = "# R0\nclass ModelNew:\n    pass\n"
+            return GenerationResult(text=f"```python\n{code}\n```", code=code, in_uncached=200, out_tokens=50, latency_s=1.0)
+
+    class _JitterLocalMock:
+        model_id = "mock-local"
+
+        def __init__(self) -> None:
+            self.step = 0
+            self.saw_plan = False
+
+        def generate(self, **kwargs: Any) -> GenerationResult:
+            self.step += 1
+            if "Senior Frontier Architect Guidance" in kwargs["user_prompt"]:
+                self.saw_plan = True
+                code = "# BREAKTHROUGH\nclass ModelNew:\n    pass\n"
+            else:
+                code = f"# JITTER_{self.step}\nclass ModelNew:\n    pass\n"
+            return GenerationResult(text=f"```python\n{code}\n```", code=code, local_tokens=100, latency_s=1.0)
+
+    class _EvalMock:
+        def evaluate(self, **kwargs: Any) -> EvaluationResult:
+            c = kwargs["candidate_code"]
+            if "BREAKTHROUGH" in c:
+                spd = 1.45
+            elif "JITTER_1" in c:
+                spd = 0.805  # +0.6% micro-jitter (< 3% min_rel_gain -> counts as stall!)
+            elif "JITTER_2" in c:
+                spd = 0.810  # +0.6% micro-jitter (< 3% -> 2nd stall -> triggers escalation!)
+            else:
+                spd = 0.800
+            return EvaluationResult(passed_parity=True, speedup=spd, verify_s=0.1)
+
+    l_mock = _JitterLocalMock()
+    ledger = run_halobench_3arm(
+        targets=targets,
+        budget=budget,
+        seeds=(42,),
+        arms=("arm_b_frontier_plus_kernelforge_ft",),
+        frontier_generator=_FrontierMock(),
+        local_ft_generator=l_mock,
+        evaluator=_EvalMock(),
+        max_rounds=4,
+        frontier_escalate_after_stalls=2,
+        frontier_escalate_max_calls=1,
+        frontier_escalate_mode="architect_plan",
+        frontier_escalate_min_rel_gain=0.03,
+    )
+    assert l_mock.saw_plan
+    assert ledger["runner_metadata"]["tandem_v2"]["counters"]["architect_plans_applied"] == 1
+    assert ledger["targets"][first_tid]["arms"]["arm_b_frontier_plus_kernelforge_ft"]["outcome_quality"]["best_speedup"] == 1.45

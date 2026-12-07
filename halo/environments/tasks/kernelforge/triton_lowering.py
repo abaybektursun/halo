@@ -859,6 +859,28 @@ def _resolve_patch_target(
     return None
 
 
+_CONTENT_TEXT_SEG_RE = re.compile(
+    r"<\|content_text\|>(.*?)(?=<\|end_message\|>|<\|content_thinking\|>|$)",
+    re.DOTALL,
+)
+
+
+def _extract_final_patch_region(patch_text: str) -> str:
+    """Collect all `<|content_text|>` segments (excluding `<|content_thinking|>` drafts) when present."""
+    if not patch_text:
+        return ""
+    if "<|content_text|>" in patch_text:
+        segs = [m.group(1) for m in _CONTENT_TEXT_SEG_RE.finditer(patch_text)]
+        joined = "\n".join(segs)
+        if _EDIT_FUNC_BLOCK_RE.search(joined):
+            return joined
+    if "</think>" in patch_text:
+        after_think = patch_text.rsplit("</think>", 1)[-1]
+        if _EDIT_FUNC_BLOCK_RE.search(after_think):
+            return after_think
+    return patch_text
+
+
 def apply_function_patch(
     parent_code: str,
     patch_text: str,
@@ -875,9 +897,14 @@ def apply_function_patch(
     decorated span is replaced; if it starts directly with ``def``/``async def``, the existing
     decorator stack on the target is preserved automatically.
 
+    When ``strict=False``, draft blocks inside ``<|content_thinking|>`` are ignored in favor
+    of the final ``<|content_text|>`` segment, and repeated blocks targeting the same resolved
+    function use last-write-wins deduplication.
+
     Returns ``(patched_code, applied_targets)``.
     """
-    matches = list(_EDIT_FUNC_BLOCK_RE.finditer(patch_text or ""))
+    eff_patch_text = _extract_final_patch_region(patch_text or "") if not strict else (patch_text or "")
+    matches = list(_EDIT_FUNC_BLOCK_RE.finditer(eff_patch_text))
     if not matches:
         return parent_code, []
 
@@ -923,6 +950,17 @@ def apply_function_patch(
                 raise ValueError(f"Unsupported AST target type for '{raw_name}'")
             continue
 
+        if isinstance(target_node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not any(
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) for stmt in repl_tree.body
+        ):
+            if strict:
+                raise ValueError(f"Replacement for function '{raw_name}' must contain a 'def' definition")
+            continue
+        if isinstance(target_node, ast.ClassDef) and not any(isinstance(stmt, ast.ClassDef) for stmt in repl_tree.body):
+            if strict:
+                raise ValueError(f"Replacement for class '{raw_name}' must contain a 'class' definition")
+            continue
+
         repl_has_decorator = replacement_body.lstrip().startswith("@")
         if not repl_has_decorator and repl_tree.body:
             first_stmt = repl_tree.body[0]
@@ -948,6 +986,14 @@ def apply_function_patch(
 
     if not splices:
         return parent_code, []
+
+    if not strict:
+        # Last-write-wins deduplication when a model revises the same target in a later block.
+        dedup_by_label: dict[str, tuple[int, int, str, str]] = {}
+        for sp in splices:
+            dedup_by_label[sp[3]] = sp
+        splices = list(dedup_by_label.values())
+        applied = list(dedup_by_label.keys())
 
     # Check for overlapping target ranges (e.g. patching both a class and its method in one call).
     ordered_asc = sorted(splices, key=lambda s: (s[0], s[1]))
