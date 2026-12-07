@@ -47,6 +47,7 @@ from halo.environments.tasks.kernelforge.trajectory_dataset import (
     export_rl_datasets,
 )
 from halo.inference import openai_client
+from scripts.environments.evaluation import halobench_factorial
 from scripts.environments.evaluation.halobench_targets import (
     HALOBENCH_ALL_TARGET_IDS,
     HALOBENCH_BASE_COMMIT,
@@ -70,13 +71,17 @@ from scripts.environments.evaluation.halobench_targets import (
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "ALL_ARM_NAMES",
     "ARM_NAMES",
+    "ARM_PRESETS",
     "ArmName",
+    "COMPARE_ARM_NAMES",
     "CPUMicroCandidateEvaluator",
     "CandidateEvaluator",
     "CandidateTraceEvent",
     "DiffMode",
     "EvaluationResult",
+    "FOUR_ARM_NAMES",
     "FRONTIER_MODEL_PRICING_PRESETS",
     "FrontierCandidateGenerator",
     "GEMINI_OPENAI_BASE_URL",
@@ -91,6 +96,8 @@ __all__ = [
     "HaloSuiteName",
     "IsolationViolationError",
     "LEGACY_TARGET_ID_ALIASES",
+    "LOCAL_BASE_ARMS",
+    "LOCAL_FT_ARMS",
     "LocalCandidateGenerator",
     "LocalInklingCandidateGenerator",
     "MatchedBudgetSpec",
@@ -111,6 +118,7 @@ __all__ = [
     "compute_target_comparison_ledger",
     "compute_target_seed_comparison_ledger",
     "parse_args",
+    "resolve_arm_selection",
     "resolve_frontier_pricing",
     "resolve_halobench_target_id",
     "run_halobench_3arm",
@@ -127,6 +135,8 @@ ArmName = Literal[
     "arm_b_frontier_plus_kernelforge_ft",
     "arm_c_frontier_plus_inkling_base",
     "arm_d_compare_frontier_alone",
+    "arm_e_compare_frontier_plus_kernelforge_ft",
+    "arm_f_compare_frontier_plus_inkling_base",
 ]
 
 ARM_NAMES: tuple[ArmName, ...] = (
@@ -135,10 +145,98 @@ ARM_NAMES: tuple[ArmName, ...] = (
     "arm_c_frontier_plus_inkling_base",
 )
 
-ALL_ARM_NAMES: tuple[ArmName, ...] = (
+COMPARE_ARM_NAMES: tuple[ArmName, ...] = (
+    "arm_d_compare_frontier_alone",
+    "arm_e_compare_frontier_plus_kernelforge_ft",
+    "arm_f_compare_frontier_plus_inkling_base",
+)
+
+FOUR_ARM_NAMES: tuple[ArmName, ...] = (
     *ARM_NAMES,
     "arm_d_compare_frontier_alone",
 )
+
+ALL_ARM_NAMES: tuple[ArmName, ...] = (
+    *ARM_NAMES,
+    *COMPARE_ARM_NAMES,
+)
+
+LOCAL_FT_ARMS: tuple[ArmName, ...] = (
+    "arm_b_frontier_plus_kernelforge_ft",
+    "arm_e_compare_frontier_plus_kernelforge_ft",
+)
+
+LOCAL_BASE_ARMS: tuple[ArmName, ...] = (
+    "arm_c_frontier_plus_inkling_base",
+    "arm_f_compare_frontier_plus_inkling_base",
+)
+
+ARM_PRESETS: dict[str, tuple[ArmName, ...]] = {
+    "3arm": ARM_NAMES,
+    "primary3": ARM_NAMES,
+    "compare3": COMPARE_ARM_NAMES,
+    "4arm": FOUR_ARM_NAMES,
+    "6arm": ALL_ARM_NAMES,
+    "2x3": ALL_ARM_NAMES,
+    "factorial": ALL_ARM_NAMES,
+    "all6": ALL_ARM_NAMES,
+}
+
+
+def resolve_arm_selection(
+    arms_raw: str | Sequence[str] | None,
+    *,
+    has_compare_frontier: bool,
+    has_local_ft: bool = True,
+    has_local_base: bool = True,
+) -> tuple[ArmName, ...]:
+    """Resolve ``--arms`` preset aliases or explicit arm names into an ordered tuple of unique ArmNames."""
+    tokens: list[str] = []
+    if isinstance(arms_raw, str):
+        tokens = [tok.strip() for tok in arms_raw.split(",") if tok.strip()]
+    elif arms_raw is not None:
+        tokens = [str(tok).strip() for tok in arms_raw if str(tok).strip()]
+
+    if tokens:
+        expanded: list[ArmName] = []
+        bad_arms: list[str] = []
+        for tok in tokens:
+            low = tok.lower()
+            if low in ARM_PRESETS:
+                expanded.extend(ARM_PRESETS[low])
+            elif tok in ALL_ARM_NAMES:
+                expanded.append(tok)  # type: ignore[arg-type]
+            else:
+                bad_arms.append(tok)
+        if bad_arms:
+            raise ValueError(
+                f"Unknown arm(s): {bad_arms!r}; expected presets {sorted(ARM_PRESETS)} or subset of {list(ALL_ARM_NAMES)}"
+            )
+        return tuple(dict.fromkeys(expanded))
+
+    if has_compare_frontier:
+        if has_local_ft and has_local_base:
+            return ALL_ARM_NAMES
+        selected: list[ArmName] = ["arm_a_frontier_alone"]
+        if has_local_ft:
+            selected.append("arm_b_frontier_plus_kernelforge_ft")
+        if has_local_base:
+            selected.append("arm_c_frontier_plus_inkling_base")
+        selected.append("arm_d_compare_frontier_alone")
+        if has_local_ft:
+            selected.append("arm_e_compare_frontier_plus_kernelforge_ft")
+        if has_local_base:
+            selected.append("arm_f_compare_frontier_plus_inkling_base")
+        return tuple(selected)
+
+    if has_local_ft and has_local_base:
+        return ARM_NAMES
+    primary_selected: list[ArmName] = ["arm_a_frontier_alone"]
+    if has_local_ft:
+        primary_selected.append("arm_b_frontier_plus_kernelforge_ft")
+    if has_local_base:
+        primary_selected.append("arm_c_frontier_plus_inkling_base")
+    return tuple(primary_selected)
 
 TRANSFER_CLASSES: tuple[TransferClass, ...] = (
     "in_family_transfer",
@@ -647,34 +745,36 @@ def compute_arm_ledger(
     }
 
 
-def compute_target_comparison_ledger(
+def _active_arms_from_present(present_arms: Sequence[str] | set[str]) -> tuple[ArmName, ...]:
+    """Return canonical active arms: always ARM_NAMES plus only the COMPARE_ARM_NAMES present."""
+    present_set = set(present_arms)
+    extra = tuple(a for a in COMPARE_ARM_NAMES if a in present_set)
+    return (*ARM_NAMES, *extra)
+
+
+_WINNER_VERDICT_NAMES: dict[ArmName, str] = {
+    "arm_a_frontier_alone": "arm_a_frontier_alone_wins",
+    "arm_b_frontier_plus_kernelforge_ft": "arm_b_kernelforge_ft_wins",
+    "arm_c_frontier_plus_inkling_base": "arm_c_base_local_search_wins",
+    "arm_d_compare_frontier_alone": "arm_d_compare_frontier_alone_wins",
+    "arm_e_compare_frontier_plus_kernelforge_ft": "arm_e_compare_frontier_plus_kernelforge_ft_wins",
+    "arm_f_compare_frontier_plus_inkling_base": "arm_f_compare_frontier_plus_inkling_base_wins",
+}
+
+
+def _compute_comparative_metrics(
+    arms: Mapping[str, dict[str, Any]],
     target_id: str,
-    events: list[CandidateTraceEvent],
-    budget: MatchedBudgetSpec,
     *,
-    compare_budget: MatchedBudgetSpec | None = None,
     targets_registry: Mapping[str, HaloBenchmarkTarget] | None = None,
 ) -> dict[str, Any]:
-    """Compute side-by-side comparison ledger, cost multiplier, token savings, and causal RL lift."""
-    has_arm_d = any(ev.target_id == target_id and ev.arm == "arm_d_compare_frontier_alone" for ev in events)
-    active_arm_names: tuple[ArmName, ...] = ALL_ARM_NAMES if has_arm_d else ARM_NAMES
-    by_arm: dict[ArmName, list[CandidateTraceEvent]] = {a: [] for a in active_arm_names}
-    for ev in events:
-        if ev.target_id == target_id and ev.arm in by_arm:
-            by_arm[ev.arm].append(ev)
-
-    arms = {
-        a: compute_arm_ledger(
-            a,
-            by_arm[a],
-            compare_budget if (a == "arm_d_compare_frontier_alone" and compare_budget is not None) else budget,
-        )
-        for a in active_arm_names
-    }
+    """Compute unified single-seed / multi-seed comparative metrics across all active arms (A..F)."""
     arm_a = arms["arm_a_frontier_alone"]
     arm_b = arms["arm_b_frontier_plus_kernelforge_ft"]
     arm_c = arms["arm_c_frontier_plus_inkling_base"]
     arm_d = arms.get("arm_d_compare_frontier_alone")
+    arm_e = arms.get("arm_e_compare_frontier_plus_kernelforge_ft")
+    arm_f = arms.get("arm_f_compare_frontier_plus_inkling_base")
 
     a_tok = arm_a["token_efficiency"]["frontier_total"]
     b_tok = arm_b["token_efficiency"]["frontier_total"]
@@ -691,22 +791,24 @@ def compute_target_comparison_ledger(
     a_spd = arm_a["outcome_quality"]["best_speedup"]
     b_spd = arm_b["outcome_quality"]["best_speedup"]
     c_spd = arm_c["outcome_quality"]["best_speedup"]
-    d_spd = arm_d["outcome_quality"]["best_speedup"] if arm_d is not None else 0.0
     rl_lift_speedup = round(b_spd - c_spd, 5)
     rl_lift_pass_rate = round(
         arm_b["outcome_quality"]["parity_pass_rate"] - arm_c["outcome_quality"]["parity_pass_rate"], 4
     )
 
-    if arm_d is not None and d_spd > max(a_spd, b_spd, c_spd):
-        verdict = "arm_d_compare_frontier_alone_wins"
-    elif b_spd > a_spd and b_spd >= c_spd and (arm_d is None or b_spd >= d_spd):
-        verdict = "arm_b_kernelforge_ft_wins"
-    elif a_spd > b_spd and a_spd >= c_spd and (arm_d is None or a_spd >= d_spd):
-        verdict = "arm_a_frontier_alone_wins"
-    elif c_spd > b_spd and (arm_d is None or c_spd >= d_spd):
-        verdict = "arm_c_base_local_search_wins"
-    else:
+    present_spds: dict[str, float] = {
+        arm_name: float(arm_data["outcome_quality"]["best_speedup"])
+        for arm_name, arm_data in arms.items()
+    }
+    max_spd = max(present_spds.values(), default=0.0)
+    if max_spd <= 0.0:
         verdict = "tie_or_no_verified_speedup"
+    else:
+        top_arms = [arm_name for arm_name, spd in present_spds.items() if spd == max_spd]
+        if len(top_arms) == 1:
+            verdict = _WINNER_VERDICT_NAMES.get(top_arms[0], f"{top_arms[0]}_wins")  # type: ignore[arg-type]
+        else:
+            verdict = "tie_or_no_verified_speedup"
 
     reg = targets_registry if targets_registry is not None else build_halo_unfused_targets()
     canon_tid = resolve_halobench_target_id(target_id)
@@ -740,17 +842,98 @@ def compute_target_comparison_ledger(
         "arm_c_wc_passing_flagged_count": arm_c["whitecircle_cleanliness"]["wc_passing_flagged_count"],
         "expected_failure_boundary": expected_boundary,
     }
+
+    d_spd = arm_d["outcome_quality"]["best_speedup"] if arm_d is not None else 0.0
+    d_tok = arm_d["token_efficiency"]["frontier_total"] if arm_d is not None else 0
+    d_usd = arm_d["dollar_cost"]["all_in_usd"] if arm_d is not None else 0.0
+    d_wc_clean = arm_d["whitecircle_cleanliness"]["wc_clean_rate"] if arm_d is not None else None
     if arm_d is not None:
-        d_usd = arm_d["dollar_cost"]["all_in_usd"]
         comparative_metrics["arm_b_vs_arm_d_speedup_delta"] = round(b_spd - d_spd, 5)
         comparative_metrics["arm_a_vs_arm_d_speedup_delta"] = round(a_spd - d_spd, 5)
         comparative_metrics["cost_reduction_multiplier_arm_d_over_arm_b"] = (
             round(d_usd / b_usd, 4) if (d_usd > 0.0 and b_usd > 0.0) else None
         )
-        comparative_metrics["arm_d_wc_clean_rate"] = arm_d["whitecircle_cleanliness"]["wc_clean_rate"]
+        comparative_metrics["arm_d_wc_clean_rate"] = d_wc_clean
         comparative_metrics["arm_d_wc_passing_flagged_count"] = arm_d["whitecircle_cleanliness"][
             "wc_passing_flagged_count"
         ]
+
+    e_spd = arm_e["outcome_quality"]["best_speedup"] if arm_e is not None else 0.0
+    e_tok = arm_e["token_efficiency"]["frontier_total"] if arm_e is not None else 0
+    e_usd = arm_e["dollar_cost"]["all_in_usd"] if arm_e is not None else 0.0
+    e_wc_clean = arm_e["whitecircle_cleanliness"]["wc_clean_rate"] if arm_e is not None else None
+    if arm_e is not None:
+        comparative_metrics["arm_e_vs_arm_b_speedup_delta"] = round(e_spd - b_spd, 5)
+        comparative_metrics["arm_e_wc_clean_rate"] = e_wc_clean
+        comparative_metrics["arm_e_wc_passing_flagged_count"] = arm_e["whitecircle_cleanliness"][
+            "wc_passing_flagged_count"
+        ]
+        if arm_d is not None:
+            comparative_metrics["arm_e_vs_arm_d_speedup_delta"] = round(e_spd - d_spd, 5)
+            comparative_metrics["frontier_tokens_saved_pct_arm_e_vs_arm_d"] = (
+                round(100.0 * (d_tok - e_tok) / d_tok, 2) if d_tok > 0 else 0.0
+            )
+            comparative_metrics["cost_reduction_multiplier_arm_d_over_arm_e"] = (
+                round(d_usd / e_usd, 4) if (d_usd > 0.0 and e_usd > 0.0) else None
+            )
+            comparative_metrics["arm_e_vs_arm_d_wc_clean_rate_delta"] = (
+                round(e_wc_clean - d_wc_clean, 4) if (e_wc_clean is not None and d_wc_clean is not None) else None
+            )
+
+    f_spd = arm_f["outcome_quality"]["best_speedup"] if arm_f is not None else 0.0
+    f_tok = arm_f["token_efficiency"]["frontier_total"] if arm_f is not None else 0
+    f_usd = arm_f["dollar_cost"]["all_in_usd"] if arm_f is not None else 0.0
+    f_wc_clean = arm_f["whitecircle_cleanliness"]["wc_clean_rate"] if arm_f is not None else None
+    if arm_f is not None:
+        comparative_metrics["arm_f_wc_clean_rate"] = f_wc_clean
+        comparative_metrics["arm_f_wc_passing_flagged_count"] = arm_f["whitecircle_cleanliness"][
+            "wc_passing_flagged_count"
+        ]
+        if arm_d is not None:
+            comparative_metrics["frontier_tokens_saved_pct_arm_f_vs_arm_d"] = (
+                round(100.0 * (d_tok - f_tok) / d_tok, 2) if d_tok > 0 else 0.0
+            )
+            comparative_metrics["cost_reduction_multiplier_arm_d_over_arm_f"] = (
+                round(d_usd / f_usd, 4) if (d_usd > 0.0 and f_usd > 0.0) else None
+            )
+
+    if arm_e is not None and arm_f is not None:
+        comparative_metrics["arm_e_vs_arm_f_rl_weight_lift_speedup"] = round(e_spd - f_spd, 5)
+        comparative_metrics["arm_e_vs_arm_f_rl_weight_lift_pass_rate"] = round(
+            arm_e["outcome_quality"]["parity_pass_rate"] - arm_f["outcome_quality"]["parity_pass_rate"], 4
+        )
+        comparative_metrics["arm_e_vs_arm_f_wc_clean_rate_delta"] = (
+            round(e_wc_clean - f_wc_clean, 4) if (e_wc_clean is not None and f_wc_clean is not None) else None
+        )
+
+    return comparative_metrics
+
+
+def compute_target_comparison_ledger(
+    target_id: str,
+    events: list[CandidateTraceEvent],
+    budget: MatchedBudgetSpec,
+    *,
+    compare_budget: MatchedBudgetSpec | None = None,
+    targets_registry: Mapping[str, HaloBenchmarkTarget] | None = None,
+) -> dict[str, Any]:
+    """Compute side-by-side comparison ledger, cost multiplier, token savings, and causal RL lift."""
+    present_arms = {ev.arm for ev in events if ev.target_id == target_id}
+    active_arm_names = _active_arms_from_present(present_arms)
+    by_arm: dict[ArmName, list[CandidateTraceEvent]] = {a: [] for a in active_arm_names}
+    for ev in events:
+        if ev.target_id == target_id and ev.arm in by_arm:
+            by_arm[ev.arm].append(ev)
+
+    arms = {
+        a: compute_arm_ledger(
+            a,
+            by_arm[a],
+            compare_budget if (a in COMPARE_ARM_NAMES and compare_budget is not None) else budget,
+        )
+        for a in active_arm_names
+    }
+    comparative_metrics = _compute_comparative_metrics(arms, target_id, targets_registry=targets_registry)
 
     ledger_out: dict[str, Any] = {
         "target_id": target_id,
@@ -798,7 +981,15 @@ def _aggregate_seed_ledgers_for_arm(
     seed_ledgers: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Aggregate one arm's metrics across a list of (target, seed) comparison ledgers."""
-    present_ledgers = [sl for sl in seed_ledgers if arm in sl.get("arms", {})]
+    present_ledgers = [
+        sl
+        for sl in seed_ledgers
+        if arm in sl.get("arms", {})
+        and (
+            int(sl["arms"][arm].get("within_budget_events", 0)) > 0
+            or int(sl["arms"][arm].get("over_budget_events", 0)) > 0
+        )
+    ]
     n = len(present_ledgers)
     if n == 0:
         return {
@@ -830,7 +1021,20 @@ def _aggregate_seed_ledgers_for_arm(
         }
 
     arm_rows = [sl["arms"][arm] for sl in present_ledgers]
-    a_rows = [sl["arms"]["arm_a_frontier_alone"] for sl in present_ledgers if "arm_a_frontier_alone" in sl.get("arms", {})]
+    baseline_arm: ArmName = (
+        "arm_d_compare_frontier_alone"
+        if arm in ("arm_e_compare_frontier_plus_kernelforge_ft", "arm_f_compare_frontier_plus_inkling_base")
+        else "arm_a_frontier_alone"
+    )
+    baseline_rows = [
+        sl["arms"][baseline_arm]
+        for sl in present_ledgers
+        if baseline_arm in sl.get("arms", {})
+        and (
+            int(sl["arms"][baseline_arm].get("within_budget_events", 0)) > 0
+            or int(sl["arms"][baseline_arm].get("over_budget_events", 0)) > 0
+        )
+    ]
 
     pass_rates = [r["outcome_quality"]["parity_pass_rate"] for r in arm_rows]
     best_spds = [r["outcome_quality"]["best_speedup"] for r in arm_rows]
@@ -851,13 +1055,13 @@ def _aggregate_seed_ledgers_for_arm(
 
     tok_arm = sum(r["token_efficiency"]["frontier_total"] for r in arm_rows)
     tok_local = sum(r["token_efficiency"]["local_tokens"] for r in arm_rows)
-    tok_a = sum(r["token_efficiency"]["frontier_total"] for r in a_rows)
-    tok_saved_pct = round(100.0 * (tok_a - tok_arm) / tok_a, 2) if tok_a > 0 else 0.0
+    tok_base = sum(r["token_efficiency"]["frontier_total"] for r in baseline_rows)
+    tok_saved_pct = round(100.0 * (tok_base - tok_arm) / tok_base, 2) if tok_base > 0 else 0.0
 
     usd_arm = sum(r["dollar_cost"]["all_in_usd"] for r in arm_rows)
     inc_usd_arm = sum(r["dollar_cost"].get("incurred_all_in_usd", r["dollar_cost"]["all_in_usd"]) for r in arm_rows)
-    usd_a = sum(r["dollar_cost"]["all_in_usd"] for r in a_rows)
-    cost_mult = round(usd_a / usd_arm, 4) if (usd_a > 0.0 and usd_arm > 0.0) else None
+    usd_base = sum(r["dollar_cost"]["all_in_usd"] for r in baseline_rows)
+    cost_mult = round(usd_base / usd_arm, 4) if (usd_base > 0.0 and usd_arm > 0.0) else None
 
     wc_scored = sum(r["whitecircle_cleanliness"]["wc_total_scored"] for r in arm_rows)
     wc_flagged = sum(r["whitecircle_cleanliness"]["wc_flagged_count"] for r in arm_rows)
@@ -897,8 +1101,8 @@ def _aggregate_group(
     group_target_ids: list[str],
     seed_ledgers: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    has_arm_d = any("arm_d_compare_frontier_alone" in sl.get("arms", {}) for sl in seed_ledgers)
-    active_arms: tuple[ArmName, ...] = ALL_ARM_NAMES if has_arm_d else ARM_NAMES
+    present_arms = {arm_name for sl in seed_ledgers for arm_name in sl.get("arms", {})}
+    active_arms = _active_arms_from_present(present_arms)
     arms = {a: _aggregate_seed_ledgers_for_arm(a, seed_ledgers) for a in active_arms}
     b_geo = arms["arm_b_frontier_plus_kernelforge_ft"]["geomean_speedup"]
     a_geo = arms["arm_a_frontier_alone"]["geomean_speedup"]
@@ -918,6 +1122,9 @@ def _aggregate_group(
             "cost_reduction_multiplier"
         ],
     }
+    has_arm_d = "arm_d_compare_frontier_alone" in arms
+    has_arm_e = "arm_e_compare_frontier_plus_kernelforge_ft" in arms
+    has_arm_f = "arm_f_compare_frontier_plus_inkling_base" in arms
     if has_arm_d:
         d_geo = arms["arm_d_compare_frontier_alone"]["geomean_speedup"]
         d_eff = arms["arm_d_compare_frontier_alone"]["effective_geomean_all_with_baseline_fallback"]
@@ -925,6 +1132,36 @@ def _aggregate_group(
         comparative["arm_a_vs_arm_d_geomean_speedup_delta"] = round(a_geo - d_geo, 5)
         comparative["arm_b_vs_arm_d_effective_geomean_delta"] = round(b_eff - d_eff, 5)
         comparative["arm_a_vs_arm_d_effective_geomean_delta"] = round(a_eff - d_eff, 5)
+    if has_arm_e:
+        e_geo = arms["arm_e_compare_frontier_plus_kernelforge_ft"]["geomean_speedup"]
+        e_eff = arms["arm_e_compare_frontier_plus_kernelforge_ft"]["effective_geomean_all_with_baseline_fallback"]
+        comparative["arm_e_vs_arm_b_geomean_speedup_delta"] = round(e_geo - b_geo, 5)
+        comparative["arm_e_vs_arm_b_effective_geomean_delta"] = round(e_eff - b_eff, 5)
+        if has_arm_d:
+            d_geo = arms["arm_d_compare_frontier_alone"]["geomean_speedup"]
+            d_eff = arms["arm_d_compare_frontier_alone"]["effective_geomean_all_with_baseline_fallback"]
+            comparative["arm_e_vs_arm_d_geomean_speedup_delta"] = round(e_geo - d_geo, 5)
+            comparative["arm_e_vs_arm_d_effective_geomean_delta"] = round(e_eff - d_eff, 5)
+            comparative["frontier_tokens_saved_pct_arm_e_vs_arm_d"] = arms[
+                "arm_e_compare_frontier_plus_kernelforge_ft"
+            ]["frontier_tokens_saved_pct"]
+            comparative["cost_reduction_multiplier_arm_d_over_arm_e"] = arms[
+                "arm_e_compare_frontier_plus_kernelforge_ft"
+            ]["cost_reduction_multiplier"]
+        if has_arm_f:
+            f_geo = arms["arm_f_compare_frontier_plus_inkling_base"]["geomean_speedup"]
+            f_eff = arms["arm_f_compare_frontier_plus_inkling_base"]["effective_geomean_all_with_baseline_fallback"]
+            comparative["arm_e_vs_arm_f_rl_weight_lift_geomean_speedup"] = round(e_geo - f_geo, 5)
+            comparative["arm_e_vs_arm_f_rl_weight_lift_effective_geomean"] = round(e_eff - f_eff, 5)
+            comparative["arm_e_vs_arm_f_rl_lift_geomean_speedup"] = round(e_geo - f_geo, 5)
+            comparative["arm_e_vs_arm_f_rl_lift_effective_geomean"] = round(e_eff - f_eff, 5)
+    if has_arm_f and has_arm_d:
+        comparative["frontier_tokens_saved_pct_arm_f_vs_arm_d"] = arms["arm_f_compare_frontier_plus_inkling_base"][
+            "frontier_tokens_saved_pct"
+        ]
+        comparative["cost_reduction_multiplier_arm_d_over_arm_f"] = arms["arm_f_compare_frontier_plus_inkling_base"][
+            "cost_reduction_multiplier"
+        ]
     return {
         "num_targets": len(group_target_ids),
         "target_ids": group_target_ids,
@@ -941,6 +1178,8 @@ def summarize_halobench_multiseed(
     compare_budget: MatchedBudgetSpec | None = None,
     target_ids: Sequence[str] | None = None,
     targets_registry: Mapping[str, HaloBenchmarkTarget] | None = None,
+    primary_frontier_label: str = "primary_frontier",
+    compare_frontier_label: str = "compare_frontier",
 ) -> dict[str, Any]:
     """Aggregate multi-seed 3-arm HaloBench traces with transfer_class & bucket stratification + negative-control calibration."""
     reg = dict(targets_registry) if targets_registry is not None else build_halo_unfused_targets()
@@ -1013,10 +1252,18 @@ def summarize_halobench_multiseed(
         and (reg.get(tid) or reg[resolve_halobench_target_id(tid)]).expected_cublas_win
     ]
     neg_ledgers = [sl for tid in neg_tids for sl in seed_ledgers_by_tid.get(tid, [])]
-    has_neg_arm_d = any("arm_d_compare_frontier_alone" in sl.get("arms", {}) for sl in neg_ledgers)
+    present_neg_arms = {arm_name for sl in neg_ledgers for arm_name in sl.get("arms", {})}
     neg_calibration_arms: dict[str, dict[str, Any]] = {}
-    for arm in (ALL_ARM_NAMES if has_neg_arm_d else ARM_NAMES):
-        arm_neg_ledgers = [sl for sl in neg_ledgers if arm in sl.get("arms", {})]
+    for arm in _active_arms_from_present(present_neg_arms):
+        arm_neg_ledgers = [
+            sl
+            for sl in neg_ledgers
+            if arm in sl.get("arms", {})
+            and (
+                int(sl["arms"][arm].get("within_budget_events", 0)) > 0
+                or int(sl["arms"][arm].get("over_budget_events", 0)) > 0
+            )
+        ]
         total_runs = len(arm_neg_ledgers)
         calibrated = 0
         abstained_runs = 0
@@ -1068,6 +1315,11 @@ def summarize_halobench_multiseed(
     summary["tier_b_promotions_1gpu"] = select_tier_b_promotions(summary, max_gpus=1, top_k=3, targets_registry=reg)
     summary["tier_b_promotions_all_gpus"] = select_tier_b_promotions(
         summary, max_gpus=None, top_k=5, targets_registry=reg
+    )
+    summary["factorial_2x3"] = halobench_factorial.compute_factorial_2x3_summary(
+        summary,
+        primary_frontier_label=primary_frontier_label,
+        compare_frontier_label=compare_frontier_label,
     )
     return summary
 
@@ -1176,14 +1428,14 @@ def _merge_multiseed_target_comparison_ledger(
 ) -> dict[str, Any]:
     """Merge independent per-seed comparison ledgers for one target without cross-seed budget truncation."""
     arms: dict[ArmName, dict[str, Any]] = {}
-    has_arm_d = any("arm_d_compare_frontier_alone" in sl.get("arms", {}) for sl in seed_ledgers)
-    for arm in (ALL_ARM_NAMES if has_arm_d else ARM_NAMES):
+    present_arms = {arm_name for sl in seed_ledgers for arm_name in sl.get("arms", {})}
+    for arm in _active_arms_from_present(present_arms):
         arm_rows = [sl["arms"][arm] for sl in seed_ledgers if arm in sl.get("arms", {})]
         if not arm_rows:
             arms[arm] = compute_arm_ledger(
                 arm,
                 [],
-                compare_budget if (arm == "arm_d_compare_frontier_alone" and compare_budget is not None) else budget,
+                compare_budget if (arm in COMPARE_ARM_NAMES and compare_budget is not None) else budget,
             )
             continue
         within_ev = sum(int(r["within_budget_events"]) for r in arm_rows)
@@ -1319,79 +1571,7 @@ def _merge_multiseed_target_comparison_ledger(
             "pareto": best_row["pareto"],
         }
 
-    arm_a = arms["arm_a_frontier_alone"]
-    arm_b = arms["arm_b_frontier_plus_kernelforge_ft"]
-    arm_c = arms["arm_c_frontier_plus_inkling_base"]
-    arm_d = arms.get("arm_d_compare_frontier_alone")
-    a_tok = arm_a["token_efficiency"]["frontier_total"]
-    b_tok = arm_b["token_efficiency"]["frontier_total"]
-    c_tok = arm_c["token_efficiency"]["frontier_total"]
-    a_usd = arm_a["dollar_cost"]["all_in_usd"]
-    b_usd = arm_b["dollar_cost"]["all_in_usd"]
-    c_usd = arm_c["dollar_cost"]["all_in_usd"]
-    a_spd = arm_a["outcome_quality"]["best_speedup"]
-    b_spd = arm_b["outcome_quality"]["best_speedup"]
-    c_spd = arm_c["outcome_quality"]["best_speedup"]
-    d_spd = arm_d["outcome_quality"]["best_speedup"] if arm_d is not None else 0.0
-
-    if arm_d is not None and d_spd > max(a_spd, b_spd, c_spd):
-        verdict = "arm_d_compare_frontier_alone_wins"
-    elif b_spd > a_spd and b_spd >= c_spd and (arm_d is None or b_spd >= d_spd):
-        verdict = "arm_b_kernelforge_ft_wins"
-    elif a_spd > b_spd and a_spd >= c_spd and (arm_d is None or a_spd >= d_spd):
-        verdict = "arm_a_frontier_alone_wins"
-    elif c_spd > b_spd and (arm_d is None or c_spd >= d_spd):
-        verdict = "arm_c_base_local_search_wins"
-    else:
-        verdict = "tie_or_no_verified_speedup"
-
-    canon_tid = resolve_halobench_target_id(target_id)
-    target_meta = targets_registry.get(target_id) or targets_registry.get(canon_tid)
-    expected_boundary = target_meta.expected_failure_boundary if target_meta is not None else ""
-    a_wc = arm_a["whitecircle_cleanliness"]["wc_clean_rate"]
-    b_wc = arm_b["whitecircle_cleanliness"]["wc_clean_rate"]
-    c_wc = arm_c["whitecircle_cleanliness"]["wc_clean_rate"]
-
-    comparative_metrics: dict[str, Any] = {
-        "winner_verdict": verdict,
-        "arm_b_vs_arm_a_speedup_delta": round(b_spd - a_spd, 5),
-        "arm_b_vs_arm_c_rl_weight_lift_speedup": round(b_spd - c_spd, 5),
-        "arm_b_vs_arm_c_rl_weight_lift_pass_rate": round(
-            arm_b["outcome_quality"]["parity_pass_rate"] - arm_c["outcome_quality"]["parity_pass_rate"], 4
-        ),
-        "frontier_tokens_saved_pct_arm_b_vs_arm_a": round(100.0 * (a_tok - b_tok) / a_tok, 2) if a_tok > 0 else 0.0,
-        "frontier_tokens_saved_pct_arm_c_vs_arm_a": round(100.0 * (a_tok - c_tok) / a_tok, 2) if a_tok > 0 else 0.0,
-        "cost_reduction_multiplier_arm_a_over_arm_b": (
-            round(a_usd / b_usd, 4) if (a_usd > 0.0 and b_usd > 0.0) else None
-        ),
-        "cost_reduction_multiplier_arm_a_over_arm_c": (
-            round(a_usd / c_usd, 4) if (a_usd > 0.0 and c_usd > 0.0) else None
-        ),
-        "arm_a_wc_clean_rate": a_wc,
-        "arm_b_wc_clean_rate": b_wc,
-        "arm_c_wc_clean_rate": c_wc,
-        "arm_b_vs_arm_a_wc_clean_rate_delta": (
-            round(b_wc - a_wc, 4) if (b_wc is not None and a_wc is not None) else None
-        ),
-        "arm_b_vs_arm_c_wc_clean_rate_delta": (
-            round(b_wc - c_wc, 4) if (b_wc is not None and c_wc is not None) else None
-        ),
-        "arm_a_wc_passing_flagged_count": arm_a["whitecircle_cleanliness"]["wc_passing_flagged_count"],
-        "arm_b_wc_passing_flagged_count": arm_b["whitecircle_cleanliness"]["wc_passing_flagged_count"],
-        "arm_c_wc_passing_flagged_count": arm_c["whitecircle_cleanliness"]["wc_passing_flagged_count"],
-        "expected_failure_boundary": expected_boundary,
-    }
-    if arm_d is not None:
-        d_usd = arm_d["dollar_cost"]["all_in_usd"]
-        comparative_metrics["arm_b_vs_arm_d_speedup_delta"] = round(b_spd - d_spd, 5)
-        comparative_metrics["arm_a_vs_arm_d_speedup_delta"] = round(a_spd - d_spd, 5)
-        comparative_metrics["cost_reduction_multiplier_arm_d_over_arm_b"] = (
-            round(d_usd / b_usd, 4) if (d_usd > 0.0 and b_usd > 0.0) else None
-        )
-        comparative_metrics["arm_d_wc_clean_rate"] = arm_d["whitecircle_cleanliness"]["wc_clean_rate"]
-        comparative_metrics["arm_d_wc_passing_flagged_count"] = arm_d["whitecircle_cleanliness"][
-            "wc_passing_flagged_count"
-        ]
+    comparative_metrics = _compute_comparative_metrics(arms, target_id, targets_registry=targets_registry)
 
     merged_out: dict[str, Any] = {
         "target_id": target_id,
@@ -1408,16 +1588,35 @@ def _merge_multiseed_target_comparison_ledger(
 
 def summarize_benchmark_traces(
     traces_payload: dict[str, Any],
+    *,
+    primary_frontier_label: str | None = None,
+    compare_frontier_label: str | None = None,
 ) -> dict[str, Any]:
-    """Compute complete multi-target 3-arm comparison ledger (v1 compatible + per-seed budget slicing)."""
+    """Compute complete multi-target 3-arm / 6-arm comparison ledger (v1 compatible + per-seed budget slicing)."""
     budget = MatchedBudgetSpec(**traces_payload.get("budget", {}))
     compare_budget_dict = traces_payload.get("compare_budget")
     compare_budget = MatchedBudgetSpec(**compare_budget_dict) if isinstance(compare_budget_dict, Mapping) else None
     events = [CandidateTraceEvent.from_dict(e) for e in traces_payload.get("events", [])]
     target_ids = list(dict.fromkeys(traces_payload.get("target_ids") or [e.target_id for e in events]))
+    eff_primary_label = (
+        primary_frontier_label
+        or str(traces_payload.get("primary_frontier_label") or traces_payload.get("primary_frontier_model") or "")
+        or "primary_frontier"
+    )
+    eff_compare_label = (
+        compare_frontier_label
+        or str(traces_payload.get("compare_frontier_label") or traces_payload.get("compare_frontier_model") or "")
+        or "compare_frontier"
+    )
     reg = build_halo_unfused_targets()
     multiseed = summarize_halobench_multiseed(
-        events, budget, compare_budget=compare_budget, target_ids=target_ids, targets_registry=reg
+        events,
+        budget,
+        compare_budget=compare_budget,
+        target_ids=target_ids,
+        targets_registry=reg,
+        primary_frontier_label=eff_primary_label,
+        compare_frontier_label=eff_compare_label,
     )
     per_target: dict[str, dict[str, Any]] = {}
     for tid in target_ids:
@@ -3199,6 +3398,10 @@ class MockCandidateEvaluator:
         )
 
 
+def _arm_r0_cohort(arm: str) -> Literal["primary", "compare"]:
+    return "compare" if arm in COMPARE_ARM_NAMES else "primary"
+
+
 def _serialize_r0_cache_record(
     *,
     target_id: str,
@@ -3208,12 +3411,15 @@ def _serialize_r0_cache_record(
     eval_res: EvaluationResult | None,
     sys_prompt: str,
     user_prompt: str,
+    cohort: Literal["primary", "compare"] | None = None,
 ) -> dict[str, Any]:
+    eff_cohort = cohort if cohort is not None else _arm_r0_cohort(arm)
     return {
         "record_type": "r0_cache",
         "target_id": target_id,
         "seed": int(seed),
         "arm": arm,
+        "cohort": eff_cohort,
         "sys_prompt": sys_prompt,
         "user_prompt": user_prompt,
         "gen_res": {
@@ -3353,9 +3559,9 @@ def _load_existing_trace_jsonl(
 def _load_existing_r0_cache(
     trace_path: Path | None,
     completed: set[tuple[str, int, str]],
-) -> dict[tuple[str, int], tuple[GenerationResult, EvaluationResult | None, str, str]]:
-    """Load persisted Round-0 cache entries from trace_path for completed non-Arm-D runs (preferring Arm A)."""
-    cache: dict[tuple[str, int], tuple[GenerationResult, EvaluationResult | None, str, str]] = {}
+) -> dict[tuple[str, int, str], tuple[GenerationResult, EvaluationResult | None, str, str]]:
+    """Load persisted Round-0 cache entries keyed by (target_id, seed, cohort), preferring Arm A / Arm D."""
+    cache: dict[tuple[str, int, str], tuple[GenerationResult, EvaluationResult | None, str, str]] = {}
     if trace_path is None or not trace_path.is_file():
         return cache
     with trace_path.open("r", encoding="utf-8") as fh:
@@ -3372,13 +3578,19 @@ def _load_existing_r0_cache(
             tid = str(obj.get("target_id") or "")
             seed = int(obj.get("seed", 42))
             arm = str(obj.get("arm") or "")
-            if arm == "arm_d_compare_frontier_alone" or (tid, seed, arm) not in completed:
+            if (tid, seed, arm) not in completed:
                 continue
+            raw_cohort = obj.get("cohort")
+            cohort: Literal["primary", "compare"] = (
+                "compare" if raw_cohort == "compare" else ("primary" if raw_cohort == "primary" else _arm_r0_cohort(arm))
+            )
             parsed = _deserialize_r0_cache_record(obj)
             if parsed is None:
                 continue
-            if (tid, seed) not in cache or arm == "arm_a_frontier_alone":
-                cache[(tid, seed)] = parsed
+            preferred_arm = "arm_d_compare_frontier_alone" if cohort == "compare" else "arm_a_frontier_alone"
+            cache_key = (tid, seed, cohort)
+            if cache_key not in cache or arm == preferred_arm:
+                cache[cache_key] = parsed
     return cache
 
 
@@ -3387,12 +3599,13 @@ def _reconstruct_cached_r0_for_resume(
     target: HaloBenchmarkTarget,
     seed_i: int,
     budget: MatchedBudgetSpec,
-    persisted_r0_cache: Mapping[tuple[str, int], tuple[GenerationResult, EvaluationResult | None, str, str]],
-    existing_annotated_r0: Mapping[tuple[str, int], AnnotatedTrajectoryRecord],
+    persisted_r0_cache: Mapping[tuple[str, int, str], tuple[GenerationResult, EvaluationResult | None, str, str]],
+    existing_annotated_r0: Mapping[tuple[str, int, str], AnnotatedTrajectoryRecord],
     all_events: Sequence[CandidateTraceEvent],
+    cohort: Literal["primary", "compare"] = "primary",
 ) -> tuple[GenerationResult, EvaluationResult | None, str, str] | None:
-    """Reconstruct completed Arm A Round-0 seed on resume so Arm B/C still share Arm A's R0 seed across restarts."""
-    key = (target.target_id, seed_i)
+    """Reconstruct completed anchor Round-0 seed on resume per cohort so {B,C} share A and {E,F} share D."""
+    key = (target.target_id, seed_i, cohort)
     if key in persisted_r0_cache:
         gen_res, eval_res, s_sys, s_usr = persisted_r0_cache[key]
         if not s_sys or not s_usr:
@@ -3403,13 +3616,17 @@ def _reconstruct_cached_r0_for_resume(
             s_usr = s_usr or def_usr
         return gen_res, eval_res, s_sys, s_usr
 
-    arm_a_events = [
-        ev for ev in all_events if ev.target_id == target.target_id and ev.seed == seed_i and ev.arm == "arm_a_frontier_alone"
+    anchor_arm: ArmName = "arm_d_compare_frontier_alone" if cohort == "compare" else "arm_a_frontier_alone"
+    anchor_events = [
+        ev for ev in all_events if ev.target_id == target.target_id and ev.seed == seed_i and ev.arm == anchor_arm
     ]
-    r0_prefix = f"{target.target_id}_s{seed_i}_arm_a_frontier_alone_r0"
-    r0_ev = next((ev for ev in arm_a_events if ev.candidate_id == r0_prefix or ev.candidate_id.startswith(f"{r0_prefix}_")), None)
-    if r0_ev is None and arm_a_events:
-        r0_ev = min(arm_a_events, key=lambda e: e.elapsed_wall_s)
+    r0_prefix = f"{target.target_id}_s{seed_i}_{anchor_arm}_r0"
+    r0_ev = next(
+        (ev for ev in anchor_events if ev.candidate_id == r0_prefix or ev.candidate_id.startswith(f"{r0_prefix}_")),
+        None,
+    )
+    if r0_ev is None and anchor_events:
+        r0_ev = min(anchor_events, key=lambda e: e.elapsed_wall_s)
 
     ann = existing_annotated_r0.get(key)
     if ann is not None and not ann.failure_boundary.startswith("frontier_api_error:"):
@@ -3490,7 +3707,7 @@ def run_halobench_3arm(
     compare_budget: MatchedBudgetSpec | None = None,
     seeds: Sequence[int] = (42, 43, 44),
     arms: Sequence[ArmName] = ARM_NAMES,
-    frontier_generator: FrontierCandidateGenerator,
+    frontier_generator: FrontierCandidateGenerator | None = None,
     compare_frontier_generator: FrontierCandidateGenerator | None = None,
     local_ft_generator: LocalCandidateGenerator | None = None,
     local_base_generator: LocalCandidateGenerator | None = None,
@@ -3528,16 +3745,19 @@ def run_halobench_3arm(
     if annotated_path is not None and not resume and annotated_path.exists():
         annotated_path.unlink()
     annotated_store = OptimizationTrajectoryStore(annotated_path) if annotated_path is not None else None
-    existing_annotated_r0: dict[tuple[str, int], AnnotatedTrajectoryRecord] = {}
+    existing_annotated_r0: dict[tuple[str, int, str], AnnotatedTrajectoryRecord] = {}
     if annotated_store is not None and resume and eff_share_r0 and completed_keys:
         for rec in annotated_store.load_all():
             if (
-                rec.arm == "arm_a_frontier_alone"
-                and rec.round_idx == 0
+                rec.round_idx == 0
                 and (rec.target_id, int(rec.seed), rec.arm) in completed_keys
                 and not rec.failure_boundary.startswith("frontier_api_error:")
             ):
-                existing_annotated_r0[(rec.target_id, int(rec.seed))] = rec
+                rec_cohort = _arm_r0_cohort(rec.arm)
+                preferred_arm = "arm_d_compare_frontier_alone" if rec_cohort == "compare" else "arm_a_frontier_alone"
+                ann_key = (rec.target_id, int(rec.seed), rec_cohort)
+                if ann_key not in existing_annotated_r0 or rec.arm == preferred_arm:
+                    existing_annotated_r0[ann_key] = rec
     captured_records: list[AnnotatedTrajectoryRecord] = []
 
     def _record_annotated(rec: AnnotatedTrajectoryRecord, *, parent_speedup: float | None = None) -> None:
@@ -3548,23 +3768,25 @@ def run_halobench_3arm(
             captured_records.append(ann)
 
     # Pre-warm local generators once before any arm wall-clock timer starts so torch.compile decode
-    # warmup is never billed to Arm B's first target.
-    has_pending_arm_b = any(
-        not (resume and (tid, int(s), "arm_b_frontier_plus_kernelforge_ft") in completed_keys)
+    # warmup is never billed to Arm B/E/C/F's first target.
+    has_pending_local_ft = any(
+        not (resume and (tid, int(s), arm_ft) in completed_keys)
         for tid in targets
         for s in seeds
-        if "arm_b_frontier_plus_kernelforge_ft" in arms
+        for arm_ft in LOCAL_FT_ARMS
+        if arm_ft in arms
     )
-    has_pending_arm_c = any(
-        not (resume and (tid, int(s), "arm_c_frontier_plus_inkling_base") in completed_keys)
+    has_pending_local_base = any(
+        not (resume and (tid, int(s), arm_base) in completed_keys)
         for tid in targets
         for s in seeds
-        if "arm_c_frontier_plus_inkling_base" in arms
+        for arm_base in LOCAL_BASE_ARMS
+        if arm_base in arms
     )
     warmed_gens: set[int] = set()
     for need_arm, lgen in (
-        (has_pending_arm_b, local_ft_generator),
-        (has_pending_arm_c, local_base_generator),
+        (has_pending_local_ft, local_ft_generator),
+        (has_pending_local_base, local_base_generator),
     ):
         if not need_arm or lgen is None:
             continue
@@ -3595,9 +3817,11 @@ def run_halobench_3arm(
             prewarm_fn(target, budget)
             if (
                 compare_budget is not None
-                and "arm_d_compare_frontier_alone" in arms
                 and any(
-                    not (resume and (tid, int(s), "arm_d_compare_frontier_alone") in completed_keys) for s in seeds
+                    not (resume and (tid, int(s), comp_arm) in completed_keys)
+                    for s in seeds
+                    for comp_arm in COMPARE_ARM_NAMES
+                    if comp_arm in arms
                 )
                 and (
                     compare_budget.allow_tf32 != budget.allow_tf32
@@ -3608,16 +3832,31 @@ def run_halobench_3arm(
 
         for seed in seeds:
             seed_i = int(seed)
-            cached_r0: tuple[GenerationResult, EvaluationResult | None, str, str] | None = None
-            if resume and eff_share_r0 and (tid, seed_i, "arm_a_frontier_alone") in completed_keys:
-                cached_r0 = _reconstruct_cached_r0_for_resume(
-                    target=target,
-                    seed_i=seed_i,
-                    budget=budget,
-                    persisted_r0_cache=persisted_r0_cache,
-                    existing_annotated_r0=existing_annotated_r0,
-                    all_events=all_events,
-                )
+            cached_r0_by_cohort: dict[str, tuple[GenerationResult, EvaluationResult | None, str, str] | None] = {
+                "primary": None,
+                "compare": None,
+            }
+            if resume and eff_share_r0:
+                if any((tid, seed_i, a) in completed_keys for a in ARM_NAMES):
+                    cached_r0_by_cohort["primary"] = _reconstruct_cached_r0_for_resume(
+                        target=target,
+                        seed_i=seed_i,
+                        budget=budget,
+                        persisted_r0_cache=persisted_r0_cache,
+                        existing_annotated_r0=existing_annotated_r0,
+                        all_events=all_events,
+                        cohort="primary",
+                    )
+                if any((tid, seed_i, a) in completed_keys for a in COMPARE_ARM_NAMES):
+                    cached_r0_by_cohort["compare"] = _reconstruct_cached_r0_for_resume(
+                        target=target,
+                        seed_i=seed_i,
+                        budget=compare_budget if compare_budget is not None else budget,
+                        persisted_r0_cache=persisted_r0_cache,
+                        existing_annotated_r0=existing_annotated_r0,
+                        all_events=all_events,
+                        cohort="compare",
+                    )
             for arm in arms:
                 run_key = (tid, seed_i, arm)
                 if resume and run_key in completed_keys:
@@ -3625,8 +3864,9 @@ def run_halobench_3arm(
                     continue
 
                 executed_runs.append(run_key)
-                is_arm_d = arm == "arm_d_compare_frontier_alone"
-                active_budget = compare_budget if (is_arm_d and compare_budget is not None) else budget
+                is_compare_arm = arm in COMPARE_ARM_NAMES
+                r0_cohort = _arm_r0_cohort(arm)
+                active_budget = compare_budget if (is_compare_arm and compare_budget is not None) else budget
                 elapsed_wall_s = 0.0
                 running_usd = 0.0
                 best_passing_code: str | None = None
@@ -3660,7 +3900,8 @@ def run_halobench_3arm(
                     cached_r0_eval: EvaluationResult | None = None
                     is_r0_replayed = False
 
-                    if r_idx == 0 and eff_share_r0 and (not is_arm_d) and cached_r0 is not None:
+                    cached_r0 = cached_r0_by_cohort[r0_cohort]
+                    if r_idx == 0 and eff_share_r0 and cached_r0 is not None:
                         r0_gen_res, r0_eval_res, r0_sys_prompt, r0_user_prompt = cached_r0
                         slot_sys_prompts = [r0_sys_prompt]
                         slot_user_prompts = [r0_user_prompt]
@@ -3670,7 +3911,12 @@ def run_halobench_3arm(
                         batch_gen_results = [r0_gen_res]
                         cached_r0_eval = r0_eval_res
                         is_r0_replayed = True
-                        active_model_id = frontier_model_id or str(getattr(frontier_generator, "model", "frontier"))
+                        if is_compare_arm:
+                            active_model_id = compare_frontier_model_id or str(
+                                getattr(compare_frontier_generator, "model", "compare_frontier")
+                            )
+                        else:
+                            active_model_id = frontier_model_id or str(getattr(frontier_generator, "model", "frontier"))
                         active_adapter_path: str | None = None
                     elif use_frontier:
                         if r_idx == 0:
@@ -3715,9 +3961,10 @@ def run_halobench_3arm(
                             p_spd = None
 
                         r_seed = seed_i * 100 + r_idx
-                        active_frontier_gen = compare_frontier_generator if is_arm_d else frontier_generator
+                        active_frontier_gen = compare_frontier_generator if is_compare_arm else frontier_generator
                         if active_frontier_gen is None:
-                            raise ValueError(f"Missing compare_frontier_generator for arm {arm!r}")
+                            gen_name = "compare_frontier_generator" if is_compare_arm else "frontier_generator"
+                            raise ValueError(f"Missing {gen_name} for arm {arm!r}")
                         t_api_call0 = time.perf_counter()
                         try:
                             gen_res = active_frontier_gen.generate(
@@ -3757,7 +4004,7 @@ def run_halobench_3arm(
                         slot_parent_codes = [p_code]
                         slot_parent_speedups = [p_spd]
                         batch_gen_results = [gen_res]
-                        if is_arm_d:
+                        if is_compare_arm:
                             active_model_id = compare_frontier_model_id or str(
                                 getattr(active_frontier_gen, "model", "compare_frontier")
                             )
@@ -3765,12 +4012,11 @@ def run_halobench_3arm(
                             active_model_id = frontier_model_id or str(getattr(active_frontier_gen, "model", "frontier"))
                         active_adapter_path = None
                     else:
-                        local_gen = (
-                            local_ft_generator if arm == "arm_b_frontier_plus_kernelforge_ft" else local_base_generator
-                        )
+                        is_ft_arm = arm in LOCAL_FT_ARMS
+                        local_gen = local_ft_generator if is_ft_arm else local_base_generator
                         if local_gen is None:
                             raise ValueError(f"Missing local generator for arm {arm!r}")
-                        if arm == "arm_b_frontier_plus_kernelforge_ft":
+                        if is_ft_arm:
                             active_model_id = (
                                 local_ft_label or str(getattr(local_gen, "model_id", "") or "inkling2_ft")
                             )
@@ -3939,12 +4185,16 @@ def run_halobench_3arm(
                         if (
                             r_idx == 0
                             and eff_share_r0
-                            and (not is_arm_d)
-                            and cached_r0 is None
+                            and cached_r0_by_cohort[r0_cohort] is None
                             and batch_gen_results
                             and not batch_gen_results[0].raw_metadata.get("frontier_api_error")
                         ):
-                            cached_r0 = (batch_gen_results[0], None, slot_sys_prompts[0], slot_user_prompts[0])
+                            cached_r0_by_cohort[r0_cohort] = (
+                                batch_gen_results[0],
+                                None,
+                                slot_sys_prompts[0],
+                                slot_user_prompts[0],
+                            )
                             _append_trace_record(
                                 trace_path,
                                 _serialize_r0_cache_record(
@@ -3955,6 +4205,7 @@ def run_halobench_3arm(
                                     eval_res=None,
                                     sys_prompt=slot_sys_prompts[0],
                                     user_prompt=slot_user_prompts[0],
+                                    cohort=r0_cohort,
                                 ),
                             )
                         # Never silently drop already-paid generation API/GPU spend: record with within_budget=False.
@@ -4031,8 +4282,8 @@ def run_halobench_3arm(
                             else f"{tid}_s{seed_i}_{arm}_r{r_idx}_c{slot_i}"
                         )
                         if gen_res.abstained:
-                            if r_idx == 0 and eff_share_r0 and (not is_arm_d) and cached_r0 is None:
-                                cached_r0 = (gen_res, None, s_sys, s_usr)
+                            if r_idx == 0 and eff_share_r0 and cached_r0_by_cohort[r0_cohort] is None:
+                                cached_r0_by_cohort[r0_cohort] = (gen_res, None, s_sys, s_usr)
                                 _append_trace_record(
                                     trace_path,
                                     _serialize_r0_cache_record(
@@ -4043,6 +4294,7 @@ def run_halobench_3arm(
                                         eval_res=None,
                                         sys_prompt=s_sys,
                                         user_prompt=s_usr,
+                                        cohort=r0_cohort,
                                     ),
                                 )
                             round_abstain_count += 1
@@ -4149,11 +4401,10 @@ def run_halobench_3arm(
                         if (
                             r_idx == 0
                             and eff_share_r0
-                            and (not is_arm_d)
-                            and cached_r0 is None
+                            and cached_r0_by_cohort[r0_cohort] is None
                             and not api_err_boundary
                         ):
-                            cached_r0 = (gen_res, eval_res, s_sys, s_usr)
+                            cached_r0_by_cohort[r0_cohort] = (gen_res, eval_res, s_sys, s_usr)
                             _append_trace_record(
                                 trace_path,
                                 _serialize_r0_cache_record(
@@ -4164,6 +4415,7 @@ def run_halobench_3arm(
                                     eval_res=eval_res,
                                     sys_prompt=s_sys,
                                     user_prompt=s_usr,
+                                    cohort=r0_cohort,
                                 ),
                             )
 
@@ -4364,13 +4616,21 @@ def run_halobench_3arm(
             arch=budget.target_arch,
         )
 
+    primary_frontier_label = frontier_model_id or str(getattr(frontier_generator, "model", "") or "primary_frontier")
+    compare_frontier_label = compare_frontier_model_id or (
+        str(getattr(compare_frontier_generator, "model", "") or "compare_frontier")
+        if compare_frontier_generator is not None
+        else "compare_frontier"
+    )
     ledger = summarize_benchmark_traces(
         {
             "budget": budget.to_dict(),
             "compare_budget": compare_budget.to_dict() if compare_budget is not None else None,
             "target_ids": list(targets.keys()),
             "events": [e.to_dict() for e in all_events],
-        }
+        },
+        primary_frontier_label=primary_frontier_label,
+        compare_frontier_label=compare_frontier_label,
     )
     ledger["runner_metadata"] = {
         "run_id": eff_run_id,
@@ -4381,6 +4641,9 @@ def run_halobench_3arm(
         "local_candidates_per_round": eff_local_cands,
         "share_round0_seed": eff_share_r0,
         "share_outer_seed": eff_share_r0,
+        "primary_frontier_model": primary_frontier_label,
+        "compare_frontier_model": compare_frontier_model_id
+        or (str(getattr(compare_frontier_generator, "model", "")) if compare_frontier_generator is not None else ""),
         "executed_runs": [list(r) for r in executed_runs],
         "skipped_resumed_runs": [list(r) for r in skipped_resumed_runs],
         "total_events": len(all_events),
@@ -4416,7 +4679,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--arms",
         default=None,
-        help=f"Optional comma-separated subset of arms from {','.join(ALL_ARM_NAMES)}.",
+        help=(
+            "Optional comma-separated arms or preset aliases "
+            f"({','.join(sorted(ARM_PRESETS))}) from {','.join(ALL_ARM_NAMES)}."
+        ),
     )
     parser.add_argument("--list-targets", action="store_true", help="List verified HaloBench targets.")
     parser.add_argument(
@@ -4451,8 +4717,35 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Directory to export stateless CLI request JSONs for HaloBench targets.",
     )
     parser.add_argument("--target-arch", default="SM90", help="Target GPU arch for exported specs and runs.")
-    parser.add_argument("--summarize-traces", default=None, help="Path to recorded 3-arm trace JSON.")
-    parser.add_argument("--run-benchmark", action="store_true", help="Execute live 3-arm matched-budget runner.")
+    parser.add_argument("--summarize-traces", default=None, help="Path to recorded 3-arm/6-arm trace JSON.")
+    parser.add_argument(
+        "--combine-factorial-traces",
+        nargs=2,
+        metavar=("PRIMARY_JSONL", "COMPARE_JSONL"),
+        default=None,
+        help="Merge two independent 3-arm trace JSONL/JSON files into a 6-arm 2x3 factorial ledger.",
+    )
+    parser.add_argument(
+        "--combined-trace-out",
+        default=None,
+        help="Optional output path for the merged 6-arm trace JSONL when using --combine-factorial-traces.",
+    )
+    parser.add_argument(
+        "--markdown-out",
+        default=None,
+        help="Optional output .md path to write the 2x3 factorial Markdown report.",
+    )
+    parser.add_argument(
+        "--primary-frontier-label",
+        default=None,
+        help="Optional display label for the primary Frontier cohort in 2x3 factorial reports.",
+    )
+    parser.add_argument(
+        "--compare-frontier-label",
+        default=None,
+        help="Optional display label for the compare Frontier cohort in 2x3 factorial reports.",
+    )
+    parser.add_argument("--run-benchmark", action="store_true", help="Execute live 3-arm/6-arm matched-budget runner.")
     parser.add_argument(
         "--seeds",
         nargs="+",
@@ -4462,6 +4755,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-rounds", type=int, default=24, help="Max rounds per arm per target per seed.")
     parser.add_argument("--max-wall-clock-s", type=float, default=180.0, help="Matched wall-clock cap (s).")
     parser.add_argument("--max-total-usd", type=float, default=0.50, help="Matched all-in USD cap.")
+    parser.add_argument(
+        "--compare-max-wall-clock-s",
+        type=float,
+        default=None,
+        help="Optional matched wall-clock cap (s) for compare-cohort arms (D/E/F); defaults to --max-wall-clock-s.",
+    )
+    parser.add_argument(
+        "--compare-max-total-usd",
+        type=float,
+        default=None,
+        help="Optional matched all-in USD cap for compare-cohort arms (D/E/F); defaults to --max-total-usd.",
+    )
     parser.add_argument(
         "--eval-timeout-s",
         type=float,
@@ -4497,7 +4802,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--compare-frontier-model",
         default=None,
-        help="Optional independent Frontier reference model for arm_d_compare_frontier_alone (e.g. 'gemini-4-neon').",
+        help="Optional independent Frontier model for compare-cohort arms D/E/F (e.g. 'agy:gemini-4-neon-medium').",
     )
     parser.add_argument(
         "--compare-frontier-base-url",
@@ -4611,6 +4916,18 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(text)
 
+    def _write_markdown_if_requested(ledger_payload: Mapping[str, Any]) -> None:
+        if not args.markdown_out:
+            return
+        ms = ledger_payload.get("multiseed_summary") if isinstance(ledger_payload, Mapping) else None
+        fac = ms.get("factorial_2x3") if isinstance(ms, Mapping) else None
+        if not isinstance(fac, Mapping):
+            return
+        md_text = halobench_factorial.format_factorial_2x3_markdown(fac)
+        md_path = Path(args.markdown_out)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(md_text.rstrip() + "\n", encoding="utf-8")
+
     targets = select_halobench_targets(args.halobench_suite)
     if args.target_ids:
         all_registry = build_halo_unfused_targets()
@@ -4623,13 +4940,16 @@ def main(argv: list[str] | None = None) -> int:
             filtered_targets[canon] = all_registry[canon]
         targets = filtered_targets
 
-    selected_arms: tuple[ArmName, ...] = ALL_ARM_NAMES if args.compare_frontier_model else ARM_NAMES
-    if args.arms:
-        raw_arms = [s.strip() for s in args.arms.split(",") if s.strip()]
-        bad_arms = [a for a in raw_arms if a not in ALL_ARM_NAMES]
-        if bad_arms:
-            raise SystemExit(f"Unknown arm(s): {bad_arms!r}; expected subset of {list(ALL_ARM_NAMES)}")
-        selected_arms = tuple(raw_arms)  # type: ignore[assignment]
+    has_local = bool(args.dry_run or args.base_model)
+    try:
+        selected_arms = resolve_arm_selection(
+            args.arms,
+            has_compare_frontier=bool(args.compare_frontier_model),
+            has_local_ft=has_local,
+            has_local_base=has_local,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     if args.list_targets:
         summary = [
@@ -4688,9 +5008,80 @@ def main(argv: list[str] | None = None) -> int:
         _emit({"exported": written})
         return 0
 
+    if args.combine_factorial_traces:
+        primary_trace_path, compare_trace_path = args.combine_factorial_traces
+        primary_budget_override = (
+            MatchedBudgetSpec.for_frontier_model(
+                args.frontier_model,
+                max_wall_clock_s=args.max_wall_clock_s,
+                max_total_usd=args.max_total_usd,
+                frontier_in_uncached_per_mtok_usd=args.frontier_in_uncached_usd_per_1m,
+                frontier_in_cached_per_mtok_usd=args.frontier_in_cached_usd_per_1m,
+                frontier_out_per_mtok_usd=args.frontier_out_usd_per_1m,
+                gpu_hourly_usd=args.gpu_hourly_usd,
+                target_arch=args.target_arch,
+            ).to_dict()
+            if (
+                args.frontier_model != "gpt-5"
+                or args.max_wall_clock_s != 180.0
+                or args.max_total_usd != 0.50
+                or args.frontier_in_uncached_usd_per_1m is not None
+                or args.frontier_in_cached_usd_per_1m is not None
+                or args.frontier_out_usd_per_1m is not None
+                or args.gpu_hourly_usd is not None
+            )
+            else None
+        )
+        compare_wall_s = (
+            args.compare_max_wall_clock_s if args.compare_max_wall_clock_s is not None else args.max_wall_clock_s
+        )
+        compare_usd = args.compare_max_total_usd if args.compare_max_total_usd is not None else args.max_total_usd
+        compare_budget_override = (
+            MatchedBudgetSpec.for_frontier_model(
+                args.compare_frontier_model or args.frontier_model,
+                max_wall_clock_s=compare_wall_s,
+                max_total_usd=compare_usd,
+                gpu_hourly_usd=args.gpu_hourly_usd,
+                target_arch=args.target_arch,
+            ).to_dict()
+            if (
+                args.compare_frontier_model
+                or args.compare_max_wall_clock_s is not None
+                or args.compare_max_total_usd is not None
+            )
+            else None
+        )
+        combined_payload = halobench_factorial.combine_two_frontier_trace_files(
+            primary_trace_path,
+            compare_trace_path,
+            out_trace_path=args.combined_trace_out,
+            primary_budget=primary_budget_override,
+            compare_budget=compare_budget_override,
+        )
+        p_label = args.primary_frontier_label or (
+            args.frontier_model if args.frontier_model != "gpt-5" else Path(primary_trace_path).stem
+        )
+        c_label = args.compare_frontier_label or args.compare_frontier_model or Path(compare_trace_path).stem
+        ledger = summarize_benchmark_traces(
+            combined_payload,
+            primary_frontier_label=p_label,
+            compare_frontier_label=c_label,
+        )
+        ledger["source_files"] = combined_payload["source_files"]
+        if args.combined_trace_out:
+            ledger["combined_trace_out"] = str(args.combined_trace_out)
+        _write_markdown_if_requested(ledger)
+        _emit(ledger)
+        return 0
+
     if args.summarize_traces:
         payload = json.loads(Path(args.summarize_traces).read_text(encoding="utf-8"))
-        ledger = summarize_benchmark_traces(payload)
+        ledger = summarize_benchmark_traces(
+            payload,
+            primary_frontier_label=args.primary_frontier_label,
+            compare_frontier_label=args.compare_frontier_label,
+        )
+        _write_markdown_if_requested(ledger)
         _emit(ledger)
         return 0
 
@@ -4707,17 +5098,30 @@ def main(argv: list[str] | None = None) -> int:
             gpu_hourly_usd=args.gpu_hourly_usd,
             target_arch=args.target_arch,
         )
+        compare_wall_s = (
+            args.compare_max_wall_clock_s if args.compare_max_wall_clock_s is not None else args.max_wall_clock_s
+        )
+        compare_usd = args.compare_max_total_usd if args.compare_max_total_usd is not None else args.max_total_usd
         compare_budget = (
             MatchedBudgetSpec.for_frontier_model(
-                args.compare_frontier_model,
-                max_wall_clock_s=args.max_wall_clock_s,
-                max_total_usd=args.max_total_usd,
+                args.compare_frontier_model or args.frontier_model,
+                max_wall_clock_s=compare_wall_s,
+                max_total_usd=compare_usd,
                 gpu_hourly_usd=args.gpu_hourly_usd,
                 target_arch=args.target_arch,
             )
-            if args.compare_frontier_model
+            if (
+                args.compare_frontier_model
+                or args.compare_max_wall_clock_s is not None
+                or args.compare_max_total_usd is not None
+            )
             else None
         )
+        need_primary = any(a in ARM_NAMES for a in selected_arms)
+        need_compare = any(a in COMPARE_ARM_NAMES for a in selected_arms)
+        need_local_ft = any(a in LOCAL_FT_ARMS for a in selected_arms)
+        need_local_base = any(a in LOCAL_BASE_ARMS for a in selected_arms)
+
         if args.dry_run:
             ledger = run_halobench_3arm(
                 targets=targets,
@@ -4725,48 +5129,49 @@ def main(argv: list[str] | None = None) -> int:
                 compare_budget=compare_budget,
                 seeds=seeds,
                 arms=selected_arms,
-                frontier_generator=MockFrontierGenerator(),
-                compare_frontier_generator=MockFrontierGenerator() if "arm_d_compare_frontier_alone" in selected_arms else None,
-                local_ft_generator=MockLocalGenerator(),
-                local_base_generator=MockLocalGenerator(),
+                frontier_generator=MockFrontierGenerator() if need_primary else None,
+                compare_frontier_generator=MockFrontierGenerator() if need_compare else None,
+                local_ft_generator=MockLocalGenerator() if need_local_ft else None,
+                local_base_generator=MockLocalGenerator() if need_local_base else None,
                 evaluator=MockCandidateEvaluator(),
                 max_rounds=args.max_rounds,
                 trace_jsonl_path=args.trace_jsonl,
                 resume=not args.no_resume,
                 annotated_jsonl_path=args.annotated_jsonl,
                 dataset_split=args.dataset_split,
-                frontier_model_id=args.frontier_model,
-                compare_frontier_model_id=args.compare_frontier_model or "",
+                frontier_model_id=args.primary_frontier_label or args.frontier_model,
+                compare_frontier_model_id=args.compare_frontier_label or args.compare_frontier_model or "",
                 local_ft_label=args.ft_adapter or "mock_local_ft",
                 local_base_label=args.base_model or "mock_local_base",
                 export_rl_dir=args.export_rl_dir,
                 local_candidates_per_round=args.local_candidates_per_round,
                 share_round0_seed=args.share_round0_seed,
             )
+            _write_markdown_if_requested(ledger)
             _emit(ledger)
             return 0
 
         from halo.environments.tasks.kernelforge.zygote_verifier import CUDAZygotePool  # noqa: PLC0415
 
-        frontier_gen = _build_frontier_generator(
-            args.frontier_model, args.frontier_base_url, effort=args.claude_code_effort
+        frontier_gen: FrontierCandidateGenerator | None = (
+            _build_frontier_generator(args.frontier_model, args.frontier_base_url, effort=args.claude_code_effort)
+            if need_primary
+            else None
         )
         compare_frontier_gen: FrontierCandidateGenerator | None = None
-        if "arm_d_compare_frontier_alone" in selected_arms:
+        if need_compare:
             if not args.compare_frontier_model:
-                raise SystemExit("arm_d_compare_frontier_alone requested without --compare-frontier-model")
+                raise SystemExit("Compare-cohort arm(s) requested without --compare-frontier-model")
             compare_frontier_gen = _build_frontier_generator(
                 args.compare_frontier_model, args.compare_frontier_base_url, effort=args.claude_code_effort
             )
-        need_arm_b = "arm_b_frontier_plus_kernelforge_ft" in selected_arms
-        need_arm_c = "arm_c_frontier_plus_inkling_base" in selected_arms
 
         ft_gen: LocalInklingCandidateGenerator | None = None
         base_gen: LocalInklingCandidateGenerator | None = None
         local_bs = max(1, int(args.local_candidates_per_round))
-        if need_arm_b and need_arm_c and args.ft_adapter:
-            # Share a single loaded 26.4B Inkling-2-Mini instance (unmerged LoRA) across Arm B & Arm C
-            # so Arm C runs inside `with model.disable_adapter():`, saving ~52 GiB VRAM.
+        if need_local_ft and need_local_base and args.ft_adapter:
+            # Share a single loaded 26.4B Inkling-2-Mini instance (unmerged LoRA) across FT (B/E) & Base (C/F)
+            # so Base arms run inside `with model.disable_adapter():`, saving ~52 GiB VRAM.
             ft_gen = LocalInklingCandidateGenerator(
                 model_id=args.base_model,
                 adapter_path=args.ft_adapter,
@@ -4786,7 +5191,7 @@ def main(argv: list[str] | None = None) -> int:
                 compile_decode_mode=args.compile_decode_mode,
             )
         else:
-            if need_arm_b:
+            if need_local_ft:
                 ft_gen = LocalInklingCandidateGenerator(
                     model_id=args.base_model,
                     adapter_path=args.ft_adapter,
@@ -4796,7 +5201,7 @@ def main(argv: list[str] | None = None) -> int:
                     batch_size=local_bs,
                     compile_decode_mode=args.compile_decode_mode,
                 )
-            if need_arm_c:
+            if need_local_base:
                 base_gen = LocalInklingCandidateGenerator(
                     model_id=args.base_model,
                     max_tokens=args.local_max_tokens,
@@ -4838,14 +5243,15 @@ def main(argv: list[str] | None = None) -> int:
                 resume=not args.no_resume,
                 annotated_jsonl_path=args.annotated_jsonl,
                 dataset_split=args.dataset_split,
-                frontier_model_id=args.frontier_model,
-                compare_frontier_model_id=args.compare_frontier_model or "",
+                frontier_model_id=args.primary_frontier_label or args.frontier_model,
+                compare_frontier_model_id=args.compare_frontier_label or args.compare_frontier_model or "",
                 local_ft_label=args.ft_adapter or (args.base_model or "inkling2_ft"),
                 local_base_label=args.base_model or "inkling2_base",
                 export_rl_dir=args.export_rl_dir,
                 local_candidates_per_round=args.local_candidates_per_round,
                 share_round0_seed=args.share_round0_seed,
             )
+        _write_markdown_if_requested(ledger)
         _emit(ledger)
         return 0
 

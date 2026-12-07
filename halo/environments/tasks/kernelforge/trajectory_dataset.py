@@ -855,11 +855,11 @@ def classify_quality_tier(
 
 def _classify_arm_bucket(arm: str) -> str:
     low = (arm or "").strip().lower()
-    if low.startswith("arm_a") or "frontier_alone" in low:
+    if low.startswith(("arm_a", "arm_d")) or "frontier_alone" in low:
         return "frontier"
-    if low.startswith("arm_b") or "kernelforge_ft" in low or "local_ft" in low:
+    if low.startswith(("arm_b", "arm_e")) or "kernelforge_ft" in low or "local_ft" in low:
         return "student"
-    if low.startswith("arm_c") or "inkling_base" in low or "local_base" in low:
+    if low.startswith(("arm_c", "arm_f")) or "inkling_base" in low or "local_base" in low:
         return "base"
     return ""
 

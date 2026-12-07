@@ -2420,5 +2420,210 @@ def test_arm_b_warmup_before_resumed_targets_local_max_tokens_4096_api_error_and
     assert timeline == []
 
 
+def test_compare_cohort_r0_resume_and_arm_d_abstain_cohort_isolation(tmp_path: Path) -> None:
+    all_targets = build_halo_unfused_targets()
+    core_target = all_targets["muse_spark_residual_gate"]
+    neg_target = all_targets["dense_bf16_gemm_mlp_proj"]
+    core_base_code = core_target.reference_code.replace("class Model(", "class ModelNew(")
+
+    # 1. Compare-cohort resume: Run 1 completes Arm D only; Run 2 resumes Arm E + Arm F and reconstructs
+    #    Arm D's cached_r0 WITHOUT calling compare_frontier_generator again (both via r0_cache and annotated_jsonl)!
+    def _neon_r0(_t, _seed, _role, call_idx):
+        code = f"# NEON_R0_SEED_{call_idx}\n{core_base_code}"
+        return GenerationResult(
+            text=f"```python\n{code}\n```",
+            code=code,
+            in_uncached=1200,
+            out_tokens=300,
+            latency_s=1.0,
+        )
+
+    def _fable_r0(_t, _seed, _role, call_idx):
+        code = f"# FABLE_R0_SEED_{call_idx}\n{core_base_code}"
+        return GenerationResult(
+            text=f"```python\n{code}\n```",
+            code=code,
+            in_uncached=900,
+            out_tokens=200,
+            latency_s=0.8,
+        )
+
+    def _local_r1(_t, _seed, arm, call_idx):
+        code = f"# LOCAL_{arm}_{call_idx}\n{core_base_code}"
+        return GenerationResult(text=f"```python\n{code}\n```", code=code, local_tokens=350, latency_s=0.25)
+
+    def _eval_core(_t, cand_code, _seed, _call_idx):
+        if "LOCAL_arm_e" in cand_code:
+            spd = 1.90
+        elif "LOCAL_arm_f" in cand_code:
+            spd = 1.20
+        else:
+            spd = 1.35
+        return EvaluationResult(
+            passed_parity=True,
+            speedup=spd,
+            hbm_saved_gib=1.0,
+            verify_s=0.2,
+            diagnostic_xml="<diag>NEON_R0_DIAG</diag>" if "NEON_R0_SEED" in cand_code else "<diag>OK</diag>",
+        )
+
+    trace_path = tmp_path / "compare_resume.jsonl"
+    ann_path = tmp_path / "compare_resume_ann.jsonl"
+    neon_run1 = MockFrontierGenerator(_neon_r0)
+    fable_run1 = MockFrontierGenerator(_fable_r0)
+    run_halobench_3arm(
+        targets={core_target.target_id: core_target},
+        budget=TIER_A_BUDGET_SPEC,
+        compare_budget=MatchedBudgetSpec(max_wall_clock_s=450.0, max_total_usd=1.5),
+        seeds=(42,),
+        arms=("arm_a_frontier_alone", "arm_d_compare_frontier_alone"),
+        frontier_generator=fable_run1,
+        compare_frontier_generator=neon_run1,
+        evaluator=MockCandidateEvaluator(_eval_core),
+        max_rounds=2,
+        trace_jsonl_path=trace_path,
+        annotated_jsonl_path=ann_path,
+        resume=True,
+        share_round0_seed=True,
+    )
+    assert len(neon_run1.calls) == 2
+    assert len(fable_run1.calls) == 2
+
+    # 1a. Resume E & F via persisted r0_cache (zero compare_frontier calls, receives NEON_R0_SEED_0 not FABLE!)
+    neon_run2 = MockFrontierGenerator(_neon_r0)
+    fable_run2 = MockFrontierGenerator(_fable_r0)
+    ft_run2 = MockLocalGenerator(_local_r1)
+    base_run2 = MockLocalGenerator(_local_r1)
+    ledger_r2 = run_halobench_3arm(
+        targets={core_target.target_id: core_target},
+        budget=TIER_A_BUDGET_SPEC,
+        compare_budget=MatchedBudgetSpec(max_wall_clock_s=450.0, max_total_usd=1.5),
+        seeds=(42,),
+        arms=(
+            "arm_d_compare_frontier_alone",
+            "arm_e_compare_frontier_plus_kernelforge_ft",
+            "arm_f_compare_frontier_plus_inkling_base",
+        ),
+        frontier_generator=fable_run2,
+        compare_frontier_generator=neon_run2,
+        local_ft_generator=ft_run2,
+        local_base_generator=base_run2,
+        evaluator=MockCandidateEvaluator(_eval_core),
+        max_rounds=2,
+        trace_jsonl_path=trace_path,
+        resume=True,
+        share_round0_seed=True,
+    )
+    assert len(neon_run2.calls) == 0, "Resumed Arm E/F must reuse Arm D R0 without re-calling compare_frontier!"
+    assert len(fable_run2.calls) == 0
+    assert "NEON_R0_SEED_0" in ft_run2.calls[0]["user_prompt"]
+    assert "FABLE_R0_SEED" not in ft_run2.calls[0]["user_prompt"]
+    assert "NEON_R0_DIAG" in base_run2.calls[0]["user_prompt"]
+    assert ledger_r2["targets"][core_target.target_id]["arms"]["arm_e_compare_frontier_plus_kernelforge_ft"][
+        "outcome_quality"
+    ]["best_speedup"] == pytest.approx(1.90)
+
+    # 1b. Resume from stripped legacy trace (no r0_cache lines) + annotated_jsonl_path -> still reconstructs Arm D R0!
+    legacy_trace = tmp_path / "compare_legacy.jsonl"
+    kept = [
+        ln
+        for ln in trace_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+        and json.loads(ln).get("record_type") != "r0_cache"
+        and json.loads(ln).get("arm")
+        not in ("arm_e_compare_frontier_plus_kernelforge_ft", "arm_f_compare_frontier_plus_inkling_base")
+        and (json.loads(ln).get("event") or {}).get("arm")
+        not in ("arm_e_compare_frontier_plus_kernelforge_ft", "arm_f_compare_frontier_plus_inkling_base")
+    ]
+    legacy_trace.write_text("\n".join(kept) + "\n", encoding="utf-8")
+
+    neon_run3 = MockFrontierGenerator(_neon_r0)
+    ft_run3 = MockLocalGenerator(_local_r1)
+    run_halobench_3arm(
+        targets={core_target.target_id: core_target},
+        budget=TIER_A_BUDGET_SPEC,
+        compare_budget=MatchedBudgetSpec(max_wall_clock_s=450.0, max_total_usd=1.5),
+        seeds=(42,),
+        arms=("arm_d_compare_frontier_alone", "arm_e_compare_frontier_plus_kernelforge_ft"),
+        frontier_generator=MockFrontierGenerator(_fable_r0),
+        compare_frontier_generator=neon_run3,
+        local_ft_generator=ft_run3,
+        evaluator=MockCandidateEvaluator(_eval_core),
+        max_rounds=2,
+        trace_jsonl_path=legacy_trace,
+        annotated_jsonl_path=ann_path,
+        resume=True,
+        share_round0_seed=True,
+    )
+    assert len(neon_run3.calls) == 0
+    assert "NEON_R0_SEED_0" in ft_run3.calls[0]["user_prompt"]
+
+    # 2. Arm D R0 abstain on negative control:
+    #    - Short-circuits Arm E & Arm F without re-calling compare_frontier or local generators!
+    #    - Poisons NEITHER Arm A, Arm B, nor Arm C (even when Arm D runs first)!
+    def _neon_abstain(_t, _seed, _role, _call_idx):
+        return GenerationResult(
+            text=ABSTAIN_SENTINEL,
+            code=None,
+            in_uncached=400,
+            out_tokens=40,
+            latency_s=0.4,
+            abstained=True,
+        )
+
+    def _fable_try_code(_t, _seed, _role, call_idx):
+        code = f"# FABLE_NEG_{call_idx}\n" + neg_target.reference_code.replace("class Model(", "class ModelNew(")
+        return GenerationResult(
+            text=f"```python\n{code}\n```",
+            code=code,
+            in_uncached=800,
+            out_tokens=150,
+            latency_s=0.6,
+        )
+
+    neon_neg = MockFrontierGenerator(_neon_abstain)
+    fable_neg = MockFrontierGenerator(_fable_try_code)
+    ft_neg = MockLocalGenerator(_local_r1)
+    base_neg = MockLocalGenerator(_local_r1)
+    neg_ledger = run_halobench_3arm(
+        targets={neg_target.target_id: neg_target},
+        budget=TIER_A_BUDGET_SPEC,
+        seeds=(42,),
+        arms=(
+            "arm_d_compare_frontier_alone",
+            "arm_e_compare_frontier_plus_kernelforge_ft",
+            "arm_f_compare_frontier_plus_inkling_base",
+            "arm_a_frontier_alone",
+            "arm_b_frontier_plus_kernelforge_ft",
+            "arm_c_frontier_plus_inkling_base",
+        ),
+        frontier_generator=fable_neg,
+        compare_frontier_generator=neon_neg,
+        local_ft_generator=ft_neg,
+        local_base_generator=base_neg,
+        evaluator=MockCandidateEvaluator(),
+        max_rounds=2,
+        share_round0_seed=True,
+    )
+    # Compare Frontier called ONCE for D; E & F short-circuited R0 abstain without calling Neon or local gens!
+    assert len(neon_neg.calls) == 1
+    assert all(c["arm"] not in ("arm_e_compare_frontier_plus_kernelforge_ft",) for c in ft_neg.calls)
+    assert all(c["arm"] not in ("arm_f_compare_frontier_plus_inkling_base",) for c in base_neg.calls)
+    # Primary cohort unaffected: Arm A/B/C ran normally with Fable R0 (not poisoned by Arm D's abstain)!
+    assert len(fable_neg.calls) == 2
+    assert len(ft_neg.calls) == 1 and ft_neg.calls[0]["arm"] == "arm_b_frontier_plus_kernelforge_ft"
+    assert len(base_neg.calls) == 1 and base_neg.calls[0]["arm"] == "arm_c_frontier_plus_inkling_base"
+    neg_arms = neg_ledger["targets"][neg_target.target_id]["arms"]
+    for comp_arm in (
+        "arm_d_compare_frontier_alone",
+        "arm_e_compare_frontier_plus_kernelforge_ft",
+        "arm_f_compare_frontier_plus_inkling_base",
+    ):
+        assert neg_arms[comp_arm]["outcome_quality"]["abstained"] is True
+        assert neg_ledger["multiseed_summary"]["negative_control_calibration"]["arms"][comp_arm]["calibration_rate"] == 1.0
+    for prim_arm in ARM_NAMES:
+        assert neg_arms[prim_arm]["outcome_quality"]["abstained"] is False
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

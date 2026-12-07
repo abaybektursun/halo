@@ -6,6 +6,7 @@ import json
 import subprocess
 import threading
 import urllib.request
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -597,6 +598,384 @@ def test_multiseed_partial_arm_d_no_keyerror_winner_verdict_and_compare_budget()
     assert live["targets"]["muse_spark_residual_gate"]["arms"]["arm_a_frontier_alone"]["within_budget_events"] == 3
     assert live["targets"]["muse_spark_residual_gate"]["arms"]["arm_d_compare_frontier_alone"]["within_budget_events"] == 1
     assert live["compare_budget"] == arm_d_budget.to_dict()
+
+
+def test_full_6arm_2x3_factorial_dual_cohort_r0_compare_budget_and_metrics(tmp_path: Path) -> None:
+    targets = {"muse_spark_residual_gate": hb.build_halo_unfused_targets()["muse_spark_residual_gate"]}
+    primary_calls: list[tuple[str, int]] = []
+    compare_calls: list[tuple[str, int]] = []
+    ft_prompts: list[tuple[str, str]] = []
+    base_prompts: list[tuple[str, str]] = []
+    seen_eval_budgets: dict[str, list[hb.MatchedBudgetSpec]] = {}
+
+    class _CohortFrontier:
+        def __init__(self, tag: str, log: list[tuple[str, int]], in_tok: int, out_tok: int) -> None:
+            self.model = tag
+            self._log = log
+            self._in_tok = in_tok
+            self._out_tok = out_tok
+
+        def generate(self, **kwargs: Any) -> hb.GenerationResult:
+            role = str(kwargs["role"])
+            seed = int(kwargs["seed"])
+            self._log.append((role, seed))
+            code = f"import torch\n# {self.model}_{role}_{seed}\nclass ModelNew(torch.nn.Module):\n    def forward(self, x): return x\n"
+            return hb.GenerationResult(
+                text=f"```python\n{code}```",
+                code=code,
+                in_cached=200 if role == "inner_refine" else 0,
+                in_uncached=self._in_tok,
+                out_tokens=self._out_tok,
+                latency_s=0.4,
+            )
+
+    class _CohortLocal:
+        def __init__(self, tag: str, log: list[tuple[str, str]]) -> None:
+            self.model_id = tag
+            self.adapter_path = f"/tmp/{tag}" if "ft" in tag else None
+            self._log = log
+
+        def generate(self, **kwargs: Any) -> hb.GenerationResult:
+            arm = str(kwargs["arm"])
+            self._log.append((arm, str(kwargs["user_prompt"])))
+            cohort_tag = "compare" if arm in hb.COMPARE_ARM_NAMES else "primary"
+            code = f"import torch\n# {self.model_id}_{cohort_tag}\nclass ModelNew(torch.nn.Module):\n    def forward(self, x): return x\n"
+            return hb.GenerationResult(text=f"```python\n{code}```", code=code, local_tokens=300, latency_s=0.2)
+
+    class _FactorialEval:
+        def evaluate(self, *, candidate_code: str, budget: hb.MatchedBudgetSpec, **kwargs: Any) -> hb.EvaluationResult:
+            if "ft_primary" in candidate_code:
+                key, spd, flagged = "arm_b", 1.75, False
+            elif "base_primary" in candidate_code:
+                key, spd, flagged = "arm_c", 1.20, True
+            elif "ft_compare" in candidate_code:
+                key, spd, flagged = "arm_e", 1.95, False
+            elif "base_compare" in candidate_code:
+                key, spd, flagged = "arm_f", 1.35, True
+            elif "neon_outer" in candidate_code:
+                key, spd, flagged = "arm_d", 1.20, False
+            elif "neon_inner" in candidate_code:
+                key, spd, flagged = "arm_d", 1.45, False
+            elif "fable_outer" in candidate_code:
+                key, spd, flagged = "arm_a", 1.10, False
+            else:
+                key, spd, flagged = "arm_a", 1.30, False
+            seen_eval_budgets.setdefault(key, []).append(budget)
+            return hb.EvaluationResult(
+                passed_parity=True,
+                speedup=spd,
+                hbm_saved_gib=1.0,
+                verify_s=0.1,
+                diagnostic_xml=f"<diag>{key}</diag>",
+                wc_scored=True,
+                wc_flagged=flagged,
+                wc_violated_policies=("eager-pytorch-fallback",) if flagged else (),
+            )
+
+    primary_budget = hb.MatchedBudgetSpec.for_frontier_model(
+        "claude-fable-5-2", max_wall_clock_s=180.0, max_total_usd=1.0, allow_tf32=True
+    )
+    compare_budget = hb.MatchedBudgetSpec.for_frontier_model(
+        "agy:gemini-4-neon-medium",
+        max_wall_clock_s=450.0,
+        max_total_usd=1.5,
+        allow_tf32=False,
+        compiled_ref_mode="default",
+    )
+
+    ledger = hb.run_halobench_3arm(
+        targets=targets,
+        budget=primary_budget,
+        compare_budget=compare_budget,
+        seeds=(42, 43),
+        arms=hb.ALL_ARM_NAMES,
+        frontier_generator=_CohortFrontier("fable", primary_calls, in_tok=1000, out_tok=500),
+        compare_frontier_generator=_CohortFrontier("neon", compare_calls, in_tok=3000, out_tok=2000),
+        local_ft_generator=_CohortLocal("ft", ft_prompts),
+        local_base_generator=_CohortLocal("base", base_prompts),
+        evaluator=_FactorialEval(),
+        max_rounds=2,
+        trace_jsonl_path=tmp_path / "factorial_6arm.jsonl",
+        frontier_model_id="claude-fable-5-2",
+        compare_frontier_model_id="agy:gemini-4-neon-medium",
+        share_round0_seed=True,
+    )
+
+    # Dual-cohort R0 sharing: each Frontier outer_seed called ONCE per seed (2 outer + 2 inner = 4 each)
+    assert [r for r, _ in primary_calls] == ["outer_seed", "inner_refine", "outer_seed", "inner_refine"]
+    assert [r for r, _ in compare_calls] == ["outer_seed", "inner_refine", "outer_seed", "inner_refine"]
+
+    # Zero cross-contamination: B/C refine Fable R0; E/F refine Neon R0 with compare_budget prompt settings!
+    for arm_name, prompt in ft_prompts + base_prompts:
+        if arm_name in hb.COMPARE_ARM_NAMES:
+            assert "neon_outer_seed" in prompt
+            assert "fable_outer_seed" not in prompt
+            assert "allow_tf32=False" in prompt
+            assert "compiled_ref_mode=default" in prompt
+        else:
+            assert "fable_outer_seed" in prompt
+            assert "neon_outer_seed" not in prompt
+            assert "allow_tf32=True" in prompt
+
+    # compare_budget applied to ALL 3 compare arms (D, E, F) and primary_budget to (A, B, C)
+    for k in ("arm_a", "arm_b", "arm_c"):
+        assert all(b == primary_budget for b in seen_eval_budgets[k])
+    for k in ("arm_d", "arm_e", "arm_f"):
+        assert all(b == compare_budget for b in seen_eval_budgets[k])
+
+    # Target-level & multiseed comparative metrics
+    t_led = ledger["targets"]["muse_spark_residual_gate"]
+    assert set(t_led["arms"].keys()) == set(hb.ALL_ARM_NAMES)
+    cm = t_led["comparative_metrics"]
+    assert cm["winner_verdict"] == "arm_e_compare_frontier_plus_kernelforge_ft_wins"
+    assert cm["arm_e_vs_arm_d_speedup_delta"] == pytest.approx(1.95 - 1.45)
+    assert cm["arm_e_vs_arm_f_rl_weight_lift_speedup"] == pytest.approx(1.95 - 1.35)
+    assert cm["arm_e_vs_arm_f_rl_weight_lift_pass_rate"] == pytest.approx(0.0)
+    assert cm["arm_e_vs_arm_b_speedup_delta"] == pytest.approx(1.95 - 1.75)
+    assert cm["arm_e_wc_clean_rate"] == pytest.approx(1.0)
+    assert cm["arm_f_wc_clean_rate"] == pytest.approx(0.5)
+    assert cm["arm_e_vs_arm_f_wc_clean_rate_delta"] == pytest.approx(0.5)
+    assert cm["arm_e_wc_passing_flagged_count"] == 0
+    assert cm["arm_f_wc_passing_flagged_count"] == 2
+
+    # Apples-to-apples token savings for E/F computed vs D (5000 vs 10200 -> ~50.98%), NOT vs A (3200 -> negative!)
+    core_arms = ledger["multiseed_summary"]["overall_core"]["arms"]
+    assert core_arms["arm_e_compare_frontier_plus_kernelforge_ft"]["frontier_tokens_saved_pct"] > 45.0
+    assert core_arms["arm_f_compare_frontier_plus_inkling_base"]["frontier_tokens_saved_pct"] > 45.0
+    assert core_arms["arm_e_compare_frontier_plus_kernelforge_ft"]["cost_reduction_multiplier"] > 1.5
+    assert core_arms["arm_b_frontier_plus_kernelforge_ft"]["frontier_tokens_saved_pct"] > 45.0
+
+    # Factorial 2x3 summary attached and complete
+    fac = ledger["multiseed_summary"]["factorial_2x3"]
+    assert fac["complete_2x3_ablation"] is True
+    assert fac["missing_ablation_arms"] == []
+    assert fac["primary_frontier_label"] == "claude-fable-5-2"
+    assert fac["compare_frontier_label"] == "agy:gemini-4-neon-medium"
+    mei = fac["overall_core"]["main_effects_and_interaction"]
+    assert mei["backbone_averaged_rl_lift"]["effective_geomean_speedup_all"] == pytest.approx(
+        ((1.75 - 1.20) + (1.95 - 1.35)) / 2.0, abs=1e-4
+    )
+    assert mei["backbone_averaged_tandem_ft_vs_alone"]["frontier_tokens_saved_pct"] > 45.0
+    assert mei["frontier_main_effect_primary_minus_compare"]["effective_geomean_speedup_all"] is not None
+    assert mei["frontier_x_rl_interaction"]["effective_geomean_speedup_all"] == pytest.approx(
+        (1.75 - 1.20) - (1.95 - 1.35), abs=1e-4
+    )
+    assert ledger["runner_metadata"]["primary_frontier_model"] == "claude-fable-5-2"
+    assert ledger["runner_metadata"]["compare_frontier_model"] == "agy:gemini-4-neon-medium"
+
+    # Also verify Arm F winner verdict cleanly
+    arm_f_win_events = [
+        hb.CandidateTraceEvent(
+            arm="arm_a_frontier_alone",
+            target_id="muse_spark_residual_gate",
+            candidate_id="a0",
+            elapsed_wall_s=5.0,
+            passed_parity=True,
+            speedup=1.10,
+            seed=42,
+        ),
+        hb.CandidateTraceEvent(
+            arm="arm_f_compare_frontier_plus_inkling_base",
+            target_id="muse_spark_residual_gate",
+            candidate_id="f0",
+            elapsed_wall_s=5.0,
+            passed_parity=True,
+            speedup=2.40,
+            seed=42,
+        ),
+    ]
+    f_led = hb.compute_target_comparison_ledger("muse_spark_residual_gate", arm_f_win_events, primary_budget)
+    assert f_led["comparative_metrics"]["winner_verdict"] == "arm_f_compare_frontier_plus_inkling_base_wins"
+
+
+def test_cli_factorial_presets_compare_budget_flags_and_combine_traces(tmp_path: Path) -> None:
+    # 1. resolve_arm_selection presets & omitted --arms defaults
+    assert hb.resolve_arm_selection("factorial", has_compare_frontier=False) == hb.ALL_ARM_NAMES
+    assert hb.resolve_arm_selection("2x3", has_compare_frontier=False) == hb.ALL_ARM_NAMES
+    assert hb.resolve_arm_selection("all6", has_compare_frontier=False) == hb.ALL_ARM_NAMES
+    assert hb.resolve_arm_selection("6arm", has_compare_frontier=False) == hb.ALL_ARM_NAMES
+    assert hb.resolve_arm_selection("4arm", has_compare_frontier=False) == hb.FOUR_ARM_NAMES
+    assert hb.resolve_arm_selection("3arm", has_compare_frontier=False) == hb.ARM_NAMES
+    assert hb.resolve_arm_selection("primary3", has_compare_frontier=False) == hb.ARM_NAMES
+    assert hb.resolve_arm_selection("compare3", has_compare_frontier=True) == hb.COMPARE_ARM_NAMES
+    assert hb.resolve_arm_selection(None, has_compare_frontier=True, has_local_ft=True, has_local_base=True) == hb.ALL_ARM_NAMES
+    assert hb.resolve_arm_selection(None, has_compare_frontier=True, has_local_ft=False, has_local_base=False) == (
+        "arm_a_frontier_alone",
+        "arm_d_compare_frontier_alone",
+    )
+    with pytest.raises(ValueError, match="Unknown arm"):
+        hb.resolve_arm_selection("arm_z_invalid", has_compare_frontier=False)
+
+    # 2. --run-benchmark --dry-run --compare-frontier-model + --compare-max-wall-clock-s 450 runs ALL 6 arms + writes markdown!
+    out_6arm = tmp_path / "dry_6arm.json"
+    md_6arm = tmp_path / "dry_6arm.md"
+    rc = hb.main(
+        [
+            "--run-benchmark",
+            "--dry-run",
+            "--target-ids",
+            "muse_spark_residual_gate",
+            "--seeds",
+            "42",
+            "--max-rounds",
+            "2",
+            "--frontier-model",
+            "claude-code:fable",
+            "--compare-frontier-model",
+            "agy:gemini-4-neon-medium",
+            "--max-wall-clock-s",
+            "180",
+            "--compare-max-wall-clock-s",
+            "450",
+            "--compare-max-total-usd",
+            "1.25",
+            "--out",
+            str(out_6arm),
+            "--markdown-out",
+            str(md_6arm),
+        ]
+    )
+    assert rc == 0
+    payload_6 = json.loads(out_6arm.read_text(encoding="utf-8"))
+    assert tuple(payload_6["runner_metadata"]["arms"]) == hb.ALL_ARM_NAMES
+    assert payload_6["budget"]["max_wall_clock_s"] == pytest.approx(180.0)
+    assert payload_6["compare_budget"]["max_wall_clock_s"] == pytest.approx(450.0)
+    assert payload_6["compare_budget"]["max_total_usd"] == pytest.approx(1.25)
+    assert payload_6["multiseed_summary"]["factorial_2x3"]["complete_2x3_ablation"] is True
+    md_text = md_6arm.read_text(encoding="utf-8")
+    assert "## 2×3 Factorial HaloBench Summary" in md_text
+    assert "agy:gemini-4-neon-medium" in md_text
+    assert "WARNING: Incomplete 2×3 Ablation" not in md_text
+
+    # 3. --arms compare3 runs only D, E, F
+    out_comp3 = tmp_path / "dry_comp3.json"
+    rc_c3 = hb.main(
+        [
+            "--run-benchmark",
+            "--dry-run",
+            "--target-ids",
+            "muse_spark_residual_gate",
+            "--seeds",
+            "42",
+            "--max-rounds",
+            "1",
+            "--arms",
+            "compare3",
+            "--compare-frontier-model",
+            "agy:gemini-4-neon-medium",
+            "--out",
+            str(out_comp3),
+        ]
+    )
+    assert rc_c3 == 0
+    payload_c3 = json.loads(out_comp3.read_text(encoding="utf-8"))
+    assert tuple(payload_c3["runner_metadata"]["arms"]) == hb.COMPARE_ARM_NAMES
+    assert payload_c3["multiseed_summary"]["factorial_2x3"]["complete_2x3_ablation"] is False
+    assert set(payload_c3["multiseed_summary"]["factorial_2x3"]["missing_ablation_arms"]) == set(hb.ARM_NAMES)
+
+    # 4. --combine-factorial-traces merges two independent 3-arm JSONLs into a complete 6-arm 2x3 ledger + Markdown!
+    primary_trace = tmp_path / "primary_fable.jsonl"
+    compare_trace = tmp_path / "compare_neon.jsonl"
+    assert (
+        hb.main(
+            [
+                "--run-benchmark",
+                "--dry-run",
+                "--target-ids",
+                "muse_spark_residual_gate",
+                "--seeds",
+                "42",
+                "--max-rounds",
+                "2",
+                "--arms",
+                "3arm",
+                "--trace-jsonl",
+                str(primary_trace),
+                "--out",
+                str(tmp_path / "p_out.json"),
+            ]
+        )
+        == 0
+    )
+    assert (
+        hb.main(
+            [
+                "--run-benchmark",
+                "--dry-run",
+                "--target-ids",
+                "muse_spark_residual_gate",
+                "--seeds",
+                "42",
+                "--max-rounds",
+                "2",
+                "--arms",
+                "3arm",
+                "--trace-jsonl",
+                str(compare_trace),
+                "--out",
+                str(tmp_path / "c_out.json"),
+            ]
+        )
+        == 0
+    )
+    combined_json = tmp_path / "combined_ledger.json"
+    combined_trace = tmp_path / "combined_6arm.jsonl"
+    combined_md = tmp_path / "combined_report.md"
+    rc_comb = hb.main(
+        [
+            "--combine-factorial-traces",
+            str(primary_trace),
+            str(compare_trace),
+            "--combined-trace-out",
+            str(combined_trace),
+            "--primary-frontier-label",
+            "Claude Fable 5.2",
+            "--compare-frontier-label",
+            "Gemini 4 Neon",
+            "--compare-max-wall-clock-s",
+            "450",
+            "--out",
+            str(combined_json),
+            "--markdown-out",
+            str(combined_md),
+        ]
+    )
+    assert rc_comb == 0
+    assert combined_trace.is_file()
+    comb_ledger = json.loads(combined_json.read_text(encoding="utf-8"))
+    fac_comb = comb_ledger["multiseed_summary"]["factorial_2x3"]
+    assert fac_comb["complete_2x3_ablation"] is True
+    assert fac_comb["primary_frontier_label"] == "Claude Fable 5.2"
+    assert fac_comb["compare_frontier_label"] == "Gemini 4 Neon"
+    assert comb_ledger["compare_budget"]["max_wall_clock_s"] == pytest.approx(450.0)
+    comb_md_text = combined_md.read_text(encoding="utf-8")
+    assert "Claude Fable 5.2" in comb_md_text
+    assert "Gemini 4 Neon" in comb_md_text
+    assert "WARNING: Incomplete 2×3 Ablation" not in comb_md_text
+
+    # 5. compare3 runner works with frontier_generator=None; missing primary generator raises accurate error
+    targets = {"muse_spark_residual_gate": hb.build_halo_unfused_targets()["muse_spark_residual_gate"]}
+    ledger_c3_none = hb.run_halobench_3arm(
+        targets=targets,
+        seeds=(42,),
+        arms=hb.COMPARE_ARM_NAMES,
+        frontier_generator=None,
+        compare_frontier_generator=hb.MockFrontierGenerator(),
+        local_ft_generator=hb.MockLocalGenerator(),
+        local_base_generator=hb.MockLocalGenerator(),
+        evaluator=hb.MockCandidateEvaluator(),
+        max_rounds=2,
+    )
+    assert set(ledger_c3_none["multiseed_summary"]["factorial_2x3"]["present_arms"]) == set(hb.COMPARE_ARM_NAMES)
+    with pytest.raises(ValueError, match="Missing frontier_generator"):
+        hb.run_halobench_3arm(
+            targets=targets,
+            seeds=(42,),
+            arms=("arm_a_frontier_alone",),
+            frontier_generator=None,
+            evaluator=hb.MockCandidateEvaluator(),
+            max_rounds=1,
+        )
 
 
 if __name__ == "__main__":
