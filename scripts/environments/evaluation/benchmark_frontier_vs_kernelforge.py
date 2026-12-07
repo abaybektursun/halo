@@ -6161,6 +6161,27 @@ def run_halobench_3arm(
                             )
                             all_events.append(over_ev)
                             _append_trace_record(trace_path, {"record_type": "event", "event": over_ev.to_dict()})
+                            over_cand_code = gen_res.code
+                            if (
+                                not use_frontier
+                                and not is_r0_replayed
+                                and not api_err_boundary
+                                and s_parent_code is not None
+                                and "<<<EDIT_FUNC" in (gen_res.text or "")
+                            ):
+                                from halo.environments.tasks.kernelforge.triton_lowering import (  # noqa: PLC0415
+                                    apply_function_patch,
+                                )
+
+                                _ob_patched, _ob_targets = apply_function_patch(
+                                    s_parent_code,
+                                    gen_res.text,
+                                    strict=False,
+                                )
+                                if _ob_targets:
+                                    over_cand_code = _ob_patched
+                                    gen_res.raw_metadata["surgical_patch_used"] = True
+                                    gen_res.raw_metadata["surgical_patch_targets"] = list(_ob_targets)
                             _emit_annotated_candidate(
                                 target_obj=target,
                                 arm_name=arm,
@@ -6175,7 +6196,7 @@ def run_halobench_3arm(
                                 sys_prompt_txt=s_sys,
                                 user_prompt_txt=s_usr,
                                 gen_res_obj=gen_res,
-                                cand_code_val=gen_res.code,
+                                cand_code_val=over_cand_code,
                                 parent_code_val=s_parent_code,
                                 parent_spd_val=s_parent_spd,
                                 eval_res_obj=None,

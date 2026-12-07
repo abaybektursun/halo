@@ -4793,7 +4793,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--train_dataset", required=True, help="Disjoint train_op_dag_env.jsonl path.")
     p.add_argument("--model_id", default="thinkingmachines/Inkling-2-Mini")
     p.add_argument("--model_revision", default="fcd43a4241eb71e9f56f5f4d4bb125438cc613d9")
-    p.add_argument("--target_arch", default="SM90", choices=["SM89", "SM90"])
+    p.add_argument("--target_arch", default="SM90", choices=["SM89", "SM90", "SM100"])
     p.add_argument("--num_plans", type=int, required=True, choices=[0, 3])
     p.add_argument("--coders_per_slot", type=int, default=None, help="Override coders/slot (default: 4 for k=0, 1 for k=3).")
     p.add_argument(
