@@ -2526,6 +2526,73 @@ def _is_valid_python_syntax(code: str | None) -> bool:
     return True
 
 
+def _list_surgical_patch_targets(code: str | None) -> list[str]:
+    """Return ordered AST-patchable target names (@triton.jit kernels, ModelNew methods, top-level helpers)."""
+    if not code or not code.strip():
+        return []
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+    targets: list[str] = []
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            targets.append(stmt.name)
+        elif isinstance(stmt, ast.ClassDef):
+            for item in stmt.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    targets.append(f"{stmt.name}.{item.name}")
+    return targets
+
+
+def build_frontier_architect_plan_prompt(
+    target: HaloBenchmarkTarget,
+    *,
+    budget: MatchedBudgetSpec,
+    round_idx: int,
+    best_speedup: float,
+    current_code: str | None,
+    diagnostic_xml: str,
+    hardware_diagnosis: str = "",
+    contrastive_failure_xml: str = "",
+) -> tuple[str, str]:
+    """Build a compact Frontier-as-Architect stall diagnosis prompt (<=5 actionable bullets, NO code blocks)."""
+    sys_prompt = (
+        "You are a senior GPU kernel architect advising a fast local Triton kernel optimizer that has stalled. "
+        "Do NOT call any tools and do NOT write full Python/Triton code blocks. "
+        "Reply with at most 5 crisp, concrete bullet points (<=180 words total) diagnosing the root bottleneck "
+        "or bug and prescribing the exact algorithmic, memory-layout, fusion, or Triton 3.x schedule change."
+    )
+    code_excerpt = (current_code or "").strip()
+    if len(code_excerpt) > 6000:
+        code_excerpt = code_excerpt[:5600] + "\n# ... [truncated for concise architect diagnosis] ..."
+    lines = [
+        f"[FRONTIER ARCHITECT STALL DIAGNOSIS | TARGET: {target.target_id} | ROUND {round_idx}]",
+        f"Architecture: {budget.target_arch} | Diff mode: {target.diff_mode} | Bottleneck: {target.bottleneck_regime}",
+        f"Current best verified speedup vs compile: {best_speedup:.4f}x",
+        "",
+        "Reference PyTorch Model:",
+        "```python",
+        target.reference_code.strip(),
+        "```",
+    ]
+    if code_excerpt:
+        lines.extend(["", "Current candidate kernel:", "```python", code_excerpt, "```"])
+    if diagnostic_xml:
+        lines.extend(["", "Verifier & Compiler Diagnostics:", diagnostic_xml.strip()[:900]])
+    if hardware_diagnosis:
+        lines.extend(["", "Deterministic Hardware & AST Diagnosis:", hardware_diagnosis.strip()[:700]])
+    if contrastive_failure_xml:
+        lines.extend(["", "Recent failed/slower attempt:", contrastive_failure_xml.strip()[:500]])
+    lines.append(
+        "\nProvide <=5 concrete, high-leverage bullet points (NO code blocks) telling the local Triton optimizer "
+        "the exact kernel/schedule change needed to pass parity or break past the current latency plateau."
+    )
+    user_prompt = "\n".join(lines)
+    assert_rediscovery_isolation(target, (sys_prompt, user_prompt))
+    return sys_prompt, user_prompt
+
+
 def build_halobench_prompts(
     target: HaloBenchmarkTarget,
     *,
@@ -2539,6 +2606,9 @@ def build_halobench_prompts(
     mutation_hint: str = "",
     hardware_diagnosis: str | None = None,
     previous_eval: EvaluationResult | Mapping[str, Any] | None = None,
+    surgical_patch_targets: Sequence[str] | None = None,
+    frontier_architect_plan: str = "",
+    tandem_architect_r0: bool = False,
 ) -> tuple[str, str]:
     """Build identical, neutral prompts for Arm A, Arm B, and Arm C (zero negative-control prompt leak + isolation guard)."""
     sys_prompt = _build_halobench_system_prompt()
@@ -2567,6 +2637,30 @@ def build_halobench_prompts(
         ]
     )
     if role == "outer_seed" or previous_code is None:
+        if tandem_architect_r0:
+            lines.extend(
+                [
+                    "",
+                    "Tandem Handoff Architecture Contract:",
+                    "A specialized local Triton optimizer will rapidly iterate on your seed in subsequent rounds.",
+                    "Write a clean, modular, concise (<=140 lines) implementation with:",
+                    "1. Separate focused `@triton.jit` kernel functions (clear forward/backward split when applicable) "
+                    "exposing explicit `tl.constexpr` tile knobs (`BLOCK_M`/`BLOCK_N`/`BLOCK_K` or `BLOCK_SIZE`) and "
+                    "<=4 `@triton.autotune` configs.",
+                    "2. Zero bare module-level numeric globals referenced inside `@triton.jit` (inline numeric literals "
+                    "directly or pass `: tl.constexpr`).",
+                    "3. Clean function boundaries so individual `@triton.jit` kernels or `ModelNew` methods can be "
+                    "surgically patched without rewriting the entire file.",
+                ]
+            )
+        if frontier_architect_plan and frontier_architect_plan.strip():
+            lines.extend(
+                [
+                    "",
+                    "Senior Frontier Architect Guidance (execute this diagnosis cleanly):",
+                    frontier_architect_plan.strip(),
+                ]
+            )
         if mutation_hint:
             lines.extend(["", mutation_hint.strip()])
         lines.append(
@@ -2607,6 +2701,14 @@ def build_halobench_prompts(
             )
         if eff_hw_diag:
             lines.extend(["", "Deterministic Hardware & AST Diagnosis:", eff_hw_diag.strip()])
+        if frontier_architect_plan and frontier_architect_plan.strip():
+            lines.extend(
+                [
+                    "",
+                    "Senior Frontier Architect Guidance (execute this diagnosis cleanly):",
+                    frontier_architect_plan.strip(),
+                ]
+            )
         if contrastive_failure_xml:
             lines.extend(
                 [
@@ -2617,8 +2719,28 @@ def build_halobench_prompts(
             )
         if mutation_hint:
             lines.extend(["", mutation_hint.strip()])
+        if surgical_patch_targets:
+            tgt_list = ", ".join(str(t) for t in surgical_patch_targets[:12])
+            lines.extend(
+                [
+                    "",
+                    "Surgical Function-Edit Mode (PREFERRED on long kernels to avoid truncation):",
+                    "To edit only the function(s) you are optimizing instead of rewriting the whole file, emit:",
+                    "<<<EDIT_FUNC: target_name>>>",
+                    "def target_name(...):",
+                    "    ...",
+                    "<<<END_EDIT>>>",
+                    f"Editable targets: {tgt_list}.",
+                    "Untouched imports/functions are preserved verbatim. Include `@triton.autotune`/`@triton.jit` "
+                    "decorators ONLY if changing them; starting with `def` preserves existing decorators. "
+                    "(A complete ```python ... ``` file is also accepted if restructuring multiple helpers.)",
+                ]
+            )
         lines.append(
             f"\nDiagnose the bottleneck or failure above and emit an improved `class ModelNew(nn.Module)` "
+            f"(via `<<<EDIT_FUNC: ...>>>` or ```python ... ```). {_HALOBENCH_NO_TOOLS_INSTRUCTION}"
+            if surgical_patch_targets
+            else f"\nDiagnose the bottleneck or failure above and emit an improved `class ModelNew(nn.Module)` "
             f"in ```python ... ```. {_HALOBENCH_NO_TOOLS_INSTRUCTION}"
         )
 
@@ -4545,8 +4667,11 @@ class MockCandidateEvaluator:
         )
 
 
-def _arm_r0_cohort(arm: str) -> Literal["primary", "compare"]:
-    return "compare" if arm in COMPARE_ARM_NAMES else "primary"
+def _arm_r0_cohort(arm: str, *, tandem_architect_r0: bool = False) -> str:
+    base = "compare" if arm in COMPARE_ARM_NAMES else "primary"
+    if tandem_architect_r0 and arm not in ("arm_a_frontier_alone", "arm_d_compare_frontier_alone"):
+        return f"{base}_tandem"
+    return base
 
 
 def _serialize_r0_cache_record(
@@ -4558,7 +4683,7 @@ def _serialize_r0_cache_record(
     eval_res: EvaluationResult | None,
     sys_prompt: str,
     user_prompt: str,
-    cohort: Literal["primary", "compare"] | None = None,
+    cohort: str | None = None,
 ) -> dict[str, Any]:
     eff_cohort = cohort if cohort is not None else _arm_r0_cohort(arm)
     return {
@@ -4750,13 +4875,27 @@ def _load_existing_r0_cache(
             if (tid, seed, arm) not in completed:
                 continue
             raw_cohort = obj.get("cohort")
-            cohort: Literal["primary", "compare"] = (
-                "compare" if raw_cohort == "compare" else ("primary" if raw_cohort == "primary" else _arm_r0_cohort(arm))
+            cohort: str = (
+                str(raw_cohort)
+                if raw_cohort in ("primary", "compare", "primary_tandem", "compare_tandem")
+                else _arm_r0_cohort(arm)
             )
             parsed = _deserialize_r0_cache_record(obj)
             if parsed is None:
                 continue
-            preferred_arm = "arm_d_compare_frontier_alone" if cohort == "compare" else "arm_a_frontier_alone"
+            preferred_arm = (
+                "arm_d_compare_frontier_alone"
+                if cohort == "compare"
+                else (
+                    "arm_a_frontier_alone"
+                    if cohort == "primary"
+                    else (
+                        "arm_e_compare_frontier_plus_kernelforge_ft"
+                        if cohort == "compare_tandem"
+                        else "arm_b_frontier_plus_kernelforge_ft"
+                    )
+                )
+            )
             cache_key = (tid, seed, cohort)
             if cache_key not in cache or arm == preferred_arm:
                 cache[cache_key] = parsed
@@ -4771,21 +4910,40 @@ def _reconstruct_cached_r0_for_resume(
     persisted_r0_cache: Mapping[tuple[str, int, str], tuple[GenerationResult, EvaluationResult | None, str, str]],
     existing_annotated_r0: Mapping[tuple[str, int, str], AnnotatedTrajectoryRecord],
     all_events: Sequence[CandidateTraceEvent],
-    cohort: Literal["primary", "compare"] = "primary",
+    cohort: str = "primary",
 ) -> tuple[GenerationResult, EvaluationResult | None, str, str] | None:
-    """Reconstruct completed anchor Round-0 seed on resume per cohort so {B,C} share A and {E,F} share D."""
+    """Reconstruct completed anchor Round-0 seed on resume per cohort."""
     key = (target.target_id, seed_i, cohort)
     if key in persisted_r0_cache:
         gen_res, eval_res, s_sys, s_usr = persisted_r0_cache[key]
         if not s_sys or not s_usr:
             def_sys, def_usr = build_halobench_prompts(
-                target, budget=budget, round_idx=0, role="outer_seed", previous_code=None, diagnostic_xml="", best_speedup=0.0
+                target,
+                budget=budget,
+                round_idx=0,
+                role="outer_seed",
+                previous_code=None,
+                diagnostic_xml="",
+                best_speedup=0.0,
+                tandem_architect_r0=cohort.endswith("_tandem"),
             )
             s_sys = s_sys or def_sys
             s_usr = s_usr or def_usr
         return gen_res, eval_res, s_sys, s_usr
 
-    anchor_arm: ArmName = "arm_d_compare_frontier_alone" if cohort == "compare" else "arm_a_frontier_alone"
+    anchor_arm: ArmName = (
+        "arm_d_compare_frontier_alone"
+        if cohort == "compare"
+        else (
+            "arm_a_frontier_alone"
+            if cohort == "primary"
+            else (
+                "arm_e_compare_frontier_plus_kernelforge_ft"
+                if cohort == "compare_tandem"
+                else "arm_b_frontier_plus_kernelforge_ft"
+            )
+        )
+    )
     anchor_events = [
         ev for ev in all_events if ev.target_id == target.target_id and ev.seed == seed_i and ev.arm == anchor_arm
     ]
@@ -4958,6 +5116,12 @@ def run_halobench_3arm(
     local_candidates_per_round: int = 1,
     share_round0_seed: bool = True,
     share_outer_seed: bool | None = None,
+    pregate_triton_repair: bool = False,
+    surgical_patch_threshold_chars: int = 0,
+    frontier_escalate_after_stalls: int = 0,
+    frontier_escalate_max_calls: int = 1,
+    frontier_escalate_mode: Literal["architect_plan", "full_code"] = "architect_plan",
+    tandem_architect_r0: bool = False,
 ) -> dict[str, Any]:
     """Execute the live 3-arm matched-budget HaloBench/HaloTrain loop with strict budget caps, isolation, and JSONL resume."""
     base_targets_map: Mapping[str, HaloBenchmarkTarget] | None = (
@@ -5022,6 +5186,21 @@ def run_halobench_3arm(
     eff_run_id = run_id or f"{eval_suite}_{uuid.uuid4().hex[:12]}"
     eff_local_cands = max(1, int(local_candidates_per_round))
     eff_share_r0 = bool(share_outer_seed) if share_outer_seed is not None else bool(share_round0_seed)
+    eff_pregate_repair = bool(pregate_triton_repair)
+    eff_surgical_thresh = max(0, int(surgical_patch_threshold_chars))
+    eff_esc_stalls = max(0, int(frontier_escalate_after_stalls))
+    eff_esc_max = max(0, int(frontier_escalate_max_calls))
+    eff_esc_mode: Literal["architect_plan", "full_code"] = (
+        "full_code" if str(frontier_escalate_mode).strip().lower() == "full_code" else "architect_plan"
+    )
+    eff_tandem_r0 = bool(tandem_architect_r0)
+    tandem_stats: dict[str, int] = {
+        "pregate_repairs": 0,
+        "surgical_patches_applied": 0,
+        "frontier_escalations": 0,
+        "architect_plans_applied": 0,
+        "full_code_escalations": 0,
+    }
     trace_path = Path(trace_jsonl_path) if trace_jsonl_path is not None else None
     if trace_path is not None and resume:
         all_events, completed_keys = _load_existing_trace_jsonl(trace_path)
@@ -5051,8 +5230,20 @@ def run_halobench_3arm(
                 and (rec.target_id, int(rec.seed), rec.arm) in completed_keys
                 and not rec.failure_boundary.startswith("frontier_api_error:")
             ):
-                rec_cohort = _arm_r0_cohort(rec.arm)
-                preferred_arm = "arm_d_compare_frontier_alone" if rec_cohort == "compare" else "arm_a_frontier_alone"
+                rec_cohort = _arm_r0_cohort(rec.arm, tandem_architect_r0=eff_tandem_r0)
+                preferred_arm = (
+                    "arm_d_compare_frontier_alone"
+                    if rec_cohort == "compare"
+                    else (
+                        "arm_a_frontier_alone"
+                        if rec_cohort == "primary"
+                        else (
+                            "arm_e_compare_frontier_plus_kernelforge_ft"
+                            if rec_cohort == "compare_tandem"
+                            else "arm_b_frontier_plus_kernelforge_ft"
+                        )
+                    )
+                )
                 ann_key = (rec.target_id, int(rec.seed), rec_cohort)
                 if ann_key not in existing_annotated_r0 or rec.arm == preferred_arm:
                     existing_annotated_r0[ann_key] = rec
@@ -5274,6 +5465,8 @@ def run_halobench_3arm(
             cached_r0_by_cohort: dict[str, tuple[GenerationResult, EvaluationResult | None, str, str] | None] = {
                 "primary": None,
                 "compare": None,
+                "primary_tandem": None,
+                "compare_tandem": None,
             }
             if resume and eff_share_r0:
                 if any((tid, seed_i, a) in completed_keys for a in ARM_NAMES):
@@ -5286,6 +5479,16 @@ def run_halobench_3arm(
                         all_events=all_events,
                         cohort="primary",
                     )
+                    if eff_tandem_r0:
+                        cached_r0_by_cohort["primary_tandem"] = _reconstruct_cached_r0_for_resume(
+                            target=target,
+                            seed_i=seed_i,
+                            budget=budget,
+                            persisted_r0_cache=persisted_r0_cache,
+                            existing_annotated_r0=existing_annotated_r0,
+                            all_events=all_events,
+                            cohort="primary_tandem",
+                        )
                 if any((tid, seed_i, a) in completed_keys for a in COMPARE_ARM_NAMES):
                     cached_r0_by_cohort["compare"] = _reconstruct_cached_r0_for_resume(
                         target=target,
@@ -5296,6 +5499,16 @@ def run_halobench_3arm(
                         all_events=all_events,
                         cohort="compare",
                     )
+                    if eff_tandem_r0:
+                        cached_r0_by_cohort["compare_tandem"] = _reconstruct_cached_r0_for_resume(
+                            target=target,
+                            seed_i=seed_i,
+                            budget=compare_budget if compare_budget is not None else budget,
+                            persisted_r0_cache=persisted_r0_cache,
+                            existing_annotated_r0=existing_annotated_r0,
+                            all_events=all_events,
+                            cohort="compare_tandem",
+                        )
             for arm in arms:
                 run_key = (tid, seed_i, arm)
                 if resume and run_key in completed_keys:
@@ -5304,7 +5517,8 @@ def run_halobench_3arm(
 
                 executed_runs.append(run_key)
                 is_compare_arm = arm in COMPARE_ARM_NAMES
-                r0_cohort = _arm_r0_cohort(arm)
+                is_tandem_local_arm = arm not in ("arm_a_frontier_alone", "arm_d_compare_frontier_alone")
+                r0_cohort = _arm_r0_cohort(arm, tandem_architect_r0=eff_tandem_r0)
                 active_budget = compare_budget if (is_compare_arm and compare_budget is not None) else budget
                 elapsed_wall_s = 0.0
                 running_usd = 0.0
@@ -5319,6 +5533,8 @@ def run_halobench_3arm(
                 last_diag = ""
                 last_eval: EvaluationResult | None = None
                 last_attempt_failed_or_slower = False
+                local_stall_streak = 0
+                escalations_used = 0
 
                 for r_idx in range(max(1, int(max_rounds))):
                     if (
@@ -5328,7 +5544,149 @@ def run_halobench_3arm(
                         break
 
                     role: Literal["outer_seed", "inner_refine"] = "outer_seed" if r_idx == 0 else "inner_refine"
-                    use_frontier = arm in ("arm_a_frontier_alone", "arm_d_compare_frontier_alone") or r_idx == 0
+                    use_frontier = (not is_tandem_local_arm) or r_idx == 0
+                    is_full_code_escalation = False
+                    round_architect_plan = ""
+                    plan_extra_api_wait_s = 0.0
+                    plan_extra_in_cached = 0
+                    plan_extra_in_uncached = 0
+                    plan_extra_out = 0
+                    plan_extra_api_usd = 0.0
+
+                    if (
+                        r_idx > 0
+                        and is_tandem_local_arm
+                        and eff_esc_stalls > 0
+                        and local_stall_streak >= eff_esc_stalls
+                        and escalations_used < eff_esc_max
+                    ):
+                        esc_frontier_gen = compare_frontier_generator if is_compare_arm else frontier_generator
+                        min_wall_rem = min(45.0, 0.15 * active_budget.max_wall_clock_s)
+                        min_usd_rem = min(0.12, 0.15 * active_budget.max_total_usd)
+                        if (
+                            esc_frontier_gen is not None
+                            and (active_budget.max_wall_clock_s - elapsed_wall_s) >= min_wall_rem
+                            and (active_budget.max_total_usd - running_usd) >= min_usd_rem
+                        ):
+                            escalations_used += 1
+                            tandem_stats["frontier_escalations"] += 1
+                            local_stall_streak = 0
+                            if eff_esc_mode == "full_code":
+                                use_frontier = True
+                                is_full_code_escalation = True
+                                tandem_stats["full_code_escalations"] += 1
+                            else:
+                                esc_code = best_passing_code or latest_compiling_code or latest_code
+                                esc_diag = best_diag if best_passing_code is not None else last_diag
+                                esc_hw_diag = ""
+                                if esc_code and esc_code.strip():
+                                    from halo.environments.tasks.kernelforge.hardware_diagnoser import (  # noqa: PLC0415
+                                        diagnose_kernel_deterministic,
+                                    )
+
+                                    esc_eval_obj = best_eval if best_passing_code is not None else last_eval
+                                    esc_hw_diag = diagnose_kernel_deterministic(
+                                        esc_code,
+                                        esc_eval_obj
+                                        if esc_eval_obj is not None
+                                        else {
+                                            "passed": best_passing_code is not None,
+                                            "speedup": best_speedup,
+                                            "diagnostic_xml": esc_diag,
+                                        },
+                                        target_arch=active_budget.target_arch,
+                                    )
+                                plan_sys, plan_usr = build_frontier_architect_plan_prompt(
+                                    target,
+                                    budget=active_budget,
+                                    round_idx=r_idx,
+                                    best_speedup=best_speedup,
+                                    current_code=esc_code,
+                                    diagnostic_xml=esc_diag,
+                                    hardware_diagnosis=esc_hw_diag,
+                                    contrastive_failure_xml=last_diag if last_attempt_failed_or_slower else "",
+                                )
+                                t_plan0 = time.perf_counter()
+                                try:
+                                    plan_res = esc_frontier_gen.generate(
+                                        system_prompt=plan_sys,
+                                        user_prompt=plan_usr,
+                                        seed=seed_i * 10000 + r_idx * 31 + escalations_used,
+                                        role="inner_refine",
+                                        target=target,
+                                    )
+                                except IsolationViolationError:
+                                    raise
+                                except Exception as exc:
+                                    plan_lat = max(0.0, time.perf_counter() - t_plan0)
+                                    logger.warning(
+                                        "Frontier architect escalation failed on target=%s seed=%d arm=%s round=%d: %s",
+                                        tid,
+                                        seed_i,
+                                        arm,
+                                        r_idx,
+                                        exc,
+                                    )
+                                    plan_res = GenerationResult(
+                                        text="",
+                                        code=None,
+                                        in_cached=0,
+                                        in_uncached=0,
+                                        out_tokens=0,
+                                        local_tokens=0,
+                                        latency_s=plan_lat,
+                                        abstained=False,
+                                        raw_metadata={"frontier_architect_error": f"{type(exc).__name__}: {exc}"},
+                                    )
+                                plan_extra_api_wait_s = max(0.0, float(plan_res.latency_s))
+                                plan_extra_in_cached = max(0, int(plan_res.in_cached))
+                                plan_extra_in_uncached = max(0, int(plan_res.in_uncached))
+                                plan_extra_out = max(0, int(plan_res.out_tokens))
+                                plan_extra_api_usd = active_budget.compute_api_usd(
+                                    in_cached=plan_extra_in_cached,
+                                    in_uncached=plan_extra_in_uncached,
+                                    out_tokens=plan_extra_out,
+                                )
+                                if (
+                                    elapsed_wall_s + plan_extra_api_wait_s > active_budget.max_wall_clock_s + 1e-9
+                                    or running_usd + plan_extra_api_usd > active_budget.max_total_usd + 1e-9
+                                ):
+                                    over_plan_wall = elapsed_wall_s + plan_extra_api_wait_s
+                                    over_plan_ev = CandidateTraceEvent(
+                                        arm=arm,
+                                        target_id=tid,
+                                        candidate_id=f"{tid}_s{seed_i}_{arm}_r{r_idx}_architect_plan_over_budget",
+                                        elapsed_wall_s=round(over_plan_wall, 4),
+                                        passed_parity=False,
+                                        speedup=0.0,
+                                        hbm_saved_gib=0.0,
+                                        frontier_in_cached=plan_extra_in_cached,
+                                        frontier_in_uncached=plan_extra_in_uncached,
+                                        frontier_out=plan_extra_out,
+                                        local_tokens=0,
+                                        api_wait_s=round(plan_extra_api_wait_s, 4),
+                                        local_decode_s=0.0,
+                                        verify_s=0.0,
+                                        failure_boundary="over_budget_after_architect_plan",
+                                        seed=seed_i,
+                                        abstained=False,
+                                        within_budget=False,
+                                        allow_tf32=active_budget.allow_tf32,
+                                        compiled_ref_mode=active_budget.compiled_ref_mode,
+                                        cand_hbm_gib=0.0,
+                                        ref_hbm_gib=0.0,
+                                        already_compiled_in_base=bool(getattr(target, "already_compiled_in_base", False)),
+                                        round_idx=r_idx,
+                                    )
+                                    all_events.append(over_plan_ev)
+                                    _append_trace_record(
+                                        trace_path, {"record_type": "event", "event": over_plan_ev.to_dict()}
+                                    )
+                                    break
+                                if plan_res.text and plan_res.text.strip():
+                                    round_architect_plan = plan_res.text.strip()[:1200]
+                                    tandem_stats["architect_plans_applied"] += 1
+
                     n_cands = 1 if use_frontier else eff_local_cands
 
                     slot_sys_prompts: list[str] = []
@@ -5368,6 +5726,7 @@ def run_halobench_3arm(
                                 previous_code=None,
                                 diagnostic_xml="",
                                 best_speedup=0.0,
+                                tandem_architect_r0=bool(eff_tandem_r0 and is_tandem_local_arm),
                             )
                             p_code: str | None = None
                             p_spd: float | None = None
@@ -5469,6 +5828,11 @@ def run_halobench_3arm(
 
                         if n_cands == 1:
                             if best_passing_code is not None:
+                                sp_targets = (
+                                    _list_surgical_patch_targets(best_passing_code)
+                                    if (eff_surgical_thresh > 0 and len(best_passing_code) >= eff_surgical_thresh)
+                                    else None
+                                )
                                 sys_prompt, user_prompt = build_halobench_prompts(
                                     target,
                                     budget=active_budget,
@@ -5479,11 +5843,22 @@ def run_halobench_3arm(
                                     best_speedup=best_speedup,
                                     contrastive_failure_xml=last_diag if last_attempt_failed_or_slower else "",
                                     previous_eval=best_eval,
+                                    surgical_patch_targets=sp_targets,
+                                    frontier_architect_plan=round_architect_plan,
                                 )
                                 p_code = best_passing_code
                                 p_spd = best_speedup
                             else:
                                 repair_code = latest_compiling_code or latest_code
+                                sp_targets = (
+                                    _list_surgical_patch_targets(repair_code)
+                                    if (
+                                        eff_surgical_thresh > 0
+                                        and repair_code is not None
+                                        and len(repair_code) >= eff_surgical_thresh
+                                    )
+                                    else None
+                                )
                                 sys_prompt, user_prompt = build_halobench_prompts(
                                     target,
                                     budget=active_budget,
@@ -5493,6 +5868,8 @@ def run_halobench_3arm(
                                     diagnostic_xml=last_diag,
                                     best_speedup=0.0,
                                     previous_eval=last_eval,
+                                    surgical_patch_targets=sp_targets,
+                                    frontier_architect_plan=round_architect_plan,
                                 )
                                 p_code = repair_code or seed_code
                                 p_spd = None
@@ -5514,6 +5891,24 @@ def run_halobench_3arm(
                         else:
                             repair_code = latest_compiling_code or latest_code
                             contrastive_xml = last_diag if last_attempt_failed_or_slower else ""
+                            best_sp_targets = (
+                                _list_surgical_patch_targets(best_passing_code)
+                                if (
+                                    eff_surgical_thresh > 0
+                                    and best_passing_code is not None
+                                    and len(best_passing_code) >= eff_surgical_thresh
+                                )
+                                else None
+                            )
+                            repair_sp_targets = (
+                                _list_surgical_patch_targets(repair_code)
+                                if (
+                                    eff_surgical_thresh > 0
+                                    and repair_code is not None
+                                    and len(repair_code) >= eff_surgical_thresh
+                                )
+                                else None
+                            )
                             for slot_i in range(n_cands):
                                 s_seed = seed_i * 1000 + r_idx * 16 + slot_i
                                 if best_passing_code is None:
@@ -5530,6 +5925,7 @@ def run_halobench_3arm(
                                                 "Strategy hint [Cold-Start]: Synthesize a clean, self-contained "
                                                 "Triton implementation from scratch without copying broken prior attempts."
                                             ),
+                                            frontier_architect_plan=round_architect_plan,
                                         )
                                         s_p_code: str | None = None
                                         s_p_spd: float | None = None
@@ -5545,6 +5941,8 @@ def run_halobench_3arm(
                                             best_speedup=0.0,
                                             mutation_hint=hint,
                                             previous_eval=last_eval,
+                                            surgical_patch_targets=repair_sp_targets,
+                                            frontier_architect_plan=round_architect_plan,
                                         )
                                         s_p_code = repair_code or seed_code
                                         s_p_spd = None
@@ -5561,6 +5959,8 @@ def run_halobench_3arm(
                                         contrastive_failure_xml=contrastive_xml,
                                         mutation_hint=hint,
                                         previous_eval=best_eval,
+                                        surgical_patch_targets=best_sp_targets,
+                                        frontier_architect_plan=round_architect_plan,
                                     )
                                     s_p_code = best_passing_code
                                     s_p_spd = best_speedup
@@ -5601,6 +6001,39 @@ def run_halobench_3arm(
                     else:
                         slot_api_waits = [0.0 for _ in batch_gen_results]
                         slot_local_decodes = [max(0.0, float(gr.latency_s)) for gr in batch_gen_results]
+
+                    if (
+                        not use_frontier
+                        and batch_gen_results
+                        and (
+                            plan_extra_api_wait_s > 0.0
+                            or plan_extra_in_cached > 0
+                            or plan_extra_in_uncached > 0
+                            or plan_extra_out > 0
+                            or round_architect_plan
+                        )
+                    ):
+                        # Account Frontier Architect escalation tokens & latency honestly on Slot 0 of this round.
+                        slot_api_waits[0] += plan_extra_api_wait_s
+                        g0 = batch_gen_results[0]
+                        g0_meta = dict(g0.raw_metadata or {})
+                        g0_meta["frontier_architect_plan_used"] = True
+                        g0_meta["frontier_architect_plan_excerpt"] = round_architect_plan[:400]
+                        g0_meta["frontier_architect_api_wait_s"] = round(plan_extra_api_wait_s, 4)
+                        g0_meta["frontier_architect_api_usd"] = round(plan_extra_api_usd, 6)
+                        batch_gen_results[0] = GenerationResult(
+                            text=g0.text,
+                            code=g0.code,
+                            in_cached=g0.in_cached + plan_extra_in_cached,
+                            in_uncached=g0.in_uncached + plan_extra_in_uncached,
+                            out_tokens=g0.out_tokens + plan_extra_out,
+                            local_tokens=g0.local_tokens,
+                            latency_s=g0.latency_s,
+                            abstained=g0.abstained,
+                            raw_metadata=g0_meta,
+                        )
+                    elif is_full_code_escalation and batch_gen_results:
+                        batch_gen_results[0].raw_metadata["frontier_full_code_escalation"] = True
 
                     batch_api_wait_s = sum(slot_api_waits)
                     batch_decode_s = sum(slot_local_decodes)
@@ -5884,6 +6317,47 @@ def run_halobench_3arm(
 
                         cand_code = gen_res.code
                         api_err_boundary = str(gen_res.raw_metadata.get("frontier_api_error") or "")
+                        if (
+                            not use_frontier
+                            and not is_r0_replayed
+                            and not api_err_boundary
+                            and s_parent_code is not None
+                            and "<<<EDIT_FUNC" in (gen_res.text or "")
+                        ):
+                            from halo.environments.tasks.kernelforge.triton_lowering_utils import (  # noqa: PLC0415
+                                apply_function_patch,
+                            )
+
+                            patched_code, applied_targets = apply_function_patch(
+                                s_parent_code,
+                                gen_res.text,
+                                strict=False,
+                            )
+                            if applied_targets:
+                                cand_code = patched_code
+                                gen_res.raw_metadata["surgical_patch_used"] = True
+                                gen_res.raw_metadata["surgical_patch_targets"] = list(applied_targets)
+                                tandem_stats["surgical_patches_applied"] += 1
+
+                        if (
+                            eff_pregate_repair
+                            and not is_r0_replayed
+                            and not api_err_boundary
+                            and cand_code is not None
+                        ):
+                            from halo.environments.tasks.kernelforge.triton_lowering_utils import (  # noqa: PLC0415
+                                lint_and_repair_triton3,
+                            )
+
+                            repaired_code, repair_tags = lint_and_repair_triton3(
+                                cand_code,
+                                target_arch=active_budget.target_arch,
+                            )
+                            if repair_tags:
+                                cand_code = repaired_code
+                                gen_res.raw_metadata["pregate_repair_tags"] = list(repair_tags)
+                                tandem_stats["pregate_repairs"] += 1
+
                         if is_r0_replayed and cached_r0_eval is not None:
                             eval_res = cached_r0_eval
                         elif api_err_boundary:
@@ -5919,14 +6393,29 @@ def run_halobench_3arm(
                             and cached_r0_by_cohort[r0_cohort] is None
                             and not api_err_boundary
                         ):
-                            cached_r0_by_cohort[r0_cohort] = (gen_res, eval_res, s_sys, s_usr)
+                            cached_gen_res = (
+                                GenerationResult(
+                                    text=gen_res.text,
+                                    code=cand_code,
+                                    in_cached=gen_res.in_cached,
+                                    in_uncached=gen_res.in_uncached,
+                                    out_tokens=gen_res.out_tokens,
+                                    local_tokens=gen_res.local_tokens,
+                                    latency_s=gen_res.latency_s,
+                                    abstained=gen_res.abstained,
+                                    raw_metadata=dict(gen_res.raw_metadata or {}),
+                                )
+                                if cand_code != gen_res.code
+                                else gen_res
+                            )
+                            cached_r0_by_cohort[r0_cohort] = (cached_gen_res, eval_res, s_sys, s_usr)
                             _append_trace_record(
                                 trace_path,
                                 _serialize_r0_cache_record(
                                     target_id=tid,
                                     seed=seed_i,
                                     arm=arm,
-                                    gen_res=gen_res,
+                                    gen_res=cached_gen_res,
                                     eval_res=eval_res,
                                     sys_prompt=s_sys,
                                     user_prompt=s_usr,
@@ -6232,6 +6721,8 @@ def run_halobench_3arm(
                         round_evaluated.append((cand_code, eval_res))
 
                     if round_evaluated:
+                        prev_best_exists = best_passing_code is not None
+                        prev_best_speedup = best_speedup
                         for c_code, _c_eval in round_evaluated:
                             if c_code is not None:
                                 latest_code = c_code
@@ -6275,6 +6766,14 @@ def run_halobench_3arm(
                             last_diag = rep_eval.diagnostic_xml
                             last_eval = rep_eval
                             last_attempt_failed_or_slower = True
+
+                        improved_this_round = (not prev_best_exists and best_passing_code is not None) or (
+                            best_speedup > prev_best_speedup + 1e-6
+                        )
+                        if improved_this_round:
+                            local_stall_streak = 0
+                        elif r_idx > 0 and is_tandem_local_arm and not is_full_code_escalation:
+                            local_stall_streak += 1
 
                     if budget_exhausted or round_abstain_count == len(batch_gen_results):
                         break
@@ -6336,6 +6835,15 @@ def run_halobench_3arm(
         "trace_jsonl_path": str(trace_path) if trace_path is not None else None,
         "annotated_jsonl_path": str(annotated_path) if annotated_path is not None else None,
         "export_rl_dir": str(export_rl_dir) if export_rl_dir is not None else None,
+        "tandem_v2": {
+            "pregate_triton_repair": eff_pregate_repair,
+            "surgical_patch_threshold_chars": eff_surgical_thresh,
+            "frontier_escalate_after_stalls": eff_esc_stalls,
+            "frontier_escalate_max_calls": eff_esc_max,
+            "frontier_escalate_mode": eff_esc_mode,
+            "tandem_architect_r0": eff_tandem_r0,
+            "counters": dict(tandem_stats),
+        },
     }
     if dataset_card is not None:
         ledger["dataset_card"] = dataset_card
@@ -6562,6 +7070,54 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Force ```python\\n immediately after <|content_text|> on think_cap transition to eliminate post-cap prose leaks.",
+    )
+    parser.add_argument(
+        "--pregate-triton-repair",
+        action="store_true",
+        default=False,
+        help="Enable deterministic AST-safe Triton 3.x pre-gate auto-repair (lint_and_repair_triton3) before verification.",
+    )
+    parser.add_argument(
+        "--surgical-patch-threshold-chars",
+        type=int,
+        default=0,
+        help=(
+            "When >0 and parent kernel code length >= N chars, enable <<<EDIT_FUNC: name>>> surgical patching "
+            "on local inner-loop refinement rounds (recommended: 4500; 0 disables)."
+        ),
+    )
+    parser.add_argument(
+        "--frontier-escalate-after-stalls",
+        type=int,
+        default=0,
+        help=(
+            "When >0, escalate local tandem arms back to Frontier after K consecutive non-improving local rounds "
+            "(recommended: 2; 0 disables)."
+        ),
+    )
+    parser.add_argument(
+        "--frontier-escalate-max-calls",
+        type=int,
+        default=1,
+        help="Maximum Frontier stall-escalation calls per (target, seed, arm) when escalation is enabled (default: 1).",
+    )
+    parser.add_argument(
+        "--frontier-escalate-mode",
+        choices=("architect_plan", "full_code"),
+        default="architect_plan",
+        help=(
+            "Stall-escalation mode: 'architect_plan' (compact <=5-bullet Frontier diagnosis fed to local K-batch, "
+            "default) or 'full_code' (single Frontier refinement round before handing back to local)."
+        ),
+    )
+    parser.add_argument(
+        "--tandem-architect-r0",
+        action="store_true",
+        default=False,
+        help=(
+            "Add the modular <=140-line Tandem Handoff Architecture Contract on Round-0 of tandem arms (B/C/E/F) "
+            "while keeping Frontier-Alone arms (A/D) on the standard prompt."
+        ),
     )
     parser.add_argument("--trace-jsonl", default=None, help="Incremental JSONL trace file (supports resume).")
     parser.add_argument(
@@ -6949,6 +7505,12 @@ def main(argv: list[str] | None = None) -> int:
                 export_rl_dir=args.export_rl_dir,
                 local_candidates_per_round=args.local_candidates_per_round,
                 share_round0_seed=args.share_round0_seed,
+                pregate_triton_repair=args.pregate_triton_repair,
+                surgical_patch_threshold_chars=args.surgical_patch_threshold_chars,
+                frontier_escalate_after_stalls=args.frontier_escalate_after_stalls,
+                frontier_escalate_max_calls=args.frontier_escalate_max_calls,
+                frontier_escalate_mode=args.frontier_escalate_mode,
+                tandem_architect_r0=args.tandem_architect_r0,
             )
             _write_markdown_if_requested(ledger)
             _emit(ledger)
@@ -7058,6 +7620,12 @@ def main(argv: list[str] | None = None) -> int:
                 export_rl_dir=args.export_rl_dir,
                 local_candidates_per_round=args.local_candidates_per_round,
                 share_round0_seed=args.share_round0_seed,
+                pregate_triton_repair=args.pregate_triton_repair,
+                surgical_patch_threshold_chars=args.surgical_patch_threshold_chars,
+                frontier_escalate_after_stalls=args.frontier_escalate_after_stalls,
+                frontier_escalate_max_calls=args.frontier_escalate_max_calls,
+                frontier_escalate_mode=args.frontier_escalate_mode,
+                tandem_architect_r0=args.tandem_architect_r0,
             )
         _write_markdown_if_requested(ledger)
         _emit(ledger)

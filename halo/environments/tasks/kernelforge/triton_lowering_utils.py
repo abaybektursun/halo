@@ -166,6 +166,133 @@ def _is_none_const(node: ast.AST | None) -> bool:
     return isinstance(node, ast.Constant) and node.value is None
 
 
+def _is_pure_numeric_or_inf_literal(node: ast.AST | None) -> bool:
+    """Return True if *node* is an immutable numeric literal (int/float, unary +/-, or float('±inf'))."""
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, (int, float)) and not isinstance(node.value, bool)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        return _is_pure_numeric_or_inf_literal(node.operand)
+    return bool(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "float"
+        and len(node.args) == 1
+        and not node.keywords
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+        and node.args[0].value.strip().lower() in ("inf", "+inf", "-inf", "infinity", "+infinity", "-infinity")
+    )
+
+
+def _collect_target_names_local(target: ast.AST, out: set[str]) -> None:
+    if isinstance(target, ast.Name):
+        out.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _collect_target_names_local(elt, out)
+    elif isinstance(target, ast.Starred):
+        _collect_target_names_local(target.value, out)
+
+
+def _collect_jit_local_names(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    locals_set: set[str] = set()
+    for arg in (
+        list(fn_node.args.posonlyargs)
+        + list(fn_node.args.args)
+        + list(fn_node.args.kwonlyargs)
+        + ([fn_node.args.vararg] if fn_node.args.vararg else [])
+        + ([fn_node.args.kwarg] if fn_node.args.kwarg else [])
+    ):
+        locals_set.add(arg.arg)
+    for sub in ast.walk(fn_node):
+        if isinstance(sub, ast.Assign):
+            for tgt in sub.targets:
+                _collect_target_names_local(tgt, locals_set)
+        elif isinstance(sub, (ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+            _collect_target_names_local(sub.target, locals_set)
+        elif isinstance(sub, (ast.With, ast.AsyncWith)):
+            for item in sub.items:
+                if item.optional_vars is not None:
+                    _collect_target_names_local(item.optional_vars, locals_set)
+        elif isinstance(sub, ast.ExceptHandler) and sub.name:
+            locals_set.add(sub.name)
+        elif isinstance(sub, ast.comprehension):
+            _collect_target_names_local(sub.target, locals_set)
+        elif isinstance(sub, (ast.Import, ast.ImportFrom)):
+            for alias in sub.names:
+                locals_set.add(alias.asname or alias.name.split(".")[0])
+    return locals_set
+
+
+def _is_constexpr_ann_or_call(node: ast.AST | None, tl_aliases: set[str]) -> bool:
+    if node is None:
+        return False
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        parts = [p.strip() for p in node.value.strip().split(".") if p.strip()]
+    elif isinstance(node, ast.Call):
+        parts = _attr_chain(node.func)
+    else:
+        parts = _attr_chain(node)
+    return (len(parts) == 2 and parts[0] in tl_aliases and parts[1] == "constexpr") or parts in (
+        ["constexpr"],
+        ["triton", "language", "constexpr"],
+    )
+
+
+def _collect_inlineable_numeric_module_globals(
+    tree: ast.Module,
+    tl_aliases: set[str],
+) -> dict[str, ast.expr]:
+    """Collect module-level bare numeric constants that are assigned once and never mutated via `global`."""
+    mutated_via_global: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global):
+            mutated_via_global.update(node.names)
+
+    counts: dict[str, int] = {}
+    candidates: dict[str, ast.expr] = {}
+    disqualified: set[str] = set(mutated_via_global)
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            names: set[str] = set()
+            for tgt in stmt.targets:
+                _collect_target_names_local(tgt, names)
+            for name in names:
+                counts[name] = counts.get(name, 0) + 1
+            if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                gname = stmt.targets[0].id
+                if gname.startswith("__") or _is_constexpr_ann_or_call(stmt.value, tl_aliases):
+                    disqualified.add(gname)
+                elif _is_pure_numeric_or_inf_literal(stmt.value):
+                    candidates[gname] = stmt.value
+                else:
+                    disqualified.add(gname)
+            else:
+                disqualified.update(names)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            gname = stmt.target.id
+            counts[gname] = counts.get(gname, 0) + 1
+            if (
+                gname.startswith("__")
+                or _is_constexpr_ann_or_call(stmt.annotation, tl_aliases)
+                or _is_constexpr_ann_or_call(stmt.value, tl_aliases)
+            ):
+                disqualified.add(gname)
+            elif stmt.value is not None and _is_pure_numeric_or_inf_literal(stmt.value):
+                candidates[gname] = stmt.value
+            else:
+                disqualified.add(gname)
+        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+            disqualified.add(stmt.target.id)
+
+    return {
+        name: expr
+        for name, expr in candidates.items()
+        if counts.get(name, 0) == 1 and name not in disqualified
+    }
+
+
 class _Triton3PreGateTransformer(ast.NodeTransformer):
     """AST-safe deterministic pre-gate transformer for common Triton 3.x lowering errors."""
 
@@ -178,6 +305,7 @@ class _Triton3PreGateTransformer(ast.NodeTransformer):
         primary_tl: str,
         primary_triton: str,
         autotuned_keys_by_kernel: Mapping[str, set[str]],
+        inlineable_globals: Mapping[str, ast.expr],
         repairs: list[str],
     ) -> None:
         self.triton_aliases = triton_aliases
@@ -186,8 +314,10 @@ class _Triton3PreGateTransformer(ast.NodeTransformer):
         self.primary_tl = primary_tl
         self.primary_triton = primary_triton
         self.autotuned_keys_by_kernel = autotuned_keys_by_kernel
+        self.inlineable_globals = inlineable_globals
         self.repairs = repairs
         self._in_jit_depth = 0
+        self._jit_locals_stack: list[set[str]] = []
 
     def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> ast.AST:
         is_jit = any(_is_triton_jit_dec(d, self.triton_aliases) for d in node.decorator_list)
@@ -197,11 +327,26 @@ class _Triton3PreGateTransformer(ast.NodeTransformer):
             node.returns = self.visit(node.returns)
         if is_jit:
             self._in_jit_depth += 1
+            self._jit_locals_stack.append(_collect_jit_local_names(node))
         try:
             node.body = [self.visit(stmt) for stmt in node.body]
         finally:
             if is_jit:
                 self._in_jit_depth -= 1
+                self._jit_locals_stack.pop()
+        return node
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        if (
+            self._in_jit_depth > 0
+            and isinstance(node.ctx, ast.Load)
+            and node.id in self.inlineable_globals
+            and not any(node.id in loc for loc in self._jit_locals_stack)
+        ):
+            tag = f"inline_numeric_module_global:{node.id}"
+            if tag not in self.repairs:
+                self.repairs.append(tag)
+            return copy.deepcopy(self.inlineable_globals[node.id])
         return node
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
@@ -266,6 +411,52 @@ class _Triton3PreGateTransformer(ast.NodeTransformer):
             node.func = _build_attr(tl_root, op_name)
             self.repairs.append(f"rewrite_tl_math_{op_name}_to_tl_{op_name}")
             return node
+
+        if (is_tl_math or is_tl_root) and op_name == "round":
+            node.func = _build_attr(tl_root, "extra", "cuda", "libdevice", "rint")
+            self.repairs.append("rewrite_tl_round_to_libdevice_rint")
+            return node
+
+        if (is_tl_root or is_tl_math) and op_name == "sign" and len(node.args) == 1 and not node.keywords:
+            x_expr = node.args[0]
+            pos_cmp = ast.Compare(
+                left=copy.deepcopy(x_expr),
+                ops=[ast.Gt()],
+                comparators=[ast.Constant(value=0)],
+            )
+            neg_cmp = ast.Compare(
+                left=copy.deepcopy(x_expr),
+                ops=[ast.Lt()],
+                comparators=[ast.Constant(value=0)],
+            )
+            inner_where = ast.Call(
+                func=_build_attr(tl_root, "where"),
+                args=[neg_cmp, ast.Constant(value=-1.0), ast.Constant(value=0.0)],
+                keywords=[],
+            )
+            self.repairs.append("rewrite_tl_sign_to_where")
+            return ast.Call(
+                func=_build_attr(tl_root, "where"),
+                args=[pos_cmp, ast.Constant(value=1.0), inner_where],
+                keywords=[],
+            )
+
+        if (is_tl_root or is_tl_math) and op_name == "tanh" and len(node.args) == 1 and not node.keywords:
+            x_expr = node.args[0]
+            two_x = ast.BinOp(left=ast.Constant(value=2.0), op=ast.Mult(), right=copy.deepcopy(x_expr))
+            sig_call = ast.Call(func=_build_attr(tl_root, "sigmoid"), args=[two_x], keywords=[])
+            scaled = ast.BinOp(left=ast.Constant(value=2.0), op=ast.Mult(), right=sig_call)
+            self.repairs.append("rewrite_tl_tanh_to_sigmoid")
+            return ast.BinOp(left=scaled, op=ast.Sub(), right=ast.Constant(value=1.0))
+
+        if is_tl_root and op_name == "relu" and len(node.args) == 1 and not node.keywords:
+            x_expr = node.args[0]
+            self.repairs.append("rewrite_tl_relu_to_maximum")
+            return ast.Call(
+                func=_build_attr(tl_root, "maximum"),
+                args=[copy.deepcopy(x_expr), ast.Constant(value=0.0)],
+                keywords=[],
+            )
 
         if (is_tl_root or is_tl_math) and op_name == "logaddexp":
             a_expr: ast.expr | None = None
@@ -502,6 +693,8 @@ def lint_and_repair_triton3(
                 lst.elts = kept_cfgs
                 repairs.append(f"prune_small_block_m:{kernel_names[0]}:{dropped}")
 
+    inlineable_globals = _collect_inlineable_numeric_module_globals(tree, tl_aliases)
+
     transformer = _Triton3PreGateTransformer(
         triton_aliases=triton_aliases,
         tl_aliases=tl_aliases,
@@ -509,6 +702,7 @@ def lint_and_repair_triton3(
         primary_tl=primary_tl,
         primary_triton=primary_triton,
         autotuned_keys_by_kernel=autotuned_keys_by_kernel,
+        inlineable_globals=inlineable_globals,
         repairs=repairs,
     )
     tree = transformer.visit(tree)
