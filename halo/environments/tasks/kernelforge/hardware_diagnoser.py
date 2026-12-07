@@ -22,7 +22,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 _DO_NOT_SPEC_RE = re.compile(r"do_not_specialize\s*=\s*[\[\(\{]([^\]\)\}]+)[\]\)\}]")
-_BAD_TRITON3_API_RE = re.compile(r"\btl\.(?:math\.(?:expm1|log1p|exp2|rsqrt|tanh)|tanh|relu|logaddexp)\b")
+_BAD_TRITON3_API_RE = re.compile(r"\btl\.(?:math\.(?:expm1|log1p|exp2|rsqrt|round|tanh)|tanh|relu|logaddexp|sign)\b")
 _INNER_DIM_NAMES = frozenset({"n", "v", "d", "h", "k", "c", "dim", "cols", "vocab", "hidden", "n_cols", "d_model"})
 _XML_SPILLS_RE = re.compile(r"(?:n_?spills|register_spills)\s*=\s*['\"]?(\d+)['\"]?", re.IGNORECASE)
 _XML_VEC4_RE = re.compile(r"vec4(?:_load)?_ratio\s*=\s*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?", re.IGNORECASE)
@@ -633,7 +633,9 @@ def diagnose_kernel_deterministic(
             bullets.append(
                 f"- INVALID TRITON 3.x API ({ast_info['bad_triton3_apis']}): Replace `tl.math.expm1`/`tl.math.log1p` "
                 "with `tl.extra.cuda.libdevice.expm1`/`log1p`, `tl.math.exp2` with `tl.exp2`, `tl.math.rsqrt` with "
-                "`tl.rsqrt`, `tl.logaddexp(a, b)` with `m = tl.maximum(a, b); m + tl.extra.cuda.libdevice.log1p("
+                "`tl.rsqrt`, `tl.math.round` with `tl.extra.cuda.libdevice.rint` (or `tl.where(x>=0, tl.floor(x+0.5), "
+                "-tl.floor(-x+0.5))`), `tl.sign(x)` with `tl.where(x > 0, 1.0, tl.where(x < 0, -1.0, 0.0))`, "
+                "`tl.logaddexp(a, b)` with `m = tl.maximum(a, b); m + tl.extra.cuda.libdevice.log1p("
                 "tl.exp(-tl.abs(a - b)))`, `tl.tanh` with `2.0 * tl.sigmoid(2.0 * x) - 1.0`, and `tl.relu` with "
                 "`tl.maximum(x, 0.0)`."
             )
