@@ -25,6 +25,8 @@ import triton.language as tl
 _FMIN = -3.4028235e38
 _TINY = 1.175e-38
 _NEG_INF = float("-inf")
+_MASKED_LOGIT_FLOOR = torch.finfo(torch.float32).min
+_INV_LN2 = 1.0 / math.log(2.0)
 _SHADOWED = 99.0
 
 @triton.jit
@@ -34,6 +36,7 @@ def kernel_fn(x_ptr, out_ptr, N, BLOCK: tl.constexpr):
     mask = offs < N
     x = tl.load(x_ptr + offs, mask=mask, other=_NEG_INF)
     x = tl.maximum(x, _FMIN)
+    x = tl.maximum(x, _MASKED_LOGIT_FLOOR) * _INV_LN2
     r = tl.math.round(x)
     s = tl.sign(r)
     t = tl.tanh(s)
@@ -56,6 +59,8 @@ class ModelNew(nn.Module):
     assert "inline_numeric_module_global:_FMIN" in tags
     assert "inline_numeric_module_global:_TINY" in tags
     assert "inline_numeric_module_global:_NEG_INF" in tags
+    assert "inline_numeric_module_global:_MASKED_LOGIT_FLOOR" in tags
+    assert "inline_numeric_module_global:_INV_LN2" in tags
     assert "inline_numeric_module_global:_SHADOWED" not in tags
     assert "rewrite_tl_round_to_libdevice_rint" in tags
     assert "rewrite_tl_sign_to_where" in tags
@@ -161,8 +166,10 @@ def test_tandem_v2_pregate_surgical_patch_and_architect_plan_escalation(tmp_path
             target: Any,
         ) -> list[GenerationResult]:
             self.round_calls += 1
-            if any("Surgical Function-Edit Mode" in p for p in user_prompts):
+            if any("SURGICAL FUNCTION-EDIT MODE" in p for p in user_prompts):
                 self.saw_surgical_prompt = True
+                assert "ONE complete, self-contained" not in system_prompt
+                assert all("ONE complete, self-contained" not in p for p in user_prompts if "SURGICAL FUNCTION-EDIT MODE" in p)
             has_plan = any("Senior Frontier Architect Guidance" in p for p in user_prompts)
             if has_plan:
                 self.saw_architect_plan = True

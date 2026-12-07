@@ -166,13 +166,47 @@ def _is_none_const(node: ast.AST | None) -> bool:
     return isinstance(node, ast.Constant) and node.value is None
 
 
-def _is_pure_numeric_or_inf_literal(node: ast.AST | None) -> bool:
-    """Return True if *node* is an immutable numeric literal (int/float, unary +/-, or float('±inf'))."""
+_TORCH_FINFO_VALUES: dict[tuple[str, str], float] = {
+    ("float32", "min"): -3.4028234663852886e38,
+    ("float32", "max"): 3.4028234663852886e38,
+    ("float32", "eps"): 1.1920928955078125e-07,
+    ("float32", "tiny"): 1.1754943508222875e-38,
+    ("float16", "min"): -65504.0,
+    ("float16", "max"): 65504.0,
+    ("float16", "eps"): 0.0009765625,
+    ("float16", "tiny"): 6.103515625e-05,
+    ("bfloat16", "min"): -3.3895313892515355e38,
+    ("bfloat16", "max"): 3.3895313892515355e38,
+    ("bfloat16", "eps"): 0.0078125,
+    ("bfloat16", "tiny"): 1.1754943508222875e-38,
+    ("float64", "min"): -1.7976931348623157e308,
+    ("float64", "max"): 1.7976931348623157e308,
+    ("float64", "eps"): 2.220446049250313e-16,
+    ("float64", "tiny"): 2.2250738585072014e-308,
+}
+
+_MATH_CONSTANTS: dict[str, float] = {
+    "pi": math.pi,
+    "e": math.e,
+    "tau": math.tau,
+}
+
+
+def _resolve_inlineable_constant_expr(node: ast.AST | None) -> ast.expr | None:
+    """Resolve an immutable numeric literal, `torch.finfo(torch.float32).min`, or pure `math.*` constant to an AST expr."""
     if isinstance(node, ast.Constant):
-        return isinstance(node.value, (int, float)) and not isinstance(node.value, bool)
+        if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return copy.deepcopy(node)
+        return None
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        return _is_pure_numeric_or_inf_literal(node.operand)
-    return bool(
+        inner = _resolve_inlineable_constant_expr(node.operand)
+        if inner is not None:
+            if isinstance(inner, ast.Constant) and isinstance(inner.value, (int, float)):
+                val = -inner.value if isinstance(node.op, ast.USub) else inner.value
+                return ast.Constant(value=val)
+            return ast.UnaryOp(op=copy.deepcopy(node.op), operand=inner)
+        return None
+    if (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and node.func.id == "float"
@@ -181,7 +215,69 @@ def _is_pure_numeric_or_inf_literal(node: ast.AST | None) -> bool:
         and isinstance(node.args[0], ast.Constant)
         and isinstance(node.args[0].value, str)
         and node.args[0].value.strip().lower() in ("inf", "+inf", "-inf", "infinity", "+infinity", "-infinity")
-    )
+    ):
+        return copy.deepcopy(node)
+    # torch.finfo(torch.float32).min / .max / .eps / .tiny
+    if (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Call)
+        and _attr_chain(node.value.func) == ["torch", "finfo"]
+        and len(node.value.args) == 1
+        and not node.value.keywords
+    ):
+        dt_parts = _attr_chain(node.value.args[0])
+        dtype_name = dt_parts[-1] if dt_parts else ""
+        finfo_val = _TORCH_FINFO_VALUES.get((dtype_name, node.attr))
+        if finfo_val is not None:
+            return ast.Constant(value=finfo_val)
+    # math.pi / math.e / math.tau
+    if isinstance(node, ast.Attribute):
+        parts = _attr_chain(node)
+        if len(parts) == 2 and parts[0] == "math" and parts[1] in _MATH_CONSTANTS:
+            return ast.Constant(value=_MATH_CONSTANTS[parts[1]])
+    # Pure unary math calls on numeric literals: math.log(2.0), math.sqrt(2.0), math.exp(...)
+    if (
+        isinstance(node, ast.Call)
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        fn_parts = _attr_chain(node.func)
+        if len(fn_parts) == 2 and fn_parts[0] == "math" and fn_parts[1] in ("log", "log2", "log10", "exp", "sqrt"):
+            arg_expr = _resolve_inlineable_constant_expr(node.args[0])
+            if isinstance(arg_expr, ast.Constant) and isinstance(arg_expr.value, (int, float)):
+                try:
+                    val = float(getattr(math, fn_parts[1])(float(arg_expr.value)))
+                    if math.isfinite(val):
+                        return ast.Constant(value=val)
+                except (ValueError, OverflowError):
+                    return None
+    # Pure binary arithmetic on resolved numeric constants (e.g. 1.0 / math.log(2.0))
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+        l_expr = _resolve_inlineable_constant_expr(node.left)
+        r_expr = _resolve_inlineable_constant_expr(node.right)
+        if (
+            isinstance(l_expr, ast.Constant)
+            and isinstance(r_expr, ast.Constant)
+            and isinstance(l_expr.value, (int, float))
+            and isinstance(r_expr.value, (int, float))
+        ):
+            try:
+                lv, rv = float(l_expr.value), float(r_expr.value)
+                if isinstance(node.op, ast.Add):
+                    res = lv + rv
+                elif isinstance(node.op, ast.Sub):
+                    res = lv - rv
+                elif isinstance(node.op, ast.Mult):
+                    res = lv * rv
+                else:
+                    if rv == 0.0:
+                        return None
+                    res = lv / rv
+                if math.isfinite(res):
+                    return ast.Constant(value=res)
+            except (ValueError, OverflowError, ZeroDivisionError):
+                return None
+    return None
 
 
 def _collect_target_names_local(target: ast.AST, out: set[str]) -> None:
@@ -262,10 +358,9 @@ def _collect_inlineable_numeric_module_globals(
                 counts[name] = counts.get(name, 0) + 1
             if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
                 gname = stmt.targets[0].id
-                if gname.startswith("__") or _is_constexpr_ann_or_call(stmt.value, tl_aliases):
-                    disqualified.add(gname)
-                elif _is_pure_numeric_or_inf_literal(stmt.value):
-                    candidates[gname] = stmt.value
+                resolved_val = None if (gname.startswith("__") or _is_constexpr_ann_or_call(stmt.value, tl_aliases)) else _resolve_inlineable_constant_expr(stmt.value)
+                if resolved_val is not None:
+                    candidates[gname] = resolved_val
                 else:
                     disqualified.add(gname)
             else:
@@ -279,10 +374,12 @@ def _collect_inlineable_numeric_module_globals(
                 or _is_constexpr_ann_or_call(stmt.value, tl_aliases)
             ):
                 disqualified.add(gname)
-            elif stmt.value is not None and _is_pure_numeric_or_inf_literal(stmt.value):
-                candidates[gname] = stmt.value
             else:
-                disqualified.add(gname)
+                resolved_val = _resolve_inlineable_constant_expr(stmt.value)
+                if resolved_val is not None:
+                    candidates[gname] = resolved_val
+                else:
+                    disqualified.add(gname)
         elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
             disqualified.add(stmt.target.id)
 

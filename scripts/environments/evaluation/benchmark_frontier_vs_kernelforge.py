@@ -2474,7 +2474,15 @@ _HALOBENCH_NO_TOOLS_INSTRUCTION = (
     "(never emit `tl.tanh`, `tl.relu`, or `.float()` inside `@triton.jit`)."
 )
 
-_HALOBENCH_SYSTEM_PROMPT = f"""You are an expert GPU kernel engineer targeting Triton on NVIDIA Ada (SM89), Hopper (SM90), and Blackwell (SM100/SM120).
+_HALOBENCH_SURGICAL_NO_TOOLS_INSTRUCTION = (
+    "Do NOT call any tools (no bash/python tool calls). "
+    "Follow the output format specified in the user prompt: emit concise reasoning followed either by "
+    "`<<<EDIT_FUNC: target_name>>> ... <<<END_EDIT>>>` function patch block(s) when Surgical Function-Edit Mode "
+    "is requested, or ONE complete ```python ... ``` block when synthesizing from scratch "
+    "(never emit `tl.tanh`, `tl.relu`, or `.float()` inside `@triton.jit`)."
+)
+
+_HALOBENCH_SYSTEM_PROMPT_BODY = """You are an expert GPU kernel engineer targeting Triton on NVIDIA Ada (SM89), Hopper (SM90), and Blackwell (SM100/SM120).
 
 Implement `class ModelNew(nn.Module)` backed by `@triton.jit` kernel(s) that matches `Model` across arbitrary batch sizes, odd/unaligned leading shapes, heavy-tail outliers, and non-contiguous tensor strides while beating `torch.compile` latency.
 
@@ -2487,9 +2495,10 @@ Hardware & Triton 3.x rules:
 - Zero-spill loop init: unconditionally initialize all loop-carried fp32 accumulators BEFORE loops (`acc = tl.zeros(...)`, `m = -float('inf')`, `s = 0.0`); never branch-init (`if k == 0:`), which breaks live-range analysis and causes register spills.
 - Numerically safe online reductions: cast to `tl.float32` before `tl.exp`/`tl.log`/`tl.sum`/`tl.max`, guard online-max updates with `alpha = tl.where(m_old == -float('inf'), 0.0, tl.exp(m_old - m_new))`, and mask invalid/`-inf` lanes via `tl.where(valid, val, 0.0)` before multiplications/reductions so `0 * (-inf) = NaN` never occurs.
 - Vectorized loads & hybrid epilogues: use power-of-2 contiguous `BLOCK` sizes with `tl.multiple_of`/`tl.max_contiguous` and `eviction_policy='evict_first'` for 128-bit `vec4` loads (pass `reset_to_zero` on any `@triton.autotune` kernel using `tl.atomic_add`); for compute-bound multi-projection GEMM+epilogue patterns on SM90/SM100, prefer cuBLASLt (`F.linear` with concatenated weights) plus a single fused `@triton.jit` epilogue over spilling custom `tl.dot`.
-- Triton 3.x API: `tl.tanh`, `tl.math.tanh`, `tl.relu`, and tensor `.float()` inside `@triton.jit` do not exist; compute `tanh(z)` inline as `2.0 * tl.sigmoid(2.0 * z) - 1.0`, use `tl.maximum(z, 0.0)` for relu, use `.to(tl.float32)` for casts, and pass `do_not_specialize` only in `@triton.jit(...)`, never at kernel launch.
+- Triton 3.x API: `tl.tanh`, `tl.math.tanh`, `tl.relu`, and tensor `.float()` inside `@triton.jit` do not exist; compute `tanh(z)` inline as `2.0 * tl.sigmoid(2.0 * z) - 1.0`, use `tl.maximum(z, 0.0)` for relu, use `.to(tl.float32)` for casts, and pass `do_not_specialize` only in `@triton.jit(...)`, never at kernel launch."""
 
-{_HALOBENCH_NO_TOOLS_INSTRUCTION}"""
+_HALOBENCH_SYSTEM_PROMPT = f"{_HALOBENCH_SYSTEM_PROMPT_BODY}\n\n{_HALOBENCH_NO_TOOLS_INSTRUCTION}"
+_HALOBENCH_SURGICAL_SYSTEM_PROMPT = f"{_HALOBENCH_SYSTEM_PROMPT_BODY}\n\n{_HALOBENCH_SURGICAL_NO_TOOLS_INSTRUCTION}"
 
 _SCHEDULE_MUTATION_HINTS: tuple[str, ...] = (
     (
@@ -2611,7 +2620,7 @@ def build_halobench_prompts(
     tandem_architect_r0: bool = False,
 ) -> tuple[str, str]:
     """Build identical, neutral prompts for Arm A, Arm B, and Arm C (zero negative-control prompt leak + isolation guard)."""
-    sys_prompt = _build_halobench_system_prompt()
+    sys_prompt = _HALOBENCH_SURGICAL_SYSTEM_PROMPT if (role != "outer_seed" and surgical_patch_targets) else _build_halobench_system_prompt()
     lines = [
         f"[HALOBENCH TARGET: {target.target_id}]",
         f"Architecture: {budget.target_arch} | allow_tf32={budget.allow_tf32} | compiled_ref_mode={budget.compiled_ref_mode}",
@@ -2721,28 +2730,31 @@ def build_halobench_prompts(
             lines.extend(["", mutation_hint.strip()])
         if surgical_patch_targets:
             tgt_list = ", ".join(str(t) for t in surgical_patch_targets[:12])
+            first_tgt = str(surgical_patch_targets[0])
             lines.extend(
                 [
                     "",
-                    "Surgical Function-Edit Mode (PREFERRED on long kernels to avoid truncation):",
-                    "To edit only the function(s) you are optimizing instead of rewriting the whole file, emit:",
-                    "<<<EDIT_FUNC: target_name>>>",
-                    "def target_name(...):",
+                    "[SURGICAL FUNCTION-EDIT MODE — REQUIRED TO AVOID REWRITING UNCHANGED CODE]",
+                    "Do NOT rewrite the entire file or repeat unchanged imports/helpers (they are preserved verbatim).",
+                    "Modify ONLY the 1-2 hot kernel(s) or method(s) you are optimizing using exact patch blocks:",
+                    f"<<<EDIT_FUNC: {first_tgt}>>>",
+                    f"def {first_tgt.split('.')[-1]}(...):",
                     "    ...",
                     "<<<END_EDIT>>>",
-                    f"Editable targets: {tgt_list}.",
-                    "Untouched imports/functions are preserved verbatim. Include `@triton.autotune`/`@triton.jit` "
-                    "decorators ONLY if changing them; starting with `def` preserves existing decorators. "
-                    "(A complete ```python ... ``` file is also accepted if restructuring multiple helpers.)",
+                    f"Available editable targets: {tgt_list}.",
+                    "Include `@triton.autotune`/`@triton.jit` decorators ONLY if changing them; starting directly "
+                    "with `def` preserves existing decorators automatically.",
                 ]
             )
-        lines.append(
-            f"\nDiagnose the bottleneck or failure above and emit an improved `class ModelNew(nn.Module)` "
-            f"(via `<<<EDIT_FUNC: ...>>>` or ```python ... ```). {_HALOBENCH_NO_TOOLS_INSTRUCTION}"
-            if surgical_patch_targets
-            else f"\nDiagnose the bottleneck or failure above and emit an improved `class ModelNew(nn.Module)` "
-            f"in ```python ... ```. {_HALOBENCH_NO_TOOLS_INSTRUCTION}"
-        )
+            lines.append(
+                "\nDo NOT call any tools. Emit concise reasoning (<=180 tokens) followed immediately by your "
+                "`<<<EDIT_FUNC: target_name>>> ... <<<END_EDIT>>>` block(s) (never emit `tl.tanh`, `tl.relu`, or `.float()` inside `@triton.jit`)."
+            )
+        else:
+            lines.append(
+                f"\nDiagnose the bottleneck or failure above and emit an improved `class ModelNew(nn.Module)` "
+                f"in ```python ... ```. {_HALOBENCH_NO_TOOLS_INSTRUCTION}"
+            )
 
     user_prompt = "\n".join(lines)
     assert_rediscovery_isolation(target, (sys_prompt, user_prompt))
@@ -4238,7 +4250,7 @@ class ZygoteCandidateEvaluator:
         whitecircle_scorer: Any = None,
         eval_timeout_s: float | None = None,
         allow_hybrid_cublas_triton: bool = True,
-        require_backward_in_tier2: bool = False,
+        require_backward_in_tier2: bool = True,
     ) -> None:
         self.pool = pool
         self.max_tier = int(max_tier)
@@ -5972,9 +5984,14 @@ def run_halobench_3arm(
 
                             gen_batch_fn = getattr(local_gen, "generate_batch", None)
                             if callable(gen_batch_fn):
+                                batch_sys_prompt = (
+                                    _HALOBENCH_SURGICAL_SYSTEM_PROMPT
+                                    if any(sp == _HALOBENCH_SURGICAL_SYSTEM_PROMPT for sp in slot_sys_prompts)
+                                    else slot_sys_prompts[0]
+                                )
                                 batch_gen_results = list(
                                     gen_batch_fn(
-                                        system_prompt=slot_sys_prompts[0],
+                                        system_prompt=batch_sys_prompt,
                                         user_prompts=slot_user_prompts,
                                         seeds=slot_seeds,
                                         arm=arm,
@@ -6196,7 +6213,6 @@ def run_halobench_3arm(
                         gen_res,
                         s_sys,
                         s_usr,
-                        s_seed,
                         s_parent_code,
                         s_parent_spd,
                         s_api_wait,
@@ -6207,7 +6223,6 @@ def run_halobench_3arm(
                             batch_gen_results,
                             slot_sys_prompts,
                             slot_user_prompts,
-                            slot_seeds,
                             slot_parent_codes,
                             slot_parent_speedups,
                             slot_api_waits,
@@ -6377,11 +6392,14 @@ def run_halobench_3arm(
                                 failure_boundary="no_python_code_extracted",
                             )
                         else:
+                            # Always verify against the fixed per-(target, seed_i) benchmark seed so
+                            # R0/R1/R2+ across all slots and arms are judged on identical inputs
+                            # (while generation keeps using r_seed / slot_seeds for sampling diversity).
                             eval_res = evaluator.evaluate(
                                 target=target,
                                 candidate_code=cand_code,
                                 seed_code=seed_code,
-                                seed=s_seed,
+                                seed=seed_i,
                                 budget=active_budget,
                                 prompt_text=s_usr,
                                 completion_text=gen_res.text,
@@ -6987,6 +7005,23 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=120.0,
         help="Per-candidate CUDAZygotePool verifier timeout in seconds (default: 120.0).",
+    )
+    bwd_group = parser.add_mutually_exclusive_group()
+    bwd_group.add_argument(
+        "--require-backward-in-tier2",
+        dest="require_backward_in_tier2",
+        action="store_true",
+        default=True,
+        help=(
+            "Enforce autograd backward parity in Tier 2 for differentiable_fb targets "
+            "(forward_only targets automatically skip backward checks; default: enabled)."
+        ),
+    )
+    bwd_group.add_argument(
+        "--no-require-backward-in-tier2",
+        dest="require_backward_in_tier2",
+        action="store_false",
+        help="Disable autograd backward parity enforcement in Tier 2.",
     )
     parser.add_argument(
         "--frontier-in-uncached-usd-per-1m",
@@ -7595,6 +7630,7 @@ def main(argv: list[str] | None = None) -> int:
                 pool,
                 whitecircle_scorer=wc_scorer,
                 eval_timeout_s=args.eval_timeout_s,
+                require_backward_in_tier2=args.require_backward_in_tier2,
             )
             ledger = run_halobench_3arm(
                 targets=targets,
