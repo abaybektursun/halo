@@ -22,6 +22,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 _DO_NOT_SPEC_RE = re.compile(r"do_not_specialize\s*=\s*[\[\(\{]([^\]\)\}]+)[\]\)\}]")
+_BAD_TRITON3_API_RE = re.compile(r"\btl\.(?:math\.(?:expm1|log1p|exp2|tanh)|tanh|relu)\b")
 _INNER_DIM_NAMES = frozenset({"n", "v", "d", "h", "k", "c", "dim", "cols", "vocab", "hidden", "n_cols", "d_model"})
 _XML_SPILLS_RE = re.compile(r"(?:n_?spills|register_spills)\s*=\s*['\"]?(\d+)['\"]?", re.IGNORECASE)
 _XML_VEC4_RE = re.compile(r"vec4(?:_load)?_ratio\s*=\s*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?", re.IGNORECASE)
@@ -231,6 +232,7 @@ def inspect_triton_ast(code: str) -> dict[str, Any]:
         "has_python_collapse_loop": False,
         "fwd_reduction_loops": 0,
         "uses_tl_dot": False,
+        "bad_triton3_apis": [],
     }
     if info["empty"]:
         info["likely_truncated"] = True
@@ -239,6 +241,7 @@ def inspect_triton_ast(code: str) -> dict[str, Any]:
     info["has_multiple_of"] = ("multiple_of" in code) or ("max_contiguous" in code)
     info["has_autotune"] = ("triton.autotune" in code) or ("@autotune" in code)
     info["uses_tl_dot"] = "tl.dot(" in code
+    info["bad_triton3_apis"] = sorted(set(_BAD_TRITON3_API_RE.findall(code)))
 
     dns_args: list[str] = []
     for m in _DO_NOT_SPEC_RE.finditer(code):
@@ -371,6 +374,12 @@ def diagnose_kernel_deterministic(
             bullets.append(
                 f"- PARITY / RUNTIME FAILURE ({ev['error']}): Verify fp32 accumulation, out-of-bounds masking "
                 "(`other=0.0` or `-float('inf')` for max), exact broadcasting/strides, and output dtype."
+            )
+        if ast_info["bad_triton3_apis"]:
+            bullets.append(
+                f"- INVALID TRITON 3.x API ({ast_info['bad_triton3_apis']}): Replace `tl.math.expm1`/`tl.math.log1p` "
+                "with `tl.extra.cuda.libdevice.expm1`/`log1p`, `tl.math.exp2` with `tl.exp2`, `tl.tanh` with "
+                "`2.0 * tl.sigmoid(2.0 * x) - 1.0`, and `tl.relu` with `tl.maximum(x, 0.0)`."
             )
         if ast_info["do_not_specialize_args"]:
             bullets.append(

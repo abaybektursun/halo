@@ -90,8 +90,8 @@ def test_diagnose_evaluation_result_and_xml_fallback() -> None:
         EvaluationResult,
         MatchedBudgetSpec,
         build_halobench_prompts,
-        select_halobench_targets,
     )
+    from scripts.environments.evaluation.halobench_targets import select_halobench_targets  # noqa: PLC0415
 
     code = (
         "import torch\nimport torch.nn as nn\nimport triton\nimport triton.language as tl\n"
@@ -130,6 +130,15 @@ def test_diagnose_evaluation_result_and_xml_fallback() -> None:
     )
     assert "REGISTER SPILLS (n_spills=3" in diag_xml_only
     assert "VECTORIZATION BOTTLENECK (vec4_load_ratio=0.05" in diag_xml_only
+
+    bad_api_code = (
+        "import torch\nimport torch.nn as nn\nimport triton\nimport triton.language as tl\n"
+        "@triton.jit\ndef k(x_ptr):\n    y = tl.math.expm1(tl.load(x_ptr))\n"
+        "class ModelNew(nn.Module):\n    def forward(self, x): return x\n"
+    )
+    diag_api = diagnose_kernel_deterministic(bad_api_code, {"passed": False, "error": "AttributeError: expm1"})
+    assert "INVALID TRITON 3.x API" in diag_api
+    assert "libdevice.expm1" in diag_api
 
 
 if __name__ == "__main__":
