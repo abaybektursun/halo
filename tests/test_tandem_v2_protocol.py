@@ -5,14 +5,14 @@ from __future__ import annotations
 from typing import Any
 
 from halo.environments.tasks.kernelforge.search_space import validate_kernel_ast
-from halo.environments.tasks.kernelforge.triton_lowering_utils import lint_and_repair_triton3
+from halo.environments.tasks.kernelforge.triton_lowering import lint_and_repair_triton3
 from scripts.environments.evaluation.benchmark_frontier_vs_kernelforge import (
     EvaluationResult,
     GenerationResult,
     MatchedBudgetSpec,
-    build_halo_unfused_targets,
     run_halobench_3arm,
 )
+from scripts.environments.evaluation.halobench_targets import build_halo_unfused_targets
 
 
 def test_lint_and_repair_triton3_inlines_numeric_globals_and_round_sign_tanh_relu() -> None:

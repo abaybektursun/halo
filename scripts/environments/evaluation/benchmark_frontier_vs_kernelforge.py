@@ -6339,7 +6339,7 @@ def run_halobench_3arm(
                             and s_parent_code is not None
                             and "<<<EDIT_FUNC" in (gen_res.text or "")
                         ):
-                            from halo.environments.tasks.kernelforge.triton_lowering_utils import (  # noqa: PLC0415
+                            from halo.environments.tasks.kernelforge.triton_lowering import (  # noqa: PLC0415
                                 apply_function_patch,
                             )
 
@@ -6360,7 +6360,7 @@ def run_halobench_3arm(
                             and not api_err_boundary
                             and cand_code is not None
                         ):
-                            from halo.environments.tasks.kernelforge.triton_lowering_utils import (  # noqa: PLC0415
+                            from halo.environments.tasks.kernelforge.triton_lowering import (  # noqa: PLC0415
                                 lint_and_repair_triton3,
                             )
 

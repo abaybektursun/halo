@@ -17,7 +17,7 @@ from halo.environments.tasks.kernelforge.search_space import (
     compute_roofline_reward,
     validate_kernel_ast,
 )
-from halo.environments.tasks.kernelforge.triton_lowering_utils import (
+from halo.environments.tasks.kernelforge.triton_lowering import (
     apply_function_patch,
     build_nan_planted_probe_spec,
     check_nan_planted_output,
@@ -412,7 +412,7 @@ def test_compute_roofline_reward_optional_ptx_shaping() -> None:
 
 
 # ---------------------------------------------------------------------------
-# (C) triton_lowering_utils.py tests
+# (C) triton_lowering.py tests
 # ---------------------------------------------------------------------------
 
 
