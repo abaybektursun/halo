@@ -2145,6 +2145,8 @@ def build_bakeoff_optimizer(
     ns_use_kernels: bool | None = None,
     use_spectral_polar: bool = False,
     nulled_subspaces: dict[torch.nn.Parameter, tuple[torch.Tensor, torch.Tensor]] | None = None,
+    down_proj_lr_mult: float = 1.0,
+    loop_gate_lr_mult: float = 1.0,
 ) -> torch.optim.Optimizer:
     """Build Streaming Muon (``halo.optimizers.muon.build_muon_optimizer``) or AdamW over trainable LoRA params.
 
@@ -2152,17 +2154,61 @@ def build_bakeoff_optimizer(
     matrices and routes any 1D / embedding / head trainable params through its internal ``AdamWBF16`` scalar leg.
     When ``nulled_subspaces`` is provided for Muon, enables ``use_spectral_polar=True`` and attaches each group's
     ``nulled_subspaces`` map directly so ``nulled_polar_subspace`` eliminates ambient NS repulsion (KILL-B3-K7).
+    ``down_proj_lr_mult`` (0.0 freezes) and ``loop_gate_lr_mult`` enforce the Looped-Core ``down_proj`` Stability Law
+    (keeping ``*_message_gate.down_proj`` relative shift ``<= 2.0%`` during post-soup on-policy RL).
     """
     choice = str(optimizer_name).strip().lower()
     if choice not in ("muon", "adamw"):
         raise ValueError(f"Unsupported optimizer={optimizer_name!r}; expected 'muon' or 'adamw'.")
+    dp_mult = float(down_proj_lr_mult)
+    lg_mult = float(loop_gate_lr_mult)
+    if dp_mult < 0.0 or lg_mult < 0.0:
+        raise ValueError(f"LR multipliers must be >= 0, got down_proj={dp_mult}, loop_gate={lg_mult}")
+
+    frozen_dp = 0
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if dp_mult == 0.0 and "_message_gate.down_proj." in name:
+            p.requires_grad_(False)
+            frozen_dp += 1
+        elif lg_mult == 0.0 and ("forget_gate_proj." in name or "message_gate_proj." in name):
+            p.requires_grad_(False)
+    if frozen_dp:
+        logger.info("Looped-Core Stability Law: froze %d *_message_gate.down_proj LoRA parameter(s).", frozen_dp)
 
     trainable_named = [(name, p) for name, p in model.named_parameters() if p.requires_grad]
     if not trainable_named:
         raise ValueError("No trainable parameters found when building optimizer.")
 
     if choice == "adamw":
-        return torch.optim.AdamW([p for _, p in trainable_named], lr=lr, weight_decay=weight_decay)
+        if dp_mult == 1.0 and lg_mult == 1.0:
+            return torch.optim.AdamW([p for _, p in trainable_named], lr=lr, weight_decay=weight_decay)
+        std_params, dp_params, lg_params = [], [], []
+        for name, p in trainable_named:
+            if "_message_gate.down_proj." in name:
+                dp_params.append(p)
+            elif "forget_gate_proj." in name or "message_gate_proj." in name:
+                lg_params.append(p)
+            else:
+                std_params.append(p)
+        groups: list[dict[str, Any]] = []
+        if std_params:
+            groups.append({"params": std_params, "lr": lr, "weight_decay": weight_decay})
+        if dp_params:
+            groups.append({"params": dp_params, "lr": lr * dp_mult, "weight_decay": weight_decay})
+        if lg_params:
+            groups.append({"params": lg_params, "lr": lr * lg_mult, "weight_decay": weight_decay})
+        logger.info(
+            "AdamW param groups: std=%d (lr=%.2e), down_proj=%d (lr=%.2e), loop_gate=%d (lr=%.2e)",
+            len(std_params),
+            lr,
+            len(dp_params),
+            lr * dp_mult,
+            len(lg_params),
+            lr * lg_mult,
+        )
+        return torch.optim.AdamW(groups)
 
     has_2d = any(p.ndim >= 2 for _, p in trainable_named)
     if not has_2d:
@@ -2184,6 +2230,47 @@ def build_bakeoff_optimizer(
         weight_decay=weight_decay,
         ns_use_kernels=use_kernels,
     )
+    if dp_mult != 1.0 or lg_mult != 1.0:
+        # Newton-Schulz orthogonalization is scale-invariant on gradients, so Muon MUST scale per-group LR directly.
+        dp_ids = {id(p) for name, p in trainable_named if "_message_gate.down_proj." in name}
+        lg_ids = {
+            id(p)
+            for name, p in trainable_named
+            if ("forget_gate_proj." in name or "message_gate_proj." in name) and id(p) not in dp_ids
+        }
+        muon_groups = getattr(opt, "_muon_param_groups", None)
+        target_groups = muon_groups if muon_groups is not None else opt.param_groups
+        new_groups: list[dict[str, Any]] = []
+        for g in target_groups:
+            orig_params = g["params"]
+            orig_names = g.get("param_names")
+            std_idx = [i for i, p in enumerate(orig_params) if id(p) not in dp_ids and id(p) not in lg_ids]
+            dp_idx = [i for i, p in enumerate(orig_params) if id(p) in dp_ids]
+            lg_idx = [i for i, p in enumerate(orig_params) if id(p) in lg_ids]
+            base_lr = float(g.get("lr", lr))
+            for idxs, mult in ((std_idx, 1.0), (dp_idx, dp_mult), (lg_idx, lg_mult)):
+                if idxs:
+                    ng = dict(g)
+                    ng["params"] = [orig_params[i] for i in idxs]
+                    if orig_names is not None and len(orig_names) == len(orig_params):
+                        ng["param_names"] = [orig_names[i] for i in idxs]
+                    ng["lr"] = base_lr * mult
+                    new_groups.append(ng)
+        if muon_groups is not None:
+            scalar_groups = [g for g in opt.param_groups if g not in muon_groups]
+            opt._muon_param_groups = new_groups
+            if hasattr(opt, "_combined_param_groups"):
+                opt._combined_param_groups = new_groups + scalar_groups
+            else:
+                opt.param_groups = new_groups + scalar_groups
+        else:
+            opt.param_groups = new_groups
+        logger.info(
+            "Split Muon param groups for Looped-Core Stability Law (down_proj_lr_mult=%.3f, loop_gate_lr_mult=%.3f, groups=%d).",
+            dp_mult,
+            lg_mult,
+            len(new_groups),
+        )
     if use_spectral_polar or nulled_subspaces:
         opt.use_spectral_polar = True
         muon_groups = getattr(opt, "_muon_param_groups", None) or opt.param_groups
@@ -4812,6 +4899,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Peak learning rate (default: auto-resolved to 4e-4 for muon, 8e-5 for adamw).",
     )
+    p.add_argument(
+        "--down_proj_lr_mult",
+        type=float,
+        default=1.0,
+        help="LR multiplier for *_message_gate.down_proj LoRA params (0.0 freezes them; enforces Looped-Core Stability Law).",
+    )
+    p.add_argument(
+        "--loop_gate_lr_mult",
+        type=float,
+        default=1.0,
+        help="LR multiplier for forget_gate_proj / message_gate_proj LoRA params (e.g. 0.25).",
+    )
     p.add_argument("--lora_r", type=int, default=16)
     p.add_argument("--lora_alpha", type=int, default=32)
     p.add_argument(
@@ -5107,6 +5206,8 @@ def main() -> None:
         weight_decay=0.01,
         use_spectral_polar=bool(sst_nulled_subspaces),
         nulled_subspaces=sst_nulled_subspaces,
+        down_proj_lr_mult=args.down_proj_lr_mult,
+        loop_gate_lr_mult=args.loop_gate_lr_mult,
     )
     scheduler = build_cosine_schedule_with_nonzero_warmup(
         optimizer,

@@ -919,5 +919,43 @@ def test_pretrain_rollout_telemetry_flushes_before_training(tmp_path: Path):
     assert len(traj_lines) == len(round_trajs) == 2
 
 
+def test_build_bakeoff_optimizer_down_proj_stability_law():
+    """build_bakeoff_optimizer enforces Looped-Core down_proj stability law for both AdamW and Muon."""
+
+    class _DummyLoopedCore(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = torch.nn.Linear(8, 8, bias=False)
+            self.mlp_message_gate = torch.nn.ModuleDict(
+                {
+                    "down_proj": torch.nn.Linear(8, 8, bias=False),
+                    "forget_gate_proj": torch.nn.Linear(8, 8, bias=False),
+                }
+            )
+
+    # 1. Freeze down_proj (down_proj_lr_mult=0.0) + damp loop_gate (0.25) under AdamW
+    m_adam = _DummyLoopedCore()
+    opt_adam = build_bakeoff_optimizer(
+        m_adam, optimizer_name="adamw", lr=1e-3, down_proj_lr_mult=0.0, loop_gate_lr_mult=0.25
+    )
+    assert m_adam.mlp_message_gate["down_proj"].weight.requires_grad is False
+    assert m_adam.mlp_message_gate["forget_gate_proj"].weight.requires_grad is True
+    lrs = sorted(g["lr"] for g in opt_adam.param_groups)
+    assert lrs == pytest.approx([2.5e-4, 1e-3])
+
+    # 2. Split per-group LR cleanly under scale-invariant Muon (0.05 on down_proj, 0.25 on loop_gate)
+    m_muon = _DummyLoopedCore()
+    opt_muon = build_bakeoff_optimizer(
+        m_muon,
+        optimizer_name="muon",
+        lr=1e-3,
+        ns_use_kernels=False,
+        down_proj_lr_mult=0.05,
+        loop_gate_lr_mult=0.25,
+    )
+    muon_lrs = sorted(g["lr"] for g in opt_muon.param_groups)
+    assert muon_lrs == pytest.approx([5e-5, 2.5e-4, 1e-3])
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
