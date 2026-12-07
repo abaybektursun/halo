@@ -15,6 +15,7 @@ from __future__ import annotations
 import inspect
 import json
 import threading
+from dataclasses import replace as dc_replace
 from pathlib import Path
 from typing import Any
 
@@ -1857,6 +1858,392 @@ class ModelNew(nn.Module):
     assert rcpt["winner"]["tier_verdicts"]["tier3"]["opcheck"]["passed"] is True
     assert rcpt["winner"]["tier_verdicts"]["tier3"]["batch_invariance"]["skipped"] is False
     assert rcpt["winner"]["tier_verdicts"]["tier3"]["batch_invariance"]["passed"] is True
+
+
+# ---------------------------------------------------------------------------
+# 16. Multi-Baseline Speedup Reporting: Halo-Best Timing, Caching & Isolation
+# ---------------------------------------------------------------------------
+
+
+def test_make_halo_best_timing_key_determinism_and_separation() -> None:
+    ref_a = "import torch\nclass Model(torch.nn.Module):\n    def forward(self, x): return x * 2\n"
+    ref_a_ws = "import torch\n# comment\nclass Model(torch.nn.Module):\n    def forward(self, x):\n        return x * 2\n"
+    hb_1 = "import torch\nclass ModelNew(torch.nn.Module):\n    def forward(self, x): return x + x\n"
+    hb_2 = "import torch\nclass ModelNew(torch.nn.Module):\n    def forward(self, x): return x * 2.0\n"
+
+    k1 = zv.make_halo_best_timing_key(reference_code=ref_a, halo_best_code=hb_1, target_arch="SM90", device_sku="h100")
+    k1_ws = zv.make_halo_best_timing_key(
+        reference_code=ref_a_ws, halo_best_code=hb_1, target_arch="SM90", device_sku="h100"
+    )
+    assert len(k1) == 64
+    assert all(ch in "0123456789abcdef" for ch in k1)
+    assert k1 == k1_ws
+
+    # Separate from make_persistent_baseline_key (which remains unchanged)
+    base_k = zv.make_persistent_baseline_key(reference_code=ref_a, target_arch="SM90", device_sku="h100")
+    assert len(base_k) == 24
+    assert k1 != base_k
+
+    # Sensitive to halo_best_code and every timing regime parameter
+    assert k1 != zv.make_halo_best_timing_key(
+        reference_code=ref_a, halo_best_code=hb_2, target_arch="SM90", device_sku="h100"
+    )
+    assert k1 != zv.make_halo_best_timing_key(
+        reference_code=ref_a, halo_best_code=hb_1, target_arch="SM100", device_sku="h100"
+    )
+    assert k1 != zv.make_halo_best_timing_key(
+        reference_code=ref_a, halo_best_code=hb_1, target_arch="SM90", allow_tf32=False, device_sku="h100"
+    )
+    assert k1 != zv.make_halo_best_timing_key(
+        reference_code=ref_a, halo_best_code=hb_1, target_arch="SM90", warmup_iters=8, device_sku="h100"
+    )
+    assert k1 != zv.make_halo_best_timing_key(
+        reference_code=ref_a, halo_best_code=hb_1, target_arch="SM90", bench_iters=30, device_sku="h100"
+    )
+    assert k1 != zv.make_halo_best_timing_key(
+        reference_code=ref_a, halo_best_code=hb_1, target_arch="SM90", l2_flush_mb=256, device_sku="h100"
+    )
+    assert k1 != zv.make_halo_best_timing_key(
+        reference_code=ref_a, halo_best_code=hb_1, target_arch="SM90", dtype="float32", device_sku="h100"
+    )
+    assert k1 != zv.make_halo_best_timing_key(
+        reference_code=ref_a, halo_best_code=hb_1, target_arch="SM90", device_sku="b200"
+    )
+
+
+def test_pool_prewarm_and_verify_tiered_halo_best_and_object_new_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent_payloads: list[dict[str, Any]] = []
+    # Deliberately omit _halo_best_cache on object.__new__(CUDAZygotePool) to verify defensive init!
+    pool = object.__new__(CUDAZygotePool)
+    pool._closed = False
+    pool.allow_tf32 = True
+    pool.l2_flush_mb = 160
+    pool.eval_timeout_s = 30.0
+    pool.max_evals_per_worker = 128
+    pool._gpu_timing_lock_path = str(tmp_path / "gpu_timing.lock")
+    pool._lock = threading.Lock()
+    pool._persistent_cache = PersistentBaselineCache(tmp_path / "hb_baselines.json")
+    pool._baseline_cache = {}
+    pool.workers_recycled = 0
+    slot = _WorkerSlot(
+        worker_id=0,
+        pid=22222,
+        conn=object(),  # type: ignore[arg-type]
+        cuda_init_ms=10.0,
+        gpu_name="FakeGPU",
+        arch_key="SM90",
+        eval_count=0,
+    )
+    pool._active = [slot]
+    pool._checkout_slot = lambda timeout_s=None: slot  # type: ignore[method-assign]
+    pool._checkin_slot = lambda s: None  # type: ignore[method-assign]
+
+    def _fake_send(_conn: Any, payload: dict[str, Any]) -> None:
+        sent_payloads.append(payload)
+
+    def _fake_recv(_conn: Any, timeout: float | None = None) -> dict[str, Any]:
+        last = sent_payloads[-1]
+        if last["op"] == "PREWARM_BASELINE":
+            res: dict[str, Any] = {
+                "baseline_ms": 0.9,
+                "eager_ms": 2.4,
+                "ref_hbm_bytes": 1024,
+                "compiled_ref_mode": last["compiled_ref_mode"],
+                "cached": False,
+                "eager_timing": {"median_ms": 2.4},
+                "compile_timing": {"median_ms": 0.9, "mode": last["compiled_ref_mode"]},
+            }
+            if last.get("halo_best_code"):
+                res["halo_best_timing"] = {"median_ms": 0.55, "iters": 15}
+                res["halo_best_ms"] = 0.55
+                res["halo_best_cached"] = last.get("cached_halo_best_timing") is not None
+            return res
+        return {
+            "passed": True,
+            "highest_tier_passed": 2,
+            "failed_tier": None,
+            "baseline_cached": last.get("cached_baseline") is not None,
+            "eager_timing": {"median_ms": 2.4},
+            "compile_timing": {"median_ms": 0.9, "mode": last["compiled_ref_mode"]},
+            "halo_best_timing": {"median_ms": 0.55, "iters": 15} if last.get("halo_best_code") else None,
+            "halo_best_ms": 0.55 if last.get("halo_best_code") else None,
+            "halo_best_cached": last.get("cached_halo_best_timing") is not None,
+        }
+
+    monkeypatch.setattr(zv, "_send_msg", _fake_send)
+    monkeypatch.setattr(zv, "_recv_msg", _fake_recv)
+
+    ref_code = "class Model: pass"
+    hb_code_1 = "class ModelNew:\n    def forward(self, x): return x * 2\n"
+    hb_code_2 = "class ModelNew:\n    def forward(self, x): return x * 3\n"
+
+    # 1. Prewarm without halo_best_code returns eager_ms and None halo_best fields
+    pw0 = pool.prewarm_baseline(ref_code)
+    assert pw0["baseline_ms"] == pytest.approx(0.9)
+    assert pw0["eager_ms"] == pytest.approx(2.4)
+    assert pw0["halo_best_ms"] is None
+    assert pw0["halo_best_timing"] is None
+    assert pw0["halo_best_error"] is None
+    assert len(sent_payloads) == 1
+
+    # 2. Second prewarm without halo_best_code hits baseline cache (no IPC) and STILL returns eager_ms
+    pw0_cached = pool.prewarm_baseline(ref_code)
+    assert pw0_cached["cached"] is True
+    assert pw0_cached["eager_ms"] == pytest.approx(2.4)
+    assert pw0_cached["halo_best_ms"] is None
+    assert len(sent_payloads) == 1
+
+    # 3. Prewarm WITH halo_best_code does NOT fast-return since hb is uncached; sends IPC and caches hb_timing
+    pw1 = pool.prewarm_baseline(ref_code, halo_best_code=hb_code_1)
+    assert len(sent_payloads) == 2
+    assert sent_payloads[-1]["halo_best_code"] == hb_code_1
+    assert sent_payloads[-1]["cached_halo_best_timing"] is None
+    assert pw1["eager_ms"] == pytest.approx(2.4)
+    assert pw1["halo_best_ms"] == pytest.approx(0.55)
+    assert pw1["halo_best_timing"] == {"median_ms": 0.55, "iters": 15}
+    assert pw1["halo_best_error"] is None
+
+    # 4. Repeat prewarm with same halo_best_code hits BOTH caches (no IPC)
+    pw1_cached = pool.prewarm_baseline(ref_code, halo_best_code=hb_code_1)
+    assert len(sent_payloads) == 2
+    assert pw1_cached["cached"] is True
+    assert pw1_cached["eager_ms"] == pytest.approx(2.4)
+    assert pw1_cached["halo_best_ms"] == pytest.approx(0.55)
+    assert pw1_cached["halo_best_timing"] == {"median_ms": 0.55, "iters": 15}
+
+    # 5. verify_tiered forwards cached_halo_best_timing for hb_code_1 and caches hb_code_2 on miss
+    vt1 = pool.verify_tiered(
+        reference_code=ref_code,
+        candidate_code="class ModelNew: pass",
+        halo_best_code=hb_code_1,
+        bypass_ast_gate=True,
+        max_tier=2,
+    )
+    assert vt1["passed"] is True
+    assert sent_payloads[-1]["halo_best_code"] == hb_code_1
+    assert sent_payloads[-1]["cached_halo_best_timing"] == {"median_ms": 0.55, "iters": 15}
+
+    vt2 = pool.verify_tiered(
+        reference_code=ref_code,
+        candidate_code="class ModelNew: pass",
+        halo_best_code=hb_code_2,
+        bypass_ast_gate=True,
+        max_tier=2,
+    )
+    assert vt2["passed"] is True
+    assert sent_payloads[-1]["halo_best_code"] == hb_code_2
+    assert sent_payloads[-1]["cached_halo_best_timing"] is None
+
+    # Subsequent call with hb_code_2 now hits pool._halo_best_cache
+    pool.verify_tiered(
+        reference_code=ref_code,
+        candidate_code="class ModelNew: pass",
+        halo_best_code=hb_code_2,
+        bypass_ast_gate=True,
+        max_tier=2,
+    )
+    assert sent_payloads[-1]["cached_halo_best_timing"] == {"median_ms": 0.55, "iters": 15}
+
+
+def test_worker_eval_or_load_halo_best_happy_broken_and_zero_prompt_leakage(tmp_path: Path) -> None:
+    class _LinearRef(nn.Module):
+        def __init__(self, in_f: int = 8, out_f: int = 4) -> None:
+            super().__init__()
+            self.linear = nn.Linear(in_f, out_f)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.linear(x)
+
+    ref_mod = _LinearRef(8, 4).eval()
+    ref_src = "class Model(nn.Module): pass"
+    base_inputs = [torch.randn(2, 8, dtype=torch.float32)]
+    local_hb: dict[str, dict[str, Any]] = {}
+
+    # 1. Empty / None returns (None, None, False)
+    t_none, err_none, cached_none = zv._eval_or_load_halo_best(
+        req={},
+        ref_src=ref_src,
+        ref_mod=ref_mod,
+        ref_init_args=[8, 4],
+        base_inputs=base_inputs,
+        eval_dir=str(tmp_path),
+        local_halo_best_timings=local_hb,
+        arch_key="SM90",
+        device=torch.device("cpu"),
+        l2_flush_buf=None,
+        l2_flush_mb=160,
+        seed=0,
+        warmup=1,
+        iters=2,
+        allow_tf32=True,
+        elem_bytes=4,
+        max_at_cfg=4,
+    )
+    assert (t_none, err_none, cached_none) == (None, None, False)
+
+    # 2. Happy path: loads ModelNew, copies ref_mod state_dict, runs benchmark_fn, caches locally
+    hb_good_code = """import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    def __init__(self, in_f: int = 8, out_f: int = 4):
+        super().__init__()
+        self.linear = nn.Linear(in_f, out_f)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.linear(x)
+"""
+    bench_calls: list[float] = []
+
+    def _fake_bench(mod: nn.Module, inputs: list[torch.Tensor], _buf: Any, *, warmup: int, iters: int) -> dict[str, Any]:
+        # Verify ref_mod state_dict was copied accurately into hb_mod
+        assert torch.allclose(mod.state_dict()["linear.weight"], ref_mod.state_dict()["linear.weight"])
+        with torch.no_grad():
+            out = mod(*inputs)
+            ref_out = ref_mod(*inputs)
+            assert torch.allclose(out, ref_out)
+        bench_calls.append(0.37123)
+        return {"median_ms": 0.37123, "iters": iters}
+
+    hb_t1, hb_e1, hb_c1 = zv._eval_or_load_halo_best(
+        req={"halo_best_code": hb_good_code},
+        ref_src=ref_src,
+        ref_mod=ref_mod,
+        ref_init_args=[8, 4],
+        base_inputs=base_inputs,
+        eval_dir=str(tmp_path),
+        local_halo_best_timings=local_hb,
+        arch_key="SM90",
+        device=torch.device("cpu"),
+        l2_flush_buf=None,
+        l2_flush_mb=160,
+        seed=0,
+        warmup=1,
+        iters=2,
+        allow_tf32=True,
+        elem_bytes=4,
+        max_at_cfg=4,
+        benchmark_fn=_fake_bench,
+    )
+    assert hb_e1 is None and hb_c1 is False
+    assert hb_t1 is not None and hb_t1["median_ms"] == pytest.approx(0.37123)
+    assert len(bench_calls) == 1
+
+    # Second call hits worker-local cache without re-running benchmark_fn
+    hb_t2, hb_e2, hb_c2 = zv._eval_or_load_halo_best(
+        req={"halo_best_code": hb_good_code},
+        ref_src=ref_src,
+        ref_mod=ref_mod,
+        ref_init_args=[8, 4],
+        base_inputs=base_inputs,
+        eval_dir=str(tmp_path),
+        local_halo_best_timings=local_hb,
+        arch_key="SM90",
+        device=torch.device("cpu"),
+        l2_flush_buf=None,
+        l2_flush_mb=160,
+        seed=0,
+        warmup=1,
+        iters=2,
+        allow_tf32=True,
+        elem_bytes=4,
+        max_at_cfg=4,
+        benchmark_fn=_fake_bench,
+    )
+    assert hb_e2 is None and hb_c2 is True
+    assert hb_t2 is not None and hb_t2["median_ms"] == pytest.approx(0.37123)
+    assert len(bench_calls) == 1
+
+    # Explicit cached_halo_best_timing in req takes priority
+    hb_t3, hb_e3, hb_c3 = zv._eval_or_load_halo_best(
+        req={"halo_best_code": hb_good_code, "cached_halo_best_timing": {"median_ms": 0.41234}},
+        ref_src=ref_src,
+        ref_mod=ref_mod,
+        ref_init_args=[8, 4],
+        base_inputs=base_inputs,
+        eval_dir=str(tmp_path),
+        local_halo_best_timings=local_hb,
+        arch_key="SM90",
+        device=torch.device("cpu"),
+        l2_flush_buf=None,
+        l2_flush_mb=160,
+        seed=0,
+        warmup=1,
+        iters=2,
+        allow_tf32=True,
+        elem_bytes=4,
+        max_at_cfg=4,
+        benchmark_fn=_fake_bench,
+    )
+    assert hb_e3 is None and hb_c3 is True
+    assert hb_t3 is not None and hb_t3["median_ms"] == pytest.approx(0.41234)
+
+    # 3. Broken halo_best_code returns graceful halo_best_error without raising
+    for bad_code, expected_exc in (
+        ("def broken(:", "SyntaxError"),
+        ("import torch\nclass SomethingElse: pass\n", "AttributeError"),
+        ("import torch\nclass ModelNew(torch.nn.Module):\n    def __init__(self, *a):\n        raise RuntimeError('hb_boom')\n", "RuntimeError"),
+    ):
+        bt, berr, bcached = zv._eval_or_load_halo_best(
+            req={"halo_best_code": bad_code},
+            ref_src=ref_src,
+            ref_mod=ref_mod,
+            ref_init_args=[8, 4],
+            base_inputs=base_inputs,
+            eval_dir=str(tmp_path),
+            local_halo_best_timings=local_hb,
+            arch_key="SM90",
+            device=torch.device("cpu"),
+            l2_flush_buf=None,
+            l2_flush_mb=160,
+            seed=0,
+            warmup=1,
+            iters=2,
+            allow_tf32=True,
+            elem_bytes=4,
+            max_at_cfg=4,
+            benchmark_fn=_fake_bench,
+        )
+        assert bt is None and bcached is False
+        assert berr is not None and expected_exc in berr
+
+    # 4. Critical isolation check: privileged feedback MUST NEVER leak halo_best timing or error
+    tiered_rcpt = {
+        "passed": True,
+        "tier0": {"passed": True},
+        "tier1": {"passed": True, "case_reports": [{"case": "canonical", "passed": True, "rel_l2": 1e-4}]},
+        "tier2": {"passed": True, "cand_median_ms": 0.60, "baseline_median_ms": 0.90},
+        "halo_best_ms": 0.37123,
+        "halo_best_timing": {"median_ms": 0.37123},
+        "halo_best_error": "RuntimeError: secret_oracle_err",
+    }
+    fb = zv._build_tiered_privileged_feedback(
+        target_arch="SM90",
+        tiered_receipt=tiered_rcpt,
+        compile_timing={"median_ms": 0.90},
+        eager_timing={"median_ms": 2.40},
+    )
+    assert "halo_best" not in fb.lower()
+    assert "0.3712" not in fb
+    assert "secret_oracle_err" not in fb
+
+    # Also verify HaloBenchmarkTarget defaults and to_cli_request() forwarding
+    all_targets = build_halo_unfused_targets()
+    assert len(all_targets) == 16
+    for tgt in all_targets.values():
+        assert tgt.halo_best_code is None
+        assert tgt.halo_best_label is None
+        req_dict = tgt.to_cli_request(target_arch="SM90")
+        assert req_dict["halo_best_code"] is None
+        assert req_dict["halo_best_label"] is None
+
+    sample_tgt = next(iter(all_targets.values()))
+    oracle_tgt = dc_replace(sample_tgt, halo_best_code=hb_good_code, halo_best_label="halo_triton_v1")
+    oracle_req = oracle_tgt.to_cli_request(target_arch="SM90")
+    assert oracle_req["halo_best_code"] == hb_good_code
+    assert oracle_req["halo_best_label"] == "halo_triton_v1"
 
 
 if __name__ == "__main__":

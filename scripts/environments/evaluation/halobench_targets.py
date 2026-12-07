@@ -112,6 +112,8 @@ class HaloBenchmarkTarget:
     allow_hybrid_cublas_triton: bool = False
     isolation_required: bool = False
     base_commit: str = HALOBENCH_BASE_COMMIT
+    halo_best_code: str | None = None
+    halo_best_label: str | None = None
 
     def to_cli_request(
         self,
@@ -152,6 +154,8 @@ class HaloBenchmarkTarget:
             "allow_hybrid_cublas_triton": self.allow_hybrid_cublas_triton,
             "isolation_required": self.isolation_required,
             "base_commit": self.base_commit,
+            "halo_best_code": self.halo_best_code,
+            "halo_best_label": self.halo_best_label,
         }
 
 

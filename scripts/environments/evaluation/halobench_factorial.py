@@ -173,6 +173,31 @@ def _compute_rl_lift(plus_ft: Mapping[str, Any], plus_base: Mapping[str, Any]) -
     return {
         "effective_geomean_speedup_all": _diff(_get_effective_geomean(plus_ft), _get_effective_geomean(plus_base), 5),
         "geomean_speedup_passing": _diff(_get_passing_geomean(plus_ft), _get_passing_geomean(plus_base), 5),
+        "effective_geomean_speedup_vs_halo_default_all": _diff(
+            _get_float(plus_ft, "effective_geomean_speedup_vs_halo_default_all"),
+            _get_float(plus_base, "effective_geomean_speedup_vs_halo_default_all"),
+            5,
+        ),
+        "geomean_speedup_vs_halo_default_passing": _diff(
+            _get_float(plus_ft, "geomean_speedup_vs_halo_default_passing"),
+            _get_float(plus_base, "geomean_speedup_vs_halo_default_passing"),
+            5,
+        ),
+        "beat_halo_default_rate": _diff(
+            _get_float(plus_ft, "beat_halo_default_rate"),
+            _get_float(plus_base, "beat_halo_default_rate"),
+            4,
+        ),
+        "geomean_refinement_gain_vs_r0": _diff(
+            _get_float(plus_ft, "geomean_refinement_gain_vs_r0"),
+            _get_float(plus_base, "geomean_refinement_gain_vs_r0"),
+            5,
+        ),
+        "effective_geomean_speedup_vs_halo_best_all": _diff(
+            _get_float(plus_ft, "effective_geomean_speedup_vs_halo_best_all"),
+            _get_float(plus_base, "effective_geomean_speedup_vs_halo_best_all"),
+            5,
+        ),
         "pass_rate": _diff(_get_pass_rate(plus_ft), _get_pass_rate(plus_base), 4),
         "fast_at_1_0": _diff(_get_float(plus_ft, "fast_at_1_0"), _get_float(plus_base, "fast_at_1_0"), 4),
         "fast_at_1_2": _diff(_get_float(plus_ft, "fast_at_1_2"), _get_float(plus_base, "fast_at_1_2"), 4),
@@ -209,6 +234,31 @@ def _compute_tandem_vs_alone(tandem: Mapping[str, Any], alone: Mapping[str, Any]
     return {
         "effective_geomean_speedup_all": _diff(_get_effective_geomean(tandem), _get_effective_geomean(alone), 5),
         "geomean_speedup_passing": _diff(_get_passing_geomean(tandem), _get_passing_geomean(alone), 5),
+        "effective_geomean_speedup_vs_halo_default_all": _diff(
+            _get_float(tandem, "effective_geomean_speedup_vs_halo_default_all"),
+            _get_float(alone, "effective_geomean_speedup_vs_halo_default_all"),
+            5,
+        ),
+        "geomean_speedup_vs_halo_default_passing": _diff(
+            _get_float(tandem, "geomean_speedup_vs_halo_default_passing"),
+            _get_float(alone, "geomean_speedup_vs_halo_default_passing"),
+            5,
+        ),
+        "beat_halo_default_rate": _diff(
+            _get_float(tandem, "beat_halo_default_rate"),
+            _get_float(alone, "beat_halo_default_rate"),
+            4,
+        ),
+        "geomean_refinement_gain_vs_r0": _diff(
+            _get_float(tandem, "geomean_refinement_gain_vs_r0"),
+            _get_float(alone, "geomean_refinement_gain_vs_r0"),
+            5,
+        ),
+        "effective_geomean_speedup_vs_halo_best_all": _diff(
+            _get_float(tandem, "effective_geomean_speedup_vs_halo_best_all"),
+            _get_float(alone, "effective_geomean_speedup_vs_halo_best_all"),
+            5,
+        ),
         "pass_rate": _diff(_get_pass_rate(tandem), _get_pass_rate(alone), 4),
         "fast_at_1_0": _diff(_get_float(tandem, "fast_at_1_0"), _get_float(alone, "fast_at_1_0"), 4),
         "frontier_tokens_saved_pct": tok_saved_pct,
@@ -301,6 +351,33 @@ def _compute_group_factorial(
             "geomean_speedup_passing": _mean_values(
                 [p_rl.get("geomean_speedup_passing"), c_rl.get("geomean_speedup_passing")], 5
             ),
+            "effective_geomean_speedup_vs_halo_default_all": _mean_values(
+                [
+                    p_rl.get("effective_geomean_speedup_vs_halo_default_all"),
+                    c_rl.get("effective_geomean_speedup_vs_halo_default_all"),
+                ],
+                5,
+            ),
+            "geomean_speedup_vs_halo_default_passing": _mean_values(
+                [
+                    p_rl.get("geomean_speedup_vs_halo_default_passing"),
+                    c_rl.get("geomean_speedup_vs_halo_default_passing"),
+                ],
+                5,
+            ),
+            "beat_halo_default_rate": _mean_values(
+                [p_rl.get("beat_halo_default_rate"), c_rl.get("beat_halo_default_rate")], 4
+            ),
+            "geomean_refinement_gain_vs_r0": _mean_values(
+                [p_rl.get("geomean_refinement_gain_vs_r0"), c_rl.get("geomean_refinement_gain_vs_r0")], 5
+            ),
+            "effective_geomean_speedup_vs_halo_best_all": _mean_values(
+                [
+                    p_rl.get("effective_geomean_speedup_vs_halo_best_all"),
+                    c_rl.get("effective_geomean_speedup_vs_halo_best_all"),
+                ],
+                5,
+            ),
             "pass_rate": _mean_values([p_rl.get("pass_rate"), c_rl.get("pass_rate")], 4),
             "fast_at_1_0": _mean_values([p_rl.get("fast_at_1_0"), c_rl.get("fast_at_1_0")], 4),
             "fast_at_1_2": _mean_values([p_rl.get("fast_at_1_2"), c_rl.get("fast_at_1_2")], 4),
@@ -311,6 +388,27 @@ def _compute_group_factorial(
             ),
             "geomean_speedup_passing": _diff(
                 p_rl.get("geomean_speedup_passing"), c_rl.get("geomean_speedup_passing"), 5
+            ),
+            "effective_geomean_speedup_vs_halo_default_all": _diff(
+                p_rl.get("effective_geomean_speedup_vs_halo_default_all"),
+                c_rl.get("effective_geomean_speedup_vs_halo_default_all"),
+                5,
+            ),
+            "geomean_speedup_vs_halo_default_passing": _diff(
+                p_rl.get("geomean_speedup_vs_halo_default_passing"),
+                c_rl.get("geomean_speedup_vs_halo_default_passing"),
+                5,
+            ),
+            "beat_halo_default_rate": _diff(
+                p_rl.get("beat_halo_default_rate"), c_rl.get("beat_halo_default_rate"), 4
+            ),
+            "geomean_refinement_gain_vs_r0": _diff(
+                p_rl.get("geomean_refinement_gain_vs_r0"), c_rl.get("geomean_refinement_gain_vs_r0"), 5
+            ),
+            "effective_geomean_speedup_vs_halo_best_all": _diff(
+                p_rl.get("effective_geomean_speedup_vs_halo_best_all"),
+                c_rl.get("effective_geomean_speedup_vs_halo_best_all"),
+                5,
             ),
             "pass_rate": _diff(p_rl.get("pass_rate"), c_rl.get("pass_rate"), 4),
             "fast_at_1_0": _diff(p_rl.get("fast_at_1_0"), c_rl.get("fast_at_1_0"), 4),
@@ -323,6 +421,33 @@ def _compute_group_factorial(
         backbone_tandem = {
             "effective_geomean_speedup_all": _mean_values(
                 [p_tandem.get("effective_geomean_speedup_all"), c_tandem.get("effective_geomean_speedup_all")], 5
+            ),
+            "effective_geomean_speedup_vs_halo_default_all": _mean_values(
+                [
+                    p_tandem.get("effective_geomean_speedup_vs_halo_default_all"),
+                    c_tandem.get("effective_geomean_speedup_vs_halo_default_all"),
+                ],
+                5,
+            ),
+            "geomean_speedup_vs_halo_default_passing": _mean_values(
+                [
+                    p_tandem.get("geomean_speedup_vs_halo_default_passing"),
+                    c_tandem.get("geomean_speedup_vs_halo_default_passing"),
+                ],
+                5,
+            ),
+            "beat_halo_default_rate": _mean_values(
+                [p_tandem.get("beat_halo_default_rate"), c_tandem.get("beat_halo_default_rate")], 4
+            ),
+            "geomean_refinement_gain_vs_r0": _mean_values(
+                [p_tandem.get("geomean_refinement_gain_vs_r0"), c_tandem.get("geomean_refinement_gain_vs_r0")], 5
+            ),
+            "effective_geomean_speedup_vs_halo_best_all": _mean_values(
+                [
+                    p_tandem.get("effective_geomean_speedup_vs_halo_best_all"),
+                    c_tandem.get("effective_geomean_speedup_vs_halo_best_all"),
+                ],
+                5,
             ),
             "frontier_tokens_saved_pct": _mean_values(
                 [p_tandem.get("frontier_tokens_saved_pct"), c_tandem.get("frontier_tokens_saved_pct")], 2
@@ -341,6 +466,61 @@ def _compute_group_factorial(
         frontier_main_effect = {
             "effective_geomean_speedup_all": _mean_values(
                 [_diff(_get_effective_geomean(p_cells[k]), _get_effective_geomean(c_cells[k]), 8) for k in cell_keys],
+                5,
+            ),
+            "effective_geomean_speedup_vs_halo_default_all": _mean_values(
+                [
+                    _diff(
+                        _get_float(p_cells[k], "effective_geomean_speedup_vs_halo_default_all"),
+                        _get_float(c_cells[k], "effective_geomean_speedup_vs_halo_default_all"),
+                        8,
+                    )
+                    for k in cell_keys
+                ],
+                5,
+            ),
+            "geomean_speedup_vs_halo_default_passing": _mean_values(
+                [
+                    _diff(
+                        _get_float(p_cells[k], "geomean_speedup_vs_halo_default_passing"),
+                        _get_float(c_cells[k], "geomean_speedup_vs_halo_default_passing"),
+                        8,
+                    )
+                    for k in cell_keys
+                ],
+                5,
+            ),
+            "beat_halo_default_rate": _mean_values(
+                [
+                    _diff(
+                        _get_float(p_cells[k], "beat_halo_default_rate"),
+                        _get_float(c_cells[k], "beat_halo_default_rate"),
+                        8,
+                    )
+                    for k in cell_keys
+                ],
+                4,
+            ),
+            "geomean_refinement_gain_vs_r0": _mean_values(
+                [
+                    _diff(
+                        _get_float(p_cells[k], "geomean_refinement_gain_vs_r0"),
+                        _get_float(c_cells[k], "geomean_refinement_gain_vs_r0"),
+                        8,
+                    )
+                    for k in cell_keys
+                ],
+                5,
+            ),
+            "effective_geomean_speedup_vs_halo_best_all": _mean_values(
+                [
+                    _diff(
+                        _get_float(p_cells[k], "effective_geomean_speedup_vs_halo_best_all"),
+                        _get_float(c_cells[k], "effective_geomean_speedup_vs_halo_best_all"),
+                        8,
+                    )
+                    for k in cell_keys
+                ],
                 5,
             ),
             "pass_rate": _mean_values(
@@ -869,15 +1049,6 @@ def format_factorial_2x3_markdown(factorial_summary: Mapping[str, Any]) -> str:
             ]
         )
 
-    lines.extend(
-        [
-            "### 2×3 Matrix (Frontier × Local Arm)",
-            "",
-            "| Frontier | Local Arm | Eff-Geo | Pass-Geo | Pass Rate | Fast@1.0 | Mean USD | Frontier Tok Saved % | WC Clean |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-        ]
-    )
-
     cohorts = active_group.get("cohorts") if isinstance(active_group.get("cohorts"), Mapping) else {}
     cohort_specs = (
         ("primary", primary_label),
@@ -887,6 +1058,50 @@ def format_factorial_2x3_markdown(factorial_summary: Mapping[str, Any]) -> str:
         ("alone", "Alone"),
         ("plus_base", "+Inkling Base"),
         ("plus_ft", "+KernelForge FT"),
+    )
+
+    has_halo_best = False
+    for cohort_key, _ in cohort_specs:
+        cohort = cohorts.get(cohort_key) if isinstance(cohorts.get(cohort_key), Mapping) else {}
+        cells = cohort.get("cells") if isinstance(cohort.get("cells"), Mapping) else {}
+        for cell_key, _ in arm_slots:
+            cell = cells.get(cell_key)
+            if isinstance(cell, Mapping) and _get_float(cell, "effective_geomean_speedup_vs_halo_best_all") is not None:
+                has_halo_best = True
+                break
+        if has_halo_best:
+            break
+
+    header_cols = [
+        "Frontier",
+        "Local Arm",
+        "Eff-Geo (vs Compiled)",
+        "vs Halo Default",
+        "Beat Default",
+        "R0→Best Gain",
+    ]
+    if has_halo_best:
+        header_cols.extend(["vs Halo Best", "Beat Halo Best"])
+    header_cols.extend(
+        [
+            "Pass-Geo",
+            "Pass Rate",
+            "Fast@1.0",
+            "Mean USD",
+            "Frontier Tok Saved %",
+            "WC Clean",
+        ]
+    )
+    align_cols = ["---", "---", *(["---:"] * (len(header_cols) - 2))]
+    num_metric_cols = len(header_cols) - 2
+
+    lines.extend(
+        [
+            "### 2×3 Matrix (Frontier × Local Arm)",
+            "",
+            "| " + " | ".join(header_cols) + " |",
+            "| " + " | ".join(align_cols) + " |",
+        ]
     )
 
     for cohort_key, default_label in cohort_specs:
@@ -901,7 +1116,7 @@ def format_factorial_2x3_markdown(factorial_summary: Mapping[str, Any]) -> str:
         for cell_key, arm_label in arm_slots:
             cell = cells.get(cell_key)
             if not isinstance(cell, Mapping):
-                lines.append(f"| {f_label} | {arm_label} | — | — | — | — | — | — | — |")
+                lines.append("| " + " | ".join([f_label, arm_label, *(["—"] * num_metric_cols)]) + " |")
                 continue
             if cell_key == "alone":
                 tok_saved: float | None = 0.0
@@ -917,23 +1132,32 @@ def format_factorial_2x3_markdown(factorial_summary: Mapping[str, Any]) -> str:
                     if tandem_base is not None
                     else _get_float(cell, "frontier_tokens_saved_pct")
                 )
-            lines.append(
-                "| "
-                + " | ".join(
+            row_vals = [
+                f_label,
+                arm_label,
+                _fmt_speedup(_get_effective_geomean(cell)),
+                _fmt_speedup(_get_float(cell, "effective_geomean_speedup_vs_halo_default_all")),
+                _fmt_rate(_get_float(cell, "beat_halo_default_rate")),
+                _fmt_speedup(_get_float(cell, "geomean_refinement_gain_vs_r0")),
+            ]
+            if has_halo_best:
+                row_vals.extend(
                     [
-                        f_label,
-                        arm_label,
-                        _fmt_speedup(_get_effective_geomean(cell)),
-                        _fmt_speedup(_get_passing_geomean(cell)),
-                        _fmt_rate(_get_pass_rate(cell)),
-                        _fmt_rate(_get_float(cell, "fast_at_1_0")),
-                        _fmt_usd(_get_mean_all_in_usd(cell)),
-                        _fmt_pct(tok_saved),
-                        _fmt_rate(_get_wc_clean_rate(cell)),
+                        _fmt_speedup(_get_float(cell, "effective_geomean_speedup_vs_halo_best_all")),
+                        _fmt_rate(_get_float(cell, "beat_halo_best_rate")),
                     ]
                 )
-                + " |"
+            row_vals.extend(
+                [
+                    _fmt_speedup(_get_passing_geomean(cell)),
+                    _fmt_rate(_get_pass_rate(cell)),
+                    _fmt_rate(_get_float(cell, "fast_at_1_0")),
+                    _fmt_usd(_get_mean_all_in_usd(cell)),
+                    _fmt_pct(tok_saved),
+                    _fmt_rate(_get_wc_clean_rate(cell)),
+                ]
             )
+            lines.append("| " + " | ".join(row_vals) + " |")
 
     mei = (
         active_group.get("main_effects_and_interaction")
@@ -945,16 +1169,29 @@ def format_factorial_2x3_markdown(factorial_summary: Mapping[str, Any]) -> str:
     frontier_me = mei.get("frontier_main_effect_primary_minus_compare")
     interaction = mei.get("frontier_x_rl_interaction")
 
+    def _append_extra_deltas(base_line: str, effect_map: Mapping[str, Any]) -> str:
+        extras: list[str] = []
+        hd_delta = _get_float(effect_map, "effective_geomean_speedup_vs_halo_default_all")
+        if hd_delta is not None:
+            extras.append(f"vs Halo Default {_fmt_delta_speedup(hd_delta)}")
+        rg_delta = _get_float(effect_map, "geomean_refinement_gain_vs_r0")
+        if rg_delta is not None:
+            extras.append(f"R0→Best Gain {_fmt_delta_speedup(rg_delta)}")
+        return f"{base_line}, {', '.join(extras)}" if extras else base_line
+
     lines.extend(["", "### Main Effects & Interaction", ""])
 
     if isinstance(rl_lift, Mapping):
         lines.append(
-            "- **Backbone-Averaged RL Lift (FT − Base)**: "
-            f"Eff-Geo {_fmt_delta_speedup(_get_float(rl_lift, 'effective_geomean_speedup_all'))}, "
-            f"Pass-Geo {_fmt_delta_speedup(_get_float(rl_lift, 'geomean_speedup_passing'))}, "
-            f"Pass Rate {_fmt_delta_pp(_get_float(rl_lift, 'pass_rate'))}, "
-            f"Fast@1.0 {_fmt_delta_pp(_get_float(rl_lift, 'fast_at_1_0'))}, "
-            f"Fast@1.2 {_fmt_delta_pp(_get_float(rl_lift, 'fast_at_1_2'))}"
+            _append_extra_deltas(
+                "- **Backbone-Averaged RL Lift (FT − Base)**: "
+                f"Eff-Geo {_fmt_delta_speedup(_get_float(rl_lift, 'effective_geomean_speedup_all'))}, "
+                f"Pass-Geo {_fmt_delta_speedup(_get_float(rl_lift, 'geomean_speedup_passing'))}, "
+                f"Pass Rate {_fmt_delta_pp(_get_float(rl_lift, 'pass_rate'))}, "
+                f"Fast@1.0 {_fmt_delta_pp(_get_float(rl_lift, 'fast_at_1_0'))}, "
+                f"Fast@1.2 {_fmt_delta_pp(_get_float(rl_lift, 'fast_at_1_2'))}",
+                rl_lift,
+            )
         )
     else:
         lines.append(
@@ -963,11 +1200,14 @@ def format_factorial_2x3_markdown(factorial_summary: Mapping[str, Any]) -> str:
 
     if isinstance(tandem_sav, Mapping):
         lines.append(
-            "- **Backbone-Averaged Tandem Savings (FT vs Alone)**: "
-            f"Eff-Geo {_fmt_delta_speedup(_get_float(tandem_sav, 'effective_geomean_speedup_all'))}, "
-            f"Frontier Tok Saved {_fmt_pct(_get_float(tandem_sav, 'frontier_tokens_saved_pct'))}, "
-            f"Cost Reduction {_fmt_mult(_get_float(tandem_sav, 'cost_reduction_multiplier'))}, "
-            f"Pass Rate {_fmt_delta_pp(_get_float(tandem_sav, 'pass_rate'))}"
+            _append_extra_deltas(
+                "- **Backbone-Averaged Tandem Savings (FT vs Alone)**: "
+                f"Eff-Geo {_fmt_delta_speedup(_get_float(tandem_sav, 'effective_geomean_speedup_all'))}, "
+                f"Frontier Tok Saved {_fmt_pct(_get_float(tandem_sav, 'frontier_tokens_saved_pct'))}, "
+                f"Cost Reduction {_fmt_mult(_get_float(tandem_sav, 'cost_reduction_multiplier'))}, "
+                f"Pass Rate {_fmt_delta_pp(_get_float(tandem_sav, 'pass_rate'))}",
+                tandem_sav,
+            )
         )
     else:
         lines.append(
@@ -976,10 +1216,13 @@ def format_factorial_2x3_markdown(factorial_summary: Mapping[str, Any]) -> str:
 
     if isinstance(frontier_me, Mapping):
         lines.append(
-            "- **Frontier Main Effect (Primary − Compare)**: "
-            f"Eff-Geo {_fmt_delta_speedup(_get_float(frontier_me, 'effective_geomean_speedup_all'))}, "
-            f"Pass Rate {_fmt_delta_pp(_get_float(frontier_me, 'pass_rate'))}, "
-            f"Mean USD {_fmt_delta_usd(_get_float(frontier_me, 'mean_all_in_usd'))}"
+            _append_extra_deltas(
+                "- **Frontier Main Effect (Primary − Compare)**: "
+                f"Eff-Geo {_fmt_delta_speedup(_get_float(frontier_me, 'effective_geomean_speedup_all'))}, "
+                f"Pass Rate {_fmt_delta_pp(_get_float(frontier_me, 'pass_rate'))}, "
+                f"Mean USD {_fmt_delta_usd(_get_float(frontier_me, 'mean_all_in_usd'))}",
+                frontier_me,
+            )
         )
     else:
         lines.append(
@@ -988,11 +1231,14 @@ def format_factorial_2x3_markdown(factorial_summary: Mapping[str, Any]) -> str:
 
     if isinstance(interaction, Mapping):
         lines.append(
-            "- **Frontier × RL Interaction ((B − C) − (E − F))**: "
-            f"Eff-Geo {_fmt_delta_speedup(_get_float(interaction, 'effective_geomean_speedup_all'))}, "
-            f"Pass-Geo {_fmt_delta_speedup(_get_float(interaction, 'geomean_speedup_passing'))}, "
-            f"Pass Rate {_fmt_delta_pp(_get_float(interaction, 'pass_rate'))}, "
-            f"Fast@1.0 {_fmt_delta_pp(_get_float(interaction, 'fast_at_1_0'))}"
+            _append_extra_deltas(
+                "- **Frontier × RL Interaction ((B − C) − (E − F))**: "
+                f"Eff-Geo {_fmt_delta_speedup(_get_float(interaction, 'effective_geomean_speedup_all'))}, "
+                f"Pass-Geo {_fmt_delta_speedup(_get_float(interaction, 'geomean_speedup_passing'))}, "
+                f"Pass Rate {_fmt_delta_pp(_get_float(interaction, 'pass_rate'))}, "
+                f"Fast@1.0 {_fmt_delta_pp(_get_float(interaction, 'fast_at_1_0'))}",
+                interaction,
+            )
         )
     else:
         lines.append(

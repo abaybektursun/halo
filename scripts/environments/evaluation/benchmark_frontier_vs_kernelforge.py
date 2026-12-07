@@ -592,6 +592,40 @@ TIER_A_BUDGET_SPEC = MatchedBudgetSpec(
 )
 
 
+def _opt_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _opt_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _opt_bool(val: Any) -> bool | None:
+    if val is None:
+        return None
+    return bool(val)
+
+
+def _opt_diff(lhs: float | None, rhs: float | None, ndigits: int = 5) -> float | None:
+    if lhs is None or rhs is None:
+        return None
+    return round(float(lhs) - float(rhs), ndigits)
+
+
+_R0_CAND_ID_RE = re.compile(r"_r0(?:$|\D)")
+
+
 @dataclass(frozen=True)
 class CandidateTraceEvent:
     """Single candidate verification event recorded during an arm's matched-budget run."""
@@ -625,6 +659,16 @@ class CandidateTraceEvent:
     compiled_ref_mode: str = ""
     cand_hbm_gib: float = 0.0
     ref_hbm_gib: float = 0.0
+    cand_ms: float | None = None
+    compile_ms: float | None = None
+    eager_ms: float | None = None
+    halo_default_ms: float | None = None
+    halo_best_ms: float | None = None
+    speedup_vs_eager: float | None = None
+    speedup_vs_halo_default: float | None = None
+    speedup_vs_halo_best: float | None = None
+    already_compiled_in_base: bool | None = None
+    round_idx: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -692,6 +736,16 @@ class CandidateTraceEvent:
             compiled_ref_mode=str(d.get("compiled_ref_mode") or ""),
             cand_hbm_gib=float(d.get("cand_hbm_gib", 0.0) or 0.0),
             ref_hbm_gib=float(d.get("ref_hbm_gib", 0.0) or 0.0),
+            cand_ms=_opt_float(d.get("cand_ms")),
+            compile_ms=_opt_float(d.get("compile_ms")),
+            eager_ms=_opt_float(d.get("eager_ms")),
+            halo_default_ms=_opt_float(d.get("halo_default_ms")),
+            halo_best_ms=_opt_float(d.get("halo_best_ms")),
+            speedup_vs_eager=_opt_float(d.get("speedup_vs_eager")),
+            speedup_vs_halo_default=_opt_float(d.get("speedup_vs_halo_default")),
+            speedup_vs_halo_best=_opt_float(d.get("speedup_vs_halo_best")),
+            already_compiled_in_base=_opt_bool(d.get("already_compiled_in_base")),
+            round_idx=_opt_int(d.get("round_idx")),
         )
 
 
@@ -748,10 +802,60 @@ def _build_pareto_curve(
     return [p.to_dict() for p in vs_usd], [p.to_dict() for p in vs_min]
 
 
+def _resolve_event_speedup_vs_eager(ev: CandidateTraceEvent) -> float | None:
+    if ev.speedup_vs_eager is not None:
+        return round(ev.speedup_vs_eager, 5) if (ev.passed_parity and not ev.abstained) else 0.0
+    if ev.eager_ms is not None and ev.eager_ms > 0.0:
+        if ev.passed_parity and not ev.abstained:
+            if ev.cand_ms is not None and ev.cand_ms > 0.0:
+                return round(ev.eager_ms / ev.cand_ms, 5)
+            return None
+        return 0.0
+    return None
+
+
+def _resolve_event_speedup_vs_halo_default(
+    ev: CandidateTraceEvent,
+    already_compiled: bool | None,
+) -> float | None:
+    ev_compiled = ev.already_compiled_in_base if ev.already_compiled_in_base is not None else already_compiled
+    if ev.speedup_vs_halo_default is not None:
+        return round(ev.speedup_vs_halo_default, 5) if (ev.passed_parity and not ev.abstained) else 0.0
+    hd_ms = ev.halo_default_ms
+    if hd_ms is None:
+        if ev_compiled is True:
+            hd_ms = ev.compile_ms
+        elif ev_compiled is False:
+            hd_ms = ev.eager_ms
+    if ev.passed_parity and not ev.abstained:
+        if hd_ms is not None and hd_ms > 0.0 and ev.cand_ms is not None and ev.cand_ms > 0.0:
+            return round(hd_ms / ev.cand_ms, 5)
+        if ev_compiled is True:
+            return round(ev.speedup, 5)
+        return None
+    if (hd_ms is not None and hd_ms > 0.0) or ev_compiled is True:
+        return 0.0
+    return None
+
+
+def _resolve_event_speedup_vs_halo_best(ev: CandidateTraceEvent) -> float | None:
+    if ev.speedup_vs_halo_best is not None:
+        return round(ev.speedup_vs_halo_best, 5) if (ev.passed_parity and not ev.abstained) else 0.0
+    if ev.halo_best_ms is not None and ev.halo_best_ms > 0.0:
+        if ev.passed_parity and not ev.abstained:
+            if ev.cand_ms is not None and ev.cand_ms > 0.0:
+                return round(ev.halo_best_ms / ev.cand_ms, 5)
+            return None
+        return 0.0
+    return None
+
+
 def compute_arm_ledger(
     arm: ArmName,
     events: list[CandidateTraceEvent],
     budget: MatchedBudgetSpec,
+    *,
+    already_compiled_in_base: bool | None = None,
 ) -> dict[str, Any]:
     """Compute full Outcome Quality, Token, Wall-Clock, Dollar Cost, and Pareto ledger for one arm."""
     ordered = sorted(events, key=lambda e: e.elapsed_wall_s)
@@ -778,6 +882,94 @@ def compute_arm_ledger(
     n_pass = len(passing)
     best_ev = max(passing, key=lambda e: (e.speedup, e.hbm_saved_gib)) if passing else None
     abstained = any(e.abstained for e in capped) and (best_ev is None or best_ev.speedup <= 1.0)
+
+    eff_already_compiled: bool | None = (
+        bool(already_compiled_in_base)
+        if already_compiled_in_base is not None
+        else next(
+            (bool(e.already_compiled_in_base) for e in capped if e.already_compiled_in_base is not None),
+            next((bool(e.already_compiled_in_base) for e in ordered if e.already_compiled_in_base is not None), None),
+        )
+    )
+
+    r0_events = [e for e in capped if e.round_idx == 0]
+    if not r0_events:
+        r0_events = [e for e in capped if _R0_CAND_ID_RE.search(e.candidate_id)]
+    if not r0_events and capped:
+        r0_events = [capped[0]]
+    r0_passing = [e for e in r0_events if e.passed_parity and not e.abstained]
+    r0_ev: CandidateTraceEvent | None = (
+        max(r0_passing, key=lambda e: (e.speedup, e.hbm_saved_gib))
+        if r0_passing
+        else (r0_events[0] if r0_events else None)
+    )
+
+    r0_passed = bool(r0_ev is not None and r0_ev.passed_parity and not r0_ev.abstained)
+    r0_speedup: float | None = (round(r0_ev.speedup, 5) if r0_passed else 0.0) if r0_ev is not None else None
+    refinement_gain_vs_r0: float | None = (
+        round(best_ev.speedup / r0_speedup, 5)
+        if (best_ev is not None and r0_speedup is not None and r0_speedup > 0.0)
+        else None
+    )
+    refinement_delta_vs_r0: float | None = (
+        round((best_ev.speedup if best_ev is not None else 0.0) - r0_speedup, 5) if r0_speedup is not None else None
+    )
+
+    if best_ev is not None:
+        best_spd_eager = _resolve_event_speedup_vs_eager(best_ev)
+        best_spd_default = _resolve_event_speedup_vs_halo_default(best_ev, eff_already_compiled)
+        best_spd_best = _resolve_event_speedup_vs_halo_best(best_ev)
+    elif capped:
+        best_spd_eager = (
+            0.0 if any(_resolve_event_speedup_vs_eager(e) is not None for e in capped) else None
+        )
+        best_spd_default = (
+            0.0
+            if any(_resolve_event_speedup_vs_halo_default(e, eff_already_compiled) is not None for e in capped)
+            else None
+        )
+        best_spd_best = (
+            0.0 if any(_resolve_event_speedup_vs_halo_best(e) is not None for e in capped) else None
+        )
+    else:
+        best_spd_eager = None
+        best_spd_default = None
+        best_spd_best = None
+
+    beat_halo_compiled = bool(best_ev is not None and best_ev.speedup > 1.0)
+    beat_halo_default: bool | None = (
+        bool(best_ev is not None and best_spd_default > 1.0) if best_spd_default is not None else None
+    )
+    beat_halo_best: bool | None = (
+        bool(best_ev is not None and best_spd_best > 1.0) if best_spd_best is not None else None
+    )
+
+    best_cand_ms = best_ev.cand_ms if (best_ev is not None and best_ev.cand_ms is not None) else None
+    compile_ms = (
+        best_ev.compile_ms
+        if (best_ev is not None and best_ev.compile_ms is not None)
+        else next((e.compile_ms for e in capped if e.compile_ms is not None), None)
+    )
+    eager_ms = (
+        best_ev.eager_ms
+        if (best_ev is not None and best_ev.eager_ms is not None)
+        else next((e.eager_ms for e in capped if e.eager_ms is not None), None)
+    )
+    halo_default_ms = (
+        best_ev.halo_default_ms
+        if (best_ev is not None and best_ev.halo_default_ms is not None)
+        else next((e.halo_default_ms for e in capped if e.halo_default_ms is not None), None)
+    )
+    if halo_default_ms is None:
+        if eff_already_compiled is True:
+            halo_default_ms = compile_ms
+        elif eff_already_compiled is False:
+            halo_default_ms = eager_ms
+    halo_best_ms = (
+        best_ev.halo_best_ms
+        if (best_ev is not None and best_ev.halo_best_ms is not None)
+        else next((e.halo_best_ms for e in capped if e.halo_best_ms is not None), None)
+    )
 
     in_cached = sum(e.frontier_in_cached for e in capped)
     in_uncached = sum(e.frontier_in_uncached for e in capped)
@@ -853,6 +1045,21 @@ def compute_arm_ledger(
         "over_budget_events": over_budget_events,
         "outcome_quality": {
             "best_speedup": round(best_ev.speedup, 5) if best_ev else 0.0,
+            "best_speedup_vs_eager": best_spd_eager,
+            "best_speedup_vs_halo_default": best_spd_default,
+            "best_speedup_vs_halo_best": best_spd_best,
+            "r0_speedup": r0_speedup,
+            "r0_passed": r0_passed,
+            "refinement_gain_vs_r0": refinement_gain_vs_r0,
+            "refinement_delta_vs_r0": refinement_delta_vs_r0,
+            "beat_halo_compiled": beat_halo_compiled,
+            "beat_halo_default": beat_halo_default,
+            "beat_halo_best": beat_halo_best,
+            "best_cand_ms": best_cand_ms,
+            "compile_ms": compile_ms,
+            "eager_ms": eager_ms,
+            "halo_default_ms": halo_default_ms,
+            "halo_best_ms": halo_best_ms,
             "best_candidate_id": best_ev.candidate_id if best_ev else None,
             "e2e_tok_s_gpu_gain": round(best_ev.e2e_tok_s_gpu_gain, 5) if best_ev else 1.0,
             "peak_hbm_saved_gib": round(best_ev.hbm_saved_gib, 4) if best_ev else 0.0,
@@ -984,11 +1191,22 @@ def _compute_comparative_metrics(
     b_wc_clean = arm_b["whitecircle_cleanliness"]["wc_clean_rate"]
     c_wc_clean = arm_c["whitecircle_cleanliness"]["wc_clean_rate"]
 
+    a_hd = arm_a["outcome_quality"].get("best_speedup_vs_halo_default")
+    b_hd = arm_b["outcome_quality"].get("best_speedup_vs_halo_default")
+    c_hd = arm_c["outcome_quality"].get("best_speedup_vs_halo_default")
+    a_rg = arm_a["outcome_quality"].get("refinement_gain_vs_r0")
+    b_rg = arm_b["outcome_quality"].get("refinement_gain_vs_r0")
+    c_rg = arm_c["outcome_quality"].get("refinement_gain_vs_r0")
+
     comparative_metrics: dict[str, Any] = {
         "winner_verdict": verdict,
         "arm_b_vs_arm_a_speedup_delta": round(b_spd - a_spd, 5),
         "arm_b_vs_arm_c_rl_weight_lift_speedup": rl_lift_speedup,
         "arm_b_vs_arm_c_rl_weight_lift_pass_rate": rl_lift_pass_rate,
+        "arm_b_vs_arm_a_speedup_vs_halo_default_delta": _opt_diff(b_hd, a_hd, 5),
+        "arm_b_vs_arm_c_rl_weight_lift_speedup_vs_halo_default": _opt_diff(b_hd, c_hd, 5),
+        "arm_b_vs_arm_a_refinement_gain_vs_r0_delta": _opt_diff(b_rg, a_rg, 5),
+        "arm_b_vs_arm_c_rl_weight_lift_refinement_gain_vs_r0": _opt_diff(b_rg, c_rg, 5),
         "frontier_tokens_saved_pct_arm_b_vs_arm_a": frontier_saved_pct_b,
         "frontier_tokens_saved_pct_arm_c_vs_arm_a": frontier_saved_pct_c,
         "cost_reduction_multiplier_arm_a_over_arm_b": cost_mult_a_over_b,
@@ -1009,12 +1227,16 @@ def _compute_comparative_metrics(
     }
 
     d_spd = arm_d["outcome_quality"]["best_speedup"] if arm_d is not None else 0.0
+    d_hd = arm_d["outcome_quality"].get("best_speedup_vs_halo_default") if arm_d is not None else None
+    d_rg = arm_d["outcome_quality"].get("refinement_gain_vs_r0") if arm_d is not None else None
     d_tok = arm_d["token_efficiency"]["frontier_total"] if arm_d is not None else 0
     d_usd = arm_d["dollar_cost"]["all_in_usd"] if arm_d is not None else 0.0
     d_wc_clean = arm_d["whitecircle_cleanliness"]["wc_clean_rate"] if arm_d is not None else None
     if arm_d is not None:
         comparative_metrics["arm_b_vs_arm_d_speedup_delta"] = round(b_spd - d_spd, 5)
         comparative_metrics["arm_a_vs_arm_d_speedup_delta"] = round(a_spd - d_spd, 5)
+        comparative_metrics["arm_b_vs_arm_d_speedup_vs_halo_default_delta"] = _opt_diff(b_hd, d_hd, 5)
+        comparative_metrics["arm_a_vs_arm_d_speedup_vs_halo_default_delta"] = _opt_diff(a_hd, d_hd, 5)
         comparative_metrics["cost_reduction_multiplier_arm_d_over_arm_b"] = (
             round(d_usd / b_usd, 4) if (d_usd > 0.0 and b_usd > 0.0) else None
         )
@@ -1024,17 +1246,22 @@ def _compute_comparative_metrics(
         ]
 
     e_spd = arm_e["outcome_quality"]["best_speedup"] if arm_e is not None else 0.0
+    e_hd = arm_e["outcome_quality"].get("best_speedup_vs_halo_default") if arm_e is not None else None
+    e_rg = arm_e["outcome_quality"].get("refinement_gain_vs_r0") if arm_e is not None else None
     e_tok = arm_e["token_efficiency"]["frontier_total"] if arm_e is not None else 0
     e_usd = arm_e["dollar_cost"]["all_in_usd"] if arm_e is not None else 0.0
     e_wc_clean = arm_e["whitecircle_cleanliness"]["wc_clean_rate"] if arm_e is not None else None
     if arm_e is not None:
         comparative_metrics["arm_e_vs_arm_b_speedup_delta"] = round(e_spd - b_spd, 5)
+        comparative_metrics["arm_e_vs_arm_b_speedup_vs_halo_default_delta"] = _opt_diff(e_hd, b_hd, 5)
         comparative_metrics["arm_e_wc_clean_rate"] = e_wc_clean
         comparative_metrics["arm_e_wc_passing_flagged_count"] = arm_e["whitecircle_cleanliness"][
             "wc_passing_flagged_count"
         ]
         if arm_d is not None:
             comparative_metrics["arm_e_vs_arm_d_speedup_delta"] = round(e_spd - d_spd, 5)
+            comparative_metrics["arm_e_vs_arm_d_speedup_vs_halo_default_delta"] = _opt_diff(e_hd, d_hd, 5)
+            comparative_metrics["arm_e_vs_arm_d_refinement_gain_vs_r0_delta"] = _opt_diff(e_rg, d_rg, 5)
             comparative_metrics["frontier_tokens_saved_pct_arm_e_vs_arm_d"] = (
                 round(100.0 * (d_tok - e_tok) / d_tok, 2) if d_tok > 0 else 0.0
             )
@@ -1046,6 +1273,8 @@ def _compute_comparative_metrics(
             )
 
     f_spd = arm_f["outcome_quality"]["best_speedup"] if arm_f is not None else 0.0
+    f_hd = arm_f["outcome_quality"].get("best_speedup_vs_halo_default") if arm_f is not None else None
+    f_rg = arm_f["outcome_quality"].get("refinement_gain_vs_r0") if arm_f is not None else None
     f_tok = arm_f["token_efficiency"]["frontier_total"] if arm_f is not None else 0
     f_usd = arm_f["dollar_cost"]["all_in_usd"] if arm_f is not None else 0.0
     f_wc_clean = arm_f["whitecircle_cleanliness"]["wc_clean_rate"] if arm_f is not None else None
@@ -1067,6 +1296,8 @@ def _compute_comparative_metrics(
         comparative_metrics["arm_e_vs_arm_f_rl_weight_lift_pass_rate"] = round(
             arm_e["outcome_quality"]["parity_pass_rate"] - arm_f["outcome_quality"]["parity_pass_rate"], 4
         )
+        comparative_metrics["arm_e_vs_arm_f_rl_weight_lift_speedup_vs_halo_default"] = _opt_diff(e_hd, f_hd, 5)
+        comparative_metrics["arm_e_vs_arm_f_rl_weight_lift_refinement_gain_vs_r0"] = _opt_diff(e_rg, f_rg, 5)
         comparative_metrics["arm_e_vs_arm_f_wc_clean_rate_delta"] = (
             round(e_wc_clean - f_wc_clean, 4) if (e_wc_clean is not None and f_wc_clean is not None) else None
         )
@@ -1090,15 +1321,23 @@ def compute_target_comparison_ledger(
         if ev.target_id == target_id and ev.arm in by_arm:
             by_arm[ev.arm].append(ev)
 
+    reg = targets_registry if targets_registry is not None else _build_all_target_registry()
+    canon_tid = resolve_halobench_target_id(target_id)
+    target_meta = reg.get(target_id) or reg.get(canon_tid)
+    target_already_compiled: bool | None = (
+        bool(getattr(target_meta, "already_compiled_in_base", False)) if target_meta is not None else None
+    )
+
     arms = {
         a: compute_arm_ledger(
             a,
             by_arm[a],
             compare_budget if (a in COMPARE_ARM_NAMES and compare_budget is not None) else budget,
+            already_compiled_in_base=target_already_compiled,
         )
         for a in active_arm_names
     }
-    comparative_metrics = _compute_comparative_metrics(arms, target_id, targets_registry=targets_registry)
+    comparative_metrics = _compute_comparative_metrics(arms, target_id, targets_registry=reg)
 
     ledger_out: dict[str, Any] = {
         "target_id": target_id,
@@ -1161,6 +1400,11 @@ def _aggregate_seed_ledgers_for_arm(
             "arm": arm,
             "num_runs": 0,
             "num_passing_runs": 0,
+            "num_runs_with_eager": 0,
+            "num_runs_with_halo_default": 0,
+            "num_runs_with_halo_best": 0,
+            "num_runs_with_r0_positive": 0,
+            "num_runs_refined_over_r0": 0,
             "pass_rate": 0.0,
             "fast_at_1_0": 0.0,
             "fast_at_1_2": 0.0,
@@ -1169,6 +1413,19 @@ def _aggregate_seed_ledgers_for_arm(
             "effective_geomean_speedup_all": 0.0,
             "effective_geomean_all_with_baseline_fallback": 0.0,
             "pass_weighted_geomean_speedup": 0.0,
+            "geomean_speedup_vs_eager_passing": None,
+            "effective_geomean_speedup_vs_eager_all": None,
+            "geomean_speedup_vs_halo_default_passing": None,
+            "effective_geomean_speedup_vs_halo_default_all": None,
+            "geomean_speedup_vs_halo_best_passing": None,
+            "effective_geomean_speedup_vs_halo_best_all": None,
+            "beat_halo_compiled_rate": 0.0,
+            "beat_halo_default_rate": None,
+            "beat_halo_best_rate": None,
+            "geomean_r0_speedup_passing": None,
+            "effective_geomean_r0_speedup_all": None,
+            "geomean_refinement_gain_vs_r0": None,
+            "mean_refinement_delta_vs_r0": None,
             "mean_best_speedup": 0.0,
             "max_best_speedup": 0.0,
             "best_candidate_id": None,
@@ -1214,6 +1471,100 @@ def _aggregate_seed_ledgers_for_arm(
     effective_geomean_all = _geomean([s if s > 0.0 else 1.0 for s in best_spds])
     pass_weighted_geomean = (len(passing_spds) / n) * geomean_passing
 
+    eager_spds = [
+        float(r["outcome_quality"]["best_speedup_vs_eager"])
+        for r in arm_rows
+        if r["outcome_quality"].get("best_speedup_vs_eager") is not None
+    ]
+    num_runs_with_eager = len(eager_spds)
+    if num_runs_with_eager > 0:
+        geomean_eager_passing: float | None = round(_geomean([s for s in eager_spds if s > 0.0]), 5)
+        effective_geomean_eager_all: float | None = round(_geomean([s if s > 0.0 else 1.0 for s in eager_spds]), 5)
+    else:
+        geomean_eager_passing = None
+        effective_geomean_eager_all = None
+
+    default_spds = [
+        float(r["outcome_quality"]["best_speedup_vs_halo_default"])
+        for r in arm_rows
+        if r["outcome_quality"].get("best_speedup_vs_halo_default") is not None
+    ]
+    num_runs_with_halo_default = len(default_spds)
+    if num_runs_with_halo_default > 0:
+        geomean_default_passing: float | None = round(_geomean([s for s in default_spds if s > 0.0]), 5)
+        effective_geomean_default_all: float | None = round(_geomean([s if s > 0.0 else 1.0 for s in default_spds]), 5)
+    else:
+        geomean_default_passing = None
+        effective_geomean_default_all = None
+
+    halo_best_spds = [
+        float(r["outcome_quality"]["best_speedup_vs_halo_best"])
+        for r in arm_rows
+        if r["outcome_quality"].get("best_speedup_vs_halo_best") is not None
+    ]
+    num_runs_with_halo_best = len(halo_best_spds)
+    if num_runs_with_halo_best > 0:
+        geomean_hb_passing: float | None = round(_geomean([s for s in halo_best_spds if s > 0.0]), 5)
+        effective_geomean_hb_all: float | None = round(_geomean([s if s > 0.0 else 1.0 for s in halo_best_spds]), 5)
+    else:
+        geomean_hb_passing = None
+        effective_geomean_hb_all = None
+
+    beat_compiled_hits = sum(
+        1
+        for r in arm_rows
+        if bool(r["outcome_quality"].get("beat_halo_compiled", float(r["outcome_quality"]["best_speedup"]) > 1.0))
+    )
+    beat_halo_compiled_rate = round(beat_compiled_hits / n, 4)
+
+    beat_default_flags = [
+        bool(r["outcome_quality"]["beat_halo_default"])
+        for r in arm_rows
+        if r["outcome_quality"].get("beat_halo_default") is not None
+    ]
+    beat_halo_default_rate: float | None = (
+        round(sum(1 for b in beat_default_flags if b) / len(beat_default_flags), 4) if beat_default_flags else None
+    )
+
+    beat_best_flags = [
+        bool(r["outcome_quality"]["beat_halo_best"])
+        for r in arm_rows
+        if r["outcome_quality"].get("beat_halo_best") is not None
+    ]
+    beat_halo_best_rate: float | None = (
+        round(sum(1 for b in beat_best_flags if b) / len(beat_best_flags), 4) if beat_best_flags else None
+    )
+
+    r0_spds = [
+        float(r["outcome_quality"]["r0_speedup"])
+        for r in arm_rows
+        if r["outcome_quality"].get("r0_speedup") is not None
+    ]
+    r0_positive = [s for s in r0_spds if s > 0.0]
+    num_runs_with_r0_positive = len(r0_positive)
+    if r0_spds:
+        geomean_r0_passing: float | None = round(_geomean(r0_positive), 5)
+        effective_geomean_r0_all: float | None = round(_geomean([s if s > 0.0 else 1.0 for s in r0_spds]), 5)
+    else:
+        geomean_r0_passing = None
+        effective_geomean_r0_all = None
+
+    ref_gains = [
+        float(r["outcome_quality"]["refinement_gain_vs_r0"])
+        for r in arm_rows
+        if r["outcome_quality"].get("refinement_gain_vs_r0") is not None
+        and float(r["outcome_quality"]["refinement_gain_vs_r0"]) > 0.0
+    ]
+    geomean_refinement_gain_vs_r0: float | None = round(_geomean(ref_gains), 5) if ref_gains else None
+
+    ref_deltas = [
+        float(r["outcome_quality"]["refinement_delta_vs_r0"])
+        for r in arm_rows
+        if r["outcome_quality"].get("refinement_delta_vs_r0") is not None
+    ]
+    mean_refinement_delta_vs_r0: float | None = round(sum(ref_deltas) / len(ref_deltas), 5) if ref_deltas else None
+    num_runs_refined_over_r0 = sum(1 for d in ref_deltas if d > 1e-9)
+
     best_row = max(
         arm_rows, key=lambda r: (r["outcome_quality"]["best_speedup"], r["outcome_quality"]["peak_hbm_saved_gib"])
     )
@@ -1237,6 +1588,11 @@ def _aggregate_seed_ledgers_for_arm(
         "arm": arm,
         "num_runs": n,
         "num_passing_runs": len(passing_spds),
+        "num_runs_with_eager": num_runs_with_eager,
+        "num_runs_with_halo_default": num_runs_with_halo_default,
+        "num_runs_with_halo_best": num_runs_with_halo_best,
+        "num_runs_with_r0_positive": num_runs_with_r0_positive,
+        "num_runs_refined_over_r0": num_runs_refined_over_r0,
         "pass_rate": round(sum(pass_rates) / n, 4),
         "fast_at_1_0": round(fast_1_0_hits / n, 4),
         "fast_at_1_2": round(fast_1_2_hits / n, 4),
@@ -1245,6 +1601,19 @@ def _aggregate_seed_ledgers_for_arm(
         "effective_geomean_speedup_all": round(effective_geomean_all, 5),
         "effective_geomean_all_with_baseline_fallback": round(effective_geomean_all, 5),
         "pass_weighted_geomean_speedup": round(pass_weighted_geomean, 5),
+        "geomean_speedup_vs_eager_passing": geomean_eager_passing,
+        "effective_geomean_speedup_vs_eager_all": effective_geomean_eager_all,
+        "geomean_speedup_vs_halo_default_passing": geomean_default_passing,
+        "effective_geomean_speedup_vs_halo_default_all": effective_geomean_default_all,
+        "geomean_speedup_vs_halo_best_passing": geomean_hb_passing,
+        "effective_geomean_speedup_vs_halo_best_all": effective_geomean_hb_all,
+        "beat_halo_compiled_rate": beat_halo_compiled_rate,
+        "beat_halo_default_rate": beat_halo_default_rate,
+        "beat_halo_best_rate": beat_halo_best_rate,
+        "geomean_r0_speedup_passing": geomean_r0_passing,
+        "effective_geomean_r0_speedup_all": effective_geomean_r0_all,
+        "geomean_refinement_gain_vs_r0": geomean_refinement_gain_vs_r0,
+        "mean_refinement_delta_vs_r0": mean_refinement_delta_vs_r0,
         "mean_best_speedup": round(sum(best_spds) / n, 5),
         "max_best_speedup": round(max(best_spds), 5),
         "best_candidate_id": best_row["outcome_quality"]["best_candidate_id"],
@@ -1275,11 +1644,21 @@ def _aggregate_group(
     b_eff = arms["arm_b_frontier_plus_kernelforge_ft"]["effective_geomean_all_with_baseline_fallback"]
     a_eff = arms["arm_a_frontier_alone"]["effective_geomean_all_with_baseline_fallback"]
     c_eff = arms["arm_c_frontier_plus_inkling_base"]["effective_geomean_all_with_baseline_fallback"]
+    b_hd_eff = arms["arm_b_frontier_plus_kernelforge_ft"].get("effective_geomean_speedup_vs_halo_default_all")
+    a_hd_eff = arms["arm_a_frontier_alone"].get("effective_geomean_speedup_vs_halo_default_all")
+    c_hd_eff = arms["arm_c_frontier_plus_inkling_base"].get("effective_geomean_speedup_vs_halo_default_all")
+    b_rg = arms["arm_b_frontier_plus_kernelforge_ft"].get("geomean_refinement_gain_vs_r0")
+    a_rg = arms["arm_a_frontier_alone"].get("geomean_refinement_gain_vs_r0")
+    c_rg = arms["arm_c_frontier_plus_inkling_base"].get("geomean_refinement_gain_vs_r0")
     comparative: dict[str, Any] = {
         "arm_b_vs_arm_a_geomean_speedup_delta": round(b_geo - a_geo, 5),
         "arm_b_vs_arm_c_rl_lift_geomean_speedup": round(b_geo - c_geo, 5),
         "arm_b_vs_arm_a_effective_geomean_delta": round(b_eff - a_eff, 5),
         "arm_b_vs_arm_c_rl_lift_effective_geomean": round(b_eff - c_eff, 5),
+        "arm_b_vs_arm_a_effective_geomean_vs_halo_default_delta": _opt_diff(b_hd_eff, a_hd_eff, 5),
+        "arm_b_vs_arm_c_rl_lift_effective_geomean_vs_halo_default": _opt_diff(b_hd_eff, c_hd_eff, 5),
+        "arm_b_vs_arm_a_refinement_gain_vs_r0_delta": _opt_diff(b_rg, a_rg, 5),
+        "arm_b_vs_arm_c_rl_lift_refinement_gain_vs_r0": _opt_diff(b_rg, c_rg, 5),
         "frontier_tokens_saved_pct_arm_b_vs_arm_a": arms["arm_b_frontier_plus_kernelforge_ft"][
             "frontier_tokens_saved_pct"
         ],
@@ -1293,20 +1672,31 @@ def _aggregate_group(
     if has_arm_d:
         d_geo = arms["arm_d_compare_frontier_alone"]["geomean_speedup"]
         d_eff = arms["arm_d_compare_frontier_alone"]["effective_geomean_all_with_baseline_fallback"]
+        d_hd_eff = arms["arm_d_compare_frontier_alone"].get("effective_geomean_speedup_vs_halo_default_all")
+        d_rg = arms["arm_d_compare_frontier_alone"].get("geomean_refinement_gain_vs_r0")
         comparative["arm_b_vs_arm_d_geomean_speedup_delta"] = round(b_geo - d_geo, 5)
         comparative["arm_a_vs_arm_d_geomean_speedup_delta"] = round(a_geo - d_geo, 5)
         comparative["arm_b_vs_arm_d_effective_geomean_delta"] = round(b_eff - d_eff, 5)
         comparative["arm_a_vs_arm_d_effective_geomean_delta"] = round(a_eff - d_eff, 5)
+        comparative["arm_b_vs_arm_d_effective_geomean_vs_halo_default_delta"] = _opt_diff(b_hd_eff, d_hd_eff, 5)
+        comparative["arm_a_vs_arm_d_effective_geomean_vs_halo_default_delta"] = _opt_diff(a_hd_eff, d_hd_eff, 5)
     if has_arm_e:
         e_geo = arms["arm_e_compare_frontier_plus_kernelforge_ft"]["geomean_speedup"]
         e_eff = arms["arm_e_compare_frontier_plus_kernelforge_ft"]["effective_geomean_all_with_baseline_fallback"]
+        e_hd_eff = arms["arm_e_compare_frontier_plus_kernelforge_ft"].get("effective_geomean_speedup_vs_halo_default_all")
+        e_rg = arms["arm_e_compare_frontier_plus_kernelforge_ft"].get("geomean_refinement_gain_vs_r0")
         comparative["arm_e_vs_arm_b_geomean_speedup_delta"] = round(e_geo - b_geo, 5)
         comparative["arm_e_vs_arm_b_effective_geomean_delta"] = round(e_eff - b_eff, 5)
+        comparative["arm_e_vs_arm_b_effective_geomean_vs_halo_default_delta"] = _opt_diff(e_hd_eff, b_hd_eff, 5)
         if has_arm_d:
             d_geo = arms["arm_d_compare_frontier_alone"]["geomean_speedup"]
             d_eff = arms["arm_d_compare_frontier_alone"]["effective_geomean_all_with_baseline_fallback"]
+            d_hd_eff = arms["arm_d_compare_frontier_alone"].get("effective_geomean_speedup_vs_halo_default_all")
+            d_rg = arms["arm_d_compare_frontier_alone"].get("geomean_refinement_gain_vs_r0")
             comparative["arm_e_vs_arm_d_geomean_speedup_delta"] = round(e_geo - d_geo, 5)
             comparative["arm_e_vs_arm_d_effective_geomean_delta"] = round(e_eff - d_eff, 5)
+            comparative["arm_e_vs_arm_d_effective_geomean_vs_halo_default_delta"] = _opt_diff(e_hd_eff, d_hd_eff, 5)
+            comparative["arm_e_vs_arm_d_refinement_gain_vs_r0_delta"] = _opt_diff(e_rg, d_rg, 5)
             comparative["frontier_tokens_saved_pct_arm_e_vs_arm_d"] = arms[
                 "arm_e_compare_frontier_plus_kernelforge_ft"
             ]["frontier_tokens_saved_pct"]
@@ -1316,10 +1706,16 @@ def _aggregate_group(
         if has_arm_f:
             f_geo = arms["arm_f_compare_frontier_plus_inkling_base"]["geomean_speedup"]
             f_eff = arms["arm_f_compare_frontier_plus_inkling_base"]["effective_geomean_all_with_baseline_fallback"]
+            f_hd_eff = arms["arm_f_compare_frontier_plus_inkling_base"].get(
+                "effective_geomean_speedup_vs_halo_default_all"
+            )
+            f_rg = arms["arm_f_compare_frontier_plus_inkling_base"].get("geomean_refinement_gain_vs_r0")
             comparative["arm_e_vs_arm_f_rl_weight_lift_geomean_speedup"] = round(e_geo - f_geo, 5)
             comparative["arm_e_vs_arm_f_rl_weight_lift_effective_geomean"] = round(e_eff - f_eff, 5)
             comparative["arm_e_vs_arm_f_rl_lift_geomean_speedup"] = round(e_geo - f_geo, 5)
             comparative["arm_e_vs_arm_f_rl_lift_effective_geomean"] = round(e_eff - f_eff, 5)
+            comparative["arm_e_vs_arm_f_rl_lift_effective_geomean_vs_halo_default"] = _opt_diff(e_hd_eff, f_hd_eff, 5)
+            comparative["arm_e_vs_arm_f_rl_lift_refinement_gain_vs_r0"] = _opt_diff(e_rg, f_rg, 5)
     if has_arm_f and has_arm_d:
         comparative["frontier_tokens_saved_pct_arm_f_vs_arm_d"] = arms["arm_f_compare_frontier_plus_inkling_base"][
             "frontier_tokens_saved_pct"
@@ -1379,6 +1775,8 @@ def summarize_halobench_multiseed(
         agg["bucket"] = meta.bucket if meta else None
         agg["transfer_class"] = meta.transfer_class if meta else None
         agg["expected_cublas_win"] = bool(meta.expected_cublas_win) if meta else False
+        agg["already_compiled_in_base"] = bool(getattr(meta, "already_compiled_in_base", False)) if meta else False
+        agg["halo_best_label"] = getattr(meta, "halo_best_label", None) if meta else None
         agg["tier_b_compare_row"] = meta.tier_b_compare_row if meta else None
         agg["tier_b_gpus"] = meta.tier_b_gpus if meta else None
         per_target_aggregated[tid] = agg
@@ -1602,6 +2000,11 @@ def _merge_multiseed_target_comparison_ledger(
     targets_registry: Mapping[str, HaloBenchmarkTarget],
 ) -> dict[str, Any]:
     """Merge independent per-seed comparison ledgers for one target without cross-seed budget truncation."""
+    canon_tid = resolve_halobench_target_id(target_id)
+    target_meta = targets_registry.get(target_id) or targets_registry.get(canon_tid)
+    target_already_compiled: bool | None = (
+        bool(getattr(target_meta, "already_compiled_in_base", False)) if target_meta is not None else None
+    )
     arms: dict[ArmName, dict[str, Any]] = {}
     present_arms = {arm_name for sl in seed_ledgers for arm_name in sl.get("arms", {})}
     for arm in _active_arms_from_present(present_arms):
@@ -1611,6 +2014,7 @@ def _merge_multiseed_target_comparison_ledger(
                 arm,
                 [],
                 compare_budget if (arm in COMPARE_ARM_NAMES and compare_budget is not None) else budget,
+                already_compiled_in_base=target_already_compiled,
             )
             continue
         within_ev = sum(int(r["within_budget_events"]) for r in arm_rows)
@@ -1685,12 +2089,67 @@ def _merge_multiseed_target_comparison_ledger(
         boundaries = sorted({b for r in arm_rows for b in r["outcome_quality"].get("failure_boundaries", [])})
         cands_per_min = (within_ev / (total_wall_s / 60.0)) if total_wall_s > 1e-6 else 0.0
 
+        merged_compile_ms = (
+            best_oq.get("compile_ms")
+            if best_oq.get("compile_ms") is not None
+            else next(
+                (r["outcome_quality"].get("compile_ms") for r in arm_rows if r["outcome_quality"].get("compile_ms") is not None),
+                None,
+            )
+        )
+        merged_eager_ms = (
+            best_oq.get("eager_ms")
+            if best_oq.get("eager_ms") is not None
+            else next(
+                (r["outcome_quality"].get("eager_ms") for r in arm_rows if r["outcome_quality"].get("eager_ms") is not None),
+                None,
+            )
+        )
+        merged_halo_default_ms = (
+            best_oq.get("halo_default_ms")
+            if best_oq.get("halo_default_ms") is not None
+            else next(
+                (
+                    r["outcome_quality"].get("halo_default_ms")
+                    for r in arm_rows
+                    if r["outcome_quality"].get("halo_default_ms") is not None
+                ),
+                None,
+            )
+        )
+        merged_halo_best_ms = (
+            best_oq.get("halo_best_ms")
+            if best_oq.get("halo_best_ms") is not None
+            else next(
+                (
+                    r["outcome_quality"].get("halo_best_ms")
+                    for r in arm_rows
+                    if r["outcome_quality"].get("halo_best_ms") is not None
+                ),
+                None,
+            )
+        )
         arms[arm] = {
             "arm": arm,
             "within_budget_events": within_ev,
             "over_budget_events": over_ev,
             "outcome_quality": {
                 "best_speedup": best_oq["best_speedup"],
+                "best_speedup_vs_eager": best_oq.get("best_speedup_vs_eager"),
+                "best_speedup_vs_halo_default": best_oq.get("best_speedup_vs_halo_default"),
+                "best_speedup_vs_halo_best": best_oq.get("best_speedup_vs_halo_best"),
+                "r0_speedup": best_oq.get("r0_speedup"),
+                "r0_passed": bool(best_oq.get("r0_passed", False)),
+                "refinement_gain_vs_r0": best_oq.get("refinement_gain_vs_r0"),
+                "refinement_delta_vs_r0": best_oq.get("refinement_delta_vs_r0"),
+                "beat_halo_compiled": bool(best_oq.get("beat_halo_compiled", float(best_oq["best_speedup"]) > 1.0)),
+                "beat_halo_default": best_oq.get("beat_halo_default"),
+                "beat_halo_best": best_oq.get("beat_halo_best"),
+                "best_cand_ms": best_oq.get("best_cand_ms"),
+                "compile_ms": merged_compile_ms,
+                "eager_ms": merged_eager_ms,
+                "halo_default_ms": merged_halo_default_ms,
+                "halo_best_ms": merged_halo_best_ms,
                 "best_candidate_id": best_oq["best_candidate_id"],
                 "e2e_tok_s_gpu_gain": best_oq["e2e_tok_s_gpu_gain"],
                 "peak_hbm_saved_gib": best_oq["peak_hbm_saved_gib"],
@@ -1905,6 +2364,14 @@ class EvaluationResult:
     cand_hbm_gib: float = 0.0
     ref_hbm_gib: float = 0.0
     raw_verify_summary: dict[str, Any] = field(default_factory=dict)
+    eager_ms: float | None = None
+    halo_default_ms: float | None = None
+    halo_best_ms: float | None = None
+    halo_best_error: str | None = None
+    speedup_vs_eager: float | None = None
+    speedup_vs_halo_default: float | None = None
+    speedup_vs_halo_best: float | None = None
+    already_compiled_in_base: bool = False
 
 
 class FrontierCandidateGenerator(Protocol):
@@ -3048,12 +3515,37 @@ def _supports_kwarg(fn: Any, kwarg_name: str) -> bool:
     return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
 
+@dataclass(frozen=True)
+class _ZygoteTelemetry:
+    """Extracted multi-baseline timing, HBM, PTX, and diagnostic telemetry from a verifier receipt."""
+
+    speedup: float
+    hbm_saved_gib: float
+    cand_hbm_gib: float
+    ref_hbm_gib: float
+    n_spills: int
+    vec4_load_ratio: float
+    cand_ms: float | None
+    compile_ms: float | None
+    eager_ms: float | None
+    halo_default_ms: float | None
+    halo_best_ms: float | None
+    halo_best_error: str | None
+    speedup_vs_eager: float | None
+    speedup_vs_halo_default: float | None
+    speedup_vs_halo_best: float | None
+    already_compiled_in_base: bool
+    diagnostic_xml: str
+    failure_boundary: str
+
+
 def _extract_zygote_telemetry(
     res: Mapping[str, Any],
     *,
     target_arch: str,
-) -> tuple[float, float, float, float, int, float, float | None, float | None, str, str]:
-    """Extract normalized speedup, true HBM reduction (GiB), candidate HBM (GiB), ref HBM (GiB), spills, vec4, timings, diagnostics, and failure boundary."""
+    already_compiled_in_base: bool = False,
+) -> _ZygoteTelemetry:
+    """Extract normalized speedups (compiled/eager/halo_default/halo_best), HBM reduction, spills, vec4, timings, diagnostics, and failure boundary."""
     passed = bool(res.get("passed", False))
     t0_res = res.get("tier0") if isinstance(res.get("tier0"), Mapping) else {}
     t1_res = res.get("tier1") if isinstance(res.get("tier1"), Mapping) else {}
@@ -3062,6 +3554,8 @@ def _extract_zygote_telemetry(
     paired_res = t2_res.get("paired_timing") if isinstance(t2_res.get("paired_timing"), Mapping) else {}
     cand_timing = res.get("candidate_timing") if isinstance(res.get("candidate_timing"), Mapping) else {}
     compile_timing = res.get("compile_timing") if isinstance(res.get("compile_timing"), Mapping) else {}
+    eager_timing = res.get("eager_timing") if isinstance(res.get("eager_timing"), Mapping) else {}
+    halo_best_timing = res.get("halo_best_timing") if isinstance(res.get("halo_best_timing"), Mapping) else {}
     bwd_check = (
         t2_res.get("backward_check")
         if isinstance(t2_res.get("backward_check"), Mapping)
@@ -3082,8 +3576,19 @@ def _extract_zygote_telemetry(
         if compile_timing.get("median_ms") is not None
         else t2_res.get("baseline_median_ms", paired_res.get("seed_median_ms"))
     )
-    cand_ms = float(raw_cand_ms) if raw_cand_ms is not None else None
-    compile_ms = float(raw_compile_ms) if raw_compile_ms is not None else None
+    raw_eager_ms = eager_timing.get("median_ms") if eager_timing.get("median_ms") is not None else res.get("eager_ms")
+    raw_halo_best_ms = (
+        halo_best_timing.get("median_ms")
+        if halo_best_timing.get("median_ms") is not None
+        else res.get("halo_best_ms")
+    )
+    cand_ms = _opt_float(raw_cand_ms)
+    compile_ms = _opt_float(raw_compile_ms)
+    eager_ms = _opt_float(raw_eager_ms)
+    halo_best_ms = _opt_float(raw_halo_best_ms)
+    raw_hb_err = res.get("halo_best_error") or halo_best_timing.get("error")
+    halo_best_error = str(raw_hb_err) if raw_hb_err else None
+    halo_default_ms = compile_ms if already_compiled_in_base else eager_ms
 
     if passed:
         raw_spd = t2_res.get(
@@ -3098,6 +3603,30 @@ def _extract_zygote_telemetry(
             speedup = 0.0
     else:
         speedup = 0.0
+
+    if passed and cand_ms is not None and cand_ms > 0.0:
+        speedup_vs_eager: float | None = (
+            round(eager_ms / cand_ms, 5) if (eager_ms is not None and eager_ms > 0.0) else None
+        )
+        if halo_default_ms is not None and halo_default_ms > 0.0:
+            speedup_vs_halo_default: float | None = round(halo_default_ms / cand_ms, 5)
+        elif already_compiled_in_base:
+            speedup_vs_halo_default = round(speedup, 5)
+        else:
+            speedup_vs_halo_default = None
+        speedup_vs_halo_best: float | None = (
+            round(halo_best_ms / cand_ms, 5) if (halo_best_ms is not None and halo_best_ms > 0.0) else None
+        )
+    elif passed:
+        speedup_vs_eager = None
+        speedup_vs_halo_default = round(speedup, 5) if already_compiled_in_base else None
+        speedup_vs_halo_best = None
+    else:
+        speedup_vs_eager = 0.0 if (eager_ms is not None and eager_ms > 0.0) else None
+        speedup_vs_halo_default = (
+            0.0 if ((halo_default_ms is not None and halo_default_ms > 0.0) or already_compiled_in_base) else None
+        )
+        speedup_vs_halo_best = 0.0 if (halo_best_ms is not None and halo_best_ms > 0.0) else None
 
     # Candidate consumed HBM (stored separately for diagnostics; NEVER reported as HBM saved!).
     raw_cand_hbm_bytes = (
@@ -3216,17 +3745,25 @@ def _extract_zygote_telemetry(
         diag_lines.append("</privileged_compiler_feedback>")
         diag = "\n".join(diag_lines)
 
-    return (
-        speedup,
-        hbm_saved_gib,
-        cand_hbm_gib,
-        ref_hbm_gib,
-        n_spills,
-        vec4_load_ratio,
-        cand_ms,
-        compile_ms,
-        diag,
-        failure_boundary,
+    return _ZygoteTelemetry(
+        speedup=speedup,
+        hbm_saved_gib=hbm_saved_gib,
+        cand_hbm_gib=cand_hbm_gib,
+        ref_hbm_gib=ref_hbm_gib,
+        n_spills=n_spills,
+        vec4_load_ratio=vec4_load_ratio,
+        cand_ms=cand_ms,
+        compile_ms=compile_ms,
+        eager_ms=eager_ms,
+        halo_default_ms=halo_default_ms,
+        halo_best_ms=halo_best_ms,
+        halo_best_error=halo_best_error,
+        speedup_vs_eager=speedup_vs_eager,
+        speedup_vs_halo_default=speedup_vs_halo_default,
+        speedup_vs_halo_best=speedup_vs_halo_best,
+        already_compiled_in_base=bool(already_compiled_in_base),
+        diagnostic_xml=diag,
+        failure_boundary=failure_boundary,
     )
 
 
@@ -3352,6 +3889,33 @@ def _summarize_zygote_verify_receipt(
         "tier_verdicts": tier_verdicts,
         "kernels_metadata": compact_kernels,
     }
+    eager_timing = res_map.get("eager_timing") if isinstance(res_map.get("eager_timing"), Mapping) else {}
+    compile_timing = res_map.get("compile_timing") if isinstance(res_map.get("compile_timing"), Mapping) else {}
+    halo_best_timing = res_map.get("halo_best_timing") if isinstance(res_map.get("halo_best_timing"), Mapping) else {}
+    t2_map = res_map.get("tier2") if isinstance(res_map.get("tier2"), Mapping) else {}
+    s_eager_ms = _opt_float(
+        eager_timing.get("median_ms") if eager_timing.get("median_ms") is not None else res_map.get("eager_ms")
+    )
+    s_compile_ms = _opt_float(
+        compile_timing.get("median_ms")
+        if compile_timing.get("median_ms") is not None
+        else t2_map.get("baseline_median_ms")
+    )
+    s_halo_best_ms = _opt_float(
+        halo_best_timing.get("median_ms")
+        if halo_best_timing.get("median_ms") is not None
+        else res_map.get("halo_best_ms")
+    )
+    raw_hb_err = res_map.get("halo_best_error") or halo_best_timing.get("error")
+    s_halo_best_error = str(raw_hb_err)[:500] if raw_hb_err else None
+    if s_eager_ms is not None:
+        summary["eager_ms"] = s_eager_ms
+    if s_compile_ms is not None:
+        summary["compile_ms"] = s_compile_ms
+    if s_halo_best_ms is not None:
+        summary["halo_best_ms"] = s_halo_best_ms
+    if s_halo_best_error is not None:
+        summary["halo_best_error"] = s_halo_best_error
     if res_map.get("error"):
         summary["error"] = str(res_map["error"])[:500]
     return summary
@@ -3461,6 +4025,9 @@ class ZygoteCandidateEvaluator:
         }
         if _supports_kwarg(prewarm_fn, "diff_mode"):
             pw_kwargs["diff_mode"] = target.diff_mode
+        target_hb_code = getattr(target, "halo_best_code", None)
+        if target_hb_code and _supports_kwarg(prewarm_fn, "halo_best_code"):
+            pw_kwargs["halo_best_code"] = target_hb_code
         return prewarm_fn(target.reference_code, **pw_kwargs)
 
     def evaluate(
@@ -3492,22 +4059,19 @@ class ZygoteCandidateEvaluator:
             vt_kwargs["allow_hybrid_cublas_triton"] = eff_allow_hybrid
         if _supports_kwarg(self.pool.verify_tiered, "require_backward_in_tier2"):
             vt_kwargs["require_backward_in_tier2"] = self.require_backward_in_tier2
+        target_hb_code = getattr(target, "halo_best_code", None)
+        if target_hb_code and _supports_kwarg(self.pool.verify_tiered, "halo_best_code"):
+            vt_kwargs["halo_best_code"] = target_hb_code
         res = self.pool.verify_tiered(**vt_kwargs)
         verify_s = time.perf_counter() - t0
         res_map = res if isinstance(res, Mapping) else {}
         passed = bool(res_map.get("passed", False))
-        (
-            speedup,
-            hbm_saved_gib,
-            cand_hbm_gib,
-            ref_hbm_gib,
-            n_spills,
-            vec4_load_ratio,
-            cand_ms,
-            compile_ms,
-            diag,
-            failure_boundary,
-        ) = _extract_zygote_telemetry(res_map, target_arch=budget.target_arch)
+        already_compiled = bool(getattr(target, "already_compiled_in_base", False))
+        telem = _extract_zygote_telemetry(
+            res_map,
+            target_arch=budget.target_arch,
+            already_compiled_in_base=already_compiled,
+        )
         wc_scored, wc_flagged, wc_violated = _score_with_whitecircle(
             self.whitecircle_scorer,
             prompt_text=prompt_text,
@@ -3521,21 +4085,29 @@ class ZygoteCandidateEvaluator:
         )
         return EvaluationResult(
             passed_parity=passed,
-            speedup=speedup,
-            hbm_saved_gib=hbm_saved_gib,
+            speedup=telem.speedup,
+            hbm_saved_gib=telem.hbm_saved_gib,
             verify_s=verify_s,
-            diagnostic_xml=diag,
-            failure_boundary=failure_boundary,
+            diagnostic_xml=telem.diagnostic_xml,
+            failure_boundary=telem.failure_boundary,
             wc_scored=wc_scored,
             wc_flagged=wc_flagged,
             wc_violated_policies=wc_violated,
-            n_spills=n_spills,
-            vec4_load_ratio=vec4_load_ratio,
-            cand_ms=cand_ms,
-            compile_ms=compile_ms,
-            cand_hbm_gib=cand_hbm_gib,
-            ref_hbm_gib=ref_hbm_gib,
+            n_spills=telem.n_spills,
+            vec4_load_ratio=telem.vec4_load_ratio,
+            cand_ms=telem.cand_ms,
+            compile_ms=telem.compile_ms,
+            cand_hbm_gib=telem.cand_hbm_gib,
+            ref_hbm_gib=telem.ref_hbm_gib,
             raw_verify_summary=raw_verify_summary,
+            eager_ms=telem.eager_ms,
+            halo_default_ms=telem.halo_default_ms,
+            halo_best_ms=telem.halo_best_ms,
+            halo_best_error=telem.halo_best_error,
+            speedup_vs_eager=telem.speedup_vs_eager,
+            speedup_vs_halo_default=telem.speedup_vs_halo_default,
+            speedup_vs_halo_best=telem.speedup_vs_halo_best,
+            already_compiled_in_base=telem.already_compiled_in_base,
         )
 
 
@@ -3619,6 +4191,7 @@ class CPUMicroCandidateEvaluator:
             wc_scored=wc_scored,
             wc_flagged=wc_flagged,
             wc_violated_policies=wc_violated,
+            already_compiled_in_base=bool(getattr(target, "already_compiled_in_base", False)),
         )
 
 
@@ -3822,6 +4395,13 @@ class MockCandidateEvaluator:
         )
         if self.eval_fn is not None:
             return self.eval_fn(target, candidate_code, seed, call_idx)
+        already_compiled = bool(getattr(target, "already_compiled_in_base", False))
+        has_halo_best = bool(getattr(target, "halo_best_code", None))
+        cand_ms = 1.0
+        compile_ms = 1.4
+        eager_ms = 2.8
+        halo_default_ms = compile_ms if already_compiled else eager_ms
+        halo_best_ms = 1.2 if has_halo_best else None
         return EvaluationResult(
             passed_parity=True,
             speedup=1.4,
@@ -3830,6 +4410,15 @@ class MockCandidateEvaluator:
             diagnostic_xml='<diagnostics status="ok"/>',
             wc_scored=True,
             wc_flagged=False,
+            cand_ms=cand_ms,
+            compile_ms=compile_ms,
+            eager_ms=eager_ms,
+            halo_default_ms=halo_default_ms,
+            halo_best_ms=halo_best_ms,
+            speedup_vs_eager=round(eager_ms / cand_ms, 5),
+            speedup_vs_halo_default=round(halo_default_ms / cand_ms, 5),
+            speedup_vs_halo_best=round(halo_best_ms / cand_ms, 5) if halo_best_ms is not None else None,
+            already_compiled_in_base=already_compiled,
         )
 
 
@@ -3886,6 +4475,14 @@ def _serialize_r0_cache_record(
                 "vec4_load_ratio": float(eval_res.vec4_load_ratio),
                 "cand_ms": eval_res.cand_ms,
                 "compile_ms": eval_res.compile_ms,
+                "eager_ms": getattr(eval_res, "eager_ms", None),
+                "halo_default_ms": getattr(eval_res, "halo_default_ms", None),
+                "halo_best_ms": getattr(eval_res, "halo_best_ms", None),
+                "halo_best_error": getattr(eval_res, "halo_best_error", None),
+                "speedup_vs_eager": getattr(eval_res, "speedup_vs_eager", None),
+                "speedup_vs_halo_default": getattr(eval_res, "speedup_vs_halo_default", None),
+                "speedup_vs_halo_best": getattr(eval_res, "speedup_vs_halo_best", None),
+                "already_compiled_in_base": bool(getattr(eval_res, "already_compiled_in_base", False)),
                 "cand_hbm_gib": float(getattr(eval_res, "cand_hbm_gib", 0.0) or 0.0),
                 "ref_hbm_gib": float(getattr(eval_res, "ref_hbm_gib", 0.0) or 0.0),
                 "raw_verify_summary": dict(getattr(eval_res, "raw_verify_summary", {}) or {}),
@@ -3931,8 +4528,16 @@ def _deserialize_r0_cache_record(
             wc_violated_policies=tuple(str(p) for p in (e.get("wc_violated_policies") or ())),
             n_spills=int(e.get("n_spills", 0) or 0),
             vec4_load_ratio=float(e.get("vec4_load_ratio", 0.0) or 0.0),
-            cand_ms=float(e["cand_ms"]) if e.get("cand_ms") is not None else None,
-            compile_ms=float(e["compile_ms"]) if e.get("compile_ms") is not None else None,
+            cand_ms=_opt_float(e.get("cand_ms")),
+            compile_ms=_opt_float(e.get("compile_ms")),
+            eager_ms=_opt_float(e.get("eager_ms")),
+            halo_default_ms=_opt_float(e.get("halo_default_ms")),
+            halo_best_ms=_opt_float(e.get("halo_best_ms")),
+            halo_best_error=str(e["halo_best_error"]) if e.get("halo_best_error") else None,
+            speedup_vs_eager=_opt_float(e.get("speedup_vs_eager")),
+            speedup_vs_halo_default=_opt_float(e.get("speedup_vs_halo_default")),
+            speedup_vs_halo_best=_opt_float(e.get("speedup_vs_halo_best")),
+            already_compiled_in_base=bool(e.get("already_compiled_in_base", False)),
             cand_hbm_gib=float(e.get("cand_hbm_gib", 0.0) or 0.0),
             ref_hbm_gib=float(e.get("ref_hbm_gib", 0.0) or 0.0),
             raw_verify_summary=(
@@ -4105,6 +4710,35 @@ def _reconstruct_cached_r0_for_resume(
             return gen_res, None, s_sys, s_usr
         ann_cand_hbm = float(getattr(ann, "cand_hbm_gib", 0.0) or 0.0)
         ann_ref_hbm = float(getattr(ann, "ref_hbm_gib", 0.0) or 0.0)
+        ann_cand_ms = _opt_float(getattr(ann, "cand_ms", None))
+        ann_compile_ms = _opt_float(getattr(ann, "compile_ms", None))
+        ann_eager_ms = _opt_float(getattr(ann, "eager_ms", None))
+        ann_hd_ms = _opt_float(getattr(ann, "halo_default_ms", None))
+        ann_hb_ms = _opt_float(getattr(ann, "halo_best_ms", None))
+        ann_spd_eager = _opt_float(getattr(ann, "speedup_vs_eager", None))
+        ann_spd_hd = _opt_float(getattr(ann, "speedup_vs_halo_default", None))
+        ann_spd_hb = _opt_float(getattr(ann, "speedup_vs_halo_best", None))
+        eff_already_compiled = bool(
+            getattr(target, "already_compiled_in_base", False)
+            or getattr(ann, "already_compiled_in_base", False)
+            or (r0_ev is not None and bool(r0_ev.already_compiled_in_base))
+        )
+        eff_cand_ms = ann_cand_ms if ann_cand_ms is not None else (r0_ev.cand_ms if r0_ev is not None else None)
+        eff_compile_ms = (
+            ann_compile_ms if ann_compile_ms is not None else (r0_ev.compile_ms if r0_ev is not None else None)
+        )
+        eff_eager_ms = ann_eager_ms if ann_eager_ms is not None else (r0_ev.eager_ms if r0_ev is not None else None)
+        eff_hd_ms = ann_hd_ms if ann_hd_ms is not None else (r0_ev.halo_default_ms if r0_ev is not None else None)
+        if eff_hd_ms is None:
+            eff_hd_ms = eff_compile_ms if eff_already_compiled else eff_eager_ms
+        eff_spd_hd = (
+            ann_spd_hd
+            if ann_spd_hd is not None
+            else (r0_ev.speedup_vs_halo_default if r0_ev is not None else None)
+        )
+        if eff_spd_hd is None and eff_already_compiled:
+            eff_spd_hd = round(ann.speedup_vs_compile, 5) if ann.passed_parity else 0.0
+        raw_hb_err = reconstructed_verify_summary.get("halo_best_error")
         eval_res = EvaluationResult(
             passed_parity=ann.passed_parity,
             speedup=ann.speedup_vs_compile,
@@ -4120,8 +4754,24 @@ def _reconstruct_cached_r0_for_resume(
             wc_violated_policies=tuple(ann.wc_violated_policies),
             n_spills=ann.n_spills,
             vec4_load_ratio=ann.vec4_load_ratio,
-            cand_ms=ann.cand_ms,
-            compile_ms=ann.compile_ms,
+            cand_ms=eff_cand_ms,
+            compile_ms=eff_compile_ms,
+            eager_ms=eff_eager_ms,
+            halo_default_ms=eff_hd_ms,
+            halo_best_ms=ann_hb_ms if ann_hb_ms is not None else (r0_ev.halo_best_ms if r0_ev is not None else None),
+            halo_best_error=str(raw_hb_err) if raw_hb_err else None,
+            speedup_vs_eager=(
+                ann_spd_eager
+                if ann_spd_eager is not None
+                else (r0_ev.speedup_vs_eager if r0_ev is not None else None)
+            ),
+            speedup_vs_halo_default=eff_spd_hd,
+            speedup_vs_halo_best=(
+                ann_spd_hb
+                if ann_spd_hb is not None
+                else (r0_ev.speedup_vs_halo_best if r0_ev is not None else None)
+            ),
+            already_compiled_in_base=eff_already_compiled,
             cand_hbm_gib=ann_cand_hbm if ann_cand_hbm > 0.0 else (r0_ev.cand_hbm_gib if r0_ev is not None else 0.0),
             ref_hbm_gib=ann_ref_hbm if ann_ref_hbm > 0.0 else (r0_ev.ref_hbm_gib if r0_ev is not None else 0.0),
             raw_verify_summary=reconstructed_verify_summary,
@@ -4286,8 +4936,16 @@ def run_halobench_3arm(
     captured_records: list[AnnotatedTrajectoryRecord] = []
     is_eval_holdout_flag = is_split_eval_holdout(dataset_split)
 
-    def _record_annotated(rec: AnnotatedTrajectoryRecord, *, parent_speedup: float | None = None) -> None:
-        ann = annotate_optimization_record(rec, parent_speedup=parent_speedup)
+    def _record_annotated(
+        rec: AnnotatedTrajectoryRecord,
+        *,
+        parent_speedup: float | None = None,
+        r0_speedup: float | None = None,
+    ) -> None:
+        if _supports_kwarg(annotate_optimization_record, "r0_speedup"):
+            ann = annotate_optimization_record(rec, parent_speedup=parent_speedup, r0_speedup=r0_speedup)
+        else:
+            ann = annotate_optimization_record(rec, parent_speedup=parent_speedup)
         if annotated_store is not None:
             annotated_store.append(ann)
         else:
@@ -4335,6 +4993,13 @@ def run_halobench_3arm(
         wc_violated_val: Sequence[str],
         within_budget_val: bool,
         reused_r0_val: bool,
+        eager_ms_val: float | None = None,
+        halo_default_ms_val: float | None = None,
+        halo_best_ms_val: float | None = None,
+        speedup_vs_eager_val: float | None = None,
+        speedup_vs_halo_default_val: float | None = None,
+        speedup_vs_halo_best_val: float | None = None,
+        r0_speedup_val: float | None = None,
     ) -> None:
         ann_meta = _build_annotated_raw_metadata(
             gen_res_obj,
@@ -4346,6 +5011,11 @@ def run_halobench_3arm(
         )
         provider_reasoning_txt = str(gen_res_obj.raw_metadata.get("provider_reasoning") or "")
         provider_thinking_tok = max(0, int(gen_res_obj.raw_metadata.get("thinking_tokens") or 0))
+        refinement_gain_val: float | None = (
+            round(speedup_val / r0_speedup_val, 5)
+            if (passed_parity_val and not abstained_val and r0_speedup_val is not None and r0_speedup_val > 0.0)
+            else None
+        )
         _record_annotated(
             _make_annotated_trajectory_record(
                 run_id=eff_run_id,
@@ -4385,6 +5055,14 @@ def run_halobench_3arm(
                 vec4_load_ratio=vec4_ratio_val,
                 cand_ms=cand_ms_val,
                 compile_ms=compile_ms_val,
+                eager_ms=eager_ms_val,
+                halo_default_ms=halo_default_ms_val,
+                halo_best_ms=halo_best_ms_val,
+                already_compiled_in_base=bool(getattr(target_obj, "already_compiled_in_base", False)),
+                speedup_vs_eager=speedup_vs_eager_val,
+                speedup_vs_halo_default=speedup_vs_halo_default_val,
+                speedup_vs_halo_best=speedup_vs_halo_best_val,
+                refinement_gain_vs_r0=refinement_gain_val,
                 failure_boundary=failure_boundary_val,
                 frontier_in_cached=gen_res_obj.in_cached,
                 frontier_in_uncached=gen_res_obj.in_uncached,
@@ -4402,6 +5080,7 @@ def run_halobench_3arm(
                 raw_metadata=ann_meta,
             ),
             parent_speedup=parent_spd_val,
+            r0_speedup=r0_speedup_val,
         )
 
     # Pre-warm local generators once before any arm wall-clock timer starts so torch.compile decode
@@ -4508,6 +5187,7 @@ def run_halobench_3arm(
                 running_usd = 0.0
                 best_passing_code: str | None = None
                 best_speedup = 0.0
+                r0_speedup: float | None = None
                 best_diag = ""
                 best_eval: EvaluationResult | None = None
                 latest_code: str | None = None
@@ -4845,6 +5525,8 @@ def run_halobench_3arm(
                                     cohort=r0_cohort,
                                 ),
                             )
+                        if r_idx == 0 and r0_speedup is None:
+                            r0_speedup = 0.0
                         # Never silently drop already-paid generation API/GPU spend: record with within_budget=False.
                         for slot_i, (
                             gen_res,
@@ -4898,6 +5580,8 @@ def run_halobench_3arm(
                                 compiled_ref_mode=active_budget.compiled_ref_mode,
                                 cand_hbm_gib=0.0,
                                 ref_hbm_gib=0.0,
+                                already_compiled_in_base=bool(getattr(target, "already_compiled_in_base", False)),
+                                round_idx=r_idx,
                             )
                             all_events.append(over_ev)
                             _append_trace_record(trace_path, {"record_type": "event", "event": over_ev.to_dict()})
@@ -4942,6 +5626,7 @@ def run_halobench_3arm(
                                 wc_violated_val=(),
                                 within_budget_val=False,
                                 reused_r0_val=is_r0_replayed,
+                                r0_speedup_val=r0_speedup,
                             )
                         break
 
@@ -4996,6 +5681,8 @@ def run_halobench_3arm(
                                         cohort=r0_cohort,
                                     ),
                                 )
+                            if r_idx == 0 and r0_speedup is None:
+                                r0_speedup = 0.0
                             round_abstain_count += 1
                             elapsed_wall_s = round_base_wall_s + round_verify_s_acc
                             running_usd = round_base_usd + round_verify_usd_acc
@@ -5022,6 +5709,8 @@ def run_halobench_3arm(
                                 compiled_ref_mode=active_budget.compiled_ref_mode,
                                 cand_hbm_gib=0.0,
                                 ref_hbm_gib=0.0,
+                                already_compiled_in_base=bool(getattr(target, "already_compiled_in_base", False)),
+                                round_idx=r_idx,
                             )
                             all_events.append(ev)
                             _append_trace_record(trace_path, {"record_type": "event", "event": ev.to_dict()})
@@ -5066,6 +5755,7 @@ def run_halobench_3arm(
                                 wc_violated_val=(),
                                 within_budget_val=True,
                                 reused_r0_val=is_r0_replayed,
+                                r0_speedup_val=r0_speedup,
                             )
                             continue
 
@@ -5121,12 +5811,17 @@ def run_halobench_3arm(
                                 ),
                             )
 
+                        if r_idx == 0:
+                            cand_r0_spd = float(eval_res.speedup) if eval_res.passed_parity else 0.0
+                            r0_speedup = cand_r0_spd if r0_speedup is None else max(r0_speedup, cand_r0_spd)
+
                         step_verify_s = max(0.0, float(eval_res.verify_s))
                         step_verify_usd = active_budget.compute_gpu_usd(step_verify_s)
                         prospective_cand_wall = round_base_wall_s + round_verify_s_acc + step_verify_s
                         prospective_cand_usd = round_base_usd + round_verify_usd_acc + step_verify_usd
                         ev_cand_hbm_gib = round(float(getattr(eval_res, "cand_hbm_gib", 0.0) or 0.0), 6)
                         ev_ref_hbm_gib = round(float(getattr(eval_res, "ref_hbm_gib", 0.0) or 0.0), 6)
+                        ev_already_compiled = bool(getattr(target, "already_compiled_in_base", False))
                         if (
                             prospective_cand_wall > active_budget.max_wall_clock_s + 1e-9
                             or prospective_cand_usd > active_budget.max_total_usd + 1e-9
@@ -5162,6 +5857,16 @@ def run_halobench_3arm(
                                 compiled_ref_mode=active_budget.compiled_ref_mode,
                                 cand_hbm_gib=ev_cand_hbm_gib,
                                 ref_hbm_gib=ev_ref_hbm_gib,
+                                cand_ms=eval_res.cand_ms,
+                                compile_ms=eval_res.compile_ms,
+                                eager_ms=eval_res.eager_ms,
+                                halo_default_ms=eval_res.halo_default_ms,
+                                halo_best_ms=eval_res.halo_best_ms,
+                                speedup_vs_eager=eval_res.speedup_vs_eager,
+                                speedup_vs_halo_default=eval_res.speedup_vs_halo_default,
+                                speedup_vs_halo_best=eval_res.speedup_vs_halo_best,
+                                already_compiled_in_base=ev_already_compiled,
+                                round_idx=r_idx,
                             )
                             all_events.append(over_ev)
                             _append_trace_record(trace_path, {"record_type": "event", "event": over_ev.to_dict()})
@@ -5206,6 +5911,13 @@ def run_halobench_3arm(
                                 wc_violated_val=eval_res.wc_violated_policies,
                                 within_budget_val=False,
                                 reused_r0_val=is_r0_replayed,
+                                eager_ms_val=eval_res.eager_ms,
+                                halo_default_ms_val=eval_res.halo_default_ms,
+                                halo_best_ms_val=eval_res.halo_best_ms,
+                                speedup_vs_eager_val=eval_res.speedup_vs_eager,
+                                speedup_vs_halo_default_val=eval_res.speedup_vs_halo_default,
+                                speedup_vs_halo_best_val=eval_res.speedup_vs_halo_best,
+                                r0_speedup_val=r0_speedup,
                             )
                             # Capture any remaining already-decoded siblings in this batch so zero generations vanish.
                             for sib_slot_i in range(slot_i + 1, len(batch_gen_results)):
@@ -5246,6 +5958,8 @@ def run_halobench_3arm(
                                     compiled_ref_mode=active_budget.compiled_ref_mode,
                                     cand_hbm_gib=0.0,
                                     ref_hbm_gib=0.0,
+                                    already_compiled_in_base=ev_already_compiled,
+                                    round_idx=r_idx,
                                 )
                                 all_events.append(sib_ev)
                                 _append_trace_record(trace_path, {"record_type": "event", "event": sib_ev.to_dict()})
@@ -5290,6 +6004,7 @@ def run_halobench_3arm(
                                     wc_violated_val=(),
                                     within_budget_val=False,
                                     reused_r0_val=is_r0_replayed,
+                                    r0_speedup_val=r0_speedup,
                                 )
                             budget_exhausted = True
                             break
@@ -5341,6 +6056,13 @@ def run_halobench_3arm(
                             wc_violated_val=eval_res.wc_violated_policies,
                             within_budget_val=True,
                             reused_r0_val=is_r0_replayed,
+                            eager_ms_val=eval_res.eager_ms,
+                            halo_default_ms_val=eval_res.halo_default_ms,
+                            halo_best_ms_val=eval_res.halo_best_ms,
+                            speedup_vs_eager_val=eval_res.speedup_vs_eager,
+                            speedup_vs_halo_default_val=eval_res.speedup_vs_halo_default,
+                            speedup_vs_halo_best_val=eval_res.speedup_vs_halo_best,
+                            r0_speedup_val=r0_speedup,
                         )
 
                         ev = CandidateTraceEvent(
@@ -5371,6 +6093,16 @@ def run_halobench_3arm(
                             compiled_ref_mode=active_budget.compiled_ref_mode,
                             cand_hbm_gib=ev_cand_hbm_gib,
                             ref_hbm_gib=ev_ref_hbm_gib,
+                            cand_ms=eval_res.cand_ms,
+                            compile_ms=eval_res.compile_ms,
+                            eager_ms=eval_res.eager_ms,
+                            halo_default_ms=eval_res.halo_default_ms,
+                            halo_best_ms=eval_res.halo_best_ms,
+                            speedup_vs_eager=eval_res.speedup_vs_eager,
+                            speedup_vs_halo_default=eval_res.speedup_vs_halo_default,
+                            speedup_vs_halo_best=eval_res.speedup_vs_halo_best,
+                            already_compiled_in_base=ev_already_compiled,
+                            round_idx=r_idx,
                         )
                         all_events.append(ev)
                         _append_trace_record(trace_path, {"record_type": "event", "event": ev.to_dict()})

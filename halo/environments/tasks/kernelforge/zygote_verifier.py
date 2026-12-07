@@ -33,7 +33,7 @@ import tempfile
 import threading
 import time
 import traceback
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -3512,6 +3512,126 @@ def _tiered_eval_pre_ast_gate(
     return False, failed_receipt
 
 
+def _extract_median_ms(timing: Any) -> float | None:
+    if isinstance(timing, Mapping) and timing.get("median_ms") is not None:
+        return float(timing["median_ms"])
+    return None
+
+
+def _eval_or_load_halo_best(
+    *,
+    req: Mapping[str, Any],
+    ref_src: str,
+    ref_mod: Any,
+    ref_init_args: Sequence[Any],
+    base_inputs: Sequence[Any],
+    eval_dir: str,
+    local_halo_best_timings: dict[str, dict[str, Any]],
+    arch_key: str,
+    device: Any,
+    l2_flush_buf: Any,
+    l2_flush_mb: int,
+    seed: int,
+    warmup: int,
+    iters: int,
+    allow_tf32: bool,
+    elem_bytes: int,
+    max_at_cfg: int,
+    timing_lock_path: str | None = None,
+    load_mod_fn: Callable[[str, str], Any] | None = None,
+    benchmark_fn: Callable[..., dict[str, Any]] | None = None,
+    cleanup_state: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, str | None, bool]:
+    """Load and L2-flush-time optional halo_best_code with cache lookup and full exception isolation."""
+    halo_best_src = req.get("halo_best_code")
+    cached_hb = req.get("cached_halo_best_timing")
+    if not halo_best_src or not str(halo_best_src).strip():
+        return None, None, False
+
+    halo_best_code = str(halo_best_src)
+    hb_key = make_halo_best_timing_key(
+        reference_code=ref_src,
+        halo_best_code=halo_best_code,
+        target_arch=arch_key,
+        dtype=req.get("dtype"),
+        allow_tf32=allow_tf32,
+        warmup_iters=warmup,
+        bench_iters=iters,
+        l2_flush_mb=l2_flush_mb,
+    )
+    if isinstance(cached_hb, Mapping) and cached_hb.get("median_ms") is not None:
+        hb_dict = dict(cached_hb)
+        local_halo_best_timings[hb_key] = hb_dict
+        return hb_dict, None, True
+    if hb_key in local_halo_best_timings:
+        return dict(local_halo_best_timings[hb_key]), None, True
+
+    if load_mod_fn is None:
+
+        def _default_load_mod(mod_name: str, file_path: str) -> Any:
+            spec = importlib.util.spec_from_file_location(mod_name, file_path)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+        load_mod_fn = _default_load_mod
+    eff_bench_fn = benchmark_fn if benchmark_fn is not None else benchmark_l2_flushed_events
+
+    hb_mod_name: str | None = None
+    hb_mod: Any = None
+    try:
+        capped_hb, _ = cap_autotune_configs(
+            halo_best_code,
+            target_arch=arch_key,
+            max_configs=max_at_cfg,
+            elem_bytes=elem_bytes,
+        )
+        hb_path = os.path.join(eval_dir, f"halo_best_{seed}.py")
+        with open(hb_path, "w", encoding="utf-8") as f:
+            f.write(capped_hb)
+        hb_mod_name = f"_kf_hb_{os.getpid()}_{seed}_{time.time_ns()}"
+        if cleanup_state is not None:
+            cleanup_state["halo_best_mod_name"] = hb_mod_name
+        hb_module = load_mod_fn(hb_mod_name, hb_path)
+        hb_cls = getattr(hb_module, "ModelNew", None) or getattr(hb_module, "Model", None)
+        if hb_cls is None:
+            raise AttributeError("halo_best_code defines neither ModelNew nor Model")
+        hb_init_args = [
+            t.clone() if isinstance(t, torch.Tensor) else copy.deepcopy(t) for t in ref_init_args
+        ]
+        torch.manual_seed(seed)
+        hb_mod = hb_cls(*hb_init_args).to(device).eval()
+        if cleanup_state is not None:
+            cleanup_state["halo_best_mod"] = hb_mod
+        ref_sd = ref_mod.state_dict()
+        hb_sd = hb_mod.state_dict()
+        with torch.no_grad():
+            for k, v in hb_sd.items():
+                if k in ref_sd and tuple(ref_sd[k].shape) == tuple(v.shape):
+                    v.copy_(ref_sd[k].to(dtype=v.dtype, device=v.device))
+        with _gpu_timing_lock(timing_lock_path), _tf32_context(allow_tf32):
+            hb_timing = eff_bench_fn(
+                hb_mod, list(base_inputs), l2_flush_buf, warmup=warmup, iters=iters
+            )
+        hb_dict = dict(hb_timing)
+        local_halo_best_timings[hb_key] = hb_dict
+        return hb_dict, None, False
+    except Exception as hb_exc:
+        hb_err = f"{type(hb_exc).__name__}: {hb_exc}"
+        logger.warning(
+            "halo_best_code failed to load/time; continuing without halo_best baseline (%s)",
+            hb_err,
+        )
+        return None, hb_err, False
+    finally:
+        if cleanup_state is None:
+            del hb_mod
+            if hb_mod_name:
+                sys.modules.pop(hb_mod_name, None)
+
+
 def _worker_main_loop(
     sock_path: str,
     worker_id: int,
@@ -3566,6 +3686,7 @@ def _worker_main_loop(
     )
 
     local_compiled_baselines: dict[str, tuple[dict[str, float], dict[str, float]]] = {}
+    local_halo_best_timings: dict[str, dict[str, Any]] = {}
     local_ref_hbm: dict[str, int] = {}
 
     while True:
@@ -3600,9 +3721,11 @@ def _worker_main_loop(
         ref_mod_name = None
         cand_mod_name = None
         seed_mod_name = None
+        halo_best_mod_name = None
         ref_mod = None
         cand_mod = None
         seed_mod = None
+        halo_best_mod = None
         compiled_ref = None
         base_inputs = None
         micro_inputs = None
@@ -3632,6 +3755,7 @@ def _worker_main_loop(
             if op == "PREWARM_BASELINE":
                 compiled_ref_mode = str(req.get("compiled_ref_mode", "max-autotune-no-cudagraphs"))
                 diff_mode = str(req.get("diff_mode", "differentiable_fb"))
+                max_at_cfg = int(req.get("max_autotune_configs", 4))
                 timing_lock_path = req.get("gpu_timing_lock_path")
 
                 eval_dir = tempfile.mkdtemp(prefix="kf_prewarm_")
@@ -3710,6 +3834,32 @@ def _worker_main_loop(
                     local_ref_hbm[ref_hash] = ref_hbm_bytes_p
                     was_cached = False
 
+                hb_cleanup_p: dict[str, Any] = {}
+                hb_timing_p, hb_error_p, hb_cached_p = _eval_or_load_halo_best(
+                    req=req,
+                    ref_src=ref_src,
+                    ref_mod=ref_mod,
+                    ref_init_args=ref_init_args,
+                    base_inputs=base_inputs,
+                    eval_dir=eval_dir,
+                    local_halo_best_timings=local_halo_best_timings,
+                    arch_key=arch_key,
+                    device=device,
+                    l2_flush_buf=l2_flush_buf,
+                    l2_flush_mb=l2_bytes // (1024 * 1024),
+                    seed=seed,
+                    warmup=warmup,
+                    iters=iters,
+                    allow_tf32=allow_tf32,
+                    elem_bytes=elem_bytes,
+                    max_at_cfg=max_at_cfg,
+                    timing_lock_path=timing_lock_path,
+                    load_mod_fn=_load_mod,
+                    cleanup_state=hb_cleanup_p,
+                )
+                halo_best_mod = hb_cleanup_p.get("halo_best_mod")
+                halo_best_mod_name = hb_cleanup_p.get("halo_best_mod_name")
+
                 result.update({
                     "baseline_ms": float(compile_timing_p["median_ms"]),
                     "eager_ms": float(eager_timing_p["median_ms"]),
@@ -3723,6 +3873,12 @@ def _worker_main_loop(
                     "allow_tf32": allow_tf32,
                     "eval_wall_ms": round((time.perf_counter() - t_eval0) * 1000.0, 3),
                 })
+                if hb_timing_p is not None:
+                    result["halo_best_timing"] = hb_timing_p
+                    result["halo_best_ms"] = float(hb_timing_p["median_ms"])
+                    result["halo_best_cached"] = hb_cached_p
+                if hb_error_p:
+                    result["halo_best_error"] = hb_error_p
                 _send_msg(conn, result)
                 continue
 
@@ -3928,6 +4084,36 @@ def _worker_main_loop(
                 else:
                     result["baseline_cached"] = False
 
+                hb_timing_t: dict[str, Any] | None = None
+                hb_error_t: str | None = None
+                hb_cached_t = False
+                if req_max_tier >= 2:
+                    hb_cleanup_t: dict[str, Any] = {}
+                    hb_timing_t, hb_error_t, hb_cached_t = _eval_or_load_halo_best(
+                        req=req,
+                        ref_src=ref_src,
+                        ref_mod=ref_mod,
+                        ref_init_args=ref_init_args,
+                        base_inputs=base_inputs,
+                        eval_dir=eval_dir,
+                        local_halo_best_timings=local_halo_best_timings,
+                        arch_key=arch_key,
+                        device=device,
+                        l2_flush_buf=l2_flush_buf,
+                        l2_flush_mb=l2_bytes // (1024 * 1024),
+                        seed=seed,
+                        warmup=warmup,
+                        iters=iters,
+                        allow_tf32=allow_tf32,
+                        elem_bytes=elem_bytes,
+                        max_at_cfg=max_at_cfg,
+                        timing_lock_path=timing_lock_path,
+                        load_mod_fn=_load_mod,
+                        cleanup_state=hb_cleanup_t,
+                    )
+                    halo_best_mod = hb_cleanup_t.get("halo_best_mod")
+                    halo_best_mod_name = hb_cleanup_t.get("halo_best_mod_name")
+
                 if req_max_tier >= 3 and compiled_ref_fn is None:
                     compiled_ref_fn, effective_compiled_mode = compile_reference_module(
                         ref_mod,
@@ -4050,8 +4236,17 @@ def _worker_main_loop(
                     result["seed_load_error"] = seed_load_error
                 if eager_timing_t is not None:
                     result["eager_timing"] = eager_timing_t
+                    eager_ms_t = _extract_median_ms(eager_timing_t)
+                    if eager_ms_t is not None:
+                        result["eager_ms"] = eager_ms_t
                 if compile_timing_t is not None:
                     result["compile_timing"] = compile_timing_t
+                if hb_timing_t is not None:
+                    result["halo_best_timing"] = hb_timing_t
+                    result["halo_best_ms"] = float(hb_timing_t["median_ms"])
+                    result["halo_best_cached"] = hb_cached_t
+                if hb_error_t:
+                    result["halo_best_error"] = hb_error_t
                 result["eval_wall_ms"] = round((time.perf_counter() - t_eval0) * 1000.0, 3)
                 _send_msg(conn, result)
                 continue
@@ -4236,13 +4431,26 @@ def _worker_main_loop(
             if not healthy:
                 must_exit = True
         finally:
-            del ref_mod, cand_mod, seed_mod, compiled_ref, base_inputs, micro_inputs, case_inputs, ref_out, cand_out
+            del (
+                ref_mod,
+                cand_mod,
+                seed_mod,
+                halo_best_mod,
+                compiled_ref,
+                base_inputs,
+                micro_inputs,
+                case_inputs,
+                ref_out,
+                cand_out,
+            )
             if ref_mod_name:
                 sys.modules.pop(ref_mod_name, None)
             if cand_mod_name:
                 sys.modules.pop(cand_mod_name, None)
             if seed_mod_name:
                 sys.modules.pop(seed_mod_name, None)
+            if halo_best_mod_name:
+                sys.modules.pop(halo_best_mod_name, None)
             if eval_dir:
                 shutil.rmtree(eval_dir, ignore_errors=True)
             gc.collect()
@@ -4375,6 +4583,38 @@ def make_persistent_baseline_key(
     if mode_norm != "max-autotune-no-cudagraphs":
         raw = f"{raw}|mode={mode_norm}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def make_halo_best_timing_key(
+    *,
+    reference_code: str,
+    halo_best_code: str,
+    target_arch: str,
+    dtype: str | None = None,
+    allow_tf32: bool = True,
+    warmup_iters: int = 4,
+    bench_iters: int = 15,
+    l2_flush_mb: int = 160,
+    device_sku: str | None = None,
+) -> str:
+    """Deterministic SHA-256 hex key for Halo-Best baseline timings over normalized code and timing regime."""
+    ref_hash = normalized_code_ast_hash(reference_code)
+    hb_hash = normalized_code_ast_hash(halo_best_code)
+    arch_norm = resolve_verifier_hardware_spec(target_arch).arch_key
+    sku_norm = str(device_sku or "").strip().lower()
+    if not sku_norm and torch.cuda.is_available():
+        with contextlib.suppress(Exception):
+            sku_norm = re.sub(r"\s+", "_", torch.cuda.get_device_name(0).strip().lower())
+    dtype_norm = str(dtype or "").strip().lower()
+    if not dtype_norm or dtype_norm in ("auto", "none"):
+        dtype_norm = f"eb{_infer_elem_bytes(reference_code)}"
+    raw = (
+        f"halo_best|{ref_hash}|{hb_hash}|{arch_norm}|{dtype_norm}|tf32={int(bool(allow_tf32))}|"
+        f"w={int(warmup_iters)}|i={int(bench_iters)}|l2={int(l2_flush_mb)}"
+    )
+    if sku_norm:
+        raw = f"{raw}|sku={sku_norm}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 class PersistentBaselineCache:
@@ -4577,6 +4817,7 @@ class CUDAZygotePool:
         self._replenish_threads: list[threading.Thread] = []
         self._persistent_cache = PersistentBaselineCache(baseline_cache_path)
         self._baseline_cache: dict[str, dict[str, Any]] = self._persistent_cache.snapshot()
+        self._halo_best_cache: dict[str, dict[str, Any]] = {}
         self._closed = False
         self.forkserver_boot_ms = 0.0
         self.workers_recycled = 0
@@ -4812,6 +5053,13 @@ class CUDAZygotePool:
         res["roundtrip_wall_ms"] = round((time.perf_counter() - t_call0) * 1000.0, 3)
         return res
 
+    def _get_halo_best_cache(self) -> dict[str, dict[str, Any]]:
+        cache = getattr(self, "_halo_best_cache", None)
+        if cache is None:
+            cache = {}
+            self._halo_best_cache = cache
+        return cache
+
     def prewarm_baseline(
         self,
         reference_code: str,
@@ -4823,12 +5071,15 @@ class CUDAZygotePool:
         warmup_iters: int = 4,
         bench_iters: int = 15,
         diff_mode: str = "differentiable_fb",
+        halo_best_code: str | None = None,
     ) -> dict[str, Any]:
         """Compile, time, and measure reference HBM once and store it in the baseline cache."""
         if self._closed:
             raise RuntimeError("CUDAZygotePool is closed")
 
         eff_tf32 = self.allow_tf32 if allow_tf32 is None else bool(allow_tf32)
+        has_hb = bool(halo_best_code and str(halo_best_code).strip())
+        hb_cache = self._get_halo_best_cache()
         arch_hint = self._active[0].arch_key if self._active else "SM90"
         hint_key = self._make_baseline_key(
             reference_code=reference_code,
@@ -4838,17 +5089,42 @@ class CUDAZygotePool:
             allow_tf32=eff_tf32,
             compiled_ref_mode=compiled_ref_mode,
         )
+        hint_hb_key = (
+            make_halo_best_timing_key(
+                reference_code=reference_code,
+                halo_best_code=str(halo_best_code),
+                target_arch=arch_hint,
+                allow_tf32=eff_tf32,
+                warmup_iters=warmup_iters,
+                bench_iters=bench_iters,
+                l2_flush_mb=self.l2_flush_mb,
+            )
+            if has_hb
+            else None
+        )
         with self._lock:
             existing = self._baseline_cache.get(hint_key)
-        if existing is not None and isinstance(existing.get("compile_timing"), dict) and "median_ms" in existing["compile_timing"]:
+            existing_hb = hb_cache.get(hint_hb_key) if hint_hb_key is not None else None
+        hb_ready = (not has_hb) or (_extract_median_ms(existing_hb) is not None)
+        if (
+            existing is not None
+            and isinstance(existing.get("compile_timing"), dict)
+            and "median_ms" in existing["compile_timing"]
+            and hb_ready
+        ):
+            eager_t = existing.get("eager_timing")
             return {
                 "baseline_ms": float(existing["compile_timing"]["median_ms"]),
+                "eager_ms": _extract_median_ms(eager_t),
                 "ref_hbm_bytes": int(existing.get("ref_hbm_bytes", 0) or 0),
                 "compiled_ref_mode": str(existing["compile_timing"].get("mode", compiled_ref_mode)),
                 "cached": True,
                 "baseline_cache_key": hint_key,
-                "eager_timing": existing.get("eager_timing"),
+                "eager_timing": eager_t,
                 "compile_timing": existing.get("compile_timing"),
+                "halo_best_ms": _extract_median_ms(existing_hb),
+                "halo_best_timing": dict(existing_hb) if isinstance(existing_hb, Mapping) else None,
+                "halo_best_error": None,
             }
 
         slot = self._checkout_slot(timeout_s=float(timeout_s))
@@ -4860,23 +5136,55 @@ class CUDAZygotePool:
             allow_tf32=eff_tf32,
             compiled_ref_mode=compiled_ref_mode,
         )
+        hb_key = (
+            make_halo_best_timing_key(
+                reference_code=reference_code,
+                halo_best_code=str(halo_best_code),
+                target_arch=slot.arch_key,
+                allow_tf32=eff_tf32,
+                warmup_iters=warmup_iters,
+                bench_iters=bench_iters,
+                l2_flush_mb=self.l2_flush_mb,
+            )
+            if has_hb
+            else None
+        )
         with self._lock:
             existing = self._baseline_cache.get(ref_key)
-        if existing is not None and isinstance(existing.get("compile_timing"), dict) and "median_ms" in existing["compile_timing"]:
+            existing_hb = hb_cache.get(hb_key) if hb_key is not None else None
+        cached_hb = (
+            dict(existing_hb)
+            if isinstance(existing_hb, Mapping) and existing_hb.get("median_ms") is not None
+            else None
+        )
+        hb_ready = (not has_hb) or (cached_hb is not None)
+        if (
+            existing is not None
+            and isinstance(existing.get("compile_timing"), dict)
+            and "median_ms" in existing["compile_timing"]
+            and hb_ready
+        ):
             self._checkin_slot(slot)
+            eager_t = existing.get("eager_timing")
             return {
                 "baseline_ms": float(existing["compile_timing"]["median_ms"]),
+                "eager_ms": _extract_median_ms(eager_t),
                 "ref_hbm_bytes": int(existing.get("ref_hbm_bytes", 0) or 0),
                 "compiled_ref_mode": str(existing["compile_timing"].get("mode", compiled_ref_mode)),
                 "cached": True,
                 "baseline_cache_key": ref_key,
-                "eager_timing": existing.get("eager_timing"),
+                "eager_timing": eager_t,
                 "compile_timing": existing.get("compile_timing"),
+                "halo_best_ms": _extract_median_ms(cached_hb),
+                "halo_best_timing": cached_hb,
+                "halo_best_error": None,
             }
 
         payload = {
             "op": "PREWARM_BASELINE",
             "reference_code": reference_code,
+            "halo_best_code": halo_best_code,
+            "cached_halo_best_timing": cached_hb,
             "seed": seed,
             "warmup_iters": warmup_iters,
             "bench_iters": bench_iters,
@@ -4895,9 +5203,13 @@ class CUDAZygotePool:
             self._checkin_slot(new_slot)
             return {
                 "baseline_ms": None,
+                "eager_ms": None,
                 "ref_hbm_bytes": 0,
                 "compiled_ref_mode": compiled_ref_mode,
                 "cached": False,
+                "halo_best_ms": None,
+                "halo_best_timing": None,
+                "halo_best_error": None,
                 "crashed": True,
                 "timed_out": is_timeout,
                 "error": f"{type(exc).__name__}: {exc}",
@@ -4925,6 +5237,9 @@ class CUDAZygotePool:
                     self._baseline_cache[ref_key] = entry
                 if getattr(self, "_persistent_cache", None) is not None:
                     self._persistent_cache.put(ref_key, entry)
+            if hb_key is not None and _extract_median_ms(res.get("halo_best_timing")) is not None:
+                with self._lock:
+                    hb_cache[hb_key] = dict(res["halo_best_timing"])
             next_slot, recycled, rec_ms, rec_mode = self._maybe_recycle_slot(slot)
             self._checkin_slot(next_slot)
             res["recovered"] = False
@@ -4934,15 +5249,27 @@ class CUDAZygotePool:
                 res["recycle_mode"] = rec_mode
 
         compile_t = res.get("compile_timing") or {}
+        eager_t = res.get("eager_timing")
+        hb_t = res.get("halo_best_timing")
         baseline_ms = res.get("baseline_ms", compile_t.get("median_ms"))
+        eager_ms = res.get("eager_ms")
+        if eager_ms is None:
+            eager_ms = _extract_median_ms(eager_t)
+        hb_ms = res.get("halo_best_ms")
+        if hb_ms is None:
+            hb_ms = _extract_median_ms(hb_t)
         return {
             "baseline_ms": float(baseline_ms) if baseline_ms is not None else None,
+            "eager_ms": float(eager_ms) if eager_ms is not None else None,
             "ref_hbm_bytes": int(res.get("ref_hbm_bytes", 0) or 0),
             "compiled_ref_mode": str(res.get("compiled_ref_mode", compile_t.get("mode", compiled_ref_mode))),
             "cached": bool(res.get("cached", res.get("baseline_cached", False))),
             "baseline_cache_key": ref_key,
-            "eager_timing": res.get("eager_timing"),
+            "eager_timing": eager_t,
             "compile_timing": res.get("compile_timing"),
+            "halo_best_ms": float(hb_ms) if hb_ms is not None else None,
+            "halo_best_timing": dict(hb_t) if isinstance(hb_t, Mapping) else None,
+            "halo_best_error": res.get("halo_best_error"),
             "error": res.get("error"),
             "crashed": bool(res.get("crashed", False)),
             "roundtrip_wall_ms": round((time.perf_counter() - t_call0) * 1000.0, 3),
@@ -4954,6 +5281,7 @@ class CUDAZygotePool:
         reference_code: str,
         candidate_code: str,
         seed_code: str | None = None,
+        halo_best_code: str | None = None,
         seed: int = 0,
         max_tier: int = 2,
         max_autotune_configs: int = 4,
@@ -5028,6 +5356,24 @@ class CUDAZygotePool:
             self._baseline_cache.get(ref_key),
             cached_baseline_ms,
         )
+        has_hb = bool(halo_best_code and str(halo_best_code).strip())
+        hb_cache = self._get_halo_best_cache()
+        hb_key: str | None = None
+        cached_hb: dict[str, Any] | None = None
+        if has_hb:
+            hb_key = make_halo_best_timing_key(
+                reference_code=reference_code,
+                halo_best_code=str(halo_best_code),
+                target_arch=slot.arch_key,
+                allow_tf32=eff_tf32,
+                warmup_iters=warmup_iters,
+                bench_iters=bench_iters,
+                l2_flush_mb=self.l2_flush_mb,
+            )
+            with self._lock:
+                existing_hb = hb_cache.get(hb_key)
+            if isinstance(existing_hb, Mapping) and existing_hb.get("median_ms") is not None:
+                cached_hb = dict(existing_hb)
         if timeout_s is not None:
             eff_timeout = float(timeout_s)
         elif cached_baseline is None and int(max_tier) >= 2:
@@ -5040,6 +5386,8 @@ class CUDAZygotePool:
             "reference_code": reference_code,
             "candidate_code": candidate_code,
             "seed_code": seed_code,
+            "halo_best_code": halo_best_code,
+            "cached_halo_best_timing": cached_hb,
             "seed": seed,
             "max_tier": int(max_tier),
             "max_autotune_configs": max_autotune_configs,
@@ -5116,6 +5464,9 @@ class CUDAZygotePool:
                     self._baseline_cache[ref_key] = entry
                 if getattr(self, "_persistent_cache", None) is not None:
                     self._persistent_cache.put(ref_key, entry)
+            if hb_key is not None and _extract_median_ms(res.get("halo_best_timing")) is not None:
+                with self._lock:
+                    hb_cache[hb_key] = dict(res["halo_best_timing"])
             next_slot, recycled, rec_ms, rec_mode = self._maybe_recycle_slot(slot)
             self._checkin_slot(next_slot)
             res["recovered"] = False

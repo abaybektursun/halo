@@ -1462,7 +1462,7 @@ def test_export_rl_datasets_emits_zero_spill_cold_start_sft_and_warmup_buckets(t
     )
     local_gen.warmup(batch_size=4)
     assert captured_kwargs["compile_bucket_sizes"] == (4,)
-    assert captured_kwargs["compile_prompt_bucket_sizes"] == (4096,)
+    assert captured_kwargs["compile_prompt_bucket_sizes"] == (4608,)
     assert len(captured_prompts) == 1 and len(captured_prompts[0]) == 4
     assert len(captured_prompts[0][0]) > 2000
 
@@ -1811,6 +1811,214 @@ def test_v3_capture_fields_api_error_over_budget_and_prune_incomplete_arms(tmp_p
         )
         == 0
     )
+
+
+def test_v4_multi_baseline_telemetry_roundtrip_legacy_compat_and_export_gate(tmp_path: Path) -> None:
+    # 1. Legacy v1-v3 JSONL dict without v4 keys preserves None (never fabricates eager_ms from compile_ms)
+    legacy_dict = {
+        "run_id": "legacy_run",
+        "dataset_split": "prod_rl_train",
+        "target_id": "legacy_op",
+        "arm": "arm_a_frontier_alone",
+        "passed_parity": True,
+        "speedup_vs_compile": 1.30,
+        "cand_ms": 0.50,
+        "compile_ms": 0.65,
+    }
+    legacy_rec = AnnotatedTrajectoryRecord.from_dict(legacy_dict)
+    assert legacy_rec.eager_ms is None
+    assert legacy_rec.halo_default_ms is None
+    assert legacy_rec.halo_best_ms is None
+    assert legacy_rec.already_compiled_in_base is False
+    assert legacy_rec.speedup_vs_eager is None
+    assert legacy_rec.speedup_vs_halo_default is None
+    assert legacy_rec.speedup_vs_halo_best is None
+    assert legacy_rec.refinement_gain_vs_r0 is None
+
+    legacy_ann = annotate_optimization_record(legacy_rec)
+    assert legacy_ann.eager_ms is None
+    assert legacy_ann.halo_default_ms is None
+    assert legacy_ann.speedup_vs_eager is None
+    assert legacy_ann.speedup_vs_halo_default is None
+    assert legacy_ann.speedup_vs_halo_best is None
+    assert legacy_ann.refinement_gain_vs_r0 is None
+
+    # 2. Uncompiled target (already_compiled_in_base=False): halo_default_ms derives from eager_ms
+    uncompiled_pass = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="v4_run",
+            dataset_split="prod_rl_train",
+            target_id="prod_uncompiled_op",
+            arm="arm_a_frontier_alone",
+            user_prompt="Optimize prod_uncompiled_op",
+            raw_completion=f"```python\n{_CLEAN_AUTOTUNED_KERNEL}\n```",
+            candidate_code=_CLEAN_AUTOTUNED_KERNEL,
+            reference_code=_SIMPLE_REF_CODE,
+            passed_parity=True,
+            speedup_vs_compile=1.50,
+            cand_ms=0.40,
+            compile_ms=0.60,
+            eager_ms=2.00,
+            halo_best_ms=0.50,
+            already_compiled_in_base=False,
+        ),
+        r0_speedup=1.20,
+    )
+    assert uncompiled_pass.halo_default_ms == pytest.approx(2.00)
+    assert uncompiled_pass.speedup_vs_eager == pytest.approx(5.0)
+    assert uncompiled_pass.speedup_vs_halo_default == pytest.approx(5.0)
+    assert uncompiled_pass.speedup_vs_halo_best == pytest.approx(1.25)
+    assert uncompiled_pass.refinement_gain_vs_r0 == pytest.approx(1.25)
+
+    # 3. Already-compiled target (already_compiled_in_base=True): halo_default_ms derives from compile_ms
+    compiled_pass = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="v4_run",
+            dataset_split="prod_rl_train",
+            target_id="prod_compiled_op",
+            arm="arm_b_frontier_plus_kernelforge_ft",
+            user_prompt="Optimize prod_compiled_op",
+            raw_completion=f"```python\n{_CLEAN_VARIANT_KERNEL}\n```",
+            candidate_code=_CLEAN_VARIANT_KERNEL,
+            reference_code=_SIMPLE_REF_CODE,
+            passed_parity=True,
+            speedup_vs_compile=1.50,
+            cand_ms=0.40,
+            compile_ms=0.60,
+            eager_ms=2.00,
+            halo_best_ms=None,
+            already_compiled_in_base=True,
+        ),
+        r0_speedup=0.0,  # Must stay None, never inf or ZeroDivisionError!
+    )
+    assert compiled_pass.halo_default_ms == pytest.approx(0.60)
+    assert compiled_pass.speedup_vs_eager == pytest.approx(5.0)
+    assert compiled_pass.speedup_vs_halo_default == pytest.approx(1.50)
+    assert compiled_pass.speedup_vs_halo_best is None
+    assert compiled_pass.refinement_gain_vs_r0 is None
+
+    # Fallback when already_compiled_in_base=True and compile_ms is None -> speedup_vs_halo_default = speedup_vs_compile
+    compiled_no_ms = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="v4_run",
+            dataset_split="prod_rl_train",
+            target_id="prod_compiled_noms",
+            arm="arm_a_frontier_alone",
+            passed_parity=True,
+            speedup_vs_compile=1.42,
+            cand_ms=0.50,
+            compile_ms=None,
+            eager_ms=None,
+            already_compiled_in_base=True,
+        )
+    )
+    assert compiled_no_ms.halo_default_ms is None
+    assert compiled_no_ms.speedup_vs_halo_default == pytest.approx(1.42)
+    assert compiled_no_ms.speedup_vs_eager is None
+
+    # 4. Failing / abstained records set 0.0 ONLY when baseline ms is known (or already_compiled_in_base=True)
+    fail_partial = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="v4_run",
+            dataset_split="prod_rl_train",
+            target_id="prod_fail_op",
+            arm="arm_b_frontier_plus_kernelforge_ft",
+            passed_parity=False,
+            eager_ms=2.00,
+            halo_best_ms=None,
+            already_compiled_in_base=False,
+            failure_boundary="failed_tier=1 parity_fail",
+        ),
+        r0_speedup=1.10,
+    )
+    assert fail_partial.speedup_vs_eager == 0.0
+    assert fail_partial.speedup_vs_halo_default == 0.0
+    assert fail_partial.speedup_vs_halo_best is None
+    assert fail_partial.refinement_gain_vs_r0 is None
+
+    fail_compiled_only = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="v4_run",
+            dataset_split="prod_rl_train",
+            target_id="prod_fail_compiled",
+            arm="arm_b_frontier_plus_kernelforge_ft",
+            passed_parity=False,
+            eager_ms=None,
+            compile_ms=None,
+            already_compiled_in_base=True,
+            failure_boundary="failed_tier=1 parity_fail",
+        )
+    )
+    assert fail_compiled_only.speedup_vs_eager is None
+    assert fail_compiled_only.speedup_vs_halo_default == 0.0
+    assert fail_compiled_only.speedup_vs_halo_best is None
+
+    # 5. Slow vs compile (0.85x) yet fast vs eager (3.0x) MUST still fail strict speedup_vs_compile >= 1.0 SFT gate!
+    slow_compile_fast_eager = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="v4_run",
+            dataset_split="prod_rl_train",
+            target_id="prod_slow_vs_compile",
+            arm="arm_a_frontier_alone",
+            user_prompt="Optimize prod_slow_vs_compile",
+            raw_completion=f"```python\n{_CLEAN_AUTOTUNED_KERNEL}\n```",
+            candidate_code=_CLEAN_AUTOTUNED_KERNEL,
+            reference_code=_SIMPLE_REF_CODE,
+            passed_parity=True,
+            speedup_vs_compile=0.85,
+            cand_ms=1.00,
+            compile_ms=0.85,
+            eager_ms=3.00,
+            already_compiled_in_base=False,
+        )
+    )
+    assert slow_compile_fast_eager.speedup_vs_eager == pytest.approx(3.0)
+    assert slow_compile_fast_eager.speedup_vs_halo_default == pytest.approx(3.0)
+    assert "sft_gold" not in slow_compile_fast_eager.training_eligibility
+
+    # 6. Store round-trip + export_rl_datasets passive telemetry metadata + schema_version v2
+    store = OptimizationTrajectoryStore(tmp_path / "v4_trajectories.jsonl")
+    for rec in (uncompiled_pass, compiled_pass, slow_compile_fast_eager):
+        store.append(rec)
+    reloaded = store.load_all()
+    by_tid = {r.target_id: r for r in reloaded}
+    assert by_tid["prod_uncompiled_op"].eager_ms == pytest.approx(2.00)
+    assert by_tid["prod_uncompiled_op"].halo_default_ms == pytest.approx(2.00)
+    assert by_tid["prod_uncompiled_op"].halo_best_ms == pytest.approx(0.50)
+    assert by_tid["prod_uncompiled_op"].speedup_vs_eager == pytest.approx(5.0)
+    assert by_tid["prod_uncompiled_op"].speedup_vs_halo_default == pytest.approx(5.0)
+    assert by_tid["prod_uncompiled_op"].speedup_vs_halo_best == pytest.approx(1.25)
+    assert by_tid["prod_uncompiled_op"].refinement_gain_vs_r0 == pytest.approx(1.25)
+    assert by_tid["prod_compiled_op"].already_compiled_in_base is True
+    assert by_tid["prod_compiled_op"].halo_best_ms is None
+
+    export_dir = tmp_path / "v4_exports"
+    card = export_rl_datasets(reloaded, export_dir)
+    assert card["schema_version"] == "kernelforge.trajectory_dataset_card.v2"
+
+    sft_rows = [json.loads(line) for line in (export_dir / "sft_gold.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    sft_by_tid = {r["target_id"]: r for r in sft_rows}
+    assert "prod_slow_vs_compile" not in sft_by_tid
+    assert sft_by_tid["prod_uncompiled_op"]["speedup_vs_eager"] == pytest.approx(5.0)
+    assert sft_by_tid["prod_uncompiled_op"]["speedup_vs_halo_default"] == pytest.approx(5.0)
+    assert sft_by_tid["prod_uncompiled_op"]["speedup_vs_halo_best"] == pytest.approx(1.25)
+    assert sft_by_tid["prod_uncompiled_op"]["refinement_gain_vs_r0"] == pytest.approx(1.25)
+    assert sft_by_tid["prod_uncompiled_op"]["eager_ms"] == pytest.approx(2.00)
+    assert sft_by_tid["prod_uncompiled_op"]["halo_default_ms"] == pytest.approx(2.00)
+    assert sft_by_tid["prod_uncompiled_op"]["halo_best_ms"] == pytest.approx(0.50)
+    # None fields are omitted from passive metadata
+    assert "halo_best_ms" not in sft_by_tid["prod_compiled_op"]
+    assert "refinement_gain_vs_r0" not in sft_by_tid["prod_compiled_op"]
+
+    distill_rows = [
+        json.loads(line)
+        for line in (export_dir / "frontier_distill_sft.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(distill_rows) == 1
+    assert distill_rows[0]["target_id"] == "prod_uncompiled_op"
+    assert distill_rows[0]["speedup_vs_halo_best"] == pytest.approx(1.25)
+    assert distill_rows[0]["refinement_gain_vs_r0"] == pytest.approx(1.25)
 
 
 if __name__ == "__main__":

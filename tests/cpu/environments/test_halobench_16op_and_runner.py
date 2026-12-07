@@ -28,7 +28,10 @@ from halo.environments.tasks.kernelforge.custom_op import (
     generate_custom_op_module,
     verify_custom_op_module_cpu,
 )
-from halo.environments.tasks.kernelforge.trajectory_dataset import OptimizationTrajectoryStore
+from halo.environments.tasks.kernelforge.trajectory_dataset import (
+    AnnotatedTrajectoryRecord,
+    OptimizationTrajectoryStore,
+)
 from scripts.environments.evaluation.benchmark_frontier_vs_kernelforge import (
     ABSTAIN_SENTINEL,
     ARM_NAMES,
@@ -48,10 +51,16 @@ from scripts.environments.evaluation.benchmark_frontier_vs_kernelforge import (
     MockLocalGenerator,
     OpenAIFrontierGenerator,
     ZygoteCandidateEvaluator,
+    _deserialize_r0_cache_record,
     _extract_model_new_source,
+    _extract_zygote_telemetry,
     _is_abstain_response,
+    _reconstruct_cached_r0_for_resume,
+    _serialize_r0_cache_record,
+    _summarize_zygote_verify_receipt,
     assert_rediscovery_isolation,
     build_halobench_prompts,
+    compute_arm_ledger,
     main,
     parse_args,
     resolve_effective_dataset_split,
@@ -59,6 +68,7 @@ from scripts.environments.evaluation.benchmark_frontier_vs_kernelforge import (
     run_halobench_3arm,
     select_tier_b_promotions,
     summarize_benchmark_traces,
+    summarize_halobench_multiseed,
 )
 from scripts.environments.evaluation.halobench_targets import (
     HALOBENCH_ALL_TARGET_IDS,
@@ -3461,6 +3471,609 @@ def test_halobench_hard_contamination_guard_blocks_prod_rl_train(tmp_path: Path)
                 str(tmp_path / "blocked.json"),
             ]
         )
+
+
+# ---------------------------------------------------------------------------
+# Multi-Baseline Speedup Reporting & R0 Refinement Telemetry Tests
+# ---------------------------------------------------------------------------
+
+
+def test_zygote_multi_baseline_telemetry_and_spy_pool_compat() -> None:
+    targets = build_halo_unfused_targets()
+    unfused_t = dataclasses.replace(
+        targets["inkling2_topk_router"],
+        halo_best_code="class ModelNew(nn.Module):\n    pass\n# SECRET_HALO_BEST_SENTINEL",
+        halo_best_label="halo_best_triton_v1",
+    )
+    compiled_t = targets["head_logprobs_softcap_tile"]
+    assert unfused_t.already_compiled_in_base is False
+    assert compiled_t.already_compiled_in_base is True
+
+    # 1. _extract_zygote_telemetry with eager, compile, and halo_best timings
+    receipt = {
+        "passed": True,
+        "tier0": {"passed": True, "violations": []},
+        "tier1": {"passed": True},
+        "tier2": {
+            "passed": True,
+            "cand_median_ms": 0.50,
+            "baseline_median_ms": 0.60,
+            "speedup_vs_compiled": 1.20,
+        },
+        "compile_timing": {"median_ms": 0.60},
+        "eager_timing": {"median_ms": 1.50},
+        "halo_best_timing": {"median_ms": 0.45},
+    }
+    telem_unfused = _extract_zygote_telemetry(receipt, target_arch="SM90", already_compiled_in_base=False)
+    assert telem_unfused.cand_ms == pytest.approx(0.50)
+    assert telem_unfused.compile_ms == pytest.approx(0.60)
+    assert telem_unfused.eager_ms == pytest.approx(1.50)
+    assert telem_unfused.halo_default_ms == pytest.approx(1.50)
+    assert telem_unfused.halo_best_ms == pytest.approx(0.45)
+    assert telem_unfused.halo_best_error is None
+    assert telem_unfused.speedup == pytest.approx(1.20)
+    assert telem_unfused.speedup_vs_eager == pytest.approx(3.0)
+    assert telem_unfused.speedup_vs_halo_default == pytest.approx(3.0)
+    assert telem_unfused.speedup_vs_halo_best == pytest.approx(0.90)
+    assert telem_unfused.already_compiled_in_base is False
+    # Isolation: diagnostic_xml must NEVER leak halo_best_ms
+    assert "0.45" not in telem_unfused.diagnostic_xml
+    assert "halo_best" not in telem_unfused.diagnostic_xml.lower()
+
+    telem_compiled = _extract_zygote_telemetry(receipt, target_arch="SM90", already_compiled_in_base=True)
+    assert telem_compiled.halo_default_ms == pytest.approx(0.60)
+    assert telem_compiled.speedup_vs_eager == pytest.approx(3.0)
+    assert telem_compiled.speedup_vs_halo_default == pytest.approx(1.20)
+    assert telem_compiled.speedup_vs_halo_best == pytest.approx(0.90)
+    assert telem_compiled.already_compiled_in_base is True
+
+    # Failed parity receipt: 0.0 when baseline known, None when absent (except already_compiled_in_base=True)
+    fail_receipt = {
+        "passed": False,
+        "failed_tier": 1,
+        "compile_timing": {"median_ms": 0.60},
+        "eager_timing": {"median_ms": 1.50},
+        "halo_best_error": "RuntimeError: halo_best crashed",
+    }
+    telem_fail = _extract_zygote_telemetry(fail_receipt, target_arch="SM90", already_compiled_in_base=False)
+    assert telem_fail.speedup == 0.0
+    assert telem_fail.speedup_vs_eager == 0.0
+    assert telem_fail.speedup_vs_halo_default == 0.0
+    assert telem_fail.halo_best_ms is None
+    assert telem_fail.speedup_vs_halo_best is None
+    assert telem_fail.halo_best_error == "RuntimeError: halo_best crashed"
+
+    telem_fail_legacy_compiled = _extract_zygote_telemetry(
+        {"passed": False, "failed_tier": 1}, target_arch="SM90", already_compiled_in_base=True
+    )
+    assert telem_fail_legacy_compiled.speedup_vs_eager is None
+    assert telem_fail_legacy_compiled.speedup_vs_halo_default == 0.0
+    assert telem_fail_legacy_compiled.speedup_vs_halo_best is None
+
+    # Compact verify receipt summary includes eager_ms, compile_ms, halo_best_ms / halo_best_error only when non-None
+    ok_summary = _summarize_zygote_verify_receipt(receipt, allow_tf32=True, compiled_ref_mode="max-autotune")
+    assert ok_summary["eager_ms"] == pytest.approx(1.50)
+    assert ok_summary["compile_ms"] == pytest.approx(0.60)
+    assert ok_summary["halo_best_ms"] == pytest.approx(0.45)
+    assert "halo_best_error" not in ok_summary
+
+    err_summary = _summarize_zygote_verify_receipt(fail_receipt, allow_tf32=True, compiled_ref_mode="max-autotune")
+    assert err_summary["eager_ms"] == pytest.approx(1.50)
+    assert err_summary["compile_ms"] == pytest.approx(0.60)
+    assert "halo_best_ms" not in err_summary
+    assert err_summary["halo_best_error"] == "RuntimeError: halo_best crashed"
+
+    # 2. ZygoteCandidateEvaluator forwards halo_best_code ONLY when truthy AND supported by pool signature
+    pw_seen: dict[str, Any] = {}
+    vt_seen: dict[str, Any] = {}
+
+    class _ModernPool:
+        def prewarm_baseline(
+            self,
+            reference_code: str,
+            *,
+            allow_tf32: bool = True,
+            compiled_ref_mode: str = "default",
+            timeout_s: float = 180.0,
+            diff_mode: str = "differentiable_fb",
+            halo_best_code: str | None = None,
+        ) -> dict[str, Any]:
+            pw_seen["halo_best_code"] = halo_best_code
+            return {"ok": True}
+
+        def verify_tiered(
+            self,
+            *,
+            reference_code: str,
+            candidate_code: str,
+            seed_code: str | None = None,
+            seed: int = 0,
+            max_tier: int = 2,
+            doc_boundary_arg: str | None = None,
+            diff_mode: str = "differentiable_fb",
+            compiled_ref_mode: str = "default",
+            allow_tf32: bool = True,
+            timeout_s: float | None = None,
+            allow_hybrid_cublas_triton: bool = False,
+            require_backward_in_tier2: bool = False,
+            halo_best_code: str | None = None,
+        ) -> dict[str, Any]:
+            vt_seen["halo_best_code"] = halo_best_code
+            return receipt
+
+    modern_ev = ZygoteCandidateEvaluator(_ModernPool())
+    modern_ev.prewarm_target(unfused_t, TIER_A_BUDGET_SPEC)
+    assert pw_seen["halo_best_code"] == unfused_t.halo_best_code
+    eval_out = modern_ev.evaluate(
+        target=unfused_t,
+        candidate_code="class ModelNew: pass",
+        seed_code=None,
+        seed=42,
+        budget=TIER_A_BUDGET_SPEC,
+    )
+    assert vt_seen["halo_best_code"] == unfused_t.halo_best_code
+    assert eval_out.speedup_vs_eager == pytest.approx(3.0)
+    assert eval_out.speedup_vs_halo_default == pytest.approx(3.0)
+    assert eval_out.speedup_vs_halo_best == pytest.approx(0.90)
+    assert eval_out.raw_verify_summary["halo_best_ms"] == pytest.approx(0.45)
+
+    # Strict legacy spy pool WITHOUT halo_best_code kwarg must NOT raise TypeError!
+    class _StrictLegacySpyPool:
+        def prewarm_baseline(
+            self,
+            reference_code: str,
+            *,
+            allow_tf32: bool = True,
+            compiled_ref_mode: str = "default",
+            timeout_s: float = 180.0,
+            diff_mode: str = "differentiable_fb",
+        ) -> dict[str, Any]:
+            return {"legacy": True}
+
+        def verify_tiered(
+            self,
+            *,
+            reference_code: str,
+            candidate_code: str,
+            seed_code: str | None = None,
+            seed: int = 0,
+            max_tier: int = 2,
+            doc_boundary_arg: str | None = None,
+            diff_mode: str = "differentiable_fb",
+            compiled_ref_mode: str = "default",
+            allow_tf32: bool = True,
+            timeout_s: float | None = None,
+        ) -> dict[str, Any]:
+            return receipt
+
+    legacy_ev = ZygoteCandidateEvaluator(_StrictLegacySpyPool())
+    assert legacy_ev.prewarm_target(unfused_t, TIER_A_BUDGET_SPEC) == {"legacy": True}
+    legacy_out = legacy_ev.evaluate(
+        target=unfused_t,
+        candidate_code="class ModelNew: pass",
+        seed_code=None,
+        seed=42,
+        budget=TIER_A_BUDGET_SPEC,
+    )
+    assert legacy_out.passed_parity is True
+
+    # Isolation: build_halobench_prompts must NEVER inject halo_best_code, halo_best_label, or halo_best_ms
+    sys_p, usr_p = build_halobench_prompts(
+        unfused_t,
+        budget=TIER_A_BUDGET_SPEC,
+        round_idx=1,
+        role="inner_refine",
+        previous_code="class ModelNew: pass",
+        diagnostic_xml=eval_out.diagnostic_xml,
+        best_speedup=eval_out.speedup,
+        previous_eval=eval_out,
+    )
+    combined_prompt = f"{sys_p}\n{usr_p}"
+    assert "SECRET_HALO_BEST_SENTINEL" not in combined_prompt
+    assert "halo_best_triton_v1" not in combined_prompt
+    assert "halo_best" not in combined_prompt.lower()
+
+
+def test_multi_baseline_ledger_r0_refinement_and_legacy_trace_compat() -> None:
+    budget = TIER_A_BUDGET_SPEC
+    tid_unfused = "inkling2_topk_router"
+    tid_compiled = "head_logprobs_softcap_tile"
+
+    # 1. Candidate beats Halo Default (eager=2.0ms vs cand=1.0ms -> 2.0x) and Halo Best (1.25ms -> 1.25x),
+    #    even while slower than torch.compile (0.85ms -> 0.85x), and recovers from a FAILED R0!
+    ev_r0_fail = CandidateTraceEvent(
+        arm="arm_b_frontier_plus_kernelforge_ft",
+        target_id=tid_unfused,
+        candidate_id=f"{tid_unfused}_s42_arm_b_frontier_plus_kernelforge_ft_r0",
+        elapsed_wall_s=2.0,
+        passed_parity=False,
+        speedup=0.0,
+        compile_ms=0.85,
+        eager_ms=2.00,
+        halo_default_ms=2.00,
+        halo_best_ms=1.25,
+        speedup_vs_eager=0.0,
+        speedup_vs_halo_default=0.0,
+        speedup_vs_halo_best=0.0,
+        already_compiled_in_base=False,
+        round_idx=0,
+        seed=42,
+    )
+    ev_r1_recover = CandidateTraceEvent(
+        arm="arm_b_frontier_plus_kernelforge_ft",
+        target_id=tid_unfused,
+        candidate_id=f"{tid_unfused}_s42_arm_b_frontier_plus_kernelforge_ft_r1",
+        elapsed_wall_s=4.0,
+        passed_parity=True,
+        speedup=0.85,
+        cand_ms=1.00,
+        compile_ms=0.85,
+        eager_ms=2.00,
+        halo_default_ms=2.00,
+        halo_best_ms=1.25,
+        speedup_vs_eager=2.00,
+        speedup_vs_halo_default=2.00,
+        speedup_vs_halo_best=1.25,
+        already_compiled_in_base=False,
+        round_idx=1,
+        seed=42,
+    )
+    ledger_recover = compute_arm_ledger(
+        "arm_b_frontier_plus_kernelforge_ft",
+        [ev_r0_fail, ev_r1_recover],
+        budget,
+        already_compiled_in_base=False,
+    )
+    oq_rec = ledger_recover["outcome_quality"]
+    assert oq_rec["best_speedup"] == pytest.approx(0.85)
+    assert oq_rec["best_speedup_vs_eager"] == pytest.approx(2.00)
+    assert oq_rec["best_speedup_vs_halo_default"] == pytest.approx(2.00)
+    assert oq_rec["best_speedup_vs_halo_best"] == pytest.approx(1.25)
+    assert oq_rec["beat_halo_compiled"] is False
+    assert oq_rec["beat_halo_default"] is True
+    assert oq_rec["beat_halo_best"] is True
+    assert oq_rec["r0_passed"] is False
+    assert oq_rec["r0_speedup"] == 0.0
+    assert oq_rec["refinement_gain_vs_r0"] is None  # NEVER inf when r0_speedup == 0.0
+    assert oq_rec["refinement_delta_vs_r0"] == pytest.approx(0.85)
+
+    # 2. Passing R0 (1.2x) refined to R1 (1.8x) -> refinement_gain_vs_r0 == 1.5x, delta == +0.6x
+    ev_r0_pass = CandidateTraceEvent(
+        arm="arm_b_frontier_plus_kernelforge_ft",
+        target_id=tid_unfused,
+        candidate_id=f"{tid_unfused}_s43_arm_b_frontier_plus_kernelforge_ft_r0",
+        elapsed_wall_s=2.0,
+        passed_parity=True,
+        speedup=1.20,
+        cand_ms=1.00,
+        compile_ms=1.20,
+        eager_ms=2.40,
+        halo_default_ms=2.40,
+        speedup_vs_eager=2.40,
+        speedup_vs_halo_default=2.40,
+        already_compiled_in_base=False,
+        round_idx=0,
+        seed=43,
+    )
+    ev_r1_better = CandidateTraceEvent(
+        arm="arm_b_frontier_plus_kernelforge_ft",
+        target_id=tid_unfused,
+        candidate_id=f"{tid_unfused}_s43_arm_b_frontier_plus_kernelforge_ft_r1",
+        elapsed_wall_s=4.0,
+        passed_parity=True,
+        speedup=1.80,
+        cand_ms=0.66667,
+        compile_ms=1.20,
+        eager_ms=2.40,
+        halo_default_ms=2.40,
+        speedup_vs_eager=3.60,
+        speedup_vs_halo_default=3.60,
+        already_compiled_in_base=False,
+        round_idx=1,
+        seed=43,
+    )
+    ms = summarize_halobench_multiseed(
+        [ev_r0_fail, ev_r1_recover, ev_r0_pass, ev_r1_better],
+        budget,
+        target_ids=[tid_unfused],
+    )
+    assert ms["schema_version"] == "kernelforge.halobench_multiseed.v1"
+    arm_b = ms["overall_core"]["arms"]["arm_b_frontier_plus_kernelforge_ft"]
+    assert arm_b["num_runs"] == 2
+    assert arm_b["num_runs_with_eager"] == 2
+    assert arm_b["num_runs_with_halo_default"] == 2
+    assert arm_b["num_runs_with_halo_best"] == 1
+    assert arm_b["num_runs_with_r0_positive"] == 1
+    assert arm_b["num_runs_refined_over_r0"] == 2
+    assert arm_b["beat_halo_compiled_rate"] == pytest.approx(0.5)
+    assert arm_b["beat_halo_default_rate"] == pytest.approx(1.0)
+    assert arm_b["beat_halo_best_rate"] == pytest.approx(1.0)
+    assert arm_b["geomean_refinement_gain_vs_r0"] == pytest.approx(1.5)
+    assert arm_b["mean_refinement_delta_vs_r0"] == pytest.approx((0.85 + 0.60) / 2.0)
+    assert arm_b["geomean_speedup_vs_halo_best_passing"] == pytest.approx(1.25)
+    assert ms["per_target"][tid_unfused]["already_compiled_in_base"] is False
+    assert "halo_best_label" in ms["per_target"][tid_unfused]
+
+    # 3. Legacy traces (no v4 keys): unfused ops -> speedup_vs_halo_default=None; already_compiled_in_base=True -> == compiled
+    legacy_unfused_ev = CandidateTraceEvent.from_dict(
+        {
+            "arm": "arm_a_frontier_alone",
+            "target_id": tid_unfused,
+            "candidate_id": f"{tid_unfused}_s42_arm_a_frontier_alone_r0",
+            "elapsed_wall_s": 2.0,
+            "passed_parity": True,
+            "speedup": 1.40,
+            "seed": 42,
+        }
+    )
+    assert legacy_unfused_ev.eager_ms is None
+    assert legacy_unfused_ev.compile_ms is None
+    assert legacy_unfused_ev.round_idx is None
+
+    legacy_compiled_ev = CandidateTraceEvent.from_dict(
+        {
+            "arm": "arm_a_frontier_alone",
+            "target_id": tid_compiled,
+            "candidate_id": f"{tid_compiled}_s42_arm_a_frontier_alone_r0",
+            "elapsed_wall_s": 2.0,
+            "passed_parity": True,
+            "speedup": 1.30,
+            "seed": 42,
+        }
+    )
+    ms_legacy = summarize_halobench_multiseed(
+        [legacy_unfused_ev, legacy_compiled_ev],
+        budget,
+        target_ids=[tid_unfused, tid_compiled],
+    )
+    unfused_a = ms_legacy["per_target"][tid_unfused]["arms"]["arm_a_frontier_alone"]
+    assert unfused_a["num_runs_with_eager"] == 0
+    assert unfused_a["num_runs_with_halo_default"] == 0
+    assert unfused_a["effective_geomean_speedup_vs_eager_all"] is None
+    assert unfused_a["effective_geomean_speedup_vs_halo_default_all"] is None
+    assert unfused_a["beat_halo_default_rate"] is None
+
+    compiled_a = ms_legacy["per_target"][tid_compiled]["arms"]["arm_a_frontier_alone"]
+    assert ms_legacy["per_target"][tid_compiled]["already_compiled_in_base"] is True
+    assert compiled_a["num_runs_with_eager"] == 0
+    assert compiled_a["num_runs_with_halo_default"] == 1
+    assert compiled_a["effective_geomean_speedup_vs_eager_all"] is None
+    assert compiled_a["effective_geomean_speedup_vs_halo_default_all"] == pytest.approx(1.30)
+    assert compiled_a["beat_halo_default_rate"] == pytest.approx(1.0)
+
+
+def test_dry_run_end_to_end_populates_multi_baseline_traces_annotated_and_r0_cache(tmp_path: Path) -> None:
+    all_targets = build_halo_unfused_targets()
+    t_unfused_hb = dataclasses.replace(
+        all_targets["inkling2_topk_router"],
+        halo_best_code="class ModelNew(nn.Module):\n    pass\n",
+        halo_best_label="fused_router_best",
+    )
+    t_compiled = all_targets["head_logprobs_softcap_tile"]
+    selected = {
+        t_unfused_hb.target_id: t_unfused_hb,
+        t_compiled.target_id: t_compiled,
+    }
+
+    trace_path = tmp_path / "dry_mb_trace.jsonl"
+    ann_path = tmp_path / "dry_mb_annotated.jsonl"
+    ledger = run_halobench_3arm(
+        targets=selected,
+        budget=TIER_A_BUDGET_SPEC,
+        seeds=(42,),
+        arms=ARM_NAMES,
+        frontier_generator=MockFrontierGenerator(),
+        local_ft_generator=MockLocalGenerator(),
+        local_base_generator=MockLocalGenerator(),
+        evaluator=MockCandidateEvaluator(),
+        max_rounds=2,
+        trace_jsonl_path=trace_path,
+        annotated_jsonl_path=ann_path,
+        resume=False,
+        share_round0_seed=True,
+    )
+    assert ledger["schema_version"] == "kernelforge.3arm_ledger.v1"
+
+    # Check trace JSONL events carry multi-baseline timings & round_idx
+    raw_lines = [json.loads(ln) for ln in trace_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    ev_dicts = [r["event"] for r in raw_lines if r.get("record_type") == "event"]
+    assert len(ev_dicts) == 2 * 3 * 2
+    for ev_d in ev_dicts:
+        assert ev_d["cand_ms"] == pytest.approx(1.0)
+        assert ev_d["compile_ms"] == pytest.approx(1.4)
+        assert ev_d["eager_ms"] == pytest.approx(2.8)
+        assert ev_d["round_idx"] in (0, 1)
+        if ev_d["target_id"] == t_compiled.target_id:
+            assert ev_d["already_compiled_in_base"] is True
+            assert ev_d["halo_default_ms"] == pytest.approx(1.4)
+            assert ev_d["speedup_vs_halo_default"] == pytest.approx(1.4)
+            assert ev_d["halo_best_ms"] is None
+            assert ev_d["speedup_vs_halo_best"] is None
+        else:
+            assert ev_d["already_compiled_in_base"] is False
+            assert ev_d["halo_default_ms"] == pytest.approx(2.8)
+            assert ev_d["speedup_vs_halo_default"] == pytest.approx(2.8)
+            assert ev_d["halo_best_ms"] == pytest.approx(1.2)
+            assert ev_d["speedup_vs_halo_best"] == pytest.approx(1.2)
+
+    # Check R0 cache round-trip preserves multi-baseline EvaluationResult fields
+    r0_recs = [r for r in raw_lines if r.get("record_type") == "r0_cache"]
+    assert len(r0_recs) == 2
+    for r0_rec in r0_recs:
+        deser = _deserialize_r0_cache_record(r0_rec)
+        assert deser is not None
+        _, ev_res, _, _ = deser
+        assert ev_res is not None
+        assert ev_res.eager_ms == pytest.approx(2.8)
+        assert ev_res.speedup_vs_eager == pytest.approx(2.8)
+        if r0_rec["target_id"] == t_compiled.target_id:
+            assert ev_res.already_compiled_in_base is True
+            assert ev_res.halo_default_ms == pytest.approx(1.4)
+        else:
+            assert ev_res.already_compiled_in_base is False
+            assert ev_res.halo_default_ms == pytest.approx(2.8)
+            assert ev_res.halo_best_ms == pytest.approx(1.2)
+            assert ev_res.speedup_vs_halo_best == pytest.approx(1.2)
+
+    # Also test explicit serialize/deserialize helper directly
+    sample_eval = EvaluationResult(
+        passed_parity=True,
+        speedup=1.5,
+        cand_ms=1.0,
+        compile_ms=1.5,
+        eager_ms=3.0,
+        halo_default_ms=3.0,
+        halo_best_ms=1.1,
+        halo_best_error=None,
+        speedup_vs_eager=3.0,
+        speedup_vs_halo_default=3.0,
+        speedup_vs_halo_best=1.1,
+        already_compiled_in_base=False,
+    )
+    ser = _serialize_r0_cache_record(
+        target_id=t_unfused_hb.target_id,
+        seed=42,
+        arm="arm_a_frontier_alone",
+        gen_res=GenerationResult(text="ok", code="class ModelNew: pass"),
+        eval_res=sample_eval,
+        sys_prompt="sys",
+        user_prompt="usr",
+    )
+    deser_direct = _deserialize_r0_cache_record(ser)
+    assert deser_direct is not None and deser_direct[1] == sample_eval
+
+    # Check annotated JSONL records populate all v4 multi-baseline fields
+    ann_recs = OptimizationTrajectoryStore(ann_path).load_all()
+    assert len(ann_recs) == 12
+    for rec in ann_recs:
+        assert rec.eager_ms == pytest.approx(2.8)
+        assert rec.speedup_vs_eager == pytest.approx(2.8)
+        assert rec.refinement_gain_vs_r0 == pytest.approx(1.0)
+        if rec.target_id == t_compiled.target_id:
+            assert rec.already_compiled_in_base is True
+            assert rec.halo_default_ms == pytest.approx(1.4)
+            assert rec.speedup_vs_halo_default == pytest.approx(1.4)
+            assert rec.halo_best_ms is None
+        else:
+            assert rec.already_compiled_in_base is False
+            assert rec.halo_default_ms == pytest.approx(2.8)
+            assert rec.speedup_vs_halo_default == pytest.approx(2.8)
+            assert rec.halo_best_ms == pytest.approx(1.2)
+            assert rec.speedup_vs_halo_best == pytest.approx(1.2)
+
+    # Check multiseed summary & resume consistency
+    ms = ledger["multiseed_summary"]
+    assert ms["per_target"][t_unfused_hb.target_id]["halo_best_label"] == "fused_router_best"
+    core_b = ms["overall_core"]["arms"]["arm_b_frontier_plus_kernelforge_ft"]
+    assert core_b["effective_geomean_speedup_vs_eager_all"] == pytest.approx(2.8)
+    assert core_b["effective_geomean_speedup_vs_halo_best_all"] == pytest.approx(1.2)
+    assert core_b["beat_halo_default_rate"] == pytest.approx(1.0)
+    assert core_b["beat_halo_best_rate"] == pytest.approx(1.0)
+    assert core_b["geomean_refinement_gain_vs_r0"] == pytest.approx(1.0)
+
+    resumed = run_halobench_3arm(
+        targets=selected,
+        budget=TIER_A_BUDGET_SPEC,
+        seeds=(42,),
+        arms=ARM_NAMES,
+        frontier_generator=MockFrontierGenerator(),
+        local_ft_generator=MockLocalGenerator(),
+        local_base_generator=MockLocalGenerator(),
+        evaluator=MockCandidateEvaluator(),
+        max_rounds=2,
+        trace_jsonl_path=trace_path,
+        annotated_jsonl_path=ann_path,
+        resume=True,
+        share_round0_seed=True,
+    )
+    assert resumed["multiseed_summary"]["overall_core"] == ms["overall_core"]
+
+
+def test_legacy_resume_preserves_already_compiled_and_multislot_r0_ledger() -> None:
+    """Legacy v3 resume on already_compiled_in_base=True target must preserve halo_default==compile, and multi-slot R0 must pick best passing R0."""
+    targets = build_halo_unfused_targets()
+    t_compiled = targets["head_logprobs_softcap_tile"]
+    assert t_compiled.already_compiled_in_base is True
+
+    # Simulate legacy v3 annotated record loaded via from_dict (no v4 keys -> already_compiled_in_base defaults to False)
+    legacy_ann = AnnotatedTrajectoryRecord.from_dict(
+        {
+            "run_id": "legacy_v3",
+            "dataset_split": "halobench_eval_holdout",
+            "target_id": t_compiled.target_id,
+            "arm": "arm_a_frontier_alone",
+            "round_idx": 0,
+            "seed": 42,
+            "system_prompt": "sys",
+            "user_prompt": "usr",
+            "raw_completion": "```python\nclass ModelNew: pass\n```",
+            "candidate_code": "class ModelNew: pass",
+            "passed_parity": True,
+            "speedup_vs_compile": 1.35,
+            "cand_ms": 1.0,
+            "compile_ms": 1.35,
+        }
+    )
+    assert legacy_ann.already_compiled_in_base is False
+    reconstructed = _reconstruct_cached_r0_for_resume(
+        target=t_compiled,
+        seed_i=42,
+        budget=TIER_A_BUDGET_SPEC,
+        persisted_r0_cache={},
+        existing_annotated_r0={(t_compiled.target_id, 42, "primary"): legacy_ann},
+        all_events=[],
+        cohort="primary",
+    )
+    assert reconstructed is not None
+    _gen, eval_res, _sys, _usr = reconstructed
+    assert eval_res is not None
+    assert eval_res.already_compiled_in_base is True
+    assert eval_res.halo_default_ms == pytest.approx(1.35)
+    assert eval_res.speedup_vs_halo_default == pytest.approx(1.35)
+    assert eval_res.eager_ms is None
+    assert eval_res.speedup_vs_eager is None
+
+    # Multi-slot R0: slot 0 fails parity, slot 1 passes with 1.10x, R1 improves to 1.65x
+    multi_r0_events = [
+        CandidateTraceEvent(
+            arm="arm_b_frontier_plus_kernelforge_ft",
+            target_id="inkling2_topk_router",
+            candidate_id="inkling2_topk_router_s42_r0_c0",
+            elapsed_wall_s=5.0,
+            passed_parity=False,
+            speedup=0.0,
+            round_idx=0,
+        ),
+        CandidateTraceEvent(
+            arm="arm_b_frontier_plus_kernelforge_ft",
+            target_id="inkling2_topk_router",
+            candidate_id="inkling2_topk_router_s42_r0_c1",
+            elapsed_wall_s=8.0,
+            passed_parity=True,
+            speedup=1.10,
+            round_idx=0,
+        ),
+        CandidateTraceEvent(
+            arm="arm_b_frontier_plus_kernelforge_ft",
+            target_id="inkling2_topk_router",
+            candidate_id="inkling2_topk_router_s42_r1_c0",
+            elapsed_wall_s=12.0,
+            passed_parity=True,
+            speedup=1.65,
+            round_idx=1,
+        ),
+    ]
+    ledger = compute_arm_ledger(
+        "arm_b_frontier_plus_kernelforge_ft",
+        multi_r0_events,
+        TIER_A_BUDGET_SPEC,
+        already_compiled_in_base=False,
+    )
+    oq = ledger["outcome_quality"]
+    assert oq["r0_passed"] is True
+    assert oq["r0_speedup"] == pytest.approx(1.10)
+    assert oq["refinement_gain_vs_r0"] == pytest.approx(1.50)
+    assert oq["refinement_delta_vs_r0"] == pytest.approx(0.55)
 
 
 if __name__ == "__main__":

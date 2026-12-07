@@ -554,6 +554,16 @@ class AnnotatedTrajectoryRecord:
     reference_sha256: str = ""
     candidate_id: str = ""
 
+    # v4 multi-baseline speedup & R0 refinement telemetry
+    eager_ms: float | None = None
+    halo_default_ms: float | None = None
+    halo_best_ms: float | None = None
+    already_compiled_in_base: bool = False
+    speedup_vs_eager: float | None = None
+    speedup_vs_halo_default: float | None = None
+    speedup_vs_halo_best: float | None = None
+    refinement_gain_vs_r0: float | None = None
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -593,6 +603,28 @@ class AnnotatedTrajectoryRecord:
             filtered["reference_sha256"] = str(filtered["reference_sha256"] or "")
         if "candidate_id" in filtered:
             filtered["candidate_id"] = str(filtered["candidate_id"] or "")
+        if "already_compiled_in_base" in filtered:
+            filtered["already_compiled_in_base"] = bool(filtered["already_compiled_in_base"])
+        for opt_float_key in (
+            "eager_ms",
+            "halo_default_ms",
+            "halo_best_ms",
+            "speedup_vs_eager",
+            "speedup_vs_halo_default",
+            "speedup_vs_halo_best",
+            "refinement_gain_vs_r0",
+        ):
+            if opt_float_key in filtered:
+                raw_val = filtered[opt_float_key]
+                if raw_val is None or raw_val == "":
+                    filtered[opt_float_key] = None
+                else:
+                    try:
+                        coerced = float(raw_val)
+                    except (TypeError, ValueError):
+                        filtered[opt_float_key] = None
+                    else:
+                        filtered[opt_float_key] = coerced if math.isfinite(coerced) else None
         return cls(**filtered)
 
 
@@ -1242,6 +1274,7 @@ def annotate_optimization_record(
     *,
     concise_cot_max_tokens: int = 512,
     parent_speedup: float | None = None,
+    r0_speedup: float | None = None,
     is_eval_holdout: bool | None = None,
     within_budget: bool | None = None,
     reused_r0: bool | None = None,
@@ -1298,6 +1331,55 @@ def annotate_optimization_record(
     spd_vs_parent = record.speedup_vs_parent
     if spd_vs_parent is None and parent_speedup is not None and parent_speedup > 0.0 and record.passed_parity:
         spd_vs_parent = round(spd_vs_compile / float(parent_speedup), 5)
+
+    eff_eager_ms = float(record.eager_ms) if record.eager_ms is not None else None
+    eff_halo_best_ms = float(record.halo_best_ms) if record.halo_best_ms is not None else None
+    eff_halo_default_ms = (
+        float(record.halo_default_ms)
+        if record.halo_default_ms is not None
+        else (
+            float(record.compile_ms)
+            if record.already_compiled_in_base and record.compile_ms is not None
+            else (None if record.already_compiled_in_base else eff_eager_ms)
+        )
+    )
+
+    spd_vs_eager = record.speedup_vs_eager
+    spd_vs_halo_default = record.speedup_vs_halo_default
+    spd_vs_halo_best = record.speedup_vs_halo_best
+    if record.passed_parity and not record.abstained:
+        if record.cand_ms is not None and float(record.cand_ms) > 0.0:
+            cand_ms_val = float(record.cand_ms)
+            if spd_vs_eager is None and eff_eager_ms is not None and eff_eager_ms > 0.0:
+                spd_vs_eager = round(eff_eager_ms / cand_ms_val, 5)
+            if spd_vs_halo_default is None:
+                if eff_halo_default_ms is not None and eff_halo_default_ms > 0.0:
+                    spd_vs_halo_default = round(eff_halo_default_ms / cand_ms_val, 5)
+                elif record.already_compiled_in_base:
+                    spd_vs_halo_default = round(spd_vs_compile, 5)
+            if spd_vs_halo_best is None and eff_halo_best_ms is not None and eff_halo_best_ms > 0.0:
+                spd_vs_halo_best = round(eff_halo_best_ms / cand_ms_val, 5)
+        elif spd_vs_halo_default is None and record.already_compiled_in_base:
+            spd_vs_halo_default = round(spd_vs_compile, 5)
+    else:
+        if spd_vs_eager is None and eff_eager_ms is not None and eff_eager_ms > 0.0:
+            spd_vs_eager = 0.0
+        if spd_vs_halo_default is None and (
+            (eff_halo_default_ms is not None and eff_halo_default_ms > 0.0) or record.already_compiled_in_base
+        ):
+            spd_vs_halo_default = 0.0
+        if spd_vs_halo_best is None and eff_halo_best_ms is not None and eff_halo_best_ms > 0.0:
+            spd_vs_halo_best = 0.0
+
+    refinement_gain_vs_r0 = record.refinement_gain_vs_r0
+    if (
+        refinement_gain_vs_r0 is None
+        and record.passed_parity
+        and not record.abstained
+        and r0_speedup is not None
+        and float(r0_speedup) > 0.0
+    ):
+        refinement_gain_vs_r0 = round(spd_vs_compile / float(r0_speedup), 5)
 
     truncated = is_truncated_cot(record.raw_completion, record.candidate_code)
     concise_ok = (not truncated) and (reasoning_tokens <= int(concise_cot_max_tokens))
@@ -1400,6 +1482,13 @@ def annotate_optimization_record(
         raw_metadata=eff_raw_metadata,
         reference_sha256=eff_ref_sha256,
         candidate_id=eff_candidate_id,
+        eager_ms=eff_eager_ms,
+        halo_default_ms=eff_halo_default_ms,
+        halo_best_ms=eff_halo_best_ms,
+        speedup_vs_eager=spd_vs_eager,
+        speedup_vs_halo_default=spd_vs_halo_default,
+        speedup_vs_halo_best=spd_vs_halo_best,
+        refinement_gain_vs_r0=refinement_gain_vs_r0,
     )
     failure_taxonomy = classify_failure_taxonomy(prelim)
     optimization_move_tags = detect_optimization_moves(
@@ -1536,6 +1625,23 @@ def _ensure_v2_annotations(record: AnnotatedTrajectoryRecord) -> AnnotatedTrajec
     return replace(record, **updates) if updates else record
 
 
+def _multi_baseline_telemetry_meta(rec: AnnotatedTrajectoryRecord) -> dict[str, float]:
+    meta: dict[str, float] = {}
+    for key in (
+        "eager_ms",
+        "halo_default_ms",
+        "halo_best_ms",
+        "speedup_vs_eager",
+        "speedup_vs_halo_default",
+        "speedup_vs_halo_best",
+        "refinement_gain_vs_r0",
+    ):
+        val = getattr(rec, key, None)
+        if val is not None:
+            meta[key] = round(float(val), 5)
+    return meta
+
+
 def _build_rl_export_buckets(
     records: Sequence[AnnotatedTrajectoryRecord],
     *,
@@ -1581,6 +1687,7 @@ def _build_rl_export_buckets(
                 "model_id": rec.model_id,
                 "role": rec.role,
                 "speedup_vs_compile": round(rec.speedup_vs_compile, 5),
+                **_multi_baseline_telemetry_meta(rec),
                 "hbm_saved_gib": round(rec.hbm_saved_gib, 4),
                 "n_spills": int(rec.n_spills),
                 "reasoning_tokens": int(rec.reasoning_tokens),
@@ -1794,6 +1901,7 @@ def _build_rl_export_buckets(
                 "completion": completion_text,
                 "candidate_code": rec.candidate_code,
                 "speedup_vs_compile": round(rec.speedup_vs_compile, 5),
+                **_multi_baseline_telemetry_meta(rec),
                 "quality_tier": rec.quality_tier,
                 "optimization_move_tags": list(rec.optimization_move_tags),
                 "target_id": rec.target_id,

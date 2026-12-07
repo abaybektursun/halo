@@ -863,5 +863,122 @@ def test_combine_two_frontier_annotated_files_remap_merge_and_collision_guards(t
         combine_two_frontier_annotated_files(p_path, c_conflict)
 
 
+def test_factorial_2x3_multi_baseline_legacy_dual_and_triple_markdown() -> None:
+    # (a) Legacy fixture without any multi-baseline keys
+    legacy_ms = _build_complete_6arm_multiseed()
+    legacy_fac = compute_factorial_2x3_summary(
+        legacy_ms,
+        primary_frontier_label="Gemini-4-Neon",
+        compare_frontier_label="Claude-Fable-5.2",
+    )
+    assert legacy_fac["schema_version"] == SCHEMA_VERSION
+    legacy_mei = legacy_fac["overall_core"]["main_effects_and_interaction"]
+    assert legacy_mei["backbone_averaged_rl_lift"]["effective_geomean_speedup_vs_halo_default_all"] is None
+    assert legacy_mei["backbone_averaged_rl_lift"]["geomean_refinement_gain_vs_r0"] is None
+    assert legacy_mei["backbone_averaged_rl_lift"]["effective_geomean_speedup_vs_halo_best_all"] is None
+
+    md_legacy = format_factorial_2x3_markdown(legacy_fac)
+    assert "| Frontier | Local Arm | Eff-Geo (vs Compiled) | vs Halo Default | Beat Default | R0→Best Gain |" in md_legacy
+    assert "vs Halo Best" not in md_legacy
+    assert "Beat Halo Best" not in md_legacy
+    assert "| Gemini-4-Neon | +KernelForge FT | 1.500x | — | — | — |" in md_legacy
+    # Main effects should not append absent multi-baseline deltas
+    mei_section_legacy = md_legacy.split("### Main Effects & Interaction", 1)[1]
+    assert "vs Halo Default" not in mei_section_legacy
+    assert "R0→Best Gain" not in mei_section_legacy
+
+    # (b) Dual-baseline fixture (vs Compiled + vs Halo Default + Beat Default + R0->Best Gain, NO Halo Best)
+    dual_ms = copy.deepcopy(legacy_ms)
+    dual_extras = {
+        PRIMARY_ALONE_ARM: (2.00, 2.10, 0.85, 1.10),
+        PRIMARY_PLUS_FT_ARM: (2.60, 2.70, 0.95, 1.40),
+        PRIMARY_PLUS_BASE_ARM: (1.80, 1.90, 0.75, 1.00),
+        COMPARE_ALONE_ARM: (1.90, 2.00, 0.80, 1.05),
+        COMPARE_PLUS_FT_ARM: (2.30, 2.40, 0.90, 1.25),
+        COMPARE_PLUS_BASE_ARM: (1.70, 1.80, 0.70, 0.95),
+    }
+    for arm_name, (hd_eff, hd_pass, beat_def, r0_gain) in dual_extras.items():
+        cell = dual_ms["overall_core"]["arms"][arm_name]
+        cell["effective_geomean_speedup_vs_halo_default_all"] = hd_eff
+        cell["geomean_speedup_vs_halo_default_passing"] = hd_pass
+        cell["beat_halo_default_rate"] = beat_def
+        cell["geomean_refinement_gain_vs_r0"] = r0_gain
+
+    dual_fac = compute_factorial_2x3_summary(
+        dual_ms,
+        primary_frontier_label="Gemini-4-Neon",
+        compare_frontier_label="Claude-Fable-5.2",
+    )
+    dual_core = dual_fac["overall_core"]
+    # Primary RL lift: B - C -> hd_eff: 2.60 - 1.80 = 0.80, beat_def: 0.20, r0_gain: 0.40
+    assert dual_core["cohorts"]["primary"]["rl_lift_ft_vs_base"][
+        "effective_geomean_speedup_vs_halo_default_all"
+    ] == pytest.approx(0.80)
+    assert dual_core["cohorts"]["primary"]["rl_lift_ft_vs_base"]["beat_halo_default_rate"] == pytest.approx(0.20)
+    assert dual_core["cohorts"]["primary"]["rl_lift_ft_vs_base"]["geomean_refinement_gain_vs_r0"] == pytest.approx(0.40)
+    # Compare RL lift: E - F -> hd_eff: 2.30 - 1.70 = 0.60, beat_def: 0.20, r0_gain: 0.30
+    assert dual_core["cohorts"]["compare"]["rl_lift_ft_vs_base"][
+        "effective_geomean_speedup_vs_halo_default_all"
+    ] == pytest.approx(0.60)
+    assert dual_core["cohorts"]["compare"]["rl_lift_ft_vs_base"]["geomean_refinement_gain_vs_r0"] == pytest.approx(0.30)
+
+    dual_mei = dual_core["main_effects_and_interaction"]
+    assert dual_mei["backbone_averaged_rl_lift"]["effective_geomean_speedup_vs_halo_default_all"] == pytest.approx(0.70)
+    assert dual_mei["backbone_averaged_rl_lift"]["geomean_refinement_gain_vs_r0"] == pytest.approx(0.35)
+    assert dual_mei["backbone_averaged_tandem_ft_vs_alone"][
+        "effective_geomean_speedup_vs_halo_default_all"
+    ] == pytest.approx(0.50)
+    assert dual_mei["frontier_x_rl_interaction"]["effective_geomean_speedup_vs_halo_default_all"] == pytest.approx(0.20)
+    assert dual_mei["frontier_x_rl_interaction"]["geomean_refinement_gain_vs_r0"] == pytest.approx(0.10)
+
+    md_dual = format_factorial_2x3_markdown(dual_fac)
+    assert "vs Halo Best" not in md_dual
+    assert "| Gemini-4-Neon | +KernelForge FT | 1.500x | 2.600x | 95.0% | 1.400x |" in md_dual
+    mei_section_dual = md_dual.split("### Main Effects & Interaction", 1)[1]
+    assert "vs Halo Default +0.700x" in mei_section_dual
+    assert "R0→Best Gain +0.350x" in mei_section_dual
+    assert "vs Halo Default +0.500x" in mei_section_dual
+    assert "vs Halo Default +0.200x" in mei_section_dual
+
+    # (c) Triple-baseline fixture (+ vs Halo Best conditional columns) & partial-matrix alignment
+    triple_ms = copy.deepcopy(dual_ms)
+    triple_ms["overall_core"]["arms"][PRIMARY_PLUS_FT_ARM]["effective_geomean_speedup_vs_halo_best_all"] = 1.18
+    triple_ms["overall_core"]["arms"][PRIMARY_PLUS_FT_ARM]["beat_halo_best_rate"] = 0.75
+    triple_ms["overall_core"]["arms"][PRIMARY_PLUS_BASE_ARM]["effective_geomean_speedup_vs_halo_best_all"] = 0.92
+    triple_ms["overall_core"]["arms"][PRIMARY_PLUS_BASE_ARM]["beat_halo_best_rate"] = 0.25
+
+    triple_fac = compute_factorial_2x3_summary(
+        triple_ms,
+        primary_frontier_label="Gemini-4-Neon",
+        compare_frontier_label="Claude-Fable-5.2",
+    )
+    assert triple_fac["overall_core"]["cohorts"]["primary"]["rl_lift_ft_vs_base"][
+        "effective_geomean_speedup_vs_halo_best_all"
+    ] == pytest.approx(0.26)
+    md_triple = format_factorial_2x3_markdown(triple_fac)
+    assert "| vs Halo Best | Beat Halo Best |" in md_triple
+    assert "| Gemini-4-Neon | +KernelForge FT | 1.500x | 2.600x | 95.0% | 1.400x | 1.180x | 75.0% |" in md_triple
+    # Cells without halo_best still render cleanly with em-dash
+    assert "| Claude-Fable-5.2 | +KernelForge FT | 1.340x | 2.300x | 90.0% | 1.250x | — | — |" in md_triple
+
+    # Partial triple-baseline matrix keeps critical test invariant AND uniform column count
+    partial_triple_arms = {
+        k: v
+        for k, v in triple_ms["overall_core"]["arms"].items()
+        if k in {PRIMARY_ALONE_ARM, PRIMARY_PLUS_FT_ARM, PRIMARY_PLUS_BASE_ARM, COMPARE_ALONE_ARM}
+    }
+    md_partial_triple = format_factorial_2x3_markdown(
+        compute_factorial_2x3_summary(
+            {"overall_core": {"arms": partial_triple_arms}},
+            primary_frontier_label="Gemini-4-Neon",
+            compare_frontier_label="Claude-Fable-5.2",
+        )
+    )
+    assert "| Claude-Fable-5.2 | +KernelForge FT | — |" in md_partial_triple
+    table_lines = [ln for ln in md_partial_triple.splitlines() if ln.startswith("| ")]
+    col_counts = {ln.count("|") for ln in table_lines}
+    assert len(col_counts) == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
