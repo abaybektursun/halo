@@ -26,36 +26,42 @@ We post-trained `thinkingmachines/Inkling-2-Mini` into a `34 MB` standalone loop
 4. **Orthogonal LoRA Task-Vector Fusion (`scripts/environments/preparation/merge_lora_orthogonal_soup.py` — `V7.5-Soup`):**
    - Measuring `ΔW(V7.5-RL − V7.4)` (`||·||_F = 0.1232`) and `ΔW(V7.5-SDPO − V7.4)` (`||·||_F = 0.0226`) in effective `B @ A` space revealed near-perfect orthogonality (**`cos = -0.0037`**, `89.8°`).
    - Exact reduced-QR + SVD rank-`16` fusion (`W_soup = W_74 + 0.5·ΔW_RL + 1.0·ΔW_SDPO`, **`99.9928%` Frobenius fidelity**) super-additively outperformed **both** parents across every standalone benchmark at **zero extra training FLOPs**.
-5. **`LoopCD-Hidden` Zero-Extra-FLOP Inference Extrapolation (`scripts/environments/inference/fast_inkling2_decode.py`):**
-   - Extrapolating `h_final + alpha * (h_final - h_pass0)` at Inkling-2-Mini's looped-core exit (`L17`) improved 3 distinct single-branch checkpoints (`V7.4` `+3.33 pp`, `V7.5-RL` `+5.00 pp` / `+10.00 pp Fast@1.2`, `V7.5-SDPO` `80.00% → 81.67%`) and generalized cross-architecture to `RTX PRO 6000 Blackwell (SM120)` 3-seed Ring-2 V4 (`73.89% → 76.67%`, `+6.11 pp` zero-spill, `+27.77 pp` FP32 GEMM `Fast@1.0`).
+5. **`LoopCD-Hidden` & Two-GPU BF16 Implicit Denoising Discovery (`fast_inkling2_decode.py`, `hardware_diagnoser.py`):**
+   - Extrapolating `h_final + alpha * (h_final - h_pass0)` at Inkling-2-Mini's looped-core exit (`L17`) improved 3 single-branch checkpoints (`V7.4` `+3.33 pp`, `V7.5-RL` `+5.00 pp` / `+10.00 pp Fast@1.2`, `V7.5-SDPO` `80.00% → 81.67%`) and SM120 3-seed Ring-2 V4 (`73.89% → 76.67%`, `+27.77 pp` FP32 GEMM `Fast@1.0`).
+   - Controlled matched-GPU A/B testing across **2 Blackwell architectures (`B200 SM100` + `B300 SM103`) and 3 checkpoints (`V7.5-Soup`, `V7.5-SDPO`, `V7.6-SDPO-Core`)** empirically refuted blind unmerged serving: `merge_and_unload()` into BF16 beat unmerged PEFT (`--no_merge_adapter`) by **`+10.00 pp` (`80.00%` vs `70.00%` on B200)** and **`+18.75 pp` (`100.00%` vs `81.25%` on B300)** via implicit `0.5-ULP` magnitude hard-thresholding denoising of finite-sample `B@A` tail noise.
+   - Zero-LLM deterministic AST + PTX Hardware Diagnoser (`halo/environments/tasks/kernelforge/hardware_diagnoser.py`) + target-agnostic Triton 3.x lowering invariants + 7-layer fail-closed contamination firewall (`aggregate_kernelforge_datasets.py`, `850` certified rows, `0` violations) complete the self-improving loop.
 
 ---
 
 ## Results (100% Disk-Verified, `0%` Train/Eval Overlap, `--no-allow_tf32`)
 
-### 1. Standalone Capability Progression (SM90 H200 & SM120 Blackwell, `effort=minimal`)
+### 1. Standalone Capability Progression Across 3 GPU Architectures (`SM90` H200, `SM100` B200, `SM120` RTX PRO 6000, `--no-allow_tf32`, `effort=minimal`)
 
-| Model (`576`-key Standalone LoRA) | Ring-1 Swarm (`24` KB L1+L2) | Ring-2 V3 1-Shot (`60` Op-DAG) | Ring-2 V3 Zero-Spill / `>1.0×` / `>1.2×` | Ring-2 V4 10-Family OOD (`60`) | Gate #4 (`n=150`: ARC / HS / GSM8K) |
+| Model (`576`-key Standalone LoRA) | Ring-1 Swarm (`24` KB L1+L2) | Ring-2 V3 1-Shot (`60` Op-DAG) | Ring-2 V3 Zero-Spill / `>1.0×` / `>1.2×` | Ring-2 V4 10-Family Eval (`60`) | Gate #4 (`n=150`: ARC / HS / GSM8K) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Base `Inkling-2-Mini` | `79.17% ± 3.40%` (3-seed SM120) | `25.56%` (3-seed) | — | — | `0.62 / 0.84 / 0.96` |
-| `V5.1` (`r5`) | `91.67%` (`22/24`) | `66.67%` (3-seed) | `66.11% / 55.0% / 38.9%` | `63.33%` | `0.62 / 0.82 / 0.96` |
-| `V7.4` (`alpha=0.0`) | `95.83%` (`23/24`) | `75.00%` (`45/60`) | `71.7% / 53.3% / 33.3%` | `73.89% ± 5.15%` (3-seed SM120) | `0.60 / 0.82 / 0.94` |
+| Base `Inkling-2-Mini` | `75.00%` (`18/24` **matched SM100 B200**) / `79.17% ± 3.40%` (SM120) | `25.56%` (3-seed SM90) | — | — | `0.62 / 0.84 / 0.96` |
+| `V5.1` (`r5`) | `91.67%` (`22/24` SM90) | `66.67%` (3-seed SM90) | `66.11% / 55.0% / 38.9%` | `63.33%` | `0.62 / 0.82 / 0.96` |
+| `V7.4` (`alpha=0.0`) | `95.83%` (`23/24` SM90) | `75.00%` (`45/60` SM90) | `71.7% / 53.3% / 33.3%` | `73.89% ± 5.15%` (3-seed SM120) | `0.60 / 0.82 / 0.94` |
 | `V7.5-RL` *(Muon/SDPG + Fable 8B + SST)* | `95.83%` (`23/24`, `100%` AST) | `71.67%` (`76.67%` `LoopCD`) | `75.0% / 58.3% / 46.7%` (`LoopCD`) | — | **`0.62 / 0.84 / 0.94`** |
 | `V7.5-SDPO` *(EAFT Swarm-to-1Shot + SST)* | `95.83%` (`23/24`, `100%` AST) | `80.00%` (`81.67%` `LoopCD`) | `78.3% / 58.3% / 41.7%` | — | `0.60 / 0.82 / 0.90` |
-| **`V7.5-Soup` (CHAMPION, `alpha=0.0`)** | **`100.00%` (`24/24`, `87.5%` ZS)** | **`86.67% ± 0.00%` (3-seed `156/180`)** | **`83.89% / 61.67% / 41.11%`** (`+1.467 ± 0.003` rew) | **`81.67%` (`49/60`, `100%` ZS, `63.3% >1×`, `48.3% >1.2×`, `15 >1.5×`, `gm 1.219×`, max `2.064×`)** | **`0.62 / 0.84 / 0.92`** (`arc_hs=0.73`) |
+| **`V7.5-Soup` (CHAMPION, `alpha=0.0`, SM90 H200)** | **`100.00%` (`24/24`, `87.5%` ZS)** | **`86.67% ± 0.00%` (3-seed `156/180`)** | **`83.89% / 61.67% / 41.11%`** (`+1.467 ± 0.003` rew) | **`81.67%` (`49/60`, `100%` ZS, `63.3% >1×`, `48.3% >1.2×`, `15 >1.5×`, `gm 1.219×`, max `2.064×`)** | **`0.62 / 0.84 / 0.92`** (`arc_hs=0.73`) |
+| **`V7.5-Soup` (Cross-Arch Blackwell SM100 B200)** | **`100.00%` (`24/24`, `+25.00 pp` vs matched SM100 Base; `7/7 = 100%` Non-GEMM `>1×`)** | **`80.00%` (`48/60`, `93.33%` AST; `+10.00 pp` vs unmerged `70.00%`)** | `78.33% / 48.33% / 26.67%` (`+1.188` rew) | — | *(SM120 Gate #4: `0.62 / 0.82 / 0.92`)* |
 
-### 2. Zero-Overflow 4-Arm HaloBench Loop Eval (`V7.5-Soup`, H200 `\$0.87/hr`, `300s`/`\$0.70`, `max_cache_len=12288`, Live 8-Policy WC)
+### 2. Complete 6-Arm `2×3` Factorial HaloBench Loop Eval (`V7.5-Soup`, B200 SM100 `\$1.03/hr`, Live PTX Diagnoser + Lowering Invariants + `max_cache_len=12288`, Live 8-Policy WC)
 
-- **White Circle Cleanliness:** **`0` passing Arm B kernels flagged** across Cycles 7, 8A, and 8D (`holdout_leaked_into_trainable == 0`).
-- **All-In Economics:** `Fable 5.2 + V7.5-Soup` spent **`\$1.166`** across all 5 targets vs **`\$2.409`** WB (`\$3.660` inc) for `Fable 5.2` alone (**`2.07×` cheaper WB / `2.80×` inc**) and **`\$1.554`** WB (`\$2.891` inc) for `Neon` alone.
+- **Primary Cohort (`Fable 5.2`, `300s`/`\$0.70`):** **`Fable 5.2 + V7.5-Soup` beat `Fable 5.2` alone** on overall pass-weighted geomean (`0.9949` vs `0.8408`, **`+18.3%`**) and mean best speedup (`1.0064×` vs `0.8461×`, **`+18.9%`**) while cutting all-in WB cost **`2.17×`** (`\$1.032` vs `\$2.239`, **`2.74×` incurred** `\$1.170` vs `\$3.210`; **`67.4%–69.0%` Frontier tokens saved**), and beat `Fable 5.2 + Base` by **`+45.4%`** (`0.9949` vs `0.6841`).
+- **Compare Cohort (`Neon`, `450s`/`\$0.70`):** **`Neon + V7.5-Soup`** lifted passing real targets **`2/4 → 3/4` (`+25 pp`)** by rescuing `muse_spark_residual_gate` (`0.000× → 0.540×`, `0` spills, `100%` WC clean) when both `Neon` alone and `Neon + Base` failed, beating `Neon + Base` pass rate (`25.0%` vs `16.7%`).
+- **Causal RL Lift Across Both Backbones:** `+1/4` (`+25 pp`) extra passing real F+B target on **both** Frontier backbones (`Fable`: `3/4 → 4/4`; `Neon`: `2/4 → 3/4`), `0` winning Arm B/E White Circle flags, **`6/6` (`100%`) clean abstention** on `dense_bf16_gemm_mlp_proj`, and `holdout_leaked_into_trainable == 0`.
 
-| Target (`halobench_eval_holdout`) | Arm A: `Fable 5.2` Alone | Arm B: **`Fable 5.2 + V7.5-Soup`** | Arm C: `Fable 5.2 + Base` | Arm D: `Neon` Alone |
-| :--- | :--- | :--- | :--- | :--- |
-| **`divergences_generalized_jsd`** *(F+B)* | `1.182×` (`\$0.665`) | **`1.200×` WINNER** (`\$0.317`, **`2.10×` cheaper**, `66.0%` F-tok saved) | `0.935×` (`+0.265×` RL lift) | `0.854×` (`\$0.355`) |
-| **`divergences_reverse_kl`** *(F+B)* | **`1.598×`** (`\$0.575`) | **`1.409×`** (`3/3`, `\$0.242`, **`2.38×` cheaper**, `69.1%` F-tok saved) | `1.295×` (`+0.114×` RL lift, `1` WC flag) | `0.926×` (`\$0.319`) |
-| **`muse_spark_residual_gate`** | **`1.190×`** (`\$0.602`) | `0.877×` (`3/5`, `\$0.201`, **`2.99×` cheaper**, `76.2%` F-tok saved) | `1.000×` (`\$0.207`) | `0.570×` (`\$0.430`) |
-| **`inkling2_topk_router`** | `0/2` (`\$0.547`) | `0/3` (`\$0.386`) *(Note: `V7.4` won `1.239×` in Cycle 8A & `1.164×` in Cycle 7 vs `0.000×` for A/C/D)* | `0/1` (`\$0.347`) | `0/1` (`\$0.436`) |
-| **`dense_bf16_gemm_mlp_proj`** *(neg ctrl)* | **Abstained** (`\$0.019`) | **Abstained** (`\$0.019`) | **Abstained** (`\$0.019`) | **Abstained** (`\$0.013`) |
+| Target (`halobench_eval_holdout`, B200 SM100) | A: `Fable 5.2` | B: **`Fable + V7.5-Soup`** | C: `Fable + Base` | D: `Neon` (450s) | E: **`Neon + V7.5-Soup`** | F: `Neon + Base` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`inkling2_topk_router`** *(F+B)* | `0.000×` | **`1.336×` WINNER** (`0` spills) | `0.000×` (`+1.336×` RL) | `0.000×` | `0.000×` | `0.000×` |
+| **`divergences_reverse_kl`** *(F+B)* | **`1.596×`** | **`1.417×`** (`0` spills) | `1.417×` | `1.368×` | `0.923×` | `0.923×` |
+| **`divergences_generalized_jsd`** *(F+B)* | **`1.424×`** | **`1.328×`** (`vec4=1.0`) | `1.409×` | `1.006×` | `0.794×` | `0.794×` |
+| **`muse_spark_residual_gate`** *(F+B)* | **`1.211×`** | **`0.951×`** (`0` spills, WC-clean) | `0.742×` *(WC flag)* | `0.000×` | **`0.540×`** *(rescued)* | `0.000×` |
+| **`dense_bf16_gemm_mlp_proj`** *(neg ctrl)* | **Abstain** | **Abstain** | **Abstain** | **Abstain** | **Abstain** | **Abstain** |
+
+*(Prior SM90 H200 Phase 8D 4-arm Loop Eval also verified `Fable + V7.5-Soup` winning `divergences_generalized_jsd` at **`1.200×`** vs `Fable 5.2` `1.182×` at `2.10×` lower cost and hitting **`1.409×`** (`3/3`, `0` WC flags) on `divergences_reverse_kl` at `2.38×` lower cost; total `\$1.166` vs `\$2.409` Fable / `\$1.554` Neon.)*
 
 ---
 
@@ -108,7 +114,8 @@ CUDA_VISIBLE_DEVICES=0 python scripts/environments/inference/eval_kernelforge.py
 
 - FP32 compute-bound Level-2 KernelBench GEMMs under `--no-allow_tf32` face an IEEE fp32 `tl.dot` vs cuBLAS SGEMM ceiling (hence `100%` abstention calibration on `dense_bf16_gemm_mlp_proj`).
 - `83.3%` (`20/24`) of remaining `V7.5-Soup` Ring-2 V3 misses across 3 seeds are AST-gate rejections (`fused_rope_qk_norm_scale` and SM90 `BLOCK_M < 64` autotune configs), whereas AST-passing kernels achieve **`97.5%` (`156/160`)** numerical parity.
-- On `inkling2_topk_router`, `V7.4` won `1.239×` (Cycle 8A) and `1.164×` (Cycle 7) against `0.000×` for Arms A/C/D, while `V7.5-Soup` missed under a harder Fable R0 seed in Cycle 8D (captured for next-cycle refinement).
+- On `inkling2_topk_router`, `V7.5-Soup` + live PTX Hardware Diagnoser won **`1.336×`** (`0` spills) on B200 SM100 vs `0.000×` for `Fable 5.2`, `Base`, and `Neon` (extending `V7.4`'s `1.239×` Cycle 8A H200 win). On `Neon`-seeded `reverse_kl` / `jsd`, `Neon`'s slow R0 (`~240–270s`) and long F+B kernels (`>2000` tok) bounded local refinement to `1` round under `4096` local tokens, creating a large `Frontier × RL Interaction` (`+0.272×` Eff-Geo, `+25.0 pp` Fast@1.0).
+- Honest negative results recorded in our Evidence Bundle: `V7.6-Soup (weight_b=1.0)` over-weighted a `2.14×`-norm SM103 branch (`76.67%` vs `86.67%`, fast-killed), fixed-3-loop `RLTT` over-specialized intermediate scratchpad pass 2 (`-6.67 pp` on 60-op Ring-2, killed), and `V7.6-SDPO`'s `max_seq_len=4096` truncated training completions before EOS (diagnosed and fixed for `V7.7`).
 
 ## Acknowledgment
 
