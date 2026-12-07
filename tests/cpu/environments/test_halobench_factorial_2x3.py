@@ -29,6 +29,7 @@ from scripts.environments.evaluation.halobench_factorial import (
     PRIMARY_PLUS_BASE_ARM,
     PRIMARY_PLUS_FT_ARM,
     SCHEMA_VERSION,
+    combine_two_frontier_annotated_files,
     combine_two_frontier_trace_files,
     compute_factorial_2x3_summary,
     format_factorial_2x3_markdown,
@@ -710,6 +711,156 @@ def test_unbalanced_num_runs_token_savings_normalization_and_tier_b_arm_e_winner
     assert promos[0]["arm"] == COMPARE_PLUS_FT_ARM
     assert promos[0]["geomean_speedup"] == pytest.approx(2.15)
     assert ledger_6["multiseed_summary"]["tier_b_promotions_1gpu"][0]["arm"] == COMPARE_PLUS_FT_ARM
+
+
+def test_combine_two_frontier_annotated_files_remap_merge_and_collision_guards(tmp_path: Path) -> None:
+    tid = "halo_qwen3_moe_router_topk_softmax"
+    p_path = tmp_path / "primary_annotated.jsonl"
+    c_path = tmp_path / "compare_annotated.jsonl"
+    out_path = tmp_path / "combined" / "six_arm_annotated.jsonl"
+
+    def _make_ann_row(
+        *,
+        arm: str,
+        arm_bucket: str,
+        cid: str,
+        reasoning: str,
+        code: str,
+        speedup: float,
+    ) -> dict[str, Any]:
+        rec = annotate_optimization_record(
+            AnnotatedTrajectoryRecord(
+                run_id="r6_ann",
+                dataset_split="halobench_eval_holdout",
+                target_id=tid,
+                arm=arm,
+                seed=42,
+                candidate_id=cid,
+                raw_completion=f"<|thought|>{reasoning}<|/thought|>\n```python\n{code}\n```",
+                candidate_code=code,
+                passed_parity=True,
+                speedup_vs_compile=speedup,
+                raw_metadata={"candidate_id": cid, "arm_bucket": arm_bucket},
+            )
+        )
+        row = rec.to_dict()
+        row["arm_bucket"] = arm_bucket
+        return row
+
+    primary_rows = [
+        _make_ann_row(
+            arm=PRIMARY_ALONE_ARM,
+            arm_bucket="arm_a",
+            cid=f"{tid}_s42_{PRIMARY_ALONE_ARM}_r0",
+            reasoning="Primary frontier alone thought.",
+            code=_CLEAN_KERNEL,
+            speedup=1.25,
+        ),
+        _make_ann_row(
+            arm=PRIMARY_PLUS_FT_ARM,
+            arm_bucket="arm_b",
+            cid=f"{tid}_s42_arm_b_r1",
+            reasoning="Primary + FT thought.",
+            code=_VARIANT_KERNEL,
+            speedup=1.60,
+        ),
+        _make_ann_row(
+            arm=PRIMARY_PLUS_BASE_ARM,
+            arm_bucket="arm_c",
+            cid="arm_c_r1",
+            reasoning="Primary + Base thought.",
+            code=_SEED_KERNEL,
+            speedup=1.05,
+        ),
+    ]
+    compare_rows = [
+        _make_ann_row(
+            arm=PRIMARY_ALONE_ARM,
+            arm_bucket="arm_a",
+            cid=f"{tid}_s42_{PRIMARY_ALONE_ARM}_r0",
+            reasoning="Compare frontier alone thought.",
+            code=_CLEAN_KERNEL,
+            speedup=1.20,
+        ),
+        _make_ann_row(
+            arm=PRIMARY_PLUS_FT_ARM,
+            arm_bucket="arm_b",
+            cid=f"{tid}_s42_arm_b_r1",
+            reasoning="Compare + FT thought.",
+            code=_VARIANT_KERNEL_2,
+            speedup=1.72,
+        ),
+        # Already-arm_f row must be preserved as-is!
+        _make_ann_row(
+            arm=COMPARE_PLUS_BASE_ARM,
+            arm_bucket="arm_f",
+            cid="arm_f_r1",
+            reasoning="Compare + Base already remapped thought.",
+            code=_SEED_KERNEL,
+            speedup=1.02,
+        ),
+    ]
+
+    p_path.write_text(
+        "\n".join([json.dumps(primary_rows[0]), "", "{corrupt json", json.dumps(primary_rows[1]), json.dumps(primary_rows[2])])
+        + "\n",
+        encoding="utf-8",
+    )
+    c_path.write_text(
+        "\n".join([json.dumps(compare_rows[0]), "{bad line", json.dumps(compare_rows[1]), json.dumps(compare_rows[2])])
+        + "\n",
+        encoding="utf-8",
+    )
+
+    res = combine_two_frontier_annotated_files(p_path, c_path, out_annotated_path=out_path)
+    assert res["num_primary_records"] == 3
+    assert res["num_compare_records"] == 3
+    assert res["num_total_records"] == 6
+    assert res["out_annotated_path"] == str(out_path)
+    assert len(res["records"]) == 6
+
+    # Check merged JSONL file on disk
+    assert out_path.is_file()
+    disk_rows = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(disk_rows) == 6
+    by_arm = {row["arm"]: row for row in disk_rows}
+    assert set(by_arm.keys()) == set(FACTORIAL_6_ARMS)
+
+    # Compare rows remapped cleanly (arm, arm_bucket, candidate_id) with reasoning & code preserved
+    assert by_arm[COMPARE_ALONE_ARM]["arm_bucket"] == "arm_d"
+    assert by_arm[COMPARE_ALONE_ARM]["candidate_id"] == f"{tid}_s42_{COMPARE_ALONE_ARM}_r0"
+    assert by_arm[COMPARE_ALONE_ARM]["reasoning_text"] == "Compare frontier alone thought."
+    assert by_arm[COMPARE_ALONE_ARM]["candidate_code"] == _CLEAN_KERNEL
+
+    assert by_arm[COMPARE_PLUS_FT_ARM]["arm_bucket"] == "arm_e"
+    assert by_arm[COMPARE_PLUS_FT_ARM]["candidate_id"] == f"{tid}_s42_arm_e_r1"
+    assert by_arm[COMPARE_PLUS_FT_ARM]["raw_metadata"]["candidate_id"] == f"{tid}_s42_arm_e_r1"
+    assert by_arm[COMPARE_PLUS_FT_ARM]["reasoning_text"] == "Compare + FT thought."
+    assert by_arm[COMPARE_PLUS_FT_ARM]["candidate_code"] == _VARIANT_KERNEL_2
+
+    assert by_arm[COMPARE_PLUS_BASE_ARM]["arm_bucket"] == "arm_f"
+    assert by_arm[COMPARE_PLUS_BASE_ARM]["candidate_id"] == "arm_f_r1"
+    assert by_arm[COMPARE_PLUS_BASE_ARM]["reasoning_text"] == "Compare + Base already remapped thought."
+
+    # Collision guard: primary already contains arm_d colliding with compare's remapped arm_a -> arm_d
+    p_dup = tmp_path / "primary_dup.jsonl"
+    dup_row = _make_ann_row(
+        arm=COMPARE_ALONE_ARM,
+        arm_bucket="arm_d",
+        cid=f"{tid}_s42_{COMPARE_ALONE_ARM}_r0",
+        reasoning="Duplicate arm_d",
+        code=_CLEAN_KERNEL,
+        speedup=1.20,
+    )
+    p_dup.write_text("\n".join(json.dumps(r) for r in [*primary_rows, dup_row]) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Overlapping"):
+        combine_two_frontier_annotated_files(p_dup, c_path)
+
+    # Internal conflict guard inside compare file (arm_a and arm_d with same mapped key)
+    c_conflict = tmp_path / "compare_conflict.jsonl"
+    c_conflict.write_text("\n".join(json.dumps(r) for r in [compare_rows[0], dup_row]) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="conflicting arms"):
+        combine_two_frontier_annotated_files(p_path, c_conflict)
 
 
 if __name__ == "__main__":

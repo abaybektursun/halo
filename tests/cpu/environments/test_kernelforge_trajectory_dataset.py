@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,11 +13,15 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+import halo.environments.tasks.kernelforge.trajectory_dataset as traj_mod
 import halo.inference.openai_client as openai_client
 from halo.environments.tasks.kernelforge.cli import main as cli_main
 from halo.environments.tasks.kernelforge.cli import run_optimize_request
 from halo.environments.tasks.kernelforge.trajectory_dataset import (
+    DATASET_SPLITS,
+    EVAL_HOLDOUT_SPLITS,
     QUALITY_TIERS,
+    TRAINABLE_SPLITS,
     AnnotatedTrajectoryRecord,
     OptimizationTrajectoryStore,
     annotate_optimization_record,
@@ -25,6 +30,8 @@ from halo.environments.tasks.kernelforge.trajectory_dataset import (
     detect_microarch_antipatterns,
     detect_optimization_moves,
     export_rl_datasets,
+    is_record_eval_holdout,
+    is_split_eval_holdout,
 )
 from scripts.environments.evaluation.benchmark_frontier_vs_kernelforge import (
     GEMINI_OPENAI_BASE_URL,
@@ -1419,6 +1426,352 @@ def test_export_rl_datasets_emits_zero_spill_cold_start_sft_and_warmup_buckets(t
     assert captured_kwargs["compile_prompt_bucket_sizes"] == (4096,)
     assert len(captured_prompts) == 1 and len(captured_prompts[0]) == 4
     assert len(captured_prompts[0][0]) > 2000
+
+
+def test_fail_closed_eval_holdout_firewall_blocks_all_holdout_splits_and_stamps_all_6_exports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Fail-closed split constants & helpers
+    assert EVAL_HOLDOUT_SPLITS == (
+        "halobench_eval_holdout",
+        "ring1_eval_holdout",
+        "ring2_eval_holdout",
+        "gate4_eval_holdout",
+        "eval_holdout",
+    )
+    assert TRAINABLE_SPLITS == ("prod_rl_train",)
+    assert (*EVAL_HOLDOUT_SPLITS, *TRAINABLE_SPLITS) == DATASET_SPLITS
+
+    assert is_split_eval_holdout("prod_rl_train") is False
+    assert is_split_eval_holdout("  PROD_RL_TRAIN ") is False
+    for split in (
+        *EVAL_HOLDOUT_SPLITS,
+        "unknown_split",
+        "ring1_custom",
+        "gate4_final",
+        "my_eval_set",
+        "",
+    ):
+        assert is_split_eval_holdout(split) is True, f"Split {split!r} must fail-closed as holdout"
+
+    # 2. Construct holdout records spanning EVERY holdout split, unknown split, sticky flag, and ref hash
+    holdout_records: list[AnnotatedTrajectoryRecord] = []
+    for idx, split in enumerate(
+        (
+            "halobench_eval_holdout",
+            "ring1_eval_holdout",
+            "ring2_eval_holdout",
+            "gate4_eval_holdout",
+            "eval_holdout",
+            "totally_unknown_split",
+        )
+    ):
+        rec = annotate_optimization_record(
+            AnnotatedTrajectoryRecord(
+                run_id=f"ho_{idx}",
+                dataset_split=split,
+                is_eval_holdout=False,  # Must be forced True by fail-closed annotation!
+                target_id=f"holdout_op_{split}",
+                bucket="moe_routing_gates",
+                arm="arm_a_frontier_alone",
+                user_prompt=f"Optimize holdout_op_{split}",
+                raw_completion=f"<|thought|>Optimize.<|/thought|>\n```python\n{_CLEAN_AUTOTUNED_KERNEL}\n```",
+                candidate_code=_CLEAN_AUTOTUNED_KERNEL,
+                parent_seed_code=_CLEAN_VARIANT_KERNEL,
+                reference_code=_SIMPLE_REF_CODE,
+                passed_parity=True,
+                speedup_vs_compile=1.75,
+                n_spills=0,
+            )
+        )
+        assert rec.is_eval_holdout is True
+        assert "eval_holdout_only" in rec.training_eligibility
+        assert is_record_eval_holdout(rec) is True
+        holdout_records.append(rec)
+
+    # Record marked is_eval_holdout=True even though dataset_split="prod_rl_train"
+    flagged_prod_rec = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="ho_flag",
+            dataset_split="prod_rl_train",
+            is_eval_holdout=True,
+            target_id="holdout_flagged_prod_op",
+            bucket="moe_routing_gates",
+            arm="arm_a_frontier_alone",
+            user_prompt="Optimize holdout_flagged_prod_op",
+            raw_completion=f"```python\n{_CLEAN_AUTOTUNED_KERNEL}\n```",
+            candidate_code=_CLEAN_AUTOTUNED_KERNEL,
+            reference_code=_SIMPLE_REF_CODE,
+            passed_parity=True,
+            speedup_vs_compile=1.80,
+            n_spills=0,
+        )
+    )
+    assert flagged_prod_rec.is_eval_holdout is True
+    assert "eval_holdout_only" in flagged_prod_rec.training_eligibility
+    assert is_record_eval_holdout(flagged_prod_rec) is True
+    holdout_records.append(flagged_prod_rec)
+
+    # Record blocked strictly via exclusion_ref_hashes
+    secret_ref_code = _SIMPLE_REF_CODE + "\n# secret_eval_ref\n"
+    secret_ref_sha = hashlib.sha256(secret_ref_code.encode("utf-8")).hexdigest()
+    ref_hash_blocked_rec = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="ho_refhash",
+            dataset_split="prod_rl_train",
+            target_id="holdout_ref_hash_op",
+            bucket="moe_routing_gates",
+            arm="arm_a_frontier_alone",
+            user_prompt="Optimize holdout_ref_hash_op",
+            raw_completion=f"```python\n{_CLEAN_AUTOTUNED_KERNEL}\n```",
+            candidate_code=_CLEAN_AUTOTUNED_KERNEL,
+            reference_code=secret_ref_code,
+            passed_parity=True,
+            speedup_vs_compile=1.90,
+            n_spills=0,
+        )
+    )
+    assert ref_hash_blocked_rec.reference_sha256 == secret_ref_sha
+    assert is_record_eval_holdout(ref_hash_blocked_rec, exclusion_ref_hashes={secret_ref_sha}) is True
+    holdout_records.append(ref_hash_blocked_rec)
+
+    # 3. Trainable records that populate ALL 6 RL export schemas
+    shared_prompt = "Optimize trainable_op_1"
+    train_fast_frontier = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="tr_1",
+            dataset_split="prod_rl_train",
+            target_id="trainable_op_1",
+            bucket="losses_divergences_heads",
+            arm="arm_a_frontier_alone",
+            user_prompt=shared_prompt,
+            raw_completion=f"<|thought|>Fuse ops.<|/thought|>\n```python\n{_CLEAN_AUTOTUNED_KERNEL}\n```",
+            candidate_code=_CLEAN_AUTOTUNED_KERNEL,
+            parent_seed_code=_CLEAN_VARIANT_KERNEL,
+            reference_code=_SIMPLE_REF_CODE,
+            passed_parity=True,
+            speedup_vs_compile=1.55,
+            n_spills=0,
+        )
+    )
+    train_slow_base = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="tr_2",
+            dataset_split="prod_rl_train",
+            target_id="trainable_op_1",
+            bucket="losses_divergences_heads",
+            arm="arm_c_frontier_plus_inkling_base",
+            user_prompt=shared_prompt,
+            raw_completion=f"<|thought|>Basic tile.<|/thought|>\n```python\n{_ANTIPATTERN_KERNEL}\n```",
+            candidate_code=_ANTIPATTERN_KERNEL,
+            reference_code=_SIMPLE_REF_CODE,
+            diagnostic_xml="<diagnostics>spills=6</diagnostics>",
+            passed_parity=True,
+            speedup_vs_compile=0.82,
+            n_spills=6,
+        )
+    )
+    # Reused r0 copy on arm_b (must NOT create duplicate SFT / cold_start_sft / frontier_distill rows)
+    train_reused_r0 = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="tr_3",
+            dataset_split="prod_rl_train",
+            target_id="trainable_op_reused_only",
+            bucket="losses_divergences_heads",
+            arm="arm_b_frontier_plus_kernelforge_ft",
+            user_prompt="Optimize trainable_op_reused_only",
+            raw_completion=f"```python\n{_CLEAN_AUTOTUNED_KERNEL}\n```",
+            candidate_code=_CLEAN_AUTOTUNED_KERNEL,
+            parent_seed_code=_CLEAN_VARIANT_KERNEL,
+            reference_code=_SIMPLE_REF_CODE,
+            passed_parity=True,
+            speedup_vs_compile=1.60,
+            n_spills=0,
+            reused_r0=True,
+        )
+    )
+    assert "sft_gold" not in train_reused_r0.training_eligibility
+
+    export_dir = tmp_path / "firewall_exports"
+    card = export_rl_datasets(
+        [*holdout_records, train_fast_frontier, train_slow_base, train_reused_r0],
+        export_dir,
+        allow_eval_holdout=False,
+        eval_exclusion_ref_hashes={secret_ref_sha},
+    )
+
+    assert card["excluded_eval_holdout_count"] == len(holdout_records)
+    assert card["trainable_records_count"] == 3
+    assert card["contamination_guard"]["holdout_leaked_into_trainable"] == 0
+
+    blocked_tids = {r.target_id for r in holdout_records}
+    all_six_files = (
+        "sft_gold.jsonl",
+        "cold_start_sft.jsonl",
+        "mode_a_seeds.jsonl",
+        "dpo_pairs.jsonl",
+        "contrastive_hindsight.jsonl",
+        "frontier_distill_sft.jsonl",
+    )
+    for fname in all_six_files:
+        rows = [
+            json.loads(line)
+            for line in (export_dir / fname).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(rows) >= 1, f"Expected >=1 trainable row in {fname}"
+        for row in rows:
+            assert row["dataset_split"] == "prod_rl_train", f"Missing/wrong dataset_split in {fname}: {row}"
+            assert row["is_eval_holdout"] is False, f"Missing/wrong is_eval_holdout in {fname}: {row}"
+            tid = row.get("target_id") or row.get("problem_id")
+            assert tid not in blocked_tids, f"Holdout {tid} leaked into {fname}"
+
+    # Verify reused_r0=True record did NOT create duplicate SFT rows
+    for sft_name in ("sft_gold.jsonl", "cold_start_sft.jsonl", "frontier_distill_sft.jsonl"):
+        rows = [
+            json.loads(line)
+            for line in (export_dir / sft_name).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert all(r["target_id"] != "trainable_op_reused_only" for r in rows)
+
+    # 4. Firewall raises RuntimeError and writes ZERO trainable JSONL files if a holdout row slips into buckets
+    def _corrupted_buckets(_recs: Any, *, arch: str = "SM90") -> Any:
+        _ = arch
+        return (
+            [{"target_id": "bad_leak", "dataset_split": "ring1_eval_holdout", "is_eval_holdout": True}],
+            [],
+            [],
+            [],
+            [],
+        )
+
+    monkeypatch.setattr(traj_mod, "_build_rl_export_buckets", _corrupted_buckets)
+    corrupt_dir = tmp_path / "corrupt_exports"
+    with pytest.raises(RuntimeError, match="contamination firewall"):
+        export_rl_datasets([train_fast_frontier], corrupt_dir)
+    assert not (corrupt_dir / "sft_gold.jsonl").exists()
+
+
+def test_v3_capture_fields_api_error_over_budget_and_prune_incomplete_arms(tmp_path: Path) -> None:
+    store_path = tmp_path / "v3_store.jsonl"
+    store = OptimizationTrajectoryStore(store_path)
+
+    api_err_rec = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="run_v3",
+            dataset_split="ring1_eval_holdout",
+            target_id="op_api",
+            arm="arm_a_frontier_alone",
+            seed=42,
+            passed_parity=False,
+            failure_boundary="frontier_api_error: HTTP 429 rate limit",
+        ),
+        eval_suite="ring1_eval",
+        role="outer_seed",
+        turn=1,
+        raw_metadata={"http_status": 429, "retry_count": 3},
+    )
+    assert api_err_rec.outcome_tag == "api_error"
+    assert api_err_rec.failure_taxonomy == "api_error"
+    assert api_err_rec.is_eval_holdout is True
+    assert api_err_rec.eval_suite == "ring1_eval"
+    assert api_err_rec.role == "outer_seed"
+    assert api_err_rec.turn == 1
+    assert api_err_rec.raw_metadata == {"http_status": 429, "retry_count": 3}
+
+    over_budget_rec = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="run_v3",
+            dataset_split="halobench_eval_holdout",
+            target_id="op_budget",
+            arm="arm_b_frontier_plus_kernelforge_ft",
+            seed=42,
+            passed_parity=False,
+            failure_boundary="over_budget_wall_clock: 185.2s > 180.0s",
+        ),
+        within_budget=False,
+        reused_r0=True,
+        cand_hbm_gib=1.25,
+        ref_hbm_gib=2.75,
+        eval_suite="halobench_core",
+        role="local_refine",
+        turn=3,
+        raw_metadata={"budget_exceeded": "wall_clock"},
+    )
+    assert over_budget_rec.outcome_tag == "over_budget"
+    assert over_budget_rec.failure_taxonomy == "over_budget"
+    assert over_budget_rec.within_budget is False
+    assert over_budget_rec.reused_r0 is True
+    assert over_budget_rec.cand_hbm_gib == pytest.approx(1.25)
+    assert over_budget_rec.ref_hbm_gib == pytest.approx(2.75)
+    assert over_budget_rec.is_eval_holdout is True
+
+    orphan_rec = annotate_optimization_record(
+        AnnotatedTrajectoryRecord(
+            run_id="run_v3",
+            dataset_split="halobench_eval_holdout",
+            target_id="op_crashed",
+            arm="arm_c_frontier_plus_inkling_base",
+            seed=99,
+            passed_parity=True,
+            speedup_vs_compile=1.12,
+            cand_hbm_gib=0.5,
+            ref_hbm_gib=1.0,
+        )
+    )
+
+    store.append(api_err_rec)
+    store.append(over_budget_rec)
+    store.append(orphan_rec)
+
+    # Round-trip serialization check for all v3 fields
+    loaded = store.load_all()
+    assert len(loaded) == 3
+    by_tid = {r.target_id: r for r in loaded}
+    assert by_tid["op_api"].outcome_tag == "api_error"
+    assert by_tid["op_api"].failure_taxonomy == "api_error"
+    assert by_tid["op_api"].eval_suite == "ring1_eval"
+    assert by_tid["op_api"].role == "outer_seed"
+    assert by_tid["op_api"].turn == 1
+    assert by_tid["op_api"].raw_metadata == {"http_status": 429, "retry_count": 3}
+
+    assert by_tid["op_budget"].outcome_tag == "over_budget"
+    assert by_tid["op_budget"].failure_taxonomy == "over_budget"
+    assert by_tid["op_budget"].within_budget is False
+    assert by_tid["op_budget"].reused_r0 is True
+    assert by_tid["op_budget"].cand_hbm_gib == pytest.approx(1.25)
+    assert by_tid["op_budget"].ref_hbm_gib == pytest.approx(2.75)
+    assert by_tid["op_budget"].eval_suite == "halobench_core"
+    assert by_tid["op_budget"].role == "local_refine"
+    assert by_tid["op_budget"].turn == 3
+    assert by_tid["op_budget"].raw_metadata == {"budget_exceeded": "wall_clock"}
+
+    # Append a corrupt truncated crash line to verify prune_incomplete_arms cleans it too
+    with store_path.open("a", encoding="utf-8") as fh:
+        fh.write('{"target_id": "op_truncated", "seed": 42\n')
+
+    # Prune incomplete arms: keep only (op_api, 42, arm_a) and (op_budget, 42, arm_b)
+    pruned = store.prune_incomplete_arms(
+        {
+            ("op_api", 42, "arm_a_frontier_alone"),
+            ("op_budget", 42, "arm_b_frontier_plus_kernelforge_ft"),
+        }
+    )
+    assert pruned == 2  # orphan_rec + corrupt truncated line
+    remaining = store.load_all()
+    assert {r.target_id for r in remaining} == {"op_api", "op_budget"}
+
+    # Idempotent when all remaining arms are complete
+    assert (
+        store.prune_incomplete_arms(
+            {
+                ("op_api", 42, "arm_a_frontier_alone"),
+                ("op_budget", 42, "arm_b_frontier_plus_kernelforge_ft"),
+            }
+        )
+        == 0
+    )
 
 
 if __name__ == "__main__":

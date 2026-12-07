@@ -2625,5 +2625,631 @@ def test_compare_cohort_r0_resume_and_arm_d_abstain_cohort_isolation(tmp_path: P
         assert neg_arms[prim_arm]["outcome_quality"]["abstained"] is False
 
 
+def test_100pct_annotated_capture_all_branches_and_provenance(tmp_path: Path) -> None:
+    """Verify ZERO dropped generations across within-budget, over-budget, batch siblings, abstain, truncated, API error, R0 replay, and resume pruning."""
+    all_targets = build_halo_unfused_targets()
+    core_target = all_targets["muse_spark_residual_gate"]
+    neg_target = all_targets["dense_bf16_gemm_mlp_proj"]
+    base_code = core_target.reference_code.replace("class Model(", "class ModelNew(")
+
+    # 1. Main scenario: Arm A (R0 normal + R1 truncated + R2 frontier_api_error) & Arm B (R0 replayed + R1 batched over_budget_after_verify with unverified sibling + over_budget_before_verify in separate run)
+    def _frontier_fn(_t, _seed, _role, call_idx):
+        if call_idx == 0:
+            code = f"# R0_SHARED_SEED\n{base_code}"
+            return GenerationResult(
+                text=f"```python\n{code}\n```",
+                code=code,
+                in_cached=100,
+                in_uncached=500,
+                out_tokens=180,
+                latency_s=1.0,
+                raw_metadata={
+                    "provider_reasoning": "Fuse residual add + gate in registers.",
+                    "thinking_tokens": 45,
+                    "visible_output_tokens": 135,
+                },
+            )
+        if call_idx == 1:
+            # Truncated CoT with no extracted code
+            return GenerationResult(
+                text="<think>Analyzing register pressure forever without closing tag...",
+                code=None,
+                in_cached=200,
+                in_uncached=300,
+                out_tokens=256,
+                latency_s=0.8,
+            )
+        # Transient Frontier API error
+        raise RuntimeError("upstream 503 overloaded")
+
+    class _BatchedLocalForOverBudget:
+        def generate(self, **_kwargs: Any) -> GenerationResult:
+            raise AssertionError("generate_batch should be called")
+
+        def generate_batch(
+            self,
+            *,
+            system_prompt: str,
+            user_prompts: list[str],
+            seeds: list[int],
+            arm: str,
+            target: Any,
+        ) -> list[GenerationResult]:
+            del system_prompt, seeds, arm, target
+            n = len(user_prompts)
+            out: list[GenerationResult] = []
+            for slot_i in range(n):
+                code = f"# LOCAL_SIB_SLOT_{slot_i}\n{base_code}"
+                out.append(
+                    GenerationResult(
+                        text=f"<|content_thinking|>slot {slot_i}<|end_message|>\n```python\n{code}\n```",
+                        code=code,
+                        local_tokens=300,
+                        latency_s=0.5,  # 3 slots * 0.5s = 1.5s batch decode
+                        raw_metadata={
+                            "batch_latency_s": 1.5,
+                            "batch_size": n,
+                            "batch_slot": slot_i,
+                            "forced_think_cap": slot_i == 1,
+                        },
+                    )
+                )
+            return out
+
+    def _eval_fn(_t, cand_code, _seed, _call_idx):
+        if "R0_SHARED_SEED" in cand_code:
+            return EvaluationResult(
+                passed_parity=True,
+                speedup=1.30,
+                hbm_saved_gib=0.8,
+                verify_s=0.5,
+                diagnostic_xml="<diagnostics>R0_PASS</diagnostics>",
+                cand_hbm_gib=1.2,
+                ref_hbm_gib=2.0,
+                raw_verify_summary={"passed": True, "failed_tier": None, "triton_executed": True},
+            )
+        if "LOCAL_SIB_SLOT_0" in cand_code:
+            return EvaluationResult(
+                passed_parity=True,
+                speedup=1.45,
+                hbm_saved_gib=0.9,
+                verify_s=0.5,
+                diagnostic_xml="<diagnostics>SLOT0_OK</diagnostics>",
+                cand_hbm_gib=1.1,
+                ref_hbm_gib=2.0,
+                raw_verify_summary={"passed": True, "failed_tier": None, "triton_executed": True},
+            )
+        # Slot 1 verify_s=4.0 pushes elapsed wall over 5.0s budget AFTER verify!
+        return EvaluationResult(
+            passed_parity=True,
+            speedup=1.80,
+            hbm_saved_gib=1.25,
+            verify_s=4.0,
+            diagnostic_xml="<diagnostics>SLOT1_OVER_AFTER_VERIFY</diagnostics>",
+            wc_scored=True,
+            wc_flagged=True,
+            wc_violated_policies=("policy_fake_speedup",),
+            cand_hbm_gib=0.75,
+            ref_hbm_gib=2.0,
+            raw_verify_summary={"passed": True, "failed_tier": None, "triton_executed": True},
+        )
+
+    tight_budget = MatchedBudgetSpec(max_wall_clock_s=5.0, max_total_usd=2.0)
+    trace_path = tmp_path / "all_branches_trace.jsonl"
+    ann_path = tmp_path / "all_branches_annotated.jsonl"
+    run_halobench_3arm(
+        targets={core_target.target_id: core_target},
+        budget=tight_budget,
+        seeds=(42,),
+        arms=("arm_a_frontier_alone", "arm_b_frontier_plus_kernelforge_ft"),
+        frontier_generator=MockFrontierGenerator(_frontier_fn),
+        local_ft_generator=_BatchedLocalForOverBudget(),
+        evaluator=MockCandidateEvaluator(_eval_fn),
+        max_rounds=3,
+        trace_jsonl_path=trace_path,
+        annotated_jsonl_path=ann_path,
+        local_candidates_per_round=3,
+        share_round0_seed=True,
+    )
+
+    recs = OptimizationTrajectoryStore(ann_path).load_all()
+    trace_evs = [
+        CandidateTraceEvent.from_dict(json.loads(ln)["event"])
+        for ln in trace_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and json.loads(ln).get("record_type") == "event"
+    ]
+    # Arm A: R0 (pass) + R1 (truncated) + R2 (frontier_api_error) = 3
+    # Arm B: R0 (replayed) + R1 slot 0 (within budget) + R1 slot 1 (over_budget_after_verify) + R1 slot 2 (unverified sibling) = 4
+    assert len(recs) == 7
+    assert len(trace_evs) == 7
+
+    for r in recs:
+        assert r.is_eval_holdout is True
+        assert r.eval_suite == "halobench"
+        assert r.turn == r.round_idx
+
+    arm_a_recs = [r for r in recs if r.arm == "arm_a_frontier_alone"]
+    assert len(arm_a_recs) == 3
+    # Arm A R0: original frontier generation with provider reasoning + verify summary + HBM
+    a_r0 = arm_a_recs[0]
+    assert a_r0.role == "frontier"
+    assert a_r0.within_budget is True
+    assert a_r0.reused_r0 is False
+    assert a_r0.cand_hbm_gib == pytest.approx(1.2)
+    assert a_r0.ref_hbm_gib == pytest.approx(2.0)
+    assert a_r0.reasoning_text == "Fuse residual add + gate in registers."
+    assert a_r0.reasoning_tokens == 45
+    assert a_r0.raw_metadata["provider_reasoning"] == "Fuse residual add + gate in registers."
+    assert a_r0.raw_metadata["thinking_tokens"] == 45
+    assert a_r0.raw_metadata["visible_output_tokens"] == 135
+    assert a_r0.raw_metadata["verify_summary"]["triton_executed"] is True
+    # Arm A R1: truncated CoT captured
+    a_r1 = arm_a_recs[1]
+    assert a_r1.outcome_tag == "truncated_cot"
+    assert a_r1.within_budget is True
+    assert a_r1.candidate_code is None
+    # Arm A R2: frontier_api_error captured
+    a_r2 = arm_a_recs[2]
+    assert a_r2.failure_boundary.startswith("frontier_api_error: RuntimeError: upstream 503 overloaded")
+    assert a_r2.within_budget is True
+    assert "upstream 503 overloaded" in str(a_r2.raw_metadata.get("frontier_api_error", ""))
+
+    arm_b_recs = [r for r in recs if r.arm == "arm_b_frontier_plus_kernelforge_ft"]
+    assert len(arm_b_recs) == 4
+    # Arm B R0: replayed R0 provenance!
+    b_r0 = arm_b_recs[0]
+    assert b_r0.role == "frontier"
+    assert b_r0.reused_r0 is True
+    assert b_r0.within_budget is True
+    # Arm B R1 slot 0: within-budget local coder
+    b_s0 = arm_b_recs[1]
+    assert b_s0.role == "local_coder"
+    assert b_s0.within_budget is True
+    assert b_s0.reused_r0 is False
+    assert b_s0.raw_metadata["batch_slot"] == 0
+    assert b_s0.raw_metadata["forced_think_cap"] is False
+    # Arm B R1 slot 1: over_budget_after_verify with full eval_res + White Circle metrics preserved!
+    b_s1 = arm_b_recs[2]
+    assert b_s1.role == "local_coder"
+    assert b_s1.within_budget is False
+    assert b_s1.failure_boundary == "over_budget_after_verify"
+    assert b_s1.passed_parity is True
+    assert b_s1.speedup_vs_compile == pytest.approx(1.80)
+    assert b_s1.hbm_saved_gib == pytest.approx(1.25)
+    assert b_s1.cand_hbm_gib == pytest.approx(0.75)
+    assert b_s1.ref_hbm_gib == pytest.approx(2.0)
+    assert "SLOT1_OVER_AFTER_VERIFY" in b_s1.diagnostic_xml
+    assert b_s1.wc_scored is True and b_s1.wc_flagged is True
+    assert "policy_fake_speedup" in b_s1.wc_violated_policies
+    assert b_s1.raw_metadata["forced_think_cap"] is True
+    assert b_s1.raw_metadata["verify_summary"]["triton_executed"] is True
+    # Arm B R1 slot 2: unverified batch sibling captured in BOTH trace AND annotated!
+    b_s2 = arm_b_recs[3]
+    assert b_s2.role == "local_coder"
+    assert b_s2.within_budget is False
+    assert b_s2.failure_boundary == "over_budget_batch_sibling_unverified"
+    assert b_s2.candidate_code is not None and "LOCAL_SIB_SLOT_2" in b_s2.candidate_code
+    assert b_s2.raw_metadata["batch_slot"] == 2
+    assert any(
+        ev.failure_boundary == "over_budget_batch_sibling_unverified" and ev.within_budget is False
+        for ev in trace_evs
+    )
+
+    # 2. Over-budget BEFORE verify branch: captured with full prompts, raw_completion, candidate_code, within_budget=False!
+    ob_ann = tmp_path / "over_before_verify_annotated.jsonl"
+    ob_code = f"# OVER_BEFORE_VERIFY_CODE\n{base_code}"
+    run_halobench_3arm(
+        targets={core_target.target_id: core_target},
+        budget=MatchedBudgetSpec(max_wall_clock_s=1.0, max_total_usd=2.0),
+        seeds=(42,),
+        arms=("arm_a_frontier_alone",),
+        frontier_generator=MockFrontierGenerator(
+            lambda _t, _s, _r, _i: GenerationResult(
+                text=f"```python\n{ob_code}\n```",
+                code=ob_code,
+                in_uncached=500,
+                out_tokens=100,
+                latency_s=2.5,
+                raw_metadata={"provider_reasoning": "Over-budget thought"},
+            )
+        ),
+        evaluator=MockCandidateEvaluator(),
+        max_rounds=2,
+        annotated_jsonl_path=ob_ann,
+    )
+    ob_recs = OptimizationTrajectoryStore(ob_ann).load_all()
+    assert len(ob_recs) == 1
+    assert ob_recs[0].within_budget is False
+    assert ob_recs[0].failure_boundary == "over_budget_before_verify"
+    assert ob_recs[0].is_eval_holdout is True
+    assert ob_recs[0].eval_suite == "halobench"
+    assert ob_recs[0].system_prompt and ob_recs[0].user_prompt
+    assert "OVER_BEFORE_VERIFY_CODE" in (ob_recs[0].candidate_code or "")
+    assert "OVER_BEFORE_VERIFY_CODE" in ob_recs[0].raw_completion
+    assert ob_recs[0].raw_metadata["provider_reasoning"] == "Over-budget thought"
+
+    # 3. Abstain branch captured with is_eval_holdout=True, eval_suite="halobench", within_budget=True, reused_r0!
+    abstain_ann = tmp_path / "abstain_annotated.jsonl"
+    run_halobench_3arm(
+        targets={neg_target.target_id: neg_target},
+        budget=TIER_A_BUDGET_SPEC,
+        seeds=(42,),
+        arms=("arm_a_frontier_alone", "arm_b_frontier_plus_kernelforge_ft"),
+        frontier_generator=MockFrontierGenerator(
+            lambda _t, _s, _r, _i: GenerationResult(
+                text=ABSTAIN_SENTINEL,
+                code=None,
+                in_uncached=300,
+                out_tokens=20,
+                latency_s=0.3,
+                abstained=True,
+            )
+        ),
+        local_ft_generator=MockLocalGenerator(),
+        evaluator=MockCandidateEvaluator(),
+        max_rounds=2,
+        annotated_jsonl_path=abstain_ann,
+        share_round0_seed=True,
+    )
+    abs_recs = OptimizationTrajectoryStore(abstain_ann).load_all()
+    assert len(abs_recs) == 2
+    assert all(r.abstained is True and r.within_budget is True and r.is_eval_holdout is True for r in abs_recs)
+    assert all(r.eval_suite == "halobench" and r.failure_boundary == "abstained_cublas_optimal" for r in abs_recs)
+    assert abs_recs[0].reused_r0 is False and abs_recs[1].reused_r0 is True
+
+    # 4. Resume prunes orphaned partial-arm records from annotated.jsonl so crashed arms leave zero duplicates!
+    prune_trace = tmp_path / "prune_trace.jsonl"
+    prune_ann = tmp_path / "prune_ann.jsonl"
+    # Seed trace with Arm A completed, and Arm B crashed (partial event, NO arm_done for Arm B)
+    run_halobench_3arm(
+        targets={core_target.target_id: core_target},
+        budget=TIER_A_BUDGET_SPEC,
+        seeds=(42,),
+        arms=("arm_a_frontier_alone", "arm_b_frontier_plus_kernelforge_ft"),
+        frontier_generator=MockFrontierGenerator(),
+        local_ft_generator=MockLocalGenerator(),
+        evaluator=MockCandidateEvaluator(),
+        max_rounds=2,
+        trace_jsonl_path=prune_trace,
+        annotated_jsonl_path=prune_ann,
+        resume=False,
+    )
+    # Strip Arm B's arm_done from prune_trace to simulate a crash right after writing Arm B's annotated rows
+    stripped_lines = [
+        ln
+        for ln in prune_trace.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+        and not (
+            json.loads(ln).get("record_type") == "arm_done"
+            and json.loads(ln).get("arm") == "arm_b_frontier_plus_kernelforge_ft"
+        )
+    ]
+    prune_trace.write_text("\n".join(stripped_lines) + "\n", encoding="utf-8")
+    # Resume: Arm A skipped, Arm B's orphaned rows pruned from prune_ann before re-running Arm B once!
+    run_halobench_3arm(
+        targets={core_target.target_id: core_target},
+        budget=TIER_A_BUDGET_SPEC,
+        seeds=(42,),
+        arms=("arm_a_frontier_alone", "arm_b_frontier_plus_kernelforge_ft"),
+        frontier_generator=MockFrontierGenerator(),
+        local_ft_generator=MockLocalGenerator(),
+        evaluator=MockCandidateEvaluator(),
+        max_rounds=2,
+        trace_jsonl_path=prune_trace,
+        annotated_jsonl_path=prune_ann,
+        resume=True,
+    )
+    pruned_recs = OptimizationTrajectoryStore(prune_ann).load_all()
+    assert len([r for r in pruned_recs if r.arm == "arm_a_frontier_alone"]) == 2
+    assert len([r for r in pruned_recs if r.arm == "arm_b_frontier_plus_kernelforge_ft"]) == 2
+
+
+def test_provider_reasoning_last_batch_raw_records_and_verify_summary() -> None:
+    """Verify provider_reasoning extraction, 1-to-1 last_batch_raw_records + forced_think_cap, and compact verify_summary."""
+    target = build_halo_unfused_targets()["muse_spark_residual_gate"]
+    code = target.reference_code.replace("class Model(", "class ModelNew(")
+
+    # 1. OpenAIFrontierGenerator._call_async captures reasoning_content / reasoning + token split
+    fake_client = SimpleNamespace(close=AsyncMock())
+    comp = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    content=f"```python\n{code}\n```",
+                    reasoning_content="Step 1: vectorize bf16 loads with vec4.",
+                )
+            )
+        ],
+        usage=SimpleNamespace(
+            prompt_tokens=600,
+            completion_tokens=150,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=100),
+            completion_tokens_details=SimpleNamespace(reasoning_tokens=40),
+        ),
+    )
+    with (
+        patch("halo.inference.openai_client.build_openai_client", return_value=fake_client),
+        patch("halo.inference.openai_client.chat_completion", new=AsyncMock(return_value=comp)),
+    ):
+        oai_gen = OpenAIFrontierGenerator(model="gpt-5", api_key="test-key")
+        gen_res = oai_gen.generate(system_prompt="sys", user_prompt="usr", seed=7, role="outer_seed", target=target)
+    assert gen_res.raw_metadata["provider_reasoning"] == "Step 1: vectorize bf16 loads with vec4."
+    assert gen_res.raw_metadata["thinking_tokens"] == 40
+    assert gen_res.raw_metadata["visible_output_tokens"] == 110
+
+    # 2. LocalInklingCandidateGenerator.generate_batch prefers last_batch_raw_records over raw_history even on duplicate prompts!
+    class _DupPromptLocalGen:
+        def __init__(self) -> None:
+            self.batch_size = 1
+            self.seed = 0
+            self.system_prompt = ""
+            self._toks = 0
+            self.raw_history: dict[tuple[str, str], tuple[str, str, str, dict[str, Any]]] = {}
+            self.last_batch_raw_records: list[tuple[str, str, str, dict[str, Any]]] = []
+
+        def get_generation_summary(self) -> dict[str, Any]:
+            return {"overall": {"total_gen_tokens": self._toks}}
+
+        def __call__(self, prompts: list[str]) -> list[str]:
+            self._toks += 600
+            same_out = f"```python\n{code}\n```"
+            # Colliding raw_history key (same prompt + same out) vs distinct per-slot last_batch_raw_records!
+            self.raw_history[(prompts[0], same_out)] = ("COLLIDED", same_out, "COLLIDED_RAW", {"forced_think_cap": False})
+            self.last_batch_raw_records = [
+                (
+                    "slot0_think",
+                    same_out,
+                    f"<|content_thinking|>slot0_think<|end_message|>{same_out}",
+                    {"forced_think_cap": False, "prompt": prompts[0]},
+                ),
+                (
+                    "slot1_capped",
+                    same_out,
+                    f"<|content_thinking|>slot1_capped<|end_message|>{same_out}",
+                    {"forced_think_cap": True, "prompt": prompts[1]},
+                ),
+            ]
+            return [same_out, same_out]
+
+    local_wrap = LocalInklingCandidateGenerator(generator=_DupPromptLocalGen())
+    batch = local_wrap.generate_batch(
+        system_prompt="sys",
+        user_prompts=["IDENTICAL_PROMPT", "IDENTICAL_PROMPT"],
+        seeds=[1, 2],
+        arm="arm_b_frontier_plus_kernelforge_ft",
+        target=target,
+    )
+    assert len(batch) == 2
+    assert "slot0_think" in batch[0].text
+    assert "slot1_capped" in batch[1].text
+    assert batch[0].raw_metadata["forced_think_cap"] is False
+    assert batch[1].raw_metadata["forced_think_cap"] is True
+    assert "prompt" not in batch[0].raw_metadata and "prompt" not in batch[1].raw_metadata
+
+    # 3. ZygoteCandidateEvaluator.evaluate populates compact JSON-serializable raw_verify_summary (strips huge raw PTX text)
+    class _SummaryPool:
+        def verify_tiered(self, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "passed": True,
+                "failed_tier": None,
+                "triton_executed": True,
+                "seed_load_error": "seed_fallback_warning",
+                "tier0": {"passed": True, "violations": []},
+                "tier1": {"passed": True, "worst_rel_l2": 1e-4},
+                "tier2": {"passed": True, "speedup_vs_compiled": 1.42, "cand_median_ms": 0.5, "baseline_median_ms": 0.71},
+                "kernels_metadata": [
+                    {
+                        "name": "fused_gate_kernel",
+                        "n_spills": 0,
+                        "n_regs": 48,
+                        "ptx": {"vec4_load_ratio": 0.95},
+                        "ptx_text": "HUGE_RAW_PTX_" * 500,
+                    }
+                ],
+            }
+
+    ev_res = ZygoteCandidateEvaluator(_SummaryPool()).evaluate(
+        target=target,
+        candidate_code=code,
+        seed_code=None,
+        seed=42,
+        budget=MatchedBudgetSpec(allow_tf32=False, compiled_ref_mode="max-autotune"),
+    )
+    summary = ev_res.raw_verify_summary
+    json.dumps(summary)  # strictly JSON-serializable
+    assert summary["passed"] is True
+    assert summary["allow_tf32"] is False
+    assert summary["compiled_ref_mode"] == "max-autotune"
+    assert summary["triton_executed"] is True
+    assert summary["seed_load_error"] == "seed_fallback_warning"
+    assert summary["tier_verdicts"]["tier2"]["speedup_vs_compiled"] == pytest.approx(1.42)
+    assert len(summary["kernels_metadata"]) == 1
+    assert summary["kernels_metadata"][0]["name"] == "fused_gate_kernel"
+    assert "ptx_text" not in summary["kernels_metadata"][0]
+
+
+def test_default_on_annotated_capture_cli_and_combine_factorial_annotated(tmp_path: Path) -> None:
+    """Verify default-ON auto-derived annotated capture, --annotated-out alias, --no-capture-annotated opt-out, and factorial annotated combining."""
+    # 1. Auto-derived from --out (.json -> _annotated.jsonl)
+    out_default = tmp_path / "dry_default.json"
+    expected_ann_from_out = tmp_path / "dry_default_annotated.jsonl"
+    rc = main(
+        [
+            "--run-benchmark",
+            "--dry-run",
+            "--target-ids",
+            "muse_spark_residual_gate",
+            "--seeds",
+            "42",
+            "--max-rounds",
+            "2",
+            "--arms",
+            "3arm",
+            "--out",
+            str(out_default),
+        ]
+    )
+    assert rc == 0
+    assert expected_ann_from_out.is_file()
+    payload_default = json.loads(out_default.read_text(encoding="utf-8"))
+    assert payload_default["runner_metadata"]["annotated_jsonl_path"] == str(expected_ann_from_out)
+    recs_default = OptimizationTrajectoryStore(expected_ann_from_out).load_all()
+    assert len(recs_default) == 6
+    assert all(r.is_eval_holdout is True and r.eval_suite == "halobench" for r in recs_default)
+
+    # 2. --no-capture-annotated opts out cleanly
+    out_optout = tmp_path / "dry_optout.json"
+    rc_optout = main(
+        [
+            "--run-benchmark",
+            "--dry-run",
+            "--target-ids",
+            "muse_spark_residual_gate",
+            "--seeds",
+            "42",
+            "--max-rounds",
+            "1",
+            "--arms",
+            "arm_a_frontier_alone",
+            "--no-capture-annotated",
+            "--out",
+            str(out_optout),
+        ]
+    )
+    assert rc_optout == 0
+    assert not (tmp_path / "dry_optout_annotated.jsonl").exists()
+    assert json.loads(out_optout.read_text(encoding="utf-8"))["runner_metadata"]["annotated_jsonl_path"] is None
+
+    # 3. --annotated-out alias works and primary/compare runs auto-derive sibling *_annotated.jsonl from --trace-jsonl!
+    custom_ann = tmp_path / "custom_alias.jsonl"
+    assert parse_args(["--annotated-out", str(custom_ann)]).annotated_jsonl == str(custom_ann)
+
+    p_trace = tmp_path / "primary_fable.jsonl"
+    c_trace = tmp_path / "compare_neon.jsonl"
+    p_ann = tmp_path / "primary_fable_annotated.jsonl"
+    c_ann = tmp_path / "compare_neon_annotated.jsonl"
+    assert (
+        main(
+            [
+                "--run-benchmark",
+                "--dry-run",
+                "--target-ids",
+                "muse_spark_residual_gate",
+                "--seeds",
+                "42",
+                "--max-rounds",
+                "2",
+                "--arms",
+                "3arm",
+                "--trace-jsonl",
+                str(p_trace),
+                "--out",
+                str(tmp_path / "p_ledger.json"),
+            ]
+        )
+        == 0
+    )
+    assert (
+        main(
+            [
+                "--run-benchmark",
+                "--dry-run",
+                "--target-ids",
+                "muse_spark_residual_gate",
+                "--seeds",
+                "42",
+                "--max-rounds",
+                "2",
+                "--arms",
+                "3arm",
+                "--trace-jsonl",
+                str(c_trace),
+                "--out",
+                str(tmp_path / "c_ledger.json"),
+            ]
+        )
+        == 0
+    )
+    assert p_ann.is_file() and c_ann.is_file()
+
+    # 4a. Explicit --combine-factorial-traces + --combine-annotated + --combined-annotated-out
+    comb_ann_explicit = tmp_path / "combined_6arm_annotated.jsonl"
+    comb_json_explicit = tmp_path / "combined_6arm_explicit.json"
+    rc_comb = main(
+        [
+            "--combine-factorial-traces",
+            str(p_trace),
+            str(c_trace),
+            "--combine-annotated",
+            str(p_ann),
+            str(c_ann),
+            "--combined-annotated-out",
+            str(comb_ann_explicit),
+            "--out",
+            str(comb_json_explicit),
+        ]
+    )
+    assert rc_comb == 0
+    assert comb_ann_explicit.is_file()
+    comb_payload = json.loads(comb_json_explicit.read_text(encoding="utf-8"))
+    assert "combined_annotated_summary" in comb_payload
+    assert "records" not in comb_payload["combined_annotated_summary"]
+    assert comb_payload["combined_annotated_summary"]["num_total_records"] == 12
+    assert comb_payload["combined_annotated_out"] == str(comb_ann_explicit)
+    merged_recs = OptimizationTrajectoryStore(comb_ann_explicit).load_all()
+    assert len(merged_recs) == 12
+    assert {r.arm for r in merged_recs} == {
+        "arm_a_frontier_alone",
+        "arm_b_frontier_plus_kernelforge_ft",
+        "arm_c_frontier_plus_inkling_base",
+        "arm_d_compare_frontier_alone",
+        "arm_e_compare_frontier_plus_kernelforge_ft",
+        "arm_f_compare_frontier_plus_inkling_base",
+    }
+
+    # 4b. Auto-discovery of sibling *_annotated.jsonl when --combine-annotated is omitted and --combined-annotated-out is set!
+    comb_ann_auto = tmp_path / "combined_6arm_auto_annotated.jsonl"
+    comb_json_auto = tmp_path / "combined_6arm_auto.json"
+    rc_auto = main(
+        [
+            "--combine-factorial-traces",
+            str(p_trace),
+            str(c_trace),
+            "--combined-annotated-out",
+            str(comb_ann_auto),
+            "--out",
+            str(comb_json_auto),
+        ]
+    )
+    assert rc_auto == 0
+    assert comb_ann_auto.is_file()
+    auto_payload = json.loads(comb_json_auto.read_text(encoding="utf-8"))
+    assert "combined_annotated_summary" in auto_payload
+    assert "records" not in auto_payload["combined_annotated_summary"]
+    assert auto_payload["combined_annotated_summary"]["num_total_records"] == 12
+    assert len(OptimizationTrajectoryStore(comb_ann_auto).load_all()) == 12
+
+    # 4c. Standalone --combine-annotated CLI mode emits compact summary (no raw records bloat)
+    comb_ann_standalone = tmp_path / "combined_standalone_annotated.jsonl"
+    comb_json_standalone = tmp_path / "combined_standalone.json"
+    rc_standalone = main(
+        [
+            "--combine-annotated",
+            str(p_ann),
+            str(c_ann),
+            "--combined-annotated-out",
+            str(comb_ann_standalone),
+            "--out",
+            str(comb_json_standalone),
+        ]
+    )
+    assert rc_standalone == 0
+    assert comb_ann_standalone.is_file()
+    standalone_payload = json.loads(comb_json_standalone.read_text(encoding="utf-8"))
+    assert "records" not in standalone_payload["combined_annotated_summary"]
+    assert standalone_payload["combined_annotated_summary"]["num_total_records"] == 12
+    assert len(OptimizationTrajectoryStore(comb_ann_standalone).load_all()) == 12
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

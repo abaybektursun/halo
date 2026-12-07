@@ -10,20 +10,26 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import logging
 import math
+import os
 import time
+import uuid
 from collections.abc import Callable
+from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from halo.entrypoints.eval_contract import load_training_contract, resolve_trajectory_path, rollout_config_from_args
 from halo.environments.episodes.episode_keys import ANSWER_KEY, SOLVE_RATE_KEY
 from halo.environments.rollout_config import RolloutConfig
-from halo.environments.rollouts.eval_runner import collect_results, report
+from halo.environments.rollouts.eval_runner import collect_results, report, write_trajectories_jsonl
 from halo.environments.tasks.kernelforge.environment import (
     CODER_GENERATION_PARAMS,
+    KERNELFORGE_SYSTEM_PROMPT,
     PRESCRIBER_GENERATION_PARAMS,
     KernelForgeEnvironment,
     _parse_problem_spec,
@@ -42,6 +48,10 @@ from halo.environments.tasks.kernelforge.search_space import (
     parse_strategist_portfolio_lenient,
     resolve_hardware_spec,
 )
+from halo.environments.tasks.kernelforge.trajectory_dataset import (
+    AnnotatedTrajectoryRecord,
+    annotate_optimization_record,
+)
 from halo.environments.tasks.kernelforge.zygote_verifier import format_zygote_repair_diag
 from halo.inference.openai_client import build_openai_client, chat_completion
 from halo.log import configure_cli_logging
@@ -51,6 +61,7 @@ from scripts.environments.inference.local_hf_generator import (
     LocalInklingGenerator,
     evaluate_general_check,
     load_local_hf_model_and_tokenizer,
+    parse_inkling_raw_completion,
 )
 
 logger = logging.getLogger(__name__)
@@ -186,15 +197,480 @@ def _extract_n_spills(ver: dict[str, Any]) -> int:
     return int(ver.get("n_spills", 0) or 0)
 
 
+def infer_eval_dataset_split(dataset_path: str | Path | None, *, is_gate4: bool = False) -> str:
+    """Infer fail-closed eval holdout ``dataset_split`` from dataset path/mode (never trainable)."""
+    if is_gate4:
+        return "gate4_eval_holdout"
+    low = str(dataset_path or "").lower()
+    if "ring1" in low or "kernelbench" in low:
+        return "ring1_eval_holdout"
+    if "ring2" in low or "op_dag" in low or "op-dag" in low:
+        return "ring2_eval_holdout"
+    return "eval_holdout"
+
+
+def _sanitize_holdout_split(dataset_split: str | None) -> str:
+    cleaned = str(dataset_split or "").strip()
+    if not cleaned or cleaned == "prod_rl_train" or "holdout" not in cleaned.lower():
+        return "eval_holdout"
+    return cleaned
+
+
+def resolve_captured_data_path(args: argparse.Namespace) -> Path | None:
+    """Resolve crash-safe 100% eval capture JSONL path (ON by default when output/trajectory path is set)."""
+    if bool(getattr(args, "no_capture_eval_data", False)):
+        return None
+    explicit = getattr(args, "captured_data_jsonl", None)
+    if explicit:
+        return Path(explicit)
+    out_path = getattr(args, "output_path", None)
+    if out_path:
+        out_p = Path(out_path)
+        return out_p.with_name(f"{out_p.stem}_all_generations.jsonl")
+    save_traj = getattr(args, "save_trajectories", None)
+    if save_traj:
+        traj_p = Path(save_traj)
+        return traj_p.with_name(f"{traj_p.stem}_all_generations.jsonl")
+    traj_dir = getattr(args, "trajectory_dir", None)
+    if traj_dir:
+        ds_stem = Path(str(getattr(args, "dataset", "eval"))).stem
+        return Path(traj_dir) / f"{ds_stem}_all_generations.jsonl"
+    return None
+
+
+def _resolve_prescriber_coder_trajectory_path(args: argparse.Namespace) -> Path | None:
+    save_traj = getattr(args, "save_trajectories", None)
+    if save_traj:
+        return Path(save_traj)
+    traj_dir = getattr(args, "trajectory_dir", None)
+    if traj_dir:
+        out_path = getattr(args, "output_path", None)
+        stem = Path(out_path).stem if out_path else Path(str(getattr(args, "dataset", "eval"))).stem
+        return Path(traj_dir) / f"{stem}_trajectories.jsonl"
+    return None
+
+
+def _extract_raw_record_tuple(
+    raw_item: Any,
+    fallback_reply: str,
+    prompt_text: str,
+) -> tuple[str, str, str, dict[str, Any]]:
+    """Normalize slot-indexed raw generation metadata into ``(reasoning, content, raw_completion, meta)``."""
+    if isinstance(raw_item, (tuple, list)) and len(raw_item) >= 4:
+        reasoning = str(raw_item[0] or "")
+        content = str(raw_item[1] or "")
+        raw_txt = str(raw_item[2] or "")
+        meta = dict(raw_item[3]) if isinstance(raw_item[3], dict) else {}
+        if not content and fallback_reply:
+            content = fallback_reply
+        if not raw_txt:
+            raw_txt = f"<|thought|>{reasoning}<|/thought|>\n{content}" if reasoning else content
+        return reasoning, content, raw_txt, meta
+    if isinstance(raw_item, (tuple, list)) and len(raw_item) == 3:
+        reasoning = str(raw_item[0] or "")
+        content = str(raw_item[1] or "") or fallback_reply
+        meta = {"usage": raw_item[2]} if isinstance(raw_item[2], dict) else {}
+        raw_txt = f"<|thought|>{reasoning}<|/thought|>\n{content}" if reasoning else content
+        return reasoning, content, raw_txt, meta
+    reasoning, parsed_content = parse_inkling_raw_completion(fallback_reply or "")
+    content = parsed_content or (fallback_reply or "")
+    return reasoning, content, (fallback_reply or ""), {"prompt": prompt_text}
+
+
+def _extract_ver_telemetry(ver: dict[str, Any]) -> tuple[float | None, float | None, float, float]:
+    """Extract ``(cand_ms, compile_ms, vec4_load_ratio, hbm_saved_gib)`` safely from verifier receipt."""
+    cand_raw = ver.get("candidate_ms", ver.get("cand_ms", ver.get("triton_ms")))
+    comp_raw = ver.get("compile_ms", ver.get("torch_compile_ms", ver.get("ref_compile_ms")))
+    cand_ms = float(cand_raw) if cand_raw is not None else None
+    compile_ms = float(comp_raw) if comp_raw is not None else None
+    vec4 = float(ver.get("vec4_load_ratio", 0.0) or 0.0)
+    if vec4 == 0.0:
+        kms = ver.get("kernels_metadata") or []
+        ratios = [float(km["vec4_load_ratio"]) for km in kms if isinstance(km, dict) and km.get("vec4_load_ratio") is not None]
+        if ratios:
+            vec4 = sum(ratios) / len(ratios)
+    hbm_saved = float(ver.get("hbm_saved_gib", 0.0) or 0.0)
+    return cand_ms, compile_ms, vec4, hbm_saved
+
+
+def _safe_plan_to_dict(plan: Any) -> dict[str, Any]:
+    if isinstance(plan, dict):
+        return dict(plan)
+    to_dict = getattr(plan, "to_dict", None)
+    if callable(to_dict):
+        return dict(to_dict())
+    return {"plan": str(plan)}
+
+
+class EvalDataCaptureStore:
+    """Crash-safe append-only JSONL capture store with strict fail-closed ``eval_holdout`` tagging."""
+
+    def __init__(
+        self,
+        jsonl_path: str | Path,
+        *,
+        dataset_split: str,
+        eval_suite: str = "",
+        target_arch: str = "SM90",
+        model_id: str = "",
+        adapter_path: str | None = None,
+        run_id: str | None = None,
+    ) -> None:
+        self.path = Path(jsonl_path)
+        self.dataset_split = _sanitize_holdout_split(dataset_split)
+        self.eval_suite = str(eval_suite or "")
+        self.target_arch = str(target_arch or "SM90")
+        self.model_id = str(model_id or "")
+        self.adapter_path = adapter_path
+        self.run_id = run_id or f"eval_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
+        self.count = 0
+
+    def _append_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        payload = dict(row)
+        payload["dataset_split"] = _sanitize_holdout_split(payload.get("dataset_split") or self.dataset_split)
+        payload["is_eval_holdout"] = True
+        elig = list(payload.get("training_eligibility") or [])
+        safe_elig = [tag for tag in elig if tag in ("eval_holdout_only", "quarantined_wc")]
+        if "eval_holdout_only" not in safe_elig:
+            safe_elig.append("eval_holdout_only")
+        payload["training_eligibility"] = safe_elig
+        payload.setdefault("run_id", self.run_id)
+        payload.setdefault("timestamp_utc", datetime.now(UTC).isoformat())
+        payload.setdefault("eval_suite", self.eval_suite)
+        payload.setdefault("target_arch", self.target_arch)
+        payload.setdefault("model_id", self.model_id)
+        if self.adapter_path is not None:
+            payload.setdefault("adapter_path", self.adapter_path)
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(payload, ensure_ascii=False, default=str) + "\n"
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
+        self.count += 1
+        return payload
+
+    def record_prescriber(
+        self,
+        *,
+        seed: int,
+        mode: str,
+        problem_id: str,
+        turn: int,
+        system_prompt: str,
+        user_prompt: str,
+        raw_completion: str,
+        reasoning_text: str,
+        content_text: str,
+        parsed_plans: list[Any],
+        is_valid: bool,
+        expected_k: int,
+        parse_error: str = "",
+        forced_think_cap: bool = False,
+        usage: dict[str, Any] | None = None,
+        spec: dict[str, Any] | None = None,
+        diag_0: str | None = None,
+    ) -> dict[str, Any]:
+        plans_serialized = [_safe_plan_to_dict(p) for p in parsed_plans]
+        row: dict[str, Any] = {
+            "record_type": "prescriber",
+            "dataset_split": self.dataset_split,
+            "is_eval_holdout": True,
+            "training_eligibility": ["eval_holdout_only"],
+            "eval_suite": self.eval_suite,
+            "seed": int(seed),
+            "mode": mode,
+            "arm": mode,
+            "problem_id": problem_id,
+            "target_id": problem_id,
+            "bucket": str((spec or {}).get("family") or ""),
+            "role": "prescriber",
+            "turn": int(turn),
+            "round_idx": int(turn),
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+            "raw_completion": raw_completion,
+            "reasoning_text": reasoning_text,
+            "content_text": content_text,
+            "forced_think_cap": bool(forced_think_cap),
+            "extracted_code": None,
+            "parsed_plans": plans_serialized,
+            "num_parsed_plans": len(plans_serialized),
+            "is_valid": bool(is_valid),
+            "parse_error": str(parse_error or ""),
+            "verifier_receipt": None,
+            "metrics": {
+                "is_valid": bool(is_valid),
+                "num_parsed_plans": len(plans_serialized),
+                "expected_k": int(expected_k),
+            },
+        }
+        if usage:
+            row["usage"] = usage
+        if diag_0 is not None:
+            row["diag_0"] = diag_0
+        return self._append_row(row)
+
+    def record_kernel_candidate(
+        self,
+        *,
+        record_type: str = "coder_candidate",
+        role: str = "coder",
+        seed: int,
+        mode: str,
+        problem_id: str,
+        turn: int,
+        candidate_idx: int,
+        plan_slot: str,
+        is_selected_winner: bool,
+        system_prompt: str,
+        user_prompt: str,
+        raw_completion: str,
+        reasoning_text: str,
+        content_text: str,
+        extracted_code: str | None,
+        ver: dict[str, Any],
+        rec: dict[str, Any],
+        spec: dict[str, Any],
+        forced_think_cap: bool = False,
+        usage: dict[str, Any] | None = None,
+        parent_seed_code: str | None = None,
+        parent_speedup: float | None = None,
+        reward_breakdown: dict[str, Any] | None = None,
+        extra_fields: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        cand_ms, compile_ms, vec4_ratio, hbm_saved = _extract_ver_telemetry(ver)
+        n_spills = _extract_n_spills(ver) if ver else int(rec.get("n_spills", 0) or 0)
+        diag_xml = format_zygote_repair_diag(ver, max_chars=2000) if ver else ""
+        failure_boundary = str(ver.get("error_stage") or ver.get("failure_boundary") or ver.get("error_type") or "")
+        passed_parity = bool(ver.get("correctness_passed", rec.get("correctness_passed", False)))
+        speedup = float(rec.get("speedup_vs_compile", 0.0) or 0.0)
+
+        annotated = annotate_optimization_record(
+            AnnotatedTrajectoryRecord(
+                run_id=self.run_id,
+                dataset_split=self.dataset_split,
+                target_id=problem_id,
+                bucket=str(spec.get("family") or ""),
+                arm=mode,
+                model_id=self.model_id,
+                adapter_path=self.adapter_path,
+                seed=int(seed),
+                round_idx=int(turn),
+                role=role,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                raw_completion=raw_completion,
+                reasoning_text=reasoning_text,
+                candidate_code=extracted_code,
+                parent_seed_code=parent_seed_code,
+                reference_code=str(spec.get("reference_code") or ""),
+                diagnostic_xml=diag_xml,
+                passed_parity=passed_parity,
+                speedup_vs_compile=speedup,
+                hbm_saved_gib=hbm_saved,
+                n_spills=n_spills,
+                vec4_load_ratio=vec4_ratio,
+                cand_ms=cand_ms,
+                compile_ms=compile_ms,
+                failure_boundary=failure_boundary,
+            ),
+            parent_speedup=parent_speedup,
+        )
+        row = annotated.to_dict()
+        row.update(
+            {
+                "record_type": record_type,
+                "dataset_split": self.dataset_split,
+                "is_eval_holdout": True,
+                "training_eligibility": (
+                    ["quarantined_wc", "eval_holdout_only"] if annotated.wc_flagged else ["eval_holdout_only"]
+                ),
+                "eval_suite": self.eval_suite,
+                "mode": mode,
+                "problem_id": problem_id,
+                "turn": int(turn),
+                "candidate_idx": int(candidate_idx),
+                "plan_slot": plan_slot,
+                "is_selected_winner": bool(is_selected_winner),
+                "content_text": content_text,
+                "extracted_code": extracted_code,
+                "forced_think_cap": bool(forced_think_cap),
+                "verifier_receipt": ver,
+                "metrics": {
+                    "ast_passed": bool(rec.get("ast_passed", ver.get("ast_passed", False))),
+                    "correctness_passed": passed_parity,
+                    "n_spills": n_spills,
+                    "fast_1_0": bool(rec.get("fast_1_0", False)),
+                    "fast_1_2": bool(rec.get("fast_1_2", False)),
+                    "fast_1_5": bool(rec.get("fast_1_5", False)),
+                    "speedup_vs_compile": speedup,
+                    "reward": float(rec.get("reward", 0.0) or 0.0),
+                    "solve_rate": float(rec.get("solve_rate", 0.0) or 0.0),
+                    "selection_ms": float(rec.get("selection_ms", 0.0) or 0.0),
+                },
+            }
+        )
+        if usage:
+            row["usage"] = usage
+        if reward_breakdown is not None:
+            row["reward_breakdown"] = reward_breakdown
+        if extra_fields:
+            row.update(extra_fields)
+        return self._append_row(row)
+
+    def record_general_check_item(
+        self,
+        item: dict[str, Any],
+        *,
+        eval_suite: str,
+        seed: int = 0,
+    ) -> dict[str, Any]:
+        task = str(item.get("task") or "general_check")
+        pid = str(item.get("id") or f"{task}_{self.count}")
+        metrics: dict[str, Any] = {"correct": item.get("correct")}
+        if task == "gsm8k":
+            metrics.update(
+                {
+                    "nll": item.get("nll"),
+                    "pred_answer": item.get("pred_answer"),
+                    "gold_number": item.get("gold_number"),
+                }
+            )
+        else:
+            metrics.update(
+                {
+                    "pred_idx": item.get("pred_idx"),
+                    "gold_idx": item.get("gold_idx"),
+                    "choice_norm_lls": item.get("choice_norm_lls"),
+                }
+            )
+        row: dict[str, Any] = {
+            "record_type": "general_check",
+            "dataset_split": "gate4_eval_holdout",
+            "is_eval_holdout": True,
+            "training_eligibility": ["eval_holdout_only"],
+            "eval_suite": eval_suite,
+            "seed": int(seed),
+            "mode": "general_check",
+            "problem_id": pid,
+            "target_id": pid,
+            "task": task,
+            "role": "general_check",
+            "turn": 0,
+            "round_idx": 0,
+            "system_prompt": "",
+            "user_prompt": str(item.get("prompt") or ""),
+            "raw_completion": str(item.get("raw_completion") or ""),
+            "reasoning_text": str(item.get("reasoning_text") or ""),
+            "content_text": str(item.get("content_text") or ""),
+            "extracted_code": None,
+            "verifier_receipt": None,
+            "metrics": metrics,
+        }
+        for key in ("choices", "choice_norm_lls", "pred_idx", "gold_idx", "nll", "pred_answer", "gold_number", "correct"):
+            if key in item:
+                row[key] = item[key]
+        return self._append_row(row)
+
+    def record_endpoint_episode(
+        self,
+        *,
+        seed: int,
+        problem_id: str,
+        sample_index: int,
+        user_prompt: str,
+        system_prompt: str,
+        spec: dict[str, Any],
+        sample_payload: dict[str, Any],
+        metrics_rec: dict[str, Any],
+    ) -> dict[str, Any]:
+        traj = sample_payload.get("trajectory") if isinstance(sample_payload.get("trajectory"), dict) else {}
+        messages = traj.get("messages") if isinstance(traj.get("messages"), list) else []
+        info = traj.get("info") if isinstance(traj.get("info"), dict) else {}
+        ver = info.get("submitted_verification") if isinstance(info.get("submitted_verification"), dict) else {}
+        rb = info.get("reward_breakdown") if isinstance(info.get("reward_breakdown"), dict) else None
+
+        asst_contents: list[str] = []
+        asst_reasonings: list[str] = []
+        extracted_code: str | None = None
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            c_txt = str(msg.get("content") or "")
+            r_txt = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+            if c_txt:
+                asst_contents.append(c_txt)
+            if r_txt:
+                asst_reasonings.append(r_txt)
+            for tc in msg.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                if fn.get("name") == "submit_kernel":
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, dict) and raw_args.get("code"):
+                        extracted_code = str(raw_args["code"])
+                    elif isinstance(raw_args, str):
+                        try:
+                            parsed_args = json.loads(raw_args)
+                            if isinstance(parsed_args, dict) and parsed_args.get("code"):
+                                extracted_code = str(parsed_args["code"])
+                        except json.JSONDecodeError:
+                            pass
+        content_joined = "\n\n".join(asst_contents)
+        reasoning_joined = "\n\n".join(asst_reasonings)
+        if not extracted_code and content_joined:
+            extracted_code = extract_python_source(content_joined)
+        raw_completion = (
+            f"<|thought|>{reasoning_joined}<|/thought|>\n{content_joined}"
+            if reasoning_joined
+            else content_joined
+        )
+        return self.record_kernel_candidate(
+            record_type="endpoint_episode",
+            role="endpoint",
+            seed=seed,
+            mode="endpoint",
+            problem_id=problem_id,
+            turn=0,
+            candidate_idx=sample_index,
+            plan_slot=f"sample_{sample_index}",
+            is_selected_winner=bool(sample_index == 0),
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            raw_completion=raw_completion,
+            reasoning_text=reasoning_joined,
+            content_text=content_joined,
+            extracted_code=extracted_code,
+            ver=ver,
+            rec=metrics_rec,
+            spec=spec,
+            reward_breakdown=rb,
+            extra_fields={
+                "sample_index": int(sample_index),
+                "messages": messages,
+                "trajectory": traj or None,
+                "generation_error": sample_payload.get("generation_error"),
+                "error": sample_payload.get("error"),
+                "stats": sample_payload.get("stats"),
+            },
+        )
+
+
 def evaluate_predictions_offline(
     env: KernelForgeEnvironment,
     dataset_rows: list[dict[str, Any]],
     predictions_by_id: dict[str, str],
+    *,
+    capture_store: EvalDataCaptureStore | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Score precomputed Triton kernel submissions deterministically through ``KernelForgeEnvironment``."""
     t_start = time.perf_counter()
     zygote_eval_s = 0.0
     records: list[dict[str, Any]] = []
+    sys_prompt = getattr(env, "system_prompt", None) or KERNELFORGE_SYSTEM_PROMPT
     for idx, row in enumerate(dataset_rows):
         pid = str(row.get("id") or f"row_{idx}")
         ctx = {
@@ -238,23 +714,46 @@ def evaluate_predictions_offline(
             ver = info.get("submitted_verification") or {}
             rb = info.get("reward_breakdown") or {}
             raw_spec_i = _row_to_spec(row, env.target_arch, idx)
-            records.append(
-                {
-                    "id": pid,
-                    "family": str(raw_spec_i.get("family") or ""),
-                    "bottleneck_class": str(raw_spec_i.get("bottleneck_class") or ""),
-                    "dtype": _normalize_dtype_str(raw_spec_i.get("dtype")),
-                    "reward": float(traj.total_reward),
-                    "solve_rate": float(info.get(SOLVE_RATE_KEY, 0.0)),
-                    "ast_passed": bool(ver.get("ast_passed", False)),
-                    "correctness_passed": bool(ver.get("correctness_passed", False)),
-                    "n_spills": _extract_n_spills(ver),
-                    "fast_1_0": bool(rb.get("fast_1_0", False)),
-                    "fast_1_2": bool(rb.get("fast_1_2", False)),
-                    "fast_1_5": bool(rb.get("fast_1_5", False)),
-                    "speedup_vs_compile": float(rb.get("speedup_vs_compile", 0.0)),
-                }
-            )
+            rec = {
+                "id": pid,
+                "family": str(raw_spec_i.get("family") or ""),
+                "bottleneck_class": str(raw_spec_i.get("bottleneck_class") or ""),
+                "dtype": _normalize_dtype_str(raw_spec_i.get("dtype")),
+                "reward": float(traj.total_reward),
+                "solve_rate": float(info.get(SOLVE_RATE_KEY, 0.0)),
+                "ast_passed": bool(ver.get("ast_passed", False)),
+                "correctness_passed": bool(ver.get("correctness_passed", False)),
+                "n_spills": _extract_n_spills(ver),
+                "fast_1_0": bool(rb.get("fast_1_0", False)),
+                "fast_1_2": bool(rb.get("fast_1_2", False)),
+                "fast_1_5": bool(rb.get("fast_1_5", False)),
+                "speedup_vs_compile": float(rb.get("speedup_vs_compile", 0.0)),
+            }
+            records.append(rec)
+            if capture_store is not None:
+                prompt_str = prompt if isinstance(prompt, str) else json.dumps(prompt, ensure_ascii=False)
+                extracted = extract_python_source(code) or (code if code.strip() else None)
+                capture_store.record_kernel_candidate(
+                    record_type="offline_candidate",
+                    role="offline",
+                    seed=int(raw_spec_i.get("seed", idx)),
+                    mode="offline",
+                    problem_id=pid,
+                    turn=0,
+                    candidate_idx=0,
+                    plan_slot="offline_prediction",
+                    is_selected_winner=True,
+                    system_prompt=sys_prompt,
+                    user_prompt=prompt_str,
+                    raw_completion=code,
+                    reasoning_text="",
+                    content_text=code,
+                    extracted_code=extracted,
+                    ver=ver,
+                    rec=rec,
+                    spec=raw_spec_i,
+                    reward_breakdown=rb,
+                )
         finally:
             env.cleanup(episode_ids)
     summary = summarize_kernelforge_outcomes(records)
@@ -370,6 +869,8 @@ def evaluate_prescriber_coder_mode(
     swarm_refine_turn1: bool = True,
     swarm_speed_threshold: float = 0.0,
     trajectories_out: list[dict[str, Any]] | None = None,
+    capture_store: EvalDataCaptureStore | None = None,
+    system_prompt: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Zero-confound Prescriber-Coder evaluation: ``oneshot`` (0 retries) vs ``swarm`` (k plans + NULL_PLAN + optional Turn-1)."""
     if mode not in ("oneshot", "swarm", "single_agent"):
@@ -379,6 +880,11 @@ def evaluate_prescriber_coder_mode(
     prescriber_gen_s = 0.0
     coder_gen_s = 0.0
     zygote_eval_s = 0.0
+    eff_system_prompt = (
+        system_prompt
+        if system_prompt is not None
+        else str(getattr(generate_fn, "system_prompt", None) or getattr(env, "system_prompt", None) or KERNELFORGE_SYSTEM_PROMPT)
+    )
 
     direct_single_agent = mode == "single_agent" or (mode in ("oneshot", "swarm") and int(num_plans) == 0)
     k_port = 1 if mode == "oneshot" else max(1, int(num_plans))
@@ -394,15 +900,27 @@ def evaluate_prescriber_coder_mode(
         prefix = build_prescriber_coder_prefix(raw_spec)
         prepared.append((idx, row, pid, parsed_spec, prefix))
 
-    def _batched_gen(prompts: list[str]) -> list[str]:
+    def _batched_gen_with_raw(prompts: list[str]) -> tuple[list[str], list[tuple[str, str, str, dict[str, Any]]]]:
         if not prompts:
-            return []
-        if batch_sz >= len(prompts):
-            return list(generate_fn(prompts))
-        outs: list[str] = []
-        for s in range(0, len(prompts), batch_sz):
-            outs.extend(generate_fn(prompts[s : s + batch_sz]))
-        return outs
+            return [], []
+        outs_all: list[str] = []
+        raw_all: list[tuple[str, str, str, dict[str, Any]]] = []
+        step = len(prompts) if batch_sz >= len(prompts) else batch_sz
+        for s in range(0, len(prompts), step):
+            sub_prompts = prompts[s : s + step]
+            sub_outs = list(generate_fn(sub_prompts))
+            last_recs = getattr(generate_fn, "last_batch_raw_records", None)
+            raw_hist = getattr(generate_fn, "raw_history", None)
+            use_slot_recs = isinstance(last_recs, (list, tuple)) and len(last_recs) == len(sub_outs)
+            for j, (p_txt, out_txt) in enumerate(zip(sub_prompts, sub_outs, strict=True)):
+                raw_item: Any = None
+                if use_slot_recs:
+                    raw_item = last_recs[j]
+                elif isinstance(raw_hist, dict):
+                    raw_item = raw_hist.get((p_txt, out_txt))
+                raw_all.append(_extract_raw_record_tuple(raw_item, out_txt, p_txt))
+            outs_all.extend(sub_outs)
+        return outs_all, raw_all
 
     # Phase 1: Batch Prescriber calls (skipped in single_agent / num_plans=0).
     plans_by_idx: dict[int, list[StrategistPlan]] = {}
@@ -411,11 +929,13 @@ def evaluate_prescriber_coder_mode(
     if not direct_single_agent:
         pr_prompts = [format_prescriber_turn0_prompt(prefix, num_plans=k_port) for _, _, _, _, prefix in prepared]
         t_pg = time.perf_counter()
-        pr_replies = _batched_gen(pr_prompts)
+        pr_replies, pr_raw_recs = _batched_gen_with_raw(pr_prompts)
         prescriber_gen_s += time.perf_counter() - t_pg
-        for (idx, _, pid, _, _), pr_reply in zip(prepared, pr_replies, strict=True):
+        for (idx, _, pid, parsed_spec, _), pr_prompt, pr_reply, pr_raw in zip(
+            prepared, pr_prompts, pr_replies, pr_raw_recs, strict=True
+        ):
             raw_json = extract_json_payload(pr_reply)
-            plans, is_valid, _ = parse_strategist_portfolio_lenient(
+            plans, is_valid, parse_err = parse_strategist_portfolio_lenient(
                 raw_json,
                 expected_k=k_port,
                 default_problem_id=pid,
@@ -426,6 +946,26 @@ def evaluate_prescriber_coder_mode(
             if is_valid:
                 prescriber_valid += 1
             plans_by_idx[idx] = plans
+            if capture_store is not None:
+                p_reasoning, p_content, p_raw_txt, p_meta = pr_raw
+                capture_store.record_prescriber(
+                    seed=seed,
+                    mode=mode,
+                    problem_id=pid,
+                    turn=0,
+                    system_prompt=eff_system_prompt,
+                    user_prompt=pr_prompt,
+                    raw_completion=p_raw_txt,
+                    reasoning_text=p_reasoning,
+                    content_text=p_content,
+                    parsed_plans=plans,
+                    is_valid=is_valid,
+                    expected_k=k_port,
+                    parse_error=str(parse_err or ""),
+                    forced_think_cap=bool(p_meta.get("forced_think_cap", False)),
+                    usage=p_meta.get("usage") if isinstance(p_meta.get("usage"), dict) else None,
+                    spec=parsed_spec,
+                )
         logger.info(
             "Prescriber Turn-0 parse summary (mode=%s k=%d): parsed=%d/%d strict_valid=%d/%d (strict_valid_rate=%.4f)",
             mode,
@@ -439,26 +979,31 @@ def evaluate_prescriber_coder_mode(
 
     # Phase 2: Batch all Turn-0 Coder prompts across problems.
     coder_prompts: list[str] = []
+    coder_slot_labels: list[str] = []
     prompt_slices: dict[int, tuple[int, int, str]] = {}
     for idx, _, _, _, prefix in prepared:
         if direct_single_agent:
             p0 = format_coder_turn0_prompt(prefix, None)
             prompt_slices[idx] = (len(coder_prompts), len(coder_prompts) + 1, "single_agent")
             coder_prompts.append(p0)
+            coder_slot_labels.append("single_agent")
             continue
         plans = plans_by_idx.get(idx, [])
         if mode == "oneshot" and not plans:
             prompt_slices[idx] = (0, 0, mode)
             continue
         c_list = [format_coder_turn0_prompt(prefix, plan) for plan in plans]
+        s_list = [f"plan_{p_i}" for p_i in range(len(plans))]
         if mode == "swarm":
             c_list.append(format_coder_turn0_prompt(prefix, None))  # +1 NULL_PLAN slot
+            s_list.append("null_plan")
         start_c = len(coder_prompts)
         coder_prompts.extend(c_list)
+        coder_slot_labels.extend(s_list)
         prompt_slices[idx] = (start_c, len(coder_prompts), mode)
 
     t_cg = time.perf_counter()
-    coder_replies = _batched_gen(coder_prompts)
+    coder_replies, coder_raw_recs = _batched_gen_with_raw(coder_prompts)
     coder_gen_s += time.perf_counter() - t_cg
 
     # Phase 3: Deterministic CUDAZygotePool verification & Turn-0 selection.
@@ -484,7 +1029,29 @@ def evaluate_prescriber_coder_mode(
                 "selection_ms": 0.0,
                 "eval_mode": tag_mode,
             }
+            fail_ver = {"ast_passed": False, "correctness_passed": False, "error": "prescriber_parse_failed"}
             records.append(fail_rec)
+            if capture_store is not None:
+                capture_store.record_kernel_candidate(
+                    record_type="coder_candidate",
+                    role="coder",
+                    seed=seed,
+                    mode=tag_mode,
+                    problem_id=pid,
+                    turn=0,
+                    candidate_idx=0,
+                    plan_slot="prescriber_parse_failed",
+                    is_selected_winner=False,
+                    system_prompt=eff_system_prompt,
+                    user_prompt="",
+                    raw_completion="",
+                    reasoning_text="",
+                    content_text="",
+                    extracted_code=None,
+                    ver=fail_ver,
+                    rec=fail_rec,
+                    spec=parsed_spec,
+                )
             best_state_by_pos.append(
                 {
                     "pos": pos,
@@ -495,7 +1062,7 @@ def evaluate_prescriber_coder_mode(
                     "prefix": prefix,
                     "tag_mode": tag_mode,
                     "best": fail_rec,
-                    "best_ver": {"ast_passed": False, "correctness_passed": False},
+                    "best_ver": fail_ver,
                     "best_code": "",
                     "best_prompt": "",
                     "best_reply": "",
@@ -507,15 +1074,18 @@ def evaluate_prescriber_coder_mode(
 
         c_prompts_i = coder_prompts[lo:hi]
         c_replies_i = coder_replies[lo:hi]
+        c_raw_i = coder_raw_recs[lo:hi]
+        c_slots_i = coder_slot_labels[lo:hi]
         t0 = time.perf_counter_ns()
         t_zev = time.perf_counter()
+        evals: list[tuple[dict[str, Any], dict[str, Any], str]] = []
         if len(c_replies_i) == 1:
             code = extract_python_source(c_replies_i[0]) or c_replies_i[0]
             best, best_ver = _evaluate_worker_candidate(pid, env, parsed_spec, code, (time.perf_counter_ns() - t0) / 1e6)
             best_idx = 0
             best_code = code
+            evals.append((best, best_ver, code))
         else:
-            evals: list[tuple[dict[str, Any], dict[str, Any], str]] = []
             for rep in c_replies_i:
                 code_i = extract_python_source(rep) or rep
                 rec_i, ver_i = _evaluate_worker_candidate(
@@ -531,6 +1101,33 @@ def evaluate_prescriber_coder_mode(
         zygote_eval_s += time.perf_counter() - t_zev
         best["eval_mode"] = tag_mode
         records.append(best)
+        if capture_store is not None:
+            for c_i, ((rec_i, ver_i, code_i), c_p, c_raw, c_slot) in enumerate(
+                zip(evals, c_prompts_i, c_raw_i, c_slots_i, strict=True)
+            ):
+                c_reasoning, c_content, c_raw_txt, c_meta = c_raw
+                capture_store.record_kernel_candidate(
+                    record_type="coder_candidate",
+                    role="coder",
+                    seed=seed,
+                    mode=tag_mode,
+                    problem_id=pid,
+                    turn=0,
+                    candidate_idx=c_i,
+                    plan_slot=c_slot,
+                    is_selected_winner=(c_i == best_idx),
+                    system_prompt=eff_system_prompt,
+                    user_prompt=c_p,
+                    raw_completion=c_raw_txt,
+                    reasoning_text=c_reasoning,
+                    content_text=c_content,
+                    extracted_code=code_i if code_i.strip() else None,
+                    ver=ver_i,
+                    rec=rec_i,
+                    spec=parsed_spec,
+                    forced_think_cap=bool(c_meta.get("forced_think_cap", False)),
+                    usage=c_meta.get("usage") if isinstance(c_meta.get("usage"), dict) else None,
+                )
         needs_repair, tflags = _worker_telemetry_flags(
             best_ver,
             env.target_arch,
@@ -583,15 +1180,38 @@ def evaluate_prescriber_coder_mode(
                     for st, d0 in zip(repair_states, diags, strict=True)
                 ]
                 t_pg1 = time.perf_counter()
-                t1_pr_replies = _batched_gen(t1_pr_prompts)
+                t1_pr_replies, t1_pr_raw_recs = _batched_gen_with_raw(t1_pr_prompts)
                 prescriber_gen_s += time.perf_counter() - t_pg1
-                for k_i, (st, rep) in enumerate(zip(repair_states, t1_pr_replies, strict=True)):
-                    plan_1, _, _ = parse_strategist_plan_lenient(
+                for k_i, (st, t1_pr_p, rep, pr1_raw, d0) in enumerate(
+                    zip(repair_states, t1_pr_prompts, t1_pr_replies, t1_pr_raw_recs, diags, strict=True)
+                ):
+                    plan_1, is_valid_1, parse_err_1 = parse_strategist_plan_lenient(
                         extract_json_payload(rep),
                         default_problem_id=st["pid"],
                         default_target_hardware=env.target_arch,
                     )
                     t1_plans[k_i] = plan_1
+                    if capture_store is not None:
+                        p1_reasoning, p1_content, p1_raw_txt, p1_meta = pr1_raw
+                        capture_store.record_prescriber(
+                            seed=seed,
+                            mode=mode,
+                            problem_id=st["pid"],
+                            turn=1,
+                            system_prompt=eff_system_prompt,
+                            user_prompt=t1_pr_p,
+                            raw_completion=p1_raw_txt,
+                            reasoning_text=p1_reasoning,
+                            content_text=p1_content,
+                            parsed_plans=[plan_1] if plan_1 is not None else [],
+                            is_valid=is_valid_1,
+                            expected_k=1,
+                            parse_error=str(parse_err_1 or ""),
+                            forced_think_cap=bool(p1_meta.get("forced_think_cap", False)),
+                            usage=p1_meta.get("usage") if isinstance(p1_meta.get("usage"), dict) else None,
+                            spec=st["parsed_spec"],
+                            diag_0=d0,
+                        )
 
             t1_c_prompts = [
                 format_coder_turn1_prompt(
@@ -603,24 +1223,55 @@ def evaluate_prescriber_coder_mode(
                 for st, pl1, d0 in zip(repair_states, t1_plans, diags, strict=True)
             ]
             t_cg1 = time.perf_counter()
-            t1_c_replies = _batched_gen(t1_c_prompts)
+            t1_c_replies, t1_c_raw_recs = _batched_gen_with_raw(t1_c_prompts)
             coder_gen_s += time.perf_counter() - t_cg1
 
-            for st, c_p1, c_r1 in zip(repair_states, t1_c_prompts, t1_c_replies, strict=True):
+            for st, c_p1, c_r1, c_raw1 in zip(repair_states, t1_c_prompts, t1_c_replies, t1_c_raw_recs, strict=True):
                 t1_ns = time.perf_counter_ns()
                 t_zev1 = time.perf_counter()
                 code_1 = extract_python_source(c_r1) or c_r1
-                cand_1, _ = _evaluate_worker_candidate(
+                cand_1, ver_1 = _evaluate_worker_candidate(
                     st["pid"], env, st["parsed_spec"], code_1, (time.perf_counter_ns() - t1_ns) / 1e6
                 )
                 zygote_eval_s += time.perf_counter() - t_zev1
                 cand_1["eval_mode"] = st["tag_mode"]
+                parent_code = st["best_code"]
+                parent_speedup = float(st["best"].get("speedup_vs_compile", 0.0))
                 winner = _best_candidate_record([st["best"], cand_1])
-                if winner is cand_1:
+                did_improve = winner is cand_1
+                if capture_store is not None:
+                    c1_reasoning, c1_content, c1_raw_txt, c1_meta = c_raw1
+                    capture_store.record_kernel_candidate(
+                        record_type="coder_candidate",
+                        role="coder",
+                        seed=seed,
+                        mode=st["tag_mode"],
+                        problem_id=st["pid"],
+                        turn=1,
+                        candidate_idx=0,
+                        plan_slot="turn1_refine",
+                        is_selected_winner=did_improve,
+                        system_prompt=eff_system_prompt,
+                        user_prompt=c_p1,
+                        raw_completion=c1_raw_txt,
+                        reasoning_text=c1_reasoning,
+                        content_text=c1_content,
+                        extracted_code=code_1 if code_1.strip() else None,
+                        ver=ver_1,
+                        rec=cand_1,
+                        spec=st["parsed_spec"],
+                        forced_think_cap=bool(c1_meta.get("forced_think_cap", False)),
+                        usage=c1_meta.get("usage") if isinstance(c1_meta.get("usage"), dict) else None,
+                        parent_seed_code=parent_code or None,
+                        parent_speedup=parent_speedup if parent_speedup > 0.0 else None,
+                    )
+                if did_improve:
                     turn1_improved += 1
                     cand_1["refined_turn1"] = True
                     records[st["pos"]] = cand_1
                     st["best"] = cand_1
+                    st["best_ver"] = ver_1
+                    st["best_code"] = code_1
                     st["best_prompt"] = c_p1
                     st["best_reply"] = c_r1
 
@@ -713,7 +1364,7 @@ def _openai_batch_generator(
     rollout: RolloutConfig,
     max_tokens_override: int | None = None,
 ) -> Callable[[list[str]], list[str]]:
-    async def _run_all(prompts: list[str]) -> list[str]:
+    async def _run_all(prompts: list[str]) -> tuple[list[str], list[tuple[str, str, str, dict[str, Any]]]]:
         tasks = []
         for p in prompts:
             rp = role_generation_params(p, max_tokens_override=max_tokens_override)
@@ -729,9 +1380,37 @@ def _openai_batch_generator(
                 )
             )
         resps = await asyncio.gather(*tasks)
-        return [str(r.choices[0].message.content or "") for r in resps]
+        outs: list[str] = []
+        raw_recs: list[tuple[str, str, str, dict[str, Any]]] = []
+        for p, r in zip(prompts, resps, strict=True):
+            msg = r.choices[0].message
+            content = str(getattr(msg, "content", None) or "")
+            reasoning = str(getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None) or "")
+            usage_obj = getattr(r, "usage", None)
+            usage_dict: dict[str, Any] = {}
+            if usage_obj is not None:
+                if hasattr(usage_obj, "model_dump"):
+                    usage_dict = usage_obj.model_dump()
+                elif isinstance(usage_obj, dict):
+                    usage_dict = dict(usage_obj)
+                else:
+                    usage_dict = {
+                        k: getattr(usage_obj, k)
+                        for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+                        if getattr(usage_obj, k, None) is not None
+                    }
+            raw_txt = f"<|thought|>{reasoning}<|/thought|>\n{content}" if reasoning else content
+            outs.append(content)
+            raw_recs.append((reasoning, content, raw_txt, {"usage": usage_dict, "prompt": p}))
+        return outs, raw_recs
 
-    return lambda prompts: asyncio.run(_run_all(prompts))
+    def _gen(prompts: list[str]) -> list[str]:
+        outs, raw_recs = asyncio.run(_run_all(prompts))
+        _gen.last_batch_raw_records = raw_recs  # type: ignore[attr-defined]
+        return outs
+
+    _gen.last_batch_raw_records = []  # type: ignore[attr-defined]
+    return _gen
 
 
 def _parse_int_csv(raw: str | None) -> tuple[int, ...] | None:
@@ -853,6 +1532,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--request_timeout", type=float, default=None, help="Per-request HTTP timeout in seconds.")
     p.add_argument("--max_workers", type=int, default=16, help="Maximum concurrent evaluation workers.")
     p.add_argument("--output_path", default=None, help="Optional JSON file for evaluation summary and records.")
+    p.add_argument(
+        "--captured_data_jsonl",
+        default=None,
+        help="Optional crash-safe JSONL capturing 100%% of eval generations & receipts (auto-derived from --output_path by default).",
+    )
+    p.add_argument(
+        "--no-capture_eval_data",
+        action="store_true",
+        default=False,
+        help="Explicit opt-out to disable automatic 100%% eval generation capture JSONL.",
+    )
     trajectories = p.add_mutually_exclusive_group()
     trajectories.add_argument("--save_trajectories", default=None, help="Output JSONL file path for collected trajectories.")
     trajectories.add_argument("--trajectory_dir", default=None, help="Directory to write per-episode trajectory JSON files.")
@@ -910,6 +1600,16 @@ def _aggregate_seed_summaries(per_seed: dict[int, dict[str, Any]]) -> dict[str, 
     return agg
 
 
+def _callable_accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def main() -> None:
     configure_cli_logging()
     args = parse_args()
@@ -927,6 +1627,19 @@ def main() -> None:
         **(({"max_turns": args.max_turns}) if args.max_turns is not None else {}),
     )
     loop_cd_alpha = float(getattr(args, "loop_cd_alpha", 0.0))
+    captured_path = resolve_captured_data_path(args)
+    capture_store = (
+        EvalDataCaptureStore(
+            captured_path,
+            dataset_split=infer_eval_dataset_split(args.dataset),
+            eval_suite=str(args.dataset),
+            target_arch=arch,
+            model_id=str(args.local_hf_model or args.model or ("offline" if (args.predictions_jsonl or args.mode == "offline") else "")),
+            adapter_path=getattr(args, "adapter_path", None),
+        )
+        if captured_path is not None
+        else None
+    )
     hf_model_obj = None
     hf_tokenizer = None
     model_load_s = 0.0
@@ -936,13 +1649,20 @@ def main() -> None:
                 str(r["id"]): str(r.get("code") or r.get("completion") or "")
                 for r in _load_jsonl(Path(args.predictions_jsonl))
             }
-            summary, records = evaluate_predictions_offline(env, dataset_rows, preds)
+            if _callable_accepts_kwarg(evaluate_predictions_offline, "capture_store"):
+                summary, records = evaluate_predictions_offline(
+                    env, dataset_rows, preds, capture_store=capture_store
+                )
+            else:
+                summary, records = evaluate_predictions_offline(env, dataset_rows, preds)
             payload: dict[str, Any] = {
                 "target_arch": arch,
                 "mode": "offline_predictions",
                 "allow_tf32": bool(args.allow_tf32),
                 "allow_hybrid_cublas_triton": bool(args.allow_hybrid_cublas_triton),
                 "loop_cd_alpha": loop_cd_alpha,
+                "captured_data_jsonl": str(capture_store.path) if capture_store is not None else None,
+                "captured_records_count": capture_store.count if capture_store is not None else 0,
                 "summary": summary,
                 "records": records,
                 "timing_s": {
@@ -997,6 +1717,7 @@ def main() -> None:
                 )
             modes = ["oneshot", "swarm"] if args.mode == "both" else [args.mode]
             results_by_mode: dict[str, Any] = {}
+            pc_traj_path = _resolve_prescriber_coder_trajectory_path(args)
             all_trajectories: list[dict[str, Any]] = []
             tot_presc_gen_s = 0.0
             tot_coder_gen_s = 0.0
@@ -1011,6 +1732,8 @@ def main() -> None:
                 "swarm_refine_turn1": bool(args.swarm_refine_turn1),
                 "swarm_speed_threshold": float(args.swarm_speed_threshold),
                 "seeds": [int(s) for s in args.seeds],
+                "captured_data_jsonl": str(capture_store.path) if capture_store is not None else None,
+                "captured_records_count": capture_store.count if capture_store is not None else 0,
                 "generation_params": {
                     "prescriber": {
                         **PRESCRIBER_GENERATION_PARAMS,
@@ -1031,18 +1754,19 @@ def main() -> None:
                 for eval_seed in args.seeds:
                     if local_gen is not None:
                         local_gen.set_seed(int(eval_seed))
-                    summary_s, recs_s = evaluate_prescriber_coder_mode(
-                        env,
-                        dataset_rows,
-                        mode=m,
-                        generate_fn=gen_fn,
-                        num_plans=args.portfolio_size,
-                        prompt_batch_size=(len(dataset_rows) * 5) if local_gen is not None else 16,
-                        seed=int(eval_seed),
-                        swarm_refine_turn1=bool(args.swarm_refine_turn1),
-                        swarm_speed_threshold=float(args.swarm_speed_threshold),
-                        trajectories_out=all_trajectories if args.save_trajectories else None,
-                    )
+                    pc_kwargs: dict[str, Any] = {
+                        "mode": m,
+                        "generate_fn": gen_fn,
+                        "num_plans": args.portfolio_size,
+                        "prompt_batch_size": (len(dataset_rows) * 5) if local_gen is not None else 16,
+                        "seed": int(eval_seed),
+                        "swarm_refine_turn1": bool(args.swarm_refine_turn1),
+                        "swarm_speed_threshold": float(args.swarm_speed_threshold),
+                        "trajectories_out": all_trajectories if pc_traj_path is not None else None,
+                    }
+                    if _callable_accepts_kwarg(evaluate_prescriber_coder_mode, "capture_store"):
+                        pc_kwargs["capture_store"] = capture_store
+                    summary_s, recs_s = evaluate_prescriber_coder_mode(env, dataset_rows, **pc_kwargs)
                     ts = summary_s.get("timing_s") or {}
                     tot_presc_gen_s += float(ts.get("prescriber_gen_s", 0.0))
                     tot_coder_gen_s += float(ts.get("coder_gen_s", 0.0))
@@ -1056,6 +1780,7 @@ def main() -> None:
                         "summary": per_seed_m[int(args.seeds[0])],
                         "records": records_by_seed[int(args.seeds[0])],
                     }
+                    payload["captured_records_count"] = capture_store.count if capture_store is not None else 0
                     payload["timing_s"] = {
                         "model_load_s": round(model_load_s, 3),
                         "prescriber_gen_s": round(tot_presc_gen_s, 3),
@@ -1065,13 +1790,13 @@ def main() -> None:
                     }
                     if local_gen is not None:
                         payload["token_efficiency"] = local_gen.get_generation_summary()
-                    if args.save_trajectories and all_trajectories:
-                        traj_out = Path(args.save_trajectories)
-                        traj_out.parent.mkdir(parents=True, exist_ok=True)
-                        traj_out.write_text(
+                    if pc_traj_path is not None and all_trajectories:
+                        pc_traj_path.parent.mkdir(parents=True, exist_ok=True)
+                        pc_traj_path.write_text(
                             "\n".join(json.dumps(t, ensure_ascii=False) for t in all_trajectories) + "\n",
                             encoding="utf-8",
                         )
+                        payload["trajectories_path"] = str(pc_traj_path)
                     if args.output_path:
                         out_path = Path(args.output_path)
                         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1079,14 +1804,21 @@ def main() -> None:
                     logger.info("Finished mode=%s seed=%d: %s", m, int(eval_seed), json.dumps(summary_s))
             if args.general_check_jsonl and hf_model_obj is not None and hf_tokenizer is not None:
                 gc_rows = _load_jsonl(Path(args.general_check_jsonl))
-                gc_raw = evaluate_general_check(
-                    hf_model_obj,
-                    hf_tokenizer,
-                    gc_rows,
-                    batch_size=max(1, args.batch_size),
-                )
+                gate4_items: list[dict[str, Any]] = []
+                gc_kwargs: dict[str, Any] = {"batch_size": max(1, args.batch_size)}
+                if _callable_accepts_kwarg(evaluate_general_check, "item_records_out"):
+                    gc_kwargs["item_records_out"] = gate4_items
+                gc_raw = evaluate_general_check(hf_model_obj, hf_tokenizer, gc_rows, **gc_kwargs)
+                if capture_store is not None:
+                    for gc_it in gate4_items:
+                        capture_store.record_general_check_item(
+                            gc_it,
+                            eval_suite=str(args.general_check_jsonl),
+                            seed=int(args.seeds[0]),
+                        )
                 gc_fmt = format_gate4_summary(gc_raw)
                 payload["general_check"] = gc_fmt
+                payload["captured_records_count"] = capture_store.count if capture_store is not None else 0
                 logger.info(
                     "Gate #4 General Check Summary: arc_acc=%s (n=%s) | hellaswag_acc=%s (n=%s) | "
                     "gsm8k_acc=%s (n=%s) | gsm8k_nll=%s | arc_hs_mean=%s",
@@ -1099,6 +1831,7 @@ def main() -> None:
                     gc_fmt.get("gsm8k_nll"),
                     gc_fmt.get("arc_hs_mean"),
                 )
+            payload["captured_records_count"] = capture_store.count if capture_store is not None else 0
             payload["timing_s"] = {
                 "model_load_s": round(model_load_s, 3),
                 "prescriber_gen_s": round(tot_presc_gen_s, 3),
@@ -1122,6 +1855,19 @@ def main() -> None:
             client = build_openai_client(base_url=args.base_url, api_key_override=args.api_key)
             traj_path = resolve_trajectory_path(args, "kernelforge", "eval")
             per_seed: dict[int, dict[str, Any]] = {}
+            seed_records_by_seed: dict[int, list[dict[str, Any]]] = {}
+            all_endpoint_traj_results: list[dict[str, Any]] = []
+            row_specs_by_id = {
+                str(row.get("id") or f"row_{i}"): _row_to_spec(row, arch, i)
+                for i, row in enumerate(dataset_rows)
+            }
+            row_prompts_by_id = {
+                str(row.get("id") or f"row_{i}"): (
+                    row["prompt"] if isinstance(row.get("prompt"), str) else json.dumps(row.get("prompt", ""), ensure_ascii=False)
+                )
+                for i, row in enumerate(dataset_rows)
+            }
+            sys_prompt = getattr(env, "system_prompt", None) or KERNELFORGE_SYSTEM_PROMPT
             for seed in args.seeds:
                 results = asyncio.run(
                     collect_results(
@@ -1132,47 +1878,163 @@ def main() -> None:
                         num_samples=args.num_samples,
                         success_threshold=1.0,
                         max_workers=args.max_workers,
-                        collect_trajectories=bool(traj_path),
+                        collect_trajectories=bool(traj_path or capture_store is not None),
                     )
                 )
                 report(results, num_samples=args.num_samples, title=f"kernelforge ({arch}, seed={seed})")
-                row_specs_by_id = {
-                    str(row.get("id") or f"row_{i}"): _row_to_spec(row, arch, i)
-                    for i, row in enumerate(dataset_rows)
-                }
                 seed_records = []
                 for r in results:
                     rid = str(r.get("id") or "")
                     spec_i = row_specs_by_id.get(rid, {})
-                    seed_records.append(
-                        {
+                    raw_metrics = r.get("metrics") or {}
+                    samples_list = r.get("samples") if isinstance(r.get("samples"), list) else []
+                    if raw_metrics or not samples_list:
+                        seed_rec = {
                             "id": r.get("id"),
                             "family": str(spec_i.get("family") or ""),
                             "bottleneck_class": str(spec_i.get("bottleneck_class") or ""),
                             "dtype": _normalize_dtype_str(spec_i.get("dtype")),
-                            "reward": float(r.get("reward", 0.0)),
-                            "solve_rate": float((r.get("metrics") or {}).get(SOLVE_RATE_KEY, 0.0)),
-                            "ast_passed": bool((r.get("metrics") or {}).get("outcome/ast_pass", 0.0) >= 1.0),
-                            "correctness_passed": bool(
-                                (r.get("metrics") or {}).get("outcome/correctness_pass", 0.0) >= 1.0
-                            ),
-                            "fast_1_0": bool((r.get("metrics") or {}).get("outcome/fast_1_0", 0.0) >= 1.0),
-                            "fast_1_2": bool((r.get("metrics") or {}).get("outcome/fast_1_2", 0.0) >= 1.0),
-                            "fast_1_5": bool((r.get("metrics") or {}).get("outcome/fast_1_5", 0.0) >= 1.0),
-                            "speedup_vs_compile": float((r.get("metrics") or {}).get("outcome/speedup_vs_compile", 0.0)),
+                            "reward": float(r.get("reward", 0.0) or 0.0),
+                            "solve_rate": float(raw_metrics.get(SOLVE_RATE_KEY, 0.0)),
+                            "ast_passed": bool(raw_metrics.get("outcome/ast_pass", 0.0) >= 1.0),
+                            "correctness_passed": bool(raw_metrics.get("outcome/correctness_pass", 0.0) >= 1.0),
+                            "n_spills": int(raw_metrics.get("outcome/n_spills", 0) or 0),
+                            "fast_1_0": bool(raw_metrics.get("outcome/fast_1_0", 0.0) >= 1.0),
+                            "fast_1_2": bool(raw_metrics.get("outcome/fast_1_2", 0.0) >= 1.0),
+                            "fast_1_5": bool(raw_metrics.get("outcome/fast_1_5", 0.0) >= 1.0),
+                            "speedup_vs_compile": float(raw_metrics.get("outcome/speedup_vs_compile", 0.0)),
                         }
-                    )
+                    else:
+                        s0 = samples_list[0] if isinstance(samples_list[0], dict) else {}
+                        t0 = s0.get("trajectory") if isinstance(s0.get("trajectory"), dict) else {}
+                        info0 = t0.get("info") if isinstance(t0.get("info"), dict) else {}
+                        ver0 = info0.get("submitted_verification") if isinstance(info0.get("submitted_verification"), dict) else {}
+                        rb0 = info0.get("reward_breakdown") if isinstance(info0.get("reward_breakdown"), dict) else {}
+                        seed_rec = {
+                            "id": r.get("id"),
+                            "family": str(spec_i.get("family") or ""),
+                            "bottleneck_class": str(spec_i.get("bottleneck_class") or ""),
+                            "dtype": _normalize_dtype_str(spec_i.get("dtype")),
+                            "reward": float(s0.get("reward", 0.0) or 0.0),
+                            "solve_rate": float(info0.get(SOLVE_RATE_KEY, 1.0 if s0.get("success") else 0.0)),
+                            "ast_passed": bool(ver0.get("ast_passed", False)),
+                            "correctness_passed": bool(ver0.get("correctness_passed", False)),
+                            "n_spills": _extract_n_spills(ver0),
+                            "fast_1_0": bool(rb0.get("fast_1_0", False)),
+                            "fast_1_2": bool(rb0.get("fast_1_2", False)),
+                            "fast_1_5": bool(rb0.get("fast_1_5", False)),
+                            "speedup_vs_compile": float(rb0.get("speedup_vs_compile", 0.0)),
+                        }
+                    seed_records.append(seed_rec)
+
+                    if traj_path:
+                        if samples_list:
+                            all_endpoint_traj_results.append({**r, "seed": int(seed)})
+                        else:
+                            all_endpoint_traj_results.append(
+                                {
+                                    "id": r.get("id"),
+                                    "group": r.get("group") or spec_i.get("family"),
+                                    "seed": int(seed),
+                                    "samples": [
+                                        {
+                                            "reward": seed_rec["reward"],
+                                            "success": bool(seed_rec["solve_rate"] >= 1.0),
+                                            "stats": r.get("stats") or {},
+                                            "trajectory": r.get("trajectory")
+                                            or {
+                                                "messages": [],
+                                                "total_reward": seed_rec["reward"],
+                                                "done": True,
+                                                "truncated": False,
+                                                "info": {"metrics": raw_metrics},
+                                            },
+                                        }
+                                    ],
+                                }
+                            )
+
+                    if capture_store is not None:
+                        prompt_str = row_prompts_by_id.get(rid, "")
+                        if samples_list:
+                            for s_i, sample_item in enumerate(samples_list):
+                                s_dict = sample_item if isinstance(sample_item, dict) else {}
+                                t_i = s_dict.get("trajectory") if isinstance(s_dict.get("trajectory"), dict) else {}
+                                info_i = t_i.get("info") if isinstance(t_i.get("info"), dict) else {}
+                                ver_i = info_i.get("submitted_verification") if isinstance(info_i.get("submitted_verification"), dict) else {}
+                                rb_i = info_i.get("reward_breakdown") if isinstance(info_i.get("reward_breakdown"), dict) else {}
+                                s_metrics = (
+                                    {
+                                        "reward": float(s_dict.get("reward", 0.0) or 0.0),
+                                        "solve_rate": float(info_i.get(SOLVE_RATE_KEY, 1.0 if s_dict.get("success") else 0.0)),
+                                        "ast_passed": bool(ver_i.get("ast_passed", seed_rec["ast_passed"])),
+                                        "correctness_passed": bool(ver_i.get("correctness_passed", seed_rec["correctness_passed"])),
+                                        "n_spills": _extract_n_spills(ver_i) if ver_i else seed_rec["n_spills"],
+                                        "fast_1_0": bool(rb_i.get("fast_1_0", seed_rec["fast_1_0"])),
+                                        "fast_1_2": bool(rb_i.get("fast_1_2", seed_rec["fast_1_2"])),
+                                        "fast_1_5": bool(rb_i.get("fast_1_5", seed_rec["fast_1_5"])),
+                                        "speedup_vs_compile": float(rb_i.get("speedup_vs_compile", seed_rec["speedup_vs_compile"])),
+                                    }
+                                    if (ver_i or rb_i)
+                                    else seed_rec
+                                )
+                                capture_store.record_endpoint_episode(
+                                    seed=int(seed),
+                                    problem_id=rid,
+                                    sample_index=s_i,
+                                    user_prompt=prompt_str,
+                                    system_prompt=sys_prompt,
+                                    spec=spec_i,
+                                    sample_payload=s_dict,
+                                    metrics_rec=s_metrics,
+                                )
+                        else:
+                            capture_store.record_endpoint_episode(
+                                seed=int(seed),
+                                problem_id=rid,
+                                sample_index=0,
+                                user_prompt=prompt_str,
+                                system_prompt=sys_prompt,
+                                spec=spec_i,
+                                sample_payload=r,
+                                metrics_rec=seed_rec,
+                            )
+
                 seed_summary = summarize_kernelforge_outcomes(seed_records)
                 seed_summary["dual_ring1"] = summarize_dual_ring1(seed_records)
                 per_seed[seed] = seed_summary
+                seed_records_by_seed[int(seed)] = seed_records
+
+                if traj_path and all_endpoint_traj_results:
+                    traj_meta = {
+                        "model": args.model,
+                        "env_type": "kernelforge",
+                        "dataset": args.dataset,
+                        "dataset_split": infer_eval_dataset_split(args.dataset),
+                        "is_eval_holdout": True,
+                        "target_arch": arch,
+                        "seeds": [int(s) for s in args.seeds],
+                        "max_turns": env.max_turns,
+                        "rollout": asdict(rollout),
+                        "num_samples": args.num_samples,
+                        "system_prompt": sys_prompt,
+                    }
+                    n_written = write_trajectories_jsonl(str(traj_path), traj_meta, all_endpoint_traj_results)
+                    logger.info("Wrote %d endpoint trajectories to %s", n_written, traj_path)
+
             payload = {
                 "target_arch": arch,
                 "mode": "endpoint_rollouts",
                 "allow_tf32": bool(args.allow_tf32),
                 "allow_hybrid_cublas_triton": bool(args.allow_hybrid_cublas_triton),
                 "loop_cd_alpha": loop_cd_alpha,
+                "captured_data_jsonl": str(capture_store.path) if capture_store is not None else None,
+                "captured_records_count": capture_store.count if capture_store is not None else 0,
                 "per_seed": per_seed,
+                "seed_records": seed_records_by_seed,
             }
+            if traj_path:
+                payload["trajectories_path"] = str(traj_path)
         if args.output_path:
             out_path = Path(args.output_path)
             out_path.parent.mkdir(parents=True, exist_ok=True)

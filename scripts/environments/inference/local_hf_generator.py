@@ -43,6 +43,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_COMPILE_BUCKETS: tuple[int, ...] = (4, 8, 16, 24, 32, 40, 48, 56, 64)
 
 _INKLING_THINK_RE = re.compile(r"<\|content_thinking\|>(.*?)(?:<\|end_message\|>|$)", re.DOTALL)
+_INKLING_THOUGHT_FALLBACK_RE = re.compile(r"<\|thought\|>(.*?)<\|/thought\|>", re.DOTALL)
 _INKLING_TEXT_RE = re.compile(
     r"<\|content_text\|>(.*?)(?:<\|end_message\|>|<\|content_model_end_sampling\|>|<\|endoftext\|>|$)",
     re.DOTALL,
@@ -56,6 +57,10 @@ def parse_inkling_raw_completion(raw_text: str) -> tuple[str, str]:
     if not raw_text:
         return "", ""
     thinks = _INKLING_THINK_RE.findall(raw_text)
+    used_thought_tag = False
+    if not thinks:
+        thinks = _INKLING_THOUGHT_FALLBACK_RE.findall(raw_text)
+        used_thought_tag = bool(thinks)
     reasoning = "\n".join(t.strip() for t in thinks if t.strip()).strip()
     texts = _INKLING_TEXT_RE.findall(raw_text)
     if texts:
@@ -64,6 +69,9 @@ def parse_inkling_raw_completion(raw_text: str) -> tuple[str, str]:
         # Token cap ended before closing thinking block cleanly; salvage stripped tail.
         tail = raw_text.split("<|content_thinking|>", maxsplit=1)[-1]
         content = _INKLING_SPECIAL_RE.sub("", tail).strip()
+    elif used_thought_tag:
+        stripped = _INKLING_THOUGHT_FALLBACK_RE.sub("", raw_text)
+        content = _INKLING_SPECIAL_RE.sub("", stripped).strip()
     else:
         content = _INKLING_SPECIAL_RE.sub("", raw_text).strip()
     content = _INKLING_SPECIAL_RE.sub("", content).strip()
@@ -769,6 +777,7 @@ class LocalInklingGenerator:
         self.stop_check_interval = max(1, int(stop_check_interval))
         self.suppress_tool_calls = bool(suppress_tool_calls)
         self.raw_history: dict[tuple[str, str], tuple[str, str, str, dict[str, Any]]] = {}
+        self.last_batch_raw_records: list[tuple[str, str, str, dict[str, Any]]] = []
         self._role_stats: dict[str, dict[str, Any]] = {}
         self._ct_id, self._end_msg_id, self._msg_model_id = self._resolve_special_ids()
         self._tool_invoke_ids: tuple[int, ...] = self._resolve_tool_invoke_ids()
@@ -1342,6 +1351,7 @@ class LocalInklingGenerator:
 
     def __call__(self, prompts: list[str]) -> list[str]:
         if not prompts:
+            self.last_batch_raw_records = []
             return []
         orig_side = self.tokenizer.padding_side
         orig_use_cache = getattr(getattr(self.model, "config", None), "use_cache", True)
@@ -1360,6 +1370,10 @@ class LocalInklingGenerator:
             buckets.setdefault((role, effort, max_tok), []).append((idx, p, self._render_prompt(p, effort)))
 
         outputs_out = [""] * len(prompts)
+        batch_raw_records: list[tuple[str, str, str, dict[str, Any]]] = [
+            ("", "", "", {"forced_think_cap": False, "prompt": p}) for p in prompts
+        ]
+        self.last_batch_raw_records = batch_raw_records
         do_sample = self.temperature > 0.0
         gen_step = 0
         eos_id = self.tokenizer.eos_token_id
@@ -1672,6 +1686,12 @@ class LocalInklingGenerator:
                                     raw_txt,
                                     {"forced_think_cap": was_forced_cap},
                                 )
+                            batch_raw_records[orig_idx] = (
+                                reasoning,
+                                content,
+                                raw_txt,
+                                {"forced_think_cap": was_forced_cap, "prompt": orig_prompt},
+                            )
                             outputs_out[orig_idx] = out_text
                         rs["forced_think_caps"] += chunk_forced
                         rs["wall_s"] += dt_gen
@@ -1746,6 +1766,7 @@ def evaluate_general_check(
     eval_gsm8k_gen: bool = True,
     gsm8k_effort: str = "minimal",
     gsm8k_max_new_tokens: int = 768,
+    item_records_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Measure Gate #4 held-out ARC-Challenge, HellaSwag (acc_norm), and GSM8K (held-out NLL + greedy EM)."""
     device = next(model.parameters()).device
@@ -1803,20 +1824,37 @@ def evaluate_general_check(
                 conts.append(str(ch))
             spans.append((s_idx, len(ctxs), int(it["label_index"])))
         norm_lls = _score_loglikelihoods(ctxs, conts)
-        for s_idx, e_idx, gold_idx in spans:
+        for item_i, (it, (s_idx, e_idx, gold_idx)) in enumerate(zip(task_items, spans, strict=True)):
+            choice_norm_lls = [round(float(norm_lls[k]), 6) for k in range(s_idx, e_idx)]
             pred_idx = max(range(e_idx - s_idx), key=lambda offset: norm_lls[s_idx + offset])
-            mc_results[task_name].append(pred_idx == gold_idx)
+            is_correct = bool(pred_idx == gold_idx)
+            mc_results[task_name].append(is_correct)
+            if item_records_out is not None:
+                item_records_out.append(
+                    {
+                        "id": str(it.get("id") or f"{task_name}_{item_i}"),
+                        "task": task_name,
+                        "prompt": str(it.get("context", "")),
+                        "choices": [str(ch) for ch in it["choices"]],
+                        "choice_norm_lls": choice_norm_lls,
+                        "pred_idx": int(pred_idx),
+                        "gold_idx": int(gold_idx),
+                        "correct": is_correct,
+                    }
+                )
 
     gsm_items = [r for r in items if r.get("task") == "gsm8k"]
     gsm_nll_sum = 0.0
     gsm_nll_toks = 0
     gsm_correct = 0
+    gsm_item_nlls: list[float | None] = [None] * len(gsm_items)
+    gsm_item_prompts: list[str] = [""] * len(gsm_items)
     if gsm_items:
         tokenizer.padding_side = "right"
         for start in range(0, len(gsm_items), batch_size):
             chunk = gsm_items[start : start + batch_size]
             full_seqs, prompt_lens = [], []
-            for it in chunk:
+            for i, it in enumerate(chunk):
                 msgs_p = [{"role": "user", "content": f"Solve step by step and end with '#### <number>'.\n\n{it['question']}"}]
                 msgs_f = msgs_p + [{"role": "assistant", "content": str(it["answer_text"])}]
                 if getattr(tokenizer, "chat_template", None):
@@ -1825,6 +1863,7 @@ def evaluate_general_check(
                 else:
                     p_str = f"Question: {it['question']}\nAnswer:"
                     f_str = f"{p_str} {it['answer_text']}"
+                gsm_item_prompts[start + i] = p_str
                 p_ids = tokenizer.encode(p_str, add_special_tokens=False)
                 f_ids = tokenizer.encode(f_str, add_special_tokens=False)
                 full_seqs.append(f_ids)
@@ -1849,8 +1888,11 @@ def evaluate_general_check(
                 lo = max(0, p_len - 1)
                 hi = len(f_ids) - 1
                 if hi > lo:
-                    gsm_nll_sum += float(ce[i, lo:hi].sum().item())
-                    gsm_nll_toks += hi - lo
+                    item_loss = float(ce[i, lo:hi].sum().item())
+                    item_toks = hi - lo
+                    gsm_nll_sum += item_loss
+                    gsm_nll_toks += item_toks
+                    gsm_item_nlls[start + i] = round(item_loss / item_toks, 6)
 
         if eval_gsm8k_gen:
             tokenizer.padding_side = "left"
@@ -1884,11 +1926,45 @@ def evaluate_general_check(
                     )
                 pw = inp.size(1)
                 for b_i, it in enumerate(chunk):
+                    g_idx = start + b_i
                     raw_g = tokenizer.decode(gen_out[b_i, pw:], skip_special_tokens=False)
-                    _, content_g = parse_inkling_raw_completion(raw_g)
+                    reasoning_g, content_g = parse_inkling_raw_completion(raw_g)
                     pred = _extract_gsm8k_answer(content_g or raw_g)
-                    if _numeric_equal(pred, str(it["gold_number"])):
+                    gold_num = str(it["gold_number"])
+                    is_correct = bool(_numeric_equal(pred, gold_num))
+                    if is_correct:
                         gsm_correct += 1
+                    if item_records_out is not None:
+                        item_records_out.append(
+                            {
+                                "id": str(it.get("id") or f"gsm8k_{g_idx}"),
+                                "task": "gsm8k",
+                                "prompt": prompts_g[b_i],
+                                "nll": gsm_item_nlls[g_idx],
+                                "raw_completion": raw_g,
+                                "reasoning_text": reasoning_g,
+                                "content_text": content_g,
+                                "pred_answer": pred,
+                                "gold_number": gold_num,
+                                "correct": is_correct,
+                            }
+                        )
+        elif item_records_out is not None:
+            for g_idx, it in enumerate(gsm_items):
+                item_records_out.append(
+                    {
+                        "id": str(it.get("id") or f"gsm8k_{g_idx}"),
+                        "task": "gsm8k",
+                        "prompt": gsm_item_prompts[g_idx],
+                        "nll": gsm_item_nlls[g_idx],
+                        "raw_completion": "",
+                        "reasoning_text": "",
+                        "content_text": "",
+                        "pred_answer": None,
+                        "gold_number": str(it.get("gold_number", "")),
+                        "correct": None,
+                    }
+                )
 
     tokenizer.padding_side = orig_side
     if hasattr(model, "config"):

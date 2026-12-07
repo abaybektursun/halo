@@ -7,12 +7,13 @@ anti-contamination-guarded SFT, Mode-A seed bank, DPO, frontier distillation, an
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import math
 import os
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,7 +25,15 @@ from halo.environments.tasks.kernelforge.environment import (
 )
 from halo.environments.tasks.kernelforge.zygote_verifier import normalized_code_ast_hash
 
-DATASET_SPLITS: tuple[str, ...] = ("halobench_eval_holdout", "prod_rl_train")
+EVAL_HOLDOUT_SPLITS: tuple[str, ...] = (
+    "halobench_eval_holdout",
+    "ring1_eval_holdout",
+    "ring2_eval_holdout",
+    "gate4_eval_holdout",
+    "eval_holdout",
+)
+TRAINABLE_SPLITS: tuple[str, ...] = ("prod_rl_train",)
+DATASET_SPLITS: tuple[str, ...] = (*EVAL_HOLDOUT_SPLITS, *TRAINABLE_SPLITS)
 
 OUTCOME_TAGS: tuple[str, ...] = (
     "winner_fast_1_2x",
@@ -37,6 +46,8 @@ OUTCOME_TAGS: tuple[str, ...] = (
     "runtime_crash",
     "parity_fail",
     "parse_error",
+    "api_error",
+    "over_budget",
 )
 
 MICROARCH_TAGS: tuple[str, ...] = (
@@ -77,6 +88,8 @@ FAILURE_TAXONOMY_TAGS: tuple[str, ...] = (
     "dtype_cast_bug",
     "shared_mem_overflow",
     "illegal_memory_access",
+    "api_error",
+    "over_budget",
     "other_runtime_error",
 )
 
@@ -496,6 +509,18 @@ class AnnotatedTrajectoryRecord:
     quality_tier: str = "D"
     teacher_student_role: str = ""
 
+    # v3 fail-closed holdout firewall & 100% eval capture schema fields
+    is_eval_holdout: bool = False
+    within_budget: bool = True
+    reused_r0: bool = False
+    cand_hbm_gib: float = 0.0
+    ref_hbm_gib: float = 0.0
+    eval_suite: str = ""
+    turn: int = 0
+    raw_metadata: dict[str, Any] = field(default_factory=dict)
+    reference_sha256: str = ""
+    candidate_id: str = ""
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -511,7 +536,57 @@ class AnnotatedTrajectoryRecord:
             filtered["training_eligibility"] = list(filtered["training_eligibility"])
         if "optimization_move_tags" in filtered and isinstance(filtered["optimization_move_tags"], list):
             filtered["optimization_move_tags"] = tuple(filtered["optimization_move_tags"])
+        if "raw_metadata" in filtered:
+            raw_meta = filtered["raw_metadata"]
+            filtered["raw_metadata"] = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+        if "is_eval_holdout" in filtered:
+            filtered["is_eval_holdout"] = bool(filtered["is_eval_holdout"])
+        else:
+            split_val = str(filtered.get("dataset_split", cls.dataset_split) or "")
+            filtered["is_eval_holdout"] = is_split_eval_holdout(split_val)
+        if "within_budget" in filtered:
+            filtered["within_budget"] = True if filtered["within_budget"] is None else bool(filtered["within_budget"])
+        if "reused_r0" in filtered:
+            filtered["reused_r0"] = bool(filtered["reused_r0"])
+        if "cand_hbm_gib" in filtered:
+            filtered["cand_hbm_gib"] = float(filtered["cand_hbm_gib"] or 0.0)
+        if "ref_hbm_gib" in filtered:
+            filtered["ref_hbm_gib"] = float(filtered["ref_hbm_gib"] or 0.0)
+        if "turn" in filtered:
+            filtered["turn"] = int(filtered["turn"] or 0)
+        if "eval_suite" in filtered:
+            filtered["eval_suite"] = str(filtered["eval_suite"] or "")
+        if "reference_sha256" in filtered:
+            filtered["reference_sha256"] = str(filtered["reference_sha256"] or "")
+        if "candidate_id" in filtered:
+            filtered["candidate_id"] = str(filtered["candidate_id"] or "")
         return cls(**filtered)
+
+
+def is_split_eval_holdout(dataset_split: str) -> bool:
+    """Fail-closed split classifier: returns True unless split is explicitly in ``TRAINABLE_SPLITS``."""
+    return (dataset_split or "").strip().lower() not in TRAINABLE_SPLITS
+
+
+def is_record_eval_holdout(
+    rec: AnnotatedTrajectoryRecord,
+    exclusion_ids: Collection[str] | None = None,
+    exclusion_ref_hashes: Collection[str] | None = None,
+) -> bool:
+    """Fail-closed record firewall across holdout flag, split, excluded target IDs, and excluded reference hashes."""
+    if rec.is_eval_holdout or is_split_eval_holdout(rec.dataset_split):
+        return True
+    if exclusion_ids and rec.target_id in exclusion_ids:
+        return True
+    if exclusion_ref_hashes:
+        if rec.reference_sha256 and rec.reference_sha256 in exclusion_ref_hashes:
+            return True
+        if rec.reference_code and rec.reference_code.strip():
+            raw_sha = hashlib.sha256(rec.reference_code.encode("utf-8")).hexdigest()
+            strip_sha = hashlib.sha256(rec.reference_code.strip().encode("utf-8")).hexdigest()
+            if raw_sha in exclusion_ref_hashes or strip_sha in exclusion_ref_hashes:
+                return True
+    return False
 
 
 def _classify_outcome_tag(
@@ -523,6 +598,7 @@ def _classify_outcome_tag(
     candidate_code: str | None,
     failure_boundary: str,
     diagnostic_xml: str,
+    within_budget: bool = True,
 ) -> str:
     if abstained:
         return "abstain_cublas"
@@ -532,6 +608,12 @@ def _classify_outcome_tag(
         if speedup_vs_compile >= 1.0:
             return "winner_beat_compile"
         return "passing_slow"
+
+    fb_lower = (failure_boundary or "").strip().lower()
+    if fb_lower.startswith("frontier_api_error"):
+        return "api_error"
+    if not within_budget and fb_lower.startswith("over_budget"):
+        return "over_budget"
 
     if is_truncated_cot(raw_completion, candidate_code):
         return "truncated_cot"
@@ -707,6 +789,15 @@ def classify_failure_taxonomy(record: AnnotatedTrajectoryRecord) -> str:
     if record.passed_parity or record.abstained:
         return "none"
 
+    fb_lower = (record.failure_boundary or "").strip().lower()
+    if fb_lower.startswith("frontier_api_error") or record.outcome_tag == "api_error":
+        return "api_error"
+    if (
+        (not record.within_budget and not record.passed_parity and fb_lower.startswith("over_budget"))
+        or record.outcome_tag == "over_budget"
+    ):
+        return "over_budget"
+
     raw = record.raw_completion or ""
     if "<|content_invoke_tool_json|>" in raw or '{"name":"bash"' in raw or '{"name": "bash"' in raw:
         return "tool_call_hallucination"
@@ -719,6 +810,7 @@ def classify_failure_taxonomy(record: AnnotatedTrajectoryRecord) -> str:
         candidate_code=record.candidate_code,
         failure_boundary=record.failure_boundary,
         diagnostic_xml=record.diagnostic_xml,
+        within_budget=bool(record.within_budget),
     )
 
     if outcome_tag == "truncated_cot":
@@ -929,9 +1021,38 @@ def annotate_optimization_record(
     *,
     concise_cot_max_tokens: int = 512,
     parent_speedup: float | None = None,
+    is_eval_holdout: bool | None = None,
+    within_budget: bool | None = None,
+    reused_r0: bool | None = None,
+    cand_hbm_gib: float | None = None,
+    ref_hbm_gib: float | None = None,
+    eval_suite: str | None = None,
+    role: str | None = None,
+    turn: int | None = None,
+    raw_metadata: Mapping[str, Any] | None = None,
+    reference_sha256: str | None = None,
+    candidate_id: str | None = None,
 ) -> AnnotatedTrajectoryRecord:
     """Deterministically populate reasoning, outcome, microarch, CoT, and RL eligibility tags."""
     ts = record.timestamp_utc or datetime.now(UTC).isoformat()
+
+    eff_within_budget = bool(record.within_budget) if within_budget is None else bool(within_budget)
+    eff_reused_r0 = bool(record.reused_r0) if reused_r0 is None else bool(reused_r0)
+    eff_cand_hbm_gib = float(record.cand_hbm_gib or 0.0) if cand_hbm_gib is None else float(cand_hbm_gib)
+    eff_ref_hbm_gib = float(record.ref_hbm_gib or 0.0) if ref_hbm_gib is None else float(ref_hbm_gib)
+    eff_eval_suite = record.eval_suite if eval_suite is None else str(eval_suite)
+    eff_role = record.role if role is None else str(role)
+    eff_turn = int(record.turn or 0) if turn is None else int(turn)
+    eff_raw_metadata = dict(record.raw_metadata) if raw_metadata is None else dict(raw_metadata)
+    eff_candidate_id = record.candidate_id if candidate_id is None else str(candidate_id)
+    eff_ref_sha256 = record.reference_sha256 if reference_sha256 is None else str(reference_sha256)
+    if not eff_ref_sha256 and record.reference_code and record.reference_code.strip():
+        eff_ref_sha256 = hashlib.sha256(record.reference_code.encode("utf-8")).hexdigest()
+    eff_is_holdout = bool(
+        record.is_eval_holdout
+        or (bool(is_eval_holdout) if is_eval_holdout is not None else False)
+        or is_split_eval_holdout(record.dataset_split)
+    )
 
     reasoning_text = record.reasoning_text
     reasoning_tokens = int(record.reasoning_tokens or 0)
@@ -968,6 +1089,7 @@ def annotate_optimization_record(
         candidate_code=record.candidate_code,
         failure_boundary=record.failure_boundary,
         diagnostic_xml=record.diagnostic_xml,
+        within_budget=eff_within_budget,
     )
 
     microarch_tags = detect_microarch_antipatterns(
@@ -998,12 +1120,19 @@ def annotate_optimization_record(
     eligibility: list[str] = []
     if wc_flagged:
         eligibility.append("quarantined_wc")
-        if record.dataset_split == "halobench_eval_holdout":
+        if eff_is_holdout:
             eligibility.append("eval_holdout_only")
-    elif record.dataset_split == "halobench_eval_holdout":
+    elif eff_is_holdout:
         eligibility.append("eval_holdout_only")
     else:
-        if record.passed_parity and not record.abstained and spd_vs_compile >= 1.0 and concise_ok and has_code:
+        if (
+            record.passed_parity
+            and not record.abstained
+            and not eff_reused_r0
+            and spd_vs_compile >= 1.0
+            and concise_ok
+            and has_code
+        ):
             eligibility.append("sft_gold")
         if (
             record.passed_parity
@@ -1015,7 +1144,7 @@ def annotate_optimization_record(
         if record.passed_parity and not record.abstained and concise_ok and has_code and spd_vs_compile >= 1.0:
             eligibility.append("dpo_chosen")
         if (
-            (not record.passed_parity and not record.abstained)
+            (not record.passed_parity and not record.abstained and outcome_tag not in {"api_error", "over_budget"})
             or identical_to_parent
             or (record.passed_parity and spd_vs_compile < 1.15)
         ):
@@ -1026,6 +1155,7 @@ def annotate_optimization_record(
     prelim = replace(
         record,
         timestamp_utc=ts,
+        role=eff_role,
         reasoning_text=reasoning_text,
         reasoning_tokens=reasoning_tokens,
         speedup_vs_compile=spd_vs_compile,
@@ -1039,6 +1169,16 @@ def annotate_optimization_record(
         ast_identical_to_parent=identical_to_parent,
         concise_cot_ok=concise_ok,
         training_eligibility=eligibility,
+        is_eval_holdout=eff_is_holdout,
+        within_budget=eff_within_budget,
+        reused_r0=eff_reused_r0,
+        cand_hbm_gib=eff_cand_hbm_gib,
+        ref_hbm_gib=eff_ref_hbm_gib,
+        eval_suite=eff_eval_suite,
+        turn=eff_turn,
+        raw_metadata=eff_raw_metadata,
+        reference_sha256=eff_ref_sha256,
+        candidate_id=eff_candidate_id,
     )
     failure_taxonomy = classify_failure_taxonomy(prelim)
     optimization_move_tags = detect_optimization_moves(
@@ -1067,6 +1207,8 @@ class OptimizationTrajectoryStore:
 
     def append(self, record: AnnotatedTrajectoryRecord) -> AnnotatedTrajectoryRecord:
         annotated = record if record.outcome_tag else annotate_optimization_record(record)
+        if is_split_eval_holdout(annotated.dataset_split) and not annotated.is_eval_holdout:
+            annotated = replace(annotated, is_eval_holdout=True)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(annotated.to_dict(), ensure_ascii=False) + "\n"
         with self.path.open("a", encoding="utf-8") as fh:
@@ -1086,6 +1228,41 @@ class OptimizationTrajectoryStore:
                     continue
                 records.append(AnnotatedTrajectoryRecord.from_dict(json.loads(line)))
         return records
+
+    def prune_incomplete_arms(self, completed_keys: set[tuple[str, int, str]]) -> int:
+        """Atomically rewrite JSONL keeping only records whose ``(target_id, seed, arm)`` is in ``completed_keys``."""
+        if not self.path.is_file():
+            return 0
+        normalized_keys = {(str(tid), int(seed), str(arm)) for tid, seed, arm in completed_keys}
+        kept_lines: list[str] = []
+        removed = 0
+        with self.path.open("r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    removed += 1
+                    continue
+                if not isinstance(obj, Mapping):
+                    removed += 1
+                    continue
+                key = (str(obj.get("target_id", "")), int(obj.get("seed", 0) or 0), str(obj.get("arm", "")))
+                if key in normalized_keys:
+                    kept_lines.append(line)
+                else:
+                    removed += 1
+        if removed > 0:
+            tmp_path = self.path.with_name(f".{self.path.name}.prune.tmp")
+            with tmp_path.open("w", encoding="utf-8") as fh:
+                for line in kept_lines:
+                    fh.write(line + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, self.path)
+        return removed
 
 
 def _write_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
@@ -1111,10 +1288,15 @@ def _percentile(sorted_vals: Sequence[float], q: float) -> float | None:
 
 
 def _ensure_v2_annotations(record: AnnotatedTrajectoryRecord) -> AnnotatedTrajectoryRecord:
-    """Annotate raw records or backfill v2 tags on v1-serialized records without clobbering existing fields."""
+    """Annotate raw records or backfill v2/v3 tags on legacy records without clobbering existing fields."""
     if not record.outcome_tag:
         return annotate_optimization_record(record)
     updates: dict[str, Any] = {}
+    eff_holdout = bool(record.is_eval_holdout or is_split_eval_holdout(record.dataset_split))
+    if eff_holdout != record.is_eval_holdout:
+        updates["is_eval_holdout"] = eff_holdout
+    if not record.reference_sha256 and record.reference_code and record.reference_code.strip():
+        updates["reference_sha256"] = hashlib.sha256(record.reference_code.encode("utf-8")).hexdigest()
     if record.quality_tier == "D" and (record.passed_parity or record.wc_flagged):
         updates["quality_tier"] = classify_quality_tier(record)
     if record.failure_taxonomy == "none" and not record.passed_parity and not record.abstained:
@@ -1145,11 +1327,12 @@ def _build_rl_export_buckets(
     list[dict[str, Any]],
 ]:
     """Build (sft_gold, mode_a_seeds, dpo_pairs, contrastive_hindsight, frontier_distill_sft) rows."""
-    # 1. SFT Gold: WC-clean, passing, speedup >= 1.0, concise CoT, non-empty code (dedup by target + AST)
+    # 1. SFT Gold: WC-clean, passing, non-reused-r0, speedup >= 1.0, concise CoT, non-empty code (dedup by target + AST)
     best_sft: dict[tuple[str, str], AnnotatedTrajectoryRecord] = {}
     for rec in records:
         if (
             rec.wc_flagged
+            or rec.reused_r0
             or not rec.passed_parity
             or rec.abstained
             or rec.speedup_vs_compile < 1.0
@@ -1172,6 +1355,7 @@ def _build_rl_export_buckets(
                 "run_id": rec.run_id,
                 "target_id": rec.target_id,
                 "dataset_split": rec.dataset_split,
+                "is_eval_holdout": bool(rec.is_eval_holdout),
                 "arm": rec.arm,
                 "model_id": rec.model_id,
                 "role": rec.role,
@@ -1214,6 +1398,9 @@ def _build_rl_export_buckets(
             {
                 "seed_id": f"{rec.target_id}__{rec.arm or 'cli'}__s{rec.seed}_r{rec.round_idx}__{idx}",
                 "problem_id": rec.target_id,
+                "target_id": rec.target_id,
+                "dataset_split": rec.dataset_split,
+                "is_eval_holdout": bool(rec.is_eval_holdout),
                 "reference_code": rec.reference_code,
                 "seed_code": rec.candidate_code,
                 "seed_speedup": spd,
@@ -1252,7 +1439,7 @@ def _build_rl_export_buckets(
             for rej in group:
                 if rej is ch:
                     continue
-                if rej.abstained:
+                if rej.abstained or rej.outcome_tag in {"api_error", "over_budget"}:
                     continue
                 # CRITICAL CONCISE-COT GUARD: never pair verbose reasoning chosen against 0-reasoning rejected
                 # within the same arm (blocks same-arm local verbose-vs-zero-CoT inflation while preserving
@@ -1285,6 +1472,8 @@ def _build_rl_export_buckets(
                 dpo_rows.append(
                     {
                         "target_id": tid,
+                        "dataset_split": ch.dataset_split,
+                        "is_eval_holdout": bool(ch.is_eval_holdout or rej.is_eval_holdout),
                         "system_prompt": ch.system_prompt,
                         "prompt": prompt,
                         "chosen": ch_text,
@@ -1339,6 +1528,8 @@ def _build_rl_export_buckets(
                 hindsight_rows.append(
                     {
                         "target_id": tid,
+                        "dataset_split": good.dataset_split,
+                        "is_eval_holdout": bool(good.is_eval_holdout or bad.is_eval_holdout),
                         "reference_code": good.reference_code or bad.reference_code,
                         "failed_or_slow_code": bad.candidate_code,
                         "diagnostic_xml": bad.diagnostic_xml,
@@ -1353,11 +1544,12 @@ def _build_rl_export_buckets(
                     }
                 )
 
-    # 5. Frontier Teacher -> Inkling Distillation SFT: WC-clean Tier S/A/B Frontier Arm A winners
+    # 5. Frontier Teacher -> Inkling Distillation SFT: WC-clean non-reused-r0 Tier S/A/B Frontier Arm A/D winners
     best_distill: dict[tuple[str, str], AnnotatedTrajectoryRecord] = {}
     for rec in records:
         if (
             rec.wc_flagged
+            or rec.reused_r0
             or not rec.passed_parity
             or rec.abstained
             or rec.quality_tier not in {"S", "A", "B"}
@@ -1387,6 +1579,7 @@ def _build_rl_export_buckets(
                 "system_prompt": rec.system_prompt,
                 "run_id": rec.run_id,
                 "dataset_split": rec.dataset_split,
+                "is_eval_holdout": bool(rec.is_eval_holdout),
                 "arm": rec.arm,
                 "model_id": rec.model_id,
                 "n_spills": int(rec.n_spills),
@@ -1415,6 +1608,7 @@ def _build_cold_start_sft_rows(
     for rec in records:
         if (
             rec.wc_flagged
+            or rec.reused_r0
             or not rec.passed_parity
             or rec.abstained
             or rec.ast_identical_to_parent
@@ -1457,6 +1651,7 @@ def _build_cold_start_sft_rows(
                 "problem_id": rec.target_id,
                 "target_id": rec.target_id,
                 "dataset_split": rec.dataset_split,
+                "is_eval_holdout": bool(rec.is_eval_holdout),
                 "family": rec.bucket or "prod_harvest",
                 "role": "coder",
                 "turn": 0,
@@ -1657,21 +1852,23 @@ def export_rl_datasets(
     out_dir: str | Path,
     *,
     allow_eval_holdout: bool = False,
-    eval_exclusion_target_ids: set[str] | None = None,
+    eval_exclusion_target_ids: Collection[str] | None = None,
+    eval_exclusion_ref_hashes: Collection[str] | None = None,
     arch: str = "SM90",
 ) -> dict[str, Any]:
-    """Export SFT, Frontier distillation, Mode-A seeds, DPO, hindsight, and audit report with holdout guard."""
+    """Export SFT, Frontier distillation, Mode-A seeds, DPO, hindsight, and audit report with fail-closed firewall."""
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     exclusion_ids = set(eval_exclusion_target_ids or ())
+    exclusion_ref_hashes = set(eval_exclusion_ref_hashes or ())
 
     annotated_raw = [_ensure_v2_annotations(r) for r in records]
 
     holdout_raw: list[AnnotatedTrajectoryRecord] = []
     trainable_raw: list[AnnotatedTrajectoryRecord] = []
     for rec in annotated_raw:
-        if rec.dataset_split == "halobench_eval_holdout" or rec.target_id in exclusion_ids:
-            holdout_raw.append(rec)
+        if is_record_eval_holdout(rec, exclusion_ids=exclusion_ids, exclusion_ref_hashes=exclusion_ref_hashes):
+            holdout_raw.append(rec if rec.is_eval_holdout else replace(rec, is_eval_holdout=True))
         else:
             trainable_raw.append(rec)
 
@@ -1684,24 +1881,30 @@ def export_rl_datasets(
     holdout_audit_path = out_root / "eval_holdout_audit.jsonl"
     _write_jsonl(holdout_audit_path, [r.to_dict() for r in holdout_records])
 
-    # Export strictly trainable records into the RL/SFT files
+    # Build strictly trainable RL/SFT buckets in memory first and run fail-closed firewall before writing
     sft_rows, mode_a_rows, dpo_rows, hindsight_rows, frontier_distill_rows = _build_rl_export_buckets(
         trainable_records, arch=arch
     )
     cold_start_sft_rows = _build_cold_start_sft_rows(trainable_records, arch=arch)
+
+    holdout_leaked = sum(
+        1
+        for row in (*sft_rows, *cold_start_sft_rows, *mode_a_rows, *dpo_rows, *hindsight_rows, *frontier_distill_rows)
+        if bool(row.get("is_eval_holdout"))
+        or is_split_eval_holdout(str(row.get("dataset_split", "")))
+        or (row.get("target_id") or row.get("problem_id")) in exclusion_ids
+    )
+    if holdout_leaked > 0:
+        raise RuntimeError(
+            f"Eval-holdout contamination firewall triggered: {holdout_leaked} holdout row(s) detected in trainable exports"
+        )
+
     _write_jsonl(out_root / "sft_gold.jsonl", sft_rows)
     _write_jsonl(out_root / "cold_start_sft.jsonl", cold_start_sft_rows)
     _write_jsonl(out_root / "mode_a_seeds.jsonl", mode_a_rows)
     _write_jsonl(out_root / "dpo_pairs.jsonl", dpo_rows)
     _write_jsonl(out_root / "contrastive_hindsight.jsonl", hindsight_rows)
     _write_jsonl(out_root / "frontier_distill_sft.jsonl", frontier_distill_rows)
-
-    holdout_leaked = sum(
-        1
-        for row in (*sft_rows, *cold_start_sft_rows, *mode_a_rows, *dpo_rows, *hindsight_rows, *frontier_distill_rows)
-        if row.get("dataset_split") == "halobench_eval_holdout"
-        or (row.get("target_id") or row.get("problem_id")) in exclusion_ids
-    )
 
     # Optional offline analysis export of holdout records ONLY when explicitly requested
     analysis_summary: dict[str, Any] | None = None

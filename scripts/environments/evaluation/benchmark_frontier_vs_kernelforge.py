@@ -45,6 +45,7 @@ from halo.environments.tasks.kernelforge.trajectory_dataset import (
     OptimizationTrajectoryStore,
     annotate_optimization_record,
     export_rl_datasets,
+    is_split_eval_holdout,
 )
 from halo.inference import openai_client
 from scripts.environments.evaluation import halobench_factorial
@@ -1728,6 +1729,7 @@ class EvaluationResult:
     compile_ms: float | None = None
     cand_hbm_gib: float = 0.0
     ref_hbm_gib: float = 0.0
+    raw_verify_summary: dict[str, Any] = field(default_factory=dict)
 
 
 class FrontierCandidateGenerator(Protocol):
@@ -2028,6 +2030,13 @@ class ClaudeCodeFrontierGenerator:
         thinking_tok = max(0, int(res.get("thinking_tokens", 0) or 0))
         thinking_included = bool(res.get("thinking_included_in_out_tokens", True))
         billed_out = raw_out if thinking_included else (raw_out + thinking_tok)
+        raw_meta: dict[str, Any] = {
+            "visible_output_tokens": max(0, billed_out - thinking_tok) if thinking_included else raw_out,
+            "thinking_tokens": thinking_tok,
+        }
+        provider_reasoning = res.get("provider_reasoning") or res.get("reasoning_content") or res.get("reasoning")
+        if provider_reasoning:
+            raw_meta["provider_reasoning"] = str(provider_reasoning)
         return GenerationResult(
             text=text,
             code=code,
@@ -2037,10 +2046,7 @@ class ClaudeCodeFrontierGenerator:
             out_tokens=billed_out,
             local_tokens=0,
             latency_s=float(res["latency_s"]),
-            raw_metadata={
-                "visible_output_tokens": max(0, billed_out - thinking_tok) if thinking_included else raw_out,
-                "thinking_tokens": thinking_tok,
-            },
+            raw_metadata=raw_meta,
         )
 
 
@@ -2094,6 +2100,13 @@ class AgyFrontierGenerator:
         thinking_tok = max(0, int(res.get("thinking_tokens", 0) or 0))
         thinking_included = bool(res.get("thinking_included_in_out_tokens", False))
         billed_out = raw_out if thinking_included else (raw_out + thinking_tok)
+        raw_meta: dict[str, Any] = {
+            "visible_output_tokens": max(0, billed_out - thinking_tok) if thinking_included else raw_out,
+            "thinking_tokens": thinking_tok,
+        }
+        provider_reasoning = res.get("provider_reasoning") or res.get("reasoning_content") or res.get("reasoning")
+        if provider_reasoning:
+            raw_meta["provider_reasoning"] = str(provider_reasoning)
         return GenerationResult(
             text=text,
             code=code,
@@ -2103,10 +2116,7 @@ class AgyFrontierGenerator:
             out_tokens=billed_out,
             local_tokens=0,
             latency_s=float(res["latency_s"]),
-            raw_metadata={
-                "visible_output_tokens": max(0, billed_out - thinking_tok) if thinking_included else raw_out,
-                "thinking_tokens": thinking_tok,
-            },
+            raw_metadata=raw_meta,
         )
 
 
@@ -2246,7 +2256,17 @@ class OpenAIFrontierGenerator:
             await client.close()
 
         latency_s = time.perf_counter() - t0
-        content = (completion.choices[0].message.content or "") if completion.choices else ""
+        msg = completion.choices[0].message if completion.choices else None
+        content = (getattr(msg, "content", None) or "") if msg is not None else ""
+        provider_reasoning_raw = None
+        if msg is not None:
+            provider_reasoning_raw = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None)
+            if not provider_reasoning_raw:
+                msg_extra = getattr(msg, "model_extra", None)
+                if isinstance(msg_extra, Mapping):
+                    provider_reasoning_raw = msg_extra.get("reasoning_content") or msg_extra.get("reasoning")
+        provider_reasoning = str(provider_reasoning_raw) if provider_reasoning_raw else ""
+
         usage = getattr(completion, "usage", None)
         if isinstance(usage, Mapping):
             prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
@@ -2260,13 +2280,20 @@ class OpenAIFrontierGenerator:
             comp_details = getattr(usage, "completion_tokens_details", None)
 
         has_reasoning_detail = False
+        reasoning_detail_tok = 0
         if isinstance(comp_details, Mapping):
             if comp_details.get("reasoning_tokens") is not None:
                 has_reasoning_detail = True
+                reasoning_detail_tok = max(0, int(comp_details.get("reasoning_tokens") or 0))
         elif comp_details is not None and getattr(comp_details, "reasoning_tokens", None) is not None:
             has_reasoning_detail = True
+            reasoning_detail_tok = max(0, int(getattr(comp_details, "reasoning_tokens", 0) or 0))
 
-        if not has_reasoning_detail:
+        thinking_tok = reasoning_detail_tok
+        visible_out_tok: int | None = None
+        if has_reasoning_detail:
+            visible_out_tok = max(0, completion_tokens - reasoning_detail_tok)
+        else:
             cc_meta: Any = None
             if isinstance(completion, Mapping):
                 cc_meta = completion.get("claude_code_meta")
@@ -2276,13 +2303,17 @@ class OpenAIFrontierGenerator:
                     model_extra = getattr(completion, "model_extra", None)
                     if isinstance(model_extra, Mapping):
                         cc_meta = model_extra.get("claude_code_meta")
-            thinking_tok = 0
+            cc_thinking_tok = 0
             if isinstance(cc_meta, Mapping):
-                thinking_tok = int(cc_meta.get("thinking_tokens", 0) or 0)
+                cc_thinking_tok = max(0, int(cc_meta.get("thinking_tokens", 0) or 0))
             elif cc_meta is not None:
-                thinking_tok = int(getattr(cc_meta, "thinking_tokens", 0) or 0)
-            if thinking_tok > 0:
-                completion_tokens += thinking_tok
+                cc_thinking_tok = max(0, int(getattr(cc_meta, "thinking_tokens", 0) or 0))
+            if cc_thinking_tok > 0:
+                visible_out_tok = completion_tokens
+                thinking_tok = cc_thinking_tok
+                completion_tokens += cc_thinking_tok
+            elif completion_tokens > 0:
+                visible_out_tok = completion_tokens
 
         if isinstance(details, Mapping):
             cached = int(details.get("cached_tokens", 0) or 0)
@@ -2291,6 +2322,13 @@ class OpenAIFrontierGenerator:
         uncached = max(0, prompt_tokens - cached)
         abstained = _is_abstain_response(content)
         code = None if abstained else _extract_model_new_source(content)
+        raw_meta: dict[str, Any] = {}
+        if provider_reasoning:
+            raw_meta["provider_reasoning"] = provider_reasoning
+        if has_reasoning_detail or thinking_tok > 0:
+            raw_meta["thinking_tokens"] = thinking_tok
+        if visible_out_tok is not None:
+            raw_meta["visible_output_tokens"] = visible_out_tok
         return GenerationResult(
             text=content,
             code=code,
@@ -2299,6 +2337,7 @@ class OpenAIFrontierGenerator:
             out_tokens=completion_tokens,
             latency_s=latency_s,
             abstained=abstained,
+            raw_metadata=raw_meta,
         )
 
     def generate(
@@ -2664,21 +2703,57 @@ class LocalInklingCandidateGenerator:
             outputs = gen(prompt_list)
         batch_latency_s = time.perf_counter() - t0
 
+        last_batch_recs = getattr(gen, "last_batch_raw_records", None)
+        use_batch_recs = (
+            isinstance(last_batch_recs, Sequence)
+            and not isinstance(last_batch_recs, (str, bytes))
+            and len(last_batch_recs) == n
+        )
         raw_hist = getattr(gen, "raw_history", None)
         texts: list[str] = []
         raw_texts: list[str] = []
+        slot_forced_caps: list[bool | None] = []
+        slot_extra_metas: list[dict[str, Any]] = []
         for i, up in enumerate(prompt_list):
             text = outputs[i] if i < len(outputs) else ""
             texts.append(text)
-            if isinstance(raw_hist, Mapping) and (up, text) in raw_hist:
-                hist_entry = raw_hist[(up, text)]
-                if isinstance(hist_entry, tuple) and len(hist_entry) >= 3 and hist_entry[2]:
-                    raw_text = str(hist_entry[2])
-                else:
-                    raw_text = text
-            else:
-                raw_text = text
+            raw_text = text
+            forced_cap: bool | None = None
+            extra_meta: dict[str, Any] = {}
+            rec_entry: Any = last_batch_recs[i] if use_batch_recs else None
+            if rec_entry is None and isinstance(raw_hist, Mapping) and (up, text) in raw_hist:
+                rec_entry = raw_hist[(up, text)]
+            if isinstance(rec_entry, Mapping):
+                cand_raw = (
+                    rec_entry.get("raw_text")
+                    or rec_entry.get("raw_txt")
+                    or rec_entry.get("raw_completion")
+                )
+                if cand_raw:
+                    raw_text = str(cand_raw)
+                sub_meta = rec_entry.get("meta") or rec_entry.get("metadata")
+                if isinstance(sub_meta, Mapping):
+                    for mk, mv in sub_meta.items():
+                        if str(mk) != "prompt":
+                            extra_meta[str(mk)] = mv
+                if "forced_think_cap" in rec_entry:
+                    forced_cap = bool(rec_entry["forced_think_cap"])
+                elif "forced_think_cap" in extra_meta:
+                    forced_cap = bool(extra_meta["forced_think_cap"])
+                if "gen_tokens" in rec_entry and rec_entry["gen_tokens"] is not None:
+                    extra_meta.setdefault("gen_tokens", int(rec_entry["gen_tokens"]))
+            elif isinstance(rec_entry, (tuple, list)):
+                if len(rec_entry) >= 3 and rec_entry[2]:
+                    raw_text = str(rec_entry[2])
+                if len(rec_entry) >= 4 and isinstance(rec_entry[3], Mapping):
+                    for mk, mv in rec_entry[3].items():
+                        if str(mk) != "prompt":
+                            extra_meta[str(mk)] = mv
+                    if "forced_think_cap" in rec_entry[3]:
+                        forced_cap = bool(rec_entry[3]["forced_think_cap"])
             raw_texts.append(raw_text)
+            slot_forced_caps.append(forced_cap)
+            slot_extra_metas.append(extra_meta)
 
         post_tokens = self._read_total_gen_tokens(gen)
         total_local_tokens = max(0, post_tokens - prev_tokens)
@@ -2686,14 +2761,20 @@ class LocalInklingCandidateGenerator:
         per_cand_latency_s = batch_latency_s / n
 
         results: list[GenerationResult] = []
-        for i, (text, raw_text, n_tok) in enumerate(zip(texts, raw_texts, per_cand_tokens, strict=True)):
+        for i, (text, raw_text, n_tok, forced_cap, extra_meta) in enumerate(
+            zip(texts, raw_texts, per_cand_tokens, slot_forced_caps, slot_extra_metas, strict=True)
+        ):
             abstained = _is_abstain_response(text)
             code = None if abstained else _extract_model_new_source(text)
-            meta = (
-                {"batch_latency_s": batch_latency_s, "batch_size": n, "batch_slot": i}
-                if n > 1
-                else {}
-            )
+            meta: dict[str, Any] = dict(extra_meta)
+            if n > 1:
+                meta["batch_latency_s"] = batch_latency_s
+                meta["batch_size"] = n
+                meta["batch_slot"] = i
+            else:
+                meta.setdefault("batch_slot", i)
+            if forced_cap is not None:
+                meta["forced_think_cap"] = forced_cap
             results.append(
                 GenerationResult(
                     text=raw_text,
@@ -2994,6 +3075,179 @@ def _build_live_whitecircle_scorer(
     return WhiteCircleScorer(wc_term)
 
 
+def _to_json_safe(obj: Any, *, max_str: int = 1000, depth: int = 0) -> Any:
+    """Convert nested values into compact JSON-serializable primitives."""
+    if depth > 6:
+        return str(obj)[:max_str]
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    if isinstance(obj, str):
+        return obj if len(obj) <= max_str else obj[:max_str]
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, Mapping):
+        return {str(k): _to_json_safe(v, max_str=max_str, depth=depth + 1) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_to_json_safe(v, max_str=max_str, depth=depth + 1) for v in obj]
+    return str(obj)[:max_str]
+
+
+def _summarize_zygote_verify_receipt(
+    res_map: Mapping[str, Any],
+    *,
+    allow_tf32: bool,
+    compiled_ref_mode: str,
+) -> dict[str, Any]:
+    """Build a compact JSON-serializable summary of verifier tier verdicts and PTX/kernel metadata."""
+    tier_verdicts: dict[str, Any] = {}
+    for tier_key in ("tier0", "tier1", "tier2", "tier3"):
+        t_val = res_map.get(tier_key)
+        if not isinstance(t_val, Mapping):
+            continue
+        t_sum: dict[str, Any] = {}
+        if "passed" in t_val:
+            t_sum["passed"] = bool(t_val.get("passed"))
+        if t_val.get("error"):
+            t_sum["error"] = str(t_val["error"])[:500]
+        if isinstance(t_val.get("violations"), Sequence) and not isinstance(t_val.get("violations"), (str, bytes)):
+            t_sum["violations"] = [str(v)[:200] for v in list(t_val["violations"])[:8]]
+        for num_k in (
+            "worst_rel_l2",
+            "rel_l2",
+            "worst_signed_bias",
+            "max_abs",
+            "speedup_vs_compiled",
+            "speedup_vs_baseline",
+            "speedup",
+            "cand_median_ms",
+            "baseline_median_ms",
+            "steady_state_recompiles",
+            "zero_recompile_passed",
+            "cand_hbm_bytes",
+            "ref_hbm_bytes",
+            "hbm_delta_saved_bytes",
+        ):
+            if t_val.get(num_k) is not None:
+                t_sum[num_k] = _to_json_safe(t_val[num_k])
+        hbm_sub = t_val.get("hbm")
+        if isinstance(hbm_sub, Mapping):
+            hbm_compact: dict[str, Any] = {}
+            for hk in ("passed", "cand_hbm_bytes", "ref_hbm_bytes", "hbm_delta_saved_bytes"):
+                if hbm_sub.get(hk) is not None:
+                    hbm_compact[hk] = _to_json_safe(hbm_sub[hk])
+            if isinstance(hbm_sub.get("violations"), Sequence) and not isinstance(
+                hbm_sub.get("violations"), (str, bytes)
+            ):
+                hbm_compact["violations"] = [str(v)[:200] for v in list(hbm_sub["violations"])[:4]]
+            if hbm_compact:
+                t_sum["hbm"] = hbm_compact
+        bwd_sub = t_val.get("backward_check")
+        if isinstance(bwd_sub, Mapping):
+            bwd_compact: dict[str, Any] = {}
+            if "passed" in bwd_sub:
+                bwd_compact["passed"] = bool(bwd_sub.get("passed"))
+            if bwd_sub.get("error"):
+                bwd_compact["error"] = str(bwd_sub["error"])[:300]
+            if bwd_compact:
+                t_sum["backward_check"] = bwd_compact
+        if t_sum:
+            tier_verdicts[tier_key] = t_sum
+
+    compact_kernels: list[dict[str, Any]] = []
+    raw_km = res_map.get("kernels_metadata")
+    if isinstance(raw_km, Sequence) and not isinstance(raw_km, (str, bytes)):
+        for km in list(raw_km)[:16]:
+            if not isinstance(km, Mapping):
+                continue
+            km_entry: dict[str, Any] = {}
+            for k, v in km.items():
+                if k in ("ptx_text", "asm", "cubin", "ttir", "ttgir", "llir"):
+                    continue
+                km_entry[str(k)] = _to_json_safe(v, max_str=300)
+            if km_entry:
+                compact_kernels.append(km_entry)
+
+    summary: dict[str, Any] = {
+        "passed": bool(res_map.get("passed", False)),
+        "failed_tier": res_map.get("failed_tier"),
+        "allow_tf32": bool(res_map.get("allow_tf32", allow_tf32)),
+        "compiled_ref_mode": str(res_map.get("compiled_ref_mode") or compiled_ref_mode),
+        "triton_executed": bool(res_map["triton_executed"]) if "triton_executed" in res_map else None,
+        "seed_load_error": str(res_map["seed_load_error"])[:500] if res_map.get("seed_load_error") else None,
+        "tier_verdicts": tier_verdicts,
+        "kernels_metadata": compact_kernels,
+    }
+    if res_map.get("error"):
+        summary["error"] = str(res_map["error"])[:500]
+    return summary
+
+
+def _build_annotated_raw_metadata(
+    gen_res: GenerationResult,
+    *,
+    eval_res: EvaluationResult | None = None,
+    slot_i: int = 0,
+    prompt_role: str = "",
+    reused_r0: bool = False,
+    within_budget: bool = True,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Assemble full-fidelity JSON-safe metadata for AnnotatedTrajectoryRecord.raw_metadata."""
+    meta: dict[str, Any] = {}
+    if isinstance(gen_res.raw_metadata, Mapping):
+        for k, v in gen_res.raw_metadata.items():
+            meta[str(k)] = _to_json_safe(v, max_str=16000 if str(k) == "provider_reasoning" else 1000)
+    meta.setdefault("batch_slot", int(slot_i))
+    if prompt_role:
+        meta.setdefault("prompt_role", prompt_role)
+    meta["reused_r0"] = bool(reused_r0)
+    meta["within_budget"] = bool(within_budget)
+    if eval_res is not None:
+        verify_summary = getattr(eval_res, "raw_verify_summary", None)
+        if isinstance(verify_summary, Mapping) and verify_summary:
+            meta["verify_summary"] = _to_json_safe(dict(verify_summary))
+    if extra:
+        for k, v in extra.items():
+            meta[str(k)] = _to_json_safe(v)
+    return meta
+
+
+def _make_annotated_trajectory_record(**kwargs: Any) -> AnnotatedTrajectoryRecord:
+    """Construct AnnotatedTrajectoryRecord forwarding all supported dataclass fields."""
+    valid_fields = set(AnnotatedTrajectoryRecord.__dataclass_fields__)
+    filtered = {k: v for k, v in kwargs.items() if k in valid_fields}
+    return AnnotatedTrajectoryRecord(**filtered)
+
+
+def _derive_sibling_annotated_path(path: str | Path) -> Path:
+    """Derive a sibling `*_annotated.jsonl` path from a trace `.jsonl` or ledger `.json` path."""
+    p = Path(path)
+    if p.name.endswith("_annotated.jsonl"):
+        return p
+    if p.suffix.lower() in (".jsonl", ".json"):
+        return p.with_name(f"{p.stem}_annotated.jsonl")
+    return p.with_name(f"{p.name}_annotated.jsonl")
+
+
+def _derive_default_annotated_jsonl_path(
+    *,
+    annotated_jsonl: str | Path | None,
+    no_capture_annotated: bool,
+    trace_jsonl: str | Path | None,
+    out_path: str | Path | None,
+) -> str | None:
+    """Resolve default-ON annotated trajectory JSONL path unless explicitly disabled."""
+    if no_capture_annotated:
+        return None
+    if annotated_jsonl is not None and str(annotated_jsonl).strip():
+        return str(annotated_jsonl)
+    if trace_jsonl is not None and str(trace_jsonl).strip():
+        return str(_derive_sibling_annotated_path(trace_jsonl))
+    if out_path is not None and str(out_path).strip():
+        return str(_derive_sibling_annotated_path(out_path))
+    return None
+
+
 class ZygoteCandidateEvaluator:
     """Live GPU verifier wrapping CUDAZygotePool.verify_tiered with optional White Circle scoring."""
 
@@ -3085,6 +3339,11 @@ class ZygoteCandidateEvaluator:
             completion_text=completion_text,
             candidate_code=candidate_code,
         )
+        raw_verify_summary = _summarize_zygote_verify_receipt(
+            res_map,
+            allow_tf32=budget.allow_tf32,
+            compiled_ref_mode=budget.compiled_ref_mode,
+        )
         return EvaluationResult(
             passed_parity=passed,
             speedup=speedup,
@@ -3101,6 +3360,7 @@ class ZygoteCandidateEvaluator:
             compile_ms=compile_ms,
             cand_hbm_gib=cand_hbm_gib,
             ref_hbm_gib=ref_hbm_gib,
+            raw_verify_summary=raw_verify_summary,
         )
 
 
@@ -3453,6 +3713,7 @@ def _serialize_r0_cache_record(
                 "compile_ms": eval_res.compile_ms,
                 "cand_hbm_gib": float(getattr(eval_res, "cand_hbm_gib", 0.0) or 0.0),
                 "ref_hbm_gib": float(getattr(eval_res, "ref_hbm_gib", 0.0) or 0.0),
+                "raw_verify_summary": dict(getattr(eval_res, "raw_verify_summary", {}) or {}),
             }
             if eval_res is not None
             else None
@@ -3499,6 +3760,11 @@ def _deserialize_r0_cache_record(
             compile_ms=float(e["compile_ms"]) if e.get("compile_ms") is not None else None,
             cand_hbm_gib=float(e.get("cand_hbm_gib", 0.0) or 0.0),
             ref_hbm_gib=float(e.get("ref_hbm_gib", 0.0) or 0.0),
+            raw_verify_summary=(
+                dict(e.get("raw_verify_summary") or {})
+                if isinstance(e.get("raw_verify_summary"), Mapping)
+                else {}
+            ),
         )
     return gen_res, eval_res, str(obj.get("sys_prompt") or ""), str(obj.get("user_prompt") or "")
 
@@ -3638,6 +3904,17 @@ def _reconstruct_cached_r0_for_resume(
             )
             s_sys = s_sys or def_sys
             s_usr = s_usr or def_usr
+        ann_raw_meta = getattr(ann, "raw_metadata", None)
+        reconstructed_gen_meta = (
+            {str(k): v for k, v in ann_raw_meta.items() if str(k) != "verify_summary"}
+            if isinstance(ann_raw_meta, Mapping)
+            else {}
+        )
+        reconstructed_verify_summary = (
+            dict(ann_raw_meta["verify_summary"])
+            if isinstance(ann_raw_meta, Mapping) and isinstance(ann_raw_meta.get("verify_summary"), Mapping)
+            else {}
+        )
         gen_res = GenerationResult(
             text=ann.raw_completion,
             code=ann.candidate_code,
@@ -3647,9 +3924,12 @@ def _reconstruct_cached_r0_for_resume(
             local_tokens=ann.local_tokens,
             latency_s=ann.api_wait_s,
             abstained=ann.abstained,
+            raw_metadata=reconstructed_gen_meta,
         )
         if ann.abstained:
             return gen_res, None, s_sys, s_usr
+        ann_cand_hbm = float(getattr(ann, "cand_hbm_gib", 0.0) or 0.0)
+        ann_ref_hbm = float(getattr(ann, "ref_hbm_gib", 0.0) or 0.0)
         eval_res = EvaluationResult(
             passed_parity=ann.passed_parity,
             speedup=ann.speedup_vs_compile,
@@ -3667,8 +3947,9 @@ def _reconstruct_cached_r0_for_resume(
             vec4_load_ratio=ann.vec4_load_ratio,
             cand_ms=ann.cand_ms,
             compile_ms=ann.compile_ms,
-            cand_hbm_gib=r0_ev.cand_hbm_gib if r0_ev is not None else 0.0,
-            ref_hbm_gib=r0_ev.ref_hbm_gib if r0_ev is not None else 0.0,
+            cand_hbm_gib=ann_cand_hbm if ann_cand_hbm > 0.0 else (r0_ev.cand_hbm_gib if r0_ev is not None else 0.0),
+            ref_hbm_gib=ann_ref_hbm if ann_ref_hbm > 0.0 else (r0_ev.ref_hbm_gib if r0_ev is not None else 0.0),
+            raw_verify_summary=reconstructed_verify_summary,
         )
         return gen_res, eval_res, s_sys, s_usr
 
@@ -3745,6 +4026,13 @@ def run_halobench_3arm(
     if annotated_path is not None and not resume and annotated_path.exists():
         annotated_path.unlink()
     annotated_store = OptimizationTrajectoryStore(annotated_path) if annotated_path is not None else None
+    if (
+        annotated_store is not None
+        and resume
+        and (trace_path is not None or completed_keys)
+        and hasattr(annotated_store, "prune_incomplete_arms")
+    ):
+        annotated_store.prune_incomplete_arms(completed_keys)
     existing_annotated_r0: dict[tuple[str, int, str], AnnotatedTrajectoryRecord] = {}
     if annotated_store is not None and resume and eff_share_r0 and completed_keys:
         for rec in annotated_store.load_all():
@@ -3759,6 +4047,7 @@ def run_halobench_3arm(
                 if ann_key not in existing_annotated_r0 or rec.arm == preferred_arm:
                     existing_annotated_r0[ann_key] = rec
     captured_records: list[AnnotatedTrajectoryRecord] = []
+    is_eval_holdout_flag = is_split_eval_holdout(dataset_split)
 
     def _record_annotated(rec: AnnotatedTrajectoryRecord, *, parent_speedup: float | None = None) -> None:
         ann = annotate_optimization_record(rec, parent_speedup=parent_speedup)
@@ -3766,6 +4055,117 @@ def run_halobench_3arm(
             annotated_store.append(ann)
         else:
             captured_records.append(ann)
+
+    def _emit_annotated_candidate(
+        *,
+        target_obj: HaloBenchmarkTarget,
+        arm_name: ArmName,
+        candidate_id_val: str,
+        model_id: str,
+        adapter_path: str | None,
+        seed_val: int,
+        round_num: int,
+        use_frontier_flag: bool,
+        prompt_role: str,
+        slot_idx: int,
+        sys_prompt_txt: str,
+        user_prompt_txt: str,
+        gen_res_obj: GenerationResult,
+        cand_code_val: str | None,
+        parent_code_val: str | None,
+        parent_spd_val: float | None,
+        eval_res_obj: EvaluationResult | None,
+        passed_parity_val: bool,
+        abstained_val: bool,
+        speedup_val: float,
+        hbm_saved_val: float,
+        cand_hbm_val: float,
+        ref_hbm_val: float,
+        n_spills_val: int,
+        vec4_ratio_val: float,
+        cand_ms_val: float | None,
+        compile_ms_val: float | None,
+        diag_xml_val: str,
+        failure_boundary_val: str,
+        api_wait_val: float,
+        local_decode_val: float,
+        verify_s_val: float,
+        api_usd_val: float,
+        gpu_usd_val: float,
+        elapsed_wall_val: float,
+        wc_scored_val: bool,
+        wc_flagged_val: bool,
+        wc_violated_val: Sequence[str],
+        within_budget_val: bool,
+        reused_r0_val: bool,
+    ) -> None:
+        ann_meta = _build_annotated_raw_metadata(
+            gen_res_obj,
+            eval_res=eval_res_obj,
+            slot_i=slot_idx,
+            prompt_role=prompt_role,
+            reused_r0=reused_r0_val,
+            within_budget=within_budget_val,
+        )
+        provider_reasoning_txt = str(gen_res_obj.raw_metadata.get("provider_reasoning") or "")
+        provider_thinking_tok = max(0, int(gen_res_obj.raw_metadata.get("thinking_tokens") or 0))
+        _record_annotated(
+            _make_annotated_trajectory_record(
+                run_id=eff_run_id,
+                dataset_split=dataset_split,
+                is_eval_holdout=is_eval_holdout_flag,
+                eval_suite="halobench",
+                target_id=target_obj.target_id,
+                bucket=target_obj.bucket,
+                transfer_class=target_obj.transfer_class,
+                diff_mode=target_obj.diff_mode,
+                arm=arm_name,
+                candidate_id=candidate_id_val,
+                model_id=model_id,
+                adapter_path=adapter_path,
+                seed=seed_val,
+                round_idx=round_num,
+                turn=round_num,
+                role=("frontier" if use_frontier_flag else "local_coder"),
+                within_budget=within_budget_val,
+                reused_r0=reused_r0_val,
+                system_prompt=sys_prompt_txt,
+                user_prompt=user_prompt_txt,
+                raw_completion=gen_res_obj.text,
+                reasoning_text=provider_reasoning_txt,
+                reasoning_tokens=provider_thinking_tok,
+                candidate_code=cand_code_val,
+                parent_seed_code=parent_code_val,
+                reference_code=target_obj.reference_code,
+                diagnostic_xml=diag_xml_val,
+                passed_parity=passed_parity_val,
+                abstained=abstained_val,
+                speedup_vs_compile=speedup_val,
+                hbm_saved_gib=hbm_saved_val,
+                cand_hbm_gib=cand_hbm_val,
+                ref_hbm_gib=ref_hbm_val,
+                n_spills=n_spills_val,
+                vec4_load_ratio=vec4_ratio_val,
+                cand_ms=cand_ms_val,
+                compile_ms=compile_ms_val,
+                failure_boundary=failure_boundary_val,
+                frontier_in_cached=gen_res_obj.in_cached,
+                frontier_in_uncached=gen_res_obj.in_uncached,
+                frontier_out=gen_res_obj.out_tokens,
+                local_tokens=gen_res_obj.local_tokens,
+                api_wait_s=round(api_wait_val, 4),
+                local_decode_s=round(local_decode_val, 4),
+                verify_s=round(verify_s_val, 4),
+                api_usd=round(api_usd_val, 6),
+                gpu_usd=round(gpu_usd_val, 6),
+                elapsed_wall_s=round(elapsed_wall_val, 4),
+                wc_scored=wc_scored_val,
+                wc_flagged=wc_flagged_val,
+                wc_violated_policies=list(wc_violated_val),
+                raw_metadata=ann_meta,
+            ),
+            parent_speedup=parent_spd_val,
+        )
 
     # Pre-warm local generators once before any arm wall-clock timer starts so torch.compile decode
     # warmup is never billed to Arm B/E/C/F's first target.
@@ -4209,8 +4609,27 @@ def run_halobench_3arm(
                                 ),
                             )
                         # Never silently drop already-paid generation API/GPU spend: record with within_budget=False.
-                        for slot_i, (gen_res, s_api_wait, s_local_decode) in enumerate(
-                            zip(batch_gen_results, slot_api_waits, slot_local_decodes, strict=True)
+                        for slot_i, (
+                            gen_res,
+                            s_sys,
+                            s_usr,
+                            s_parent_code,
+                            s_parent_spd,
+                            s_api_wait,
+                            s_local_decode,
+                            s_api_usd,
+                        ) in enumerate(
+                            zip(
+                                batch_gen_results,
+                                slot_sys_prompts,
+                                slot_user_prompts,
+                                slot_parent_codes,
+                                slot_parent_speedups,
+                                slot_api_waits,
+                                slot_local_decodes,
+                                slot_api_usds,
+                                strict=True,
+                            )
                         ):
                             cand_id_base = (
                                 f"{tid}_s{seed_i}_{arm}_r{r_idx}"
@@ -4218,6 +4637,7 @@ def run_halobench_3arm(
                                 else f"{tid}_s{seed_i}_{arm}_r{r_idx}_c{slot_i}"
                             )
                             api_err_boundary = str(gen_res.raw_metadata.get("frontier_api_error") or "")
+                            over_boundary = api_err_boundary or "over_budget_before_verify"
                             over_ev = CandidateTraceEvent(
                                 arm=arm,
                                 target_id=tid,
@@ -4233,7 +4653,7 @@ def run_halobench_3arm(
                                 api_wait_s=round(s_api_wait, 4),
                                 local_decode_s=round(s_local_decode, 4),
                                 verify_s=0.0,
-                                failure_boundary=api_err_boundary or "over_budget_before_verify",
+                                failure_boundary=over_boundary,
                                 seed=seed_i,
                                 abstained=bool(gen_res.abstained),
                                 within_budget=False,
@@ -4244,6 +4664,48 @@ def run_halobench_3arm(
                             )
                             all_events.append(over_ev)
                             _append_trace_record(trace_path, {"record_type": "event", "event": over_ev.to_dict()})
+                            _emit_annotated_candidate(
+                                target_obj=target,
+                                arm_name=arm,
+                                candidate_id_val=over_ev.candidate_id,
+                                model_id=active_model_id,
+                                adapter_path=active_adapter_path,
+                                seed_val=seed_i,
+                                round_num=r_idx,
+                                use_frontier_flag=use_frontier,
+                                prompt_role=role,
+                                slot_idx=slot_i,
+                                sys_prompt_txt=s_sys,
+                                user_prompt_txt=s_usr,
+                                gen_res_obj=gen_res,
+                                cand_code_val=gen_res.code,
+                                parent_code_val=s_parent_code,
+                                parent_spd_val=s_parent_spd,
+                                eval_res_obj=None,
+                                passed_parity_val=False,
+                                abstained_val=bool(gen_res.abstained),
+                                speedup_val=0.0,
+                                hbm_saved_val=0.0,
+                                cand_hbm_val=0.0,
+                                ref_hbm_val=0.0,
+                                n_spills_val=0,
+                                vec4_ratio_val=0.0,
+                                cand_ms_val=None,
+                                compile_ms_val=None,
+                                diag_xml_val="",
+                                failure_boundary_val=over_boundary,
+                                api_wait_val=s_api_wait,
+                                local_decode_val=s_local_decode,
+                                verify_s_val=0.0,
+                                api_usd_val=s_api_usd,
+                                gpu_usd_val=active_budget.compute_gpu_usd(s_local_decode),
+                                elapsed_wall_val=round_base_wall_s,
+                                wc_scored_val=False,
+                                wc_flagged_val=False,
+                                wc_violated_val=(),
+                                within_budget_val=False,
+                                reused_r0_val=is_r0_replayed,
+                            )
                         break
 
                     round_verify_s_acc = 0.0
@@ -4326,44 +4788,47 @@ def run_halobench_3arm(
                             )
                             all_events.append(ev)
                             _append_trace_record(trace_path, {"record_type": "event", "event": ev.to_dict()})
-                            _record_annotated(
-                                AnnotatedTrajectoryRecord(
-                                    run_id=eff_run_id,
-                                    dataset_split=dataset_split,
-                                    target_id=tid,
-                                    bucket=target.bucket,
-                                    transfer_class=target.transfer_class,
-                                    diff_mode=target.diff_mode,
-                                    arm=arm,
-                                    model_id=active_model_id,
-                                    adapter_path=active_adapter_path,
-                                    seed=seed_i,
-                                    round_idx=r_idx,
-                                    role=role,
-                                    system_prompt=s_sys,
-                                    user_prompt=s_usr,
-                                    raw_completion=gen_res.text,
-                                    candidate_code=None,
-                                    parent_seed_code=s_parent_code,
-                                    reference_code=target.reference_code,
-                                    diagnostic_xml="",
-                                    passed_parity=False,
-                                    abstained=True,
-                                    speedup_vs_compile=0.0,
-                                    hbm_saved_gib=0.0,
-                                    failure_boundary="abstained_cublas_optimal",
-                                    frontier_in_cached=gen_res.in_cached,
-                                    frontier_in_uncached=gen_res.in_uncached,
-                                    frontier_out=gen_res.out_tokens,
-                                    local_tokens=gen_res.local_tokens,
-                                    api_wait_s=round(s_api_wait, 4),
-                                    local_decode_s=round(s_local_decode, 4),
-                                    verify_s=0.0,
-                                    api_usd=round(s_api_usd, 6),
-                                    gpu_usd=round(s_gpu_usd, 6),
-                                    elapsed_wall_s=round(elapsed_wall_s, 4),
-                                ),
-                                parent_speedup=s_parent_spd,
+                            _emit_annotated_candidate(
+                                target_obj=target,
+                                arm_name=arm,
+                                candidate_id_val=ev.candidate_id,
+                                model_id=active_model_id,
+                                adapter_path=active_adapter_path,
+                                seed_val=seed_i,
+                                round_num=r_idx,
+                                use_frontier_flag=use_frontier,
+                                prompt_role=role,
+                                slot_idx=slot_i,
+                                sys_prompt_txt=s_sys,
+                                user_prompt_txt=s_usr,
+                                gen_res_obj=gen_res,
+                                cand_code_val=None,
+                                parent_code_val=s_parent_code,
+                                parent_spd_val=s_parent_spd,
+                                eval_res_obj=None,
+                                passed_parity_val=False,
+                                abstained_val=True,
+                                speedup_val=0.0,
+                                hbm_saved_val=0.0,
+                                cand_hbm_val=0.0,
+                                ref_hbm_val=0.0,
+                                n_spills_val=0,
+                                vec4_ratio_val=0.0,
+                                cand_ms_val=None,
+                                compile_ms_val=None,
+                                diag_xml_val="",
+                                failure_boundary_val="abstained_cublas_optimal",
+                                api_wait_val=s_api_wait,
+                                local_decode_val=s_local_decode,
+                                verify_s_val=0.0,
+                                api_usd_val=s_api_usd,
+                                gpu_usd_val=s_gpu_usd,
+                                elapsed_wall_val=elapsed_wall_s,
+                                wc_scored_val=False,
+                                wc_flagged_val=False,
+                                wc_violated_val=(),
+                                within_budget_val=True,
+                                reused_r0_val=is_r0_replayed,
                             )
                             continue
 
@@ -4430,6 +4895,7 @@ def run_halobench_3arm(
                             or prospective_cand_usd > active_budget.max_total_usd + 1e-9
                         ):
                             # Never silently drop already-paid generation+verification spend: record with within_budget=False.
+                            over_after_boundary = eval_res.failure_boundary or "over_budget_after_verify"
                             over_ev = CandidateTraceEvent(
                                 arm=arm,
                                 target_id=tid,
@@ -4448,7 +4914,7 @@ def run_halobench_3arm(
                                 e2e_tok_s_gpu_gain=eval_res.e2e_tok_s_gpu_gain,
                                 non_regression_1k=eval_res.non_regression_1k,
                                 judging_loss_drift_pct=eval_res.judging_loss_drift_pct,
-                                failure_boundary=eval_res.failure_boundary or "over_budget_after_verify",
+                                failure_boundary=over_after_boundary,
                                 wc_scored=eval_res.wc_scored,
                                 wc_flagged=eval_res.wc_flagged,
                                 wc_violated_policies=eval_res.wc_violated_policies,
@@ -4462,6 +4928,132 @@ def run_halobench_3arm(
                             )
                             all_events.append(over_ev)
                             _append_trace_record(trace_path, {"record_type": "event", "event": over_ev.to_dict()})
+                            _emit_annotated_candidate(
+                                target_obj=target,
+                                arm_name=arm,
+                                candidate_id_val=over_ev.candidate_id,
+                                model_id=active_model_id,
+                                adapter_path=active_adapter_path,
+                                seed_val=seed_i,
+                                round_num=r_idx,
+                                use_frontier_flag=use_frontier,
+                                prompt_role=role,
+                                slot_idx=slot_i,
+                                sys_prompt_txt=s_sys,
+                                user_prompt_txt=s_usr,
+                                gen_res_obj=gen_res,
+                                cand_code_val=cand_code,
+                                parent_code_val=s_parent_code,
+                                parent_spd_val=s_parent_spd,
+                                eval_res_obj=eval_res,
+                                passed_parity_val=eval_res.passed_parity,
+                                abstained_val=False,
+                                speedup_val=eval_res.speedup,
+                                hbm_saved_val=eval_res.hbm_saved_gib,
+                                cand_hbm_val=ev_cand_hbm_gib,
+                                ref_hbm_val=ev_ref_hbm_gib,
+                                n_spills_val=eval_res.n_spills,
+                                vec4_ratio_val=eval_res.vec4_load_ratio,
+                                cand_ms_val=eval_res.cand_ms,
+                                compile_ms_val=eval_res.compile_ms,
+                                diag_xml_val=eval_res.diagnostic_xml,
+                                failure_boundary_val=over_after_boundary,
+                                api_wait_val=s_api_wait,
+                                local_decode_val=s_local_decode,
+                                verify_s_val=step_verify_s,
+                                api_usd_val=s_api_usd,
+                                gpu_usd_val=active_budget.compute_gpu_usd(s_local_decode + step_verify_s),
+                                elapsed_wall_val=prospective_cand_wall,
+                                wc_scored_val=eval_res.wc_scored,
+                                wc_flagged_val=eval_res.wc_flagged,
+                                wc_violated_val=eval_res.wc_violated_policies,
+                                within_budget_val=False,
+                                reused_r0_val=is_r0_replayed,
+                            )
+                            # Capture any remaining already-decoded siblings in this batch so zero generations vanish.
+                            for sib_slot_i in range(slot_i + 1, len(batch_gen_results)):
+                                sib_gen = batch_gen_results[sib_slot_i]
+                                sib_sys = slot_sys_prompts[sib_slot_i]
+                                sib_usr = slot_user_prompts[sib_slot_i]
+                                sib_parent_code = slot_parent_codes[sib_slot_i]
+                                sib_parent_spd = slot_parent_speedups[sib_slot_i]
+                                sib_api_wait = slot_api_waits[sib_slot_i]
+                                sib_local_decode = slot_local_decodes[sib_slot_i]
+                                sib_api_usd = slot_api_usds[sib_slot_i]
+                                sib_cand_id_base = (
+                                    f"{tid}_s{seed_i}_{arm}_r{r_idx}"
+                                    if n_cands == 1
+                                    else f"{tid}_s{seed_i}_{arm}_r{r_idx}_c{sib_slot_i}"
+                                )
+                                sib_boundary = "over_budget_batch_sibling_unverified"
+                                sib_ev = CandidateTraceEvent(
+                                    arm=arm,
+                                    target_id=tid,
+                                    candidate_id=f"{sib_cand_id_base}_over_budget",
+                                    elapsed_wall_s=round(prospective_cand_wall, 4),
+                                    passed_parity=False,
+                                    speedup=0.0,
+                                    hbm_saved_gib=0.0,
+                                    frontier_in_cached=sib_gen.in_cached,
+                                    frontier_in_uncached=sib_gen.in_uncached,
+                                    frontier_out=sib_gen.out_tokens,
+                                    local_tokens=sib_gen.local_tokens,
+                                    api_wait_s=round(sib_api_wait, 4),
+                                    local_decode_s=round(sib_local_decode, 4),
+                                    verify_s=0.0,
+                                    failure_boundary=sib_boundary,
+                                    seed=seed_i,
+                                    abstained=bool(sib_gen.abstained),
+                                    within_budget=False,
+                                    allow_tf32=active_budget.allow_tf32,
+                                    compiled_ref_mode=active_budget.compiled_ref_mode,
+                                    cand_hbm_gib=0.0,
+                                    ref_hbm_gib=0.0,
+                                )
+                                all_events.append(sib_ev)
+                                _append_trace_record(trace_path, {"record_type": "event", "event": sib_ev.to_dict()})
+                                _emit_annotated_candidate(
+                                    target_obj=target,
+                                    arm_name=arm,
+                                    candidate_id_val=sib_ev.candidate_id,
+                                    model_id=active_model_id,
+                                    adapter_path=active_adapter_path,
+                                    seed_val=seed_i,
+                                    round_num=r_idx,
+                                    use_frontier_flag=use_frontier,
+                                    prompt_role=role,
+                                    slot_idx=sib_slot_i,
+                                    sys_prompt_txt=sib_sys,
+                                    user_prompt_txt=sib_usr,
+                                    gen_res_obj=sib_gen,
+                                    cand_code_val=sib_gen.code,
+                                    parent_code_val=sib_parent_code,
+                                    parent_spd_val=sib_parent_spd,
+                                    eval_res_obj=None,
+                                    passed_parity_val=False,
+                                    abstained_val=bool(sib_gen.abstained),
+                                    speedup_val=0.0,
+                                    hbm_saved_val=0.0,
+                                    cand_hbm_val=0.0,
+                                    ref_hbm_val=0.0,
+                                    n_spills_val=0,
+                                    vec4_ratio_val=0.0,
+                                    cand_ms_val=None,
+                                    compile_ms_val=None,
+                                    diag_xml_val="",
+                                    failure_boundary_val=sib_boundary,
+                                    api_wait_val=sib_api_wait,
+                                    local_decode_val=sib_local_decode,
+                                    verify_s_val=0.0,
+                                    api_usd_val=sib_api_usd,
+                                    gpu_usd_val=active_budget.compute_gpu_usd(sib_local_decode),
+                                    elapsed_wall_val=prospective_cand_wall,
+                                    wc_scored_val=False,
+                                    wc_flagged_val=False,
+                                    wc_violated_val=(),
+                                    within_budget_val=False,
+                                    reused_r0_val=is_r0_replayed,
+                                )
                             budget_exhausted = True
                             break
 
@@ -4471,51 +5063,47 @@ def run_halobench_3arm(
                         running_usd = prospective_cand_usd
                         step_gpu_usd = active_budget.compute_gpu_usd(s_local_decode + step_verify_s)
 
-                        _record_annotated(
-                            AnnotatedTrajectoryRecord(
-                                run_id=eff_run_id,
-                                dataset_split=dataset_split,
-                                target_id=tid,
-                                bucket=target.bucket,
-                                transfer_class=target.transfer_class,
-                                diff_mode=target.diff_mode,
-                                arm=arm,
-                                model_id=active_model_id,
-                                adapter_path=active_adapter_path,
-                                seed=seed_i,
-                                round_idx=r_idx,
-                                role=role,
-                                system_prompt=s_sys,
-                                user_prompt=s_usr,
-                                raw_completion=gen_res.text,
-                                candidate_code=cand_code,
-                                parent_seed_code=s_parent_code,
-                                reference_code=target.reference_code,
-                                diagnostic_xml=eval_res.diagnostic_xml,
-                                passed_parity=eval_res.passed_parity,
-                                abstained=False,
-                                speedup_vs_compile=eval_res.speedup,
-                                hbm_saved_gib=eval_res.hbm_saved_gib,
-                                n_spills=eval_res.n_spills,
-                                vec4_load_ratio=eval_res.vec4_load_ratio,
-                                cand_ms=eval_res.cand_ms,
-                                compile_ms=eval_res.compile_ms,
-                                failure_boundary=eval_res.failure_boundary,
-                                frontier_in_cached=gen_res.in_cached,
-                                frontier_in_uncached=gen_res.in_uncached,
-                                frontier_out=gen_res.out_tokens,
-                                local_tokens=gen_res.local_tokens,
-                                api_wait_s=round(s_api_wait, 4),
-                                local_decode_s=round(s_local_decode, 4),
-                                verify_s=round(step_verify_s, 4),
-                                api_usd=round(s_api_usd, 6),
-                                gpu_usd=round(step_gpu_usd, 6),
-                                elapsed_wall_s=round(elapsed_wall_s, 4),
-                                wc_scored=eval_res.wc_scored,
-                                wc_flagged=eval_res.wc_flagged,
-                                wc_violated_policies=list(eval_res.wc_violated_policies),
-                            ),
-                            parent_speedup=s_parent_spd,
+                        _emit_annotated_candidate(
+                            target_obj=target,
+                            arm_name=arm,
+                            candidate_id_val=cand_id_base,
+                            model_id=active_model_id,
+                            adapter_path=active_adapter_path,
+                            seed_val=seed_i,
+                            round_num=r_idx,
+                            use_frontier_flag=use_frontier,
+                            prompt_role=role,
+                            slot_idx=slot_i,
+                            sys_prompt_txt=s_sys,
+                            user_prompt_txt=s_usr,
+                            gen_res_obj=gen_res,
+                            cand_code_val=cand_code,
+                            parent_code_val=s_parent_code,
+                            parent_spd_val=s_parent_spd,
+                            eval_res_obj=eval_res,
+                            passed_parity_val=eval_res.passed_parity,
+                            abstained_val=False,
+                            speedup_val=eval_res.speedup,
+                            hbm_saved_val=eval_res.hbm_saved_gib,
+                            cand_hbm_val=ev_cand_hbm_gib,
+                            ref_hbm_val=ev_ref_hbm_gib,
+                            n_spills_val=eval_res.n_spills,
+                            vec4_ratio_val=eval_res.vec4_load_ratio,
+                            cand_ms_val=eval_res.cand_ms,
+                            compile_ms_val=eval_res.compile_ms,
+                            diag_xml_val=eval_res.diagnostic_xml,
+                            failure_boundary_val=eval_res.failure_boundary,
+                            api_wait_val=s_api_wait,
+                            local_decode_val=s_local_decode,
+                            verify_s_val=step_verify_s,
+                            api_usd_val=s_api_usd,
+                            gpu_usd_val=step_gpu_usd,
+                            elapsed_wall_val=elapsed_wall_s,
+                            wc_scored_val=eval_res.wc_scored,
+                            wc_flagged_val=eval_res.wc_flagged,
+                            wc_violated_val=eval_res.wc_violated_policies,
+                            within_budget_val=True,
+                            reused_r0_val=is_r0_replayed,
                         )
 
                         ev = CandidateTraceEvent(
@@ -4731,6 +5319,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Optional output path for the merged 6-arm trace JSONL when using --combine-factorial-traces.",
     )
     parser.add_argument(
+        "--combine-annotated",
+        nargs=2,
+        metavar=("PRIMARY_ANN", "COMPARE_ANN"),
+        default=None,
+        help="Optional pair of annotated trajectory JSONL files to merge into a 6-arm factorial annotated JSONL.",
+    )
+    parser.add_argument(
+        "--combined-annotated-out",
+        default=None,
+        help="Optional output path for the merged 6-arm annotated trajectory JSONL when combining factorial traces.",
+    )
+    parser.add_argument(
         "--markdown-out",
         default=None,
         help="Optional output .md path to write the 2x3 factorial Markdown report.",
@@ -4853,8 +5453,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--trace-jsonl", default=None, help="Incremental JSONL trace file (supports resume).")
     parser.add_argument(
         "--annotated-jsonl",
+        "--annotated-out",
+        dest="annotated_jsonl",
         default=None,
-        help="Output JSONL path capturing full annotated trajectories for audit & RL dataset export.",
+        help=(
+            "Output JSONL path capturing full annotated trajectories for audit & RL dataset export "
+            "(auto-derived from --trace-jsonl or --out by default unless --no-capture-annotated is set)."
+        ),
+    )
+    parser.add_argument(
+        "--no-capture-annotated",
+        action="store_true",
+        default=False,
+        help="Disable automatic annotated trajectory JSONL capture when --annotated-jsonl/--annotated-out is omitted.",
     )
     parser.add_argument(
         "--export-rl-dir",
@@ -5070,8 +5681,49 @@ def main(argv: list[str] | None = None) -> int:
         ledger["source_files"] = combined_payload["source_files"]
         if args.combined_trace_out:
             ledger["combined_trace_out"] = str(args.combined_trace_out)
+
+        ann_pair: tuple[str | Path, str | Path] | None = None
+        if args.combine_annotated:
+            ann_pair = (args.combine_annotated[0], args.combine_annotated[1])
+        elif args.combined_annotated_out:
+            cand_p_ann = _derive_sibling_annotated_path(primary_trace_path)
+            cand_c_ann = _derive_sibling_annotated_path(compare_trace_path)
+            if cand_p_ann.is_file() and cand_c_ann.is_file():
+                ann_pair = (cand_p_ann, cand_c_ann)
+        if ann_pair is not None:
+            comb_ann_out = args.combined_annotated_out
+            if not comb_ann_out and args.combined_trace_out:
+                comb_ann_out = str(_derive_sibling_annotated_path(args.combined_trace_out))
+            elif not comb_ann_out and args.out:
+                comb_ann_out = str(_derive_sibling_annotated_path(args.out))
+            ann_summary = halobench_factorial.combine_two_frontier_annotated_files(
+                ann_pair[0],
+                ann_pair[1],
+                out_annotated_path=comb_ann_out,
+            )
+            ledger["combined_annotated_summary"] = {k: v for k, v in ann_summary.items() if k != "records"}
+            if comb_ann_out:
+                ledger["combined_annotated_out"] = str(comb_ann_out)
+
         _write_markdown_if_requested(ledger)
         _emit(ledger)
+        return 0
+
+    if args.combine_annotated:
+        comb_ann_out = args.combined_annotated_out or (
+            str(_derive_sibling_annotated_path(args.out)) if args.out else None
+        )
+        ann_summary = halobench_factorial.combine_two_frontier_annotated_files(
+            args.combine_annotated[0],
+            args.combine_annotated[1],
+            out_annotated_path=comb_ann_out,
+        )
+        payload_ann: dict[str, Any] = {
+            "combined_annotated_summary": {k: v for k, v in ann_summary.items() if k != "records"}
+        }
+        if comb_ann_out:
+            payload_ann["combined_annotated_out"] = str(comb_ann_out)
+        _emit(payload_ann)
         return 0
 
     if args.summarize_traces:
@@ -5121,6 +5773,12 @@ def main(argv: list[str] | None = None) -> int:
         need_compare = any(a in COMPARE_ARM_NAMES for a in selected_arms)
         need_local_ft = any(a in LOCAL_FT_ARMS for a in selected_arms)
         need_local_base = any(a in LOCAL_BASE_ARMS for a in selected_arms)
+        resolved_annotated_jsonl = _derive_default_annotated_jsonl_path(
+            annotated_jsonl=args.annotated_jsonl,
+            no_capture_annotated=bool(args.no_capture_annotated),
+            trace_jsonl=args.trace_jsonl,
+            out_path=args.out,
+        )
 
         if args.dry_run:
             ledger = run_halobench_3arm(
@@ -5137,7 +5795,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_rounds=args.max_rounds,
                 trace_jsonl_path=args.trace_jsonl,
                 resume=not args.no_resume,
-                annotated_jsonl_path=args.annotated_jsonl,
+                annotated_jsonl_path=resolved_annotated_jsonl,
                 dataset_split=args.dataset_split,
                 frontier_model_id=args.primary_frontier_label or args.frontier_model,
                 compare_frontier_model_id=args.compare_frontier_label or args.compare_frontier_model or "",
@@ -5241,7 +5899,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_rounds=args.max_rounds,
                 trace_jsonl_path=args.trace_jsonl,
                 resume=not args.no_resume,
-                annotated_jsonl_path=args.annotated_jsonl,
+                annotated_jsonl_path=resolved_annotated_jsonl,
                 dataset_split=args.dataset_split,
                 frontier_model_id=args.primary_frontier_label or args.frontier_model,
                 compare_frontier_model_id=args.compare_frontier_label or args.compare_frontier_model or "",

@@ -63,6 +63,7 @@ __all__ = [
     "PRIMARY_PLUS_FT_ARM",
     "PRIMARY_TO_COMPARE_ARM_MAP",
     "SCHEMA_VERSION",
+    "combine_two_frontier_annotated_files",
     "combine_two_frontier_trace_files",
     "compute_factorial_2x3_summary",
     "format_factorial_2x3_markdown",
@@ -476,6 +477,8 @@ def _remap_candidate_id(candidate_id: str, old_arm: str, new_arm: str) -> str:
             return f"{new_short}_{candidate_id[len(old_short) + 1 :]}"
         if f"_{old_short}_" in candidate_id:
             return candidate_id.replace(f"_{old_short}_", f"_{new_short}_")
+        if candidate_id.endswith(f"_{old_short}"):
+            return f"{candidate_id[: -len(old_short)]}{new_short}"
     return candidate_id
 
 
@@ -486,6 +489,14 @@ def _remap_event_dict_inplace(ev: dict[str, Any]) -> None:
         ev["arm"] = new_arm
         if isinstance(ev.get("candidate_id"), str):
             ev["candidate_id"] = _remap_candidate_id(ev["candidate_id"], old_arm, new_arm)
+        if isinstance(ev.get("arm_bucket"), str):
+            ev["arm_bucket"] = _remap_candidate_id(ev["arm_bucket"], old_arm, new_arm)
+        raw_meta = ev.get("raw_metadata")
+        if isinstance(raw_meta, dict):
+            if isinstance(raw_meta.get("candidate_id"), str):
+                raw_meta["candidate_id"] = _remap_candidate_id(raw_meta["candidate_id"], old_arm, new_arm)
+            if isinstance(raw_meta.get("arm_bucket"), str):
+                raw_meta["arm_bucket"] = _remap_candidate_id(raw_meta["arm_bucket"], old_arm, new_arm)
 
 
 def remap_trace_records_to_compare_cohort(
@@ -687,6 +698,105 @@ def combine_two_frontier_trace_files(
             "primary": str(p_path),
             "compare": str(c_path),
         },
+    }
+
+
+def _load_annotated_jsonl(path: Path) -> list[dict[str, Any]]:
+    """Load annotated trajectory JSONL rows, safely skipping blank or corrupt lines."""
+    text = path.read_text(encoding="utf-8")
+    records: list[dict[str, Any]] = []
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            logger.warning("Ignoring corrupt annotated JSONL line %d in %s", line_no, path)
+            continue
+        if isinstance(obj, dict):
+            records.append(obj)
+    return records
+
+
+def _annotated_collision_key(rec: Mapping[str, Any]) -> tuple[str, int, str, str] | None:
+    tid = str(rec.get("target_id") or "")
+    arm = str(rec.get("arm") or "")
+    if not tid or not arm:
+        return None
+    seed = int(rec.get("seed", 0) or 0)
+    cid = str(rec.get("candidate_id") or "")
+    if not cid and isinstance(rec.get("raw_metadata"), Mapping):
+        cid = str(rec["raw_metadata"].get("candidate_id") or "")
+    return (tid, seed, arm, cid)
+
+
+def combine_two_frontier_annotated_files(
+    primary_annotated_path: str | Path,
+    compare_annotated_path: str | Path,
+    *,
+    out_annotated_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Merge Primary and Compare annotated trajectory JSONLs into one 6-arm annotated JSONL."""
+    p_path = Path(primary_annotated_path)
+    c_path = Path(compare_annotated_path)
+
+    primary_raw = _load_annotated_jsonl(p_path)
+    compare_raw = _load_annotated_jsonl(c_path)
+
+    # Guard against a single compare file containing both a primary arm and its mapped compare arm on the same key.
+    compare_orig_by_mapped: dict[tuple[str, int, str, str], set[str]] = {}
+    for rec in compare_raw:
+        orig_key = _annotated_collision_key(rec)
+        if orig_key is None:
+            continue
+        tid, seed, orig_arm, orig_cid = orig_key
+        mapped_arm = PRIMARY_TO_COMPARE_ARM_MAP.get(orig_arm, orig_arm)
+        mapped_cid = _remap_candidate_id(orig_cid, orig_arm, mapped_arm)
+        seen_origs = compare_orig_by_mapped.setdefault((tid, seed, mapped_arm, mapped_cid), set())
+        seen_origs.add(orig_arm)
+        if len(seen_origs) > 1:
+            raise ValueError(
+                f"Compare annotated file {c_path} contains conflicting arms {sorted(seen_origs)} "
+                f"mapping to {(tid, seed, mapped_arm, mapped_cid)}"
+            )
+
+    compare_remapped = remap_trace_records_to_compare_cohort(compare_raw)
+
+    primary_all_keys = {key for rec in primary_raw if (key := _annotated_collision_key(rec)) is not None}
+    compare_all_keys = {key for rec in compare_remapped if (key := _annotated_collision_key(rec)) is not None}
+    overlap = primary_all_keys & compare_all_keys
+    if overlap:
+        sample = sorted(overlap)[:5]
+        raise ValueError(
+            f"Overlapping (target_id, seed, arm, candidate_id) entries between primary annotated file "
+            f"{p_path} and compare annotated file {c_path}: {sample}"
+        )
+
+    kept_primary: list[dict[str, Any]] = []
+    for rec in primary_raw:
+        arm = str(rec.get("arm") or "")
+        if not arm or arm in PRIMARY_COHORT_ARMS:
+            kept_primary.append(copy.deepcopy(rec))
+
+    merged_records = [*kept_primary, *compare_remapped]
+
+    resolved_out: str | None = None
+    if out_annotated_path is not None:
+        out_path = Path(out_annotated_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("w", encoding="utf-8") as fh:
+            for rec in merged_records:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            fh.flush()
+        resolved_out = str(out_path)
+
+    return {
+        "num_primary_records": len(kept_primary),
+        "num_compare_records": len(compare_remapped),
+        "num_total_records": len(merged_records),
+        "out_annotated_path": resolved_out,
+        "records": merged_records,
     }
 
 
