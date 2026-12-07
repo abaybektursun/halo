@@ -149,7 +149,14 @@ def test_diagnose_evaluation_result_and_xml_fallback() -> None:
         cand_ms=0.30,
         compile_ms=0.27,
         raw_verify_summary={
-            "kernels_metadata": [{"n_regs": 68, "n_spills": 0, "theoretical_occupancy": 0.44, "shared_bytes": 4096}]
+            "kernels_metadata": [
+                {
+                    "n_regs": 68,
+                    "n_spills": 0,
+                    "occupancy": {"theoretical_occupancy": 0.44, "limiter": "registers"},
+                    "shared_bytes": 4096,
+                }
+            ]
         },
     )
     diag_occ = diagnose_kernel_deterministic(code, ev_occ, target_arch="SM100")

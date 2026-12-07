@@ -45,6 +45,23 @@ def _extract_attr_or_key(obj: Any, *names: str, default: Any = None) -> Any:
     return default
 
 
+def _extract_occupancy_float(val: Any) -> float | None:
+    if isinstance(val, Mapping):
+        for k in ("theoretical_occupancy", "occupancy", "achieved_occupancy"):
+            sub = val.get(k)
+            if isinstance(sub, (int, float)):
+                return float(sub)
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        try:
+            return float(val)
+        except ValueError:
+            return None
+    return None
+
+
 def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
     """Normalize dict (CUDAZygotePool) or EvaluationResult into a uniform telemetry dict."""
     if eval_dict_or_obj is None:
@@ -119,8 +136,7 @@ def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
     min_occupancy: float | None = None
     max_shared_bytes = int(_extract_attr_or_key(eval_dict_or_obj, "max_shared_bytes", "shared_bytes", default=0) or 0)
     raw_occ = _extract_attr_or_key(eval_dict_or_obj, "min_occupancy", "theoretical_occupancy", "occupancy", default=None)
-    if raw_occ is not None:
-        min_occupancy = float(raw_occ)
+    min_occupancy = _extract_occupancy_float(raw_occ)
     if kms:
         n_spills = sum(int(km.get("n_spills", 0) or 0) for km in kms if isinstance(km, Mapping))
         regs_list = [int(km.get("n_regs", 0) or 0) for km in kms if isinstance(km, Mapping)]
@@ -132,10 +148,11 @@ def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
         if smem_list:
             max_shared_bytes = max(max_shared_bytes, max(smem_list))
         occ_list = [
-            float(km.get("theoretical_occupancy", km.get("occupancy")))
+            occ_v
             for km in kms
             if isinstance(km, Mapping)
-            and (km.get("theoretical_occupancy") is not None or km.get("occupancy") is not None)
+            for occ_v in (_extract_occupancy_float(km.get("theoretical_occupancy", km.get("occupancy"))),)
+            if occ_v is not None
         ]
         if occ_list:
             min_occupancy = min(occ_list) if min_occupancy is None else min(min_occupancy, min(occ_list))
