@@ -2623,10 +2623,10 @@ class LocalInklingCandidateGenerator:
             if accepts_suppress:
                 gen_kwargs["suppress_tool_calls"] = self.suppress_tool_calls
             if self.compile_decode_mode and accepts_compile_buckets:
-                # Pad all prompts <= 4096 into one fixed compile bucket so warmup compiles the exact
-                # Inductor StaticCache graph reused across every HaloBench target without mid-timer recompiles.
+                # Pad prompts up to 8192 (bounded by max_cache_len - max_tokens) into one fixed compile bucket so
+                # warmup compiles the exact Inductor StaticCache graph reused across long F+B targets without recompiles.
                 max_prompt_room = max(1024, self.max_cache_len - self.max_tokens)
-                prompt_bucket = min(4096, max_prompt_room)
+                prompt_bucket = min(8192, max_prompt_room)
                 gen_kwargs["compile_bucket_sizes"] = (self.batch_size,)
                 gen_kwargs["compile_prompt_bucket_sizes"] = (prompt_bucket,)
             self._generator = gen_cls(model, tokenizer, **gen_kwargs)

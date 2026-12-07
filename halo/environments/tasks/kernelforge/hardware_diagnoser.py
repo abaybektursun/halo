@@ -22,11 +22,13 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 _DO_NOT_SPEC_RE = re.compile(r"do_not_specialize\s*=\s*[\[\(\{]([^\]\)\}]+)[\]\)\}]")
-_BAD_TRITON3_API_RE = re.compile(r"\btl\.(?:math\.(?:expm1|log1p|exp2|tanh)|tanh|relu)\b")
+_BAD_TRITON3_API_RE = re.compile(r"\btl\.(?:math\.(?:expm1|log1p|exp2|tanh)|tanh|relu|logaddexp)\b")
 _INNER_DIM_NAMES = frozenset({"n", "v", "d", "h", "k", "c", "dim", "cols", "vocab", "hidden", "n_cols", "d_model"})
 _XML_SPILLS_RE = re.compile(r"(?:n_?spills|register_spills)\s*=\s*['\"]?(\d+)['\"]?", re.IGNORECASE)
 _XML_VEC4_RE = re.compile(r"vec4(?:_load)?_ratio\s*=\s*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?", re.IGNORECASE)
 _XML_REGS_RE = re.compile(r"(?:n_?regs|registers)\s*=\s*['\"]?(\d+)['\"]?", re.IGNORECASE)
+_XML_OCC_RE = re.compile(r"(?:theoretical_)?occupancy\s*=\s*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?", re.IGNORECASE)
+_XML_SMEM_RE = re.compile(r"shared_bytes\s*=\s*['\"]?(\d+)['\"]?", re.IGNORECASE)
 _XML_CAND_MS_RE = re.compile(r"(?:cand|candidate)_ms\s*=\s*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?", re.IGNORECASE)
 _XML_COMP_MS_RE = re.compile(r"(?:comp|compile|baseline)_ms\s*=\s*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?", re.IGNORECASE)
 
@@ -55,6 +57,8 @@ def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
             "vec4_load_ratio": None,
             "has_vec4_metric": False,
             "n_regs_max": 0,
+            "min_occupancy": None,
+            "max_shared_bytes": 0,
             "n_compiled_kernels": 0,
             "triton_executed": True,
             "ast_passed": True,
@@ -103,14 +107,38 @@ def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
         t2_kms = raw["tier2"].get("kernels_metadata")
         if isinstance(t2_kms, Sequence) and not isinstance(t2_kms, (str, bytes)):
             kms = t2_kms
+    if not kms:
+        rvs = _extract_attr_or_key(eval_dict_or_obj, "raw_verify_summary", default=None)
+        if isinstance(rvs, Mapping):
+            rvs_kms = rvs.get("kernels_metadata")
+            if isinstance(rvs_kms, Sequence) and not isinstance(rvs_kms, (str, bytes)):
+                kms = rvs_kms
 
     n_compiled_kernels = len(kms)
     n_regs_max = int(_extract_attr_or_key(eval_dict_or_obj, "n_regs_max", default=0) or 0)
+    min_occupancy: float | None = None
+    max_shared_bytes = int(_extract_attr_or_key(eval_dict_or_obj, "max_shared_bytes", "shared_bytes", default=0) or 0)
+    raw_occ = _extract_attr_or_key(eval_dict_or_obj, "min_occupancy", "theoretical_occupancy", "occupancy", default=None)
+    if raw_occ is not None:
+        min_occupancy = float(raw_occ)
     if kms:
         n_spills = sum(int(km.get("n_spills", 0) or 0) for km in kms if isinstance(km, Mapping))
         regs_list = [int(km.get("n_regs", 0) or 0) for km in kms if isinstance(km, Mapping)]
         if regs_list:
             n_regs_max = max(n_regs_max, max(regs_list))
+        smem_list = [
+            int(km.get("shared_bytes", km.get("shared", 0)) or 0) for km in kms if isinstance(km, Mapping)
+        ]
+        if smem_list:
+            max_shared_bytes = max(max_shared_bytes, max(smem_list))
+        occ_list = [
+            float(km.get("theoretical_occupancy", km.get("occupancy")))
+            for km in kms
+            if isinstance(km, Mapping)
+            and (km.get("theoretical_occupancy") is not None or km.get("occupancy") is not None)
+        ]
+        if occ_list:
+            min_occupancy = min(occ_list) if min_occupancy is None else min(min_occupancy, min(occ_list))
         vec_vals = [
             float((km.get("ptx") or {}).get("vec4_load_ratio", 0.0) or 0.0)
             for km in kms
@@ -148,6 +176,14 @@ def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
             m_rg = _XML_REGS_RE.findall(diag_xml_raw)
             if m_rg:
                 n_regs_max = max(int(x) for x in m_rg)
+        if min_occupancy is None:
+            m_oc = _XML_OCC_RE.findall(diag_xml_raw)
+            if m_oc:
+                min_occupancy = min(float(x) for x in m_oc)
+        if max_shared_bytes == 0:
+            m_sm = _XML_SMEM_RE.findall(diag_xml_raw)
+            if m_sm:
+                max_shared_bytes = max(int(x) for x in m_sm)
         if cand_ms_f is None:
             m_cm = _XML_CAND_MS_RE.search(diag_xml_raw)
             if m_cm and float(m_cm.group(1)) > 0.0:
@@ -199,6 +235,8 @@ def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
         "vec4_load_ratio": vec4_ratio,
         "has_vec4_metric": has_vec4,
         "n_regs_max": n_regs_max,
+        "min_occupancy": min_occupancy,
+        "max_shared_bytes": max_shared_bytes,
         "n_compiled_kernels": n_compiled_kernels,
         "triton_executed": triton_executed,
         "ast_passed": ast_passed,
@@ -336,6 +374,8 @@ def diagnose_kernel_deterministic(
         else ""
     )
     regs_str = f" | max_regs={ev['n_regs_max']}" if ev["n_regs_max"] > 0 else ""
+    occ_str = f" | occ={ev['min_occupancy']:.2f}" if ev["min_occupancy"] is not None else ""
+    smem_str = f" | smem={ev['max_shared_bytes']}B" if ev["max_shared_bytes"] > 0 else ""
 
     bullets: list[str] = []
     if not ev["passed"]:
@@ -375,10 +415,16 @@ def diagnose_kernel_deterministic(
                 f"- PARITY / RUNTIME FAILURE ({ev['error']}): Verify fp32 accumulation, out-of-bounds masking "
                 "(`other=0.0` or `-float('inf')` for max), exact broadcasting/strides, and output dtype."
             )
+        if "conflicting meta-parameter" in ev["error"].lower():
+            bullets.append(
+                "- CONFLICTING `@triton.autotune` META-PARAMETER: Remove autotuned `BLOCK_*` kwargs from the "
+                "kernel launch call `kernel[grid](...)`; `@triton.autotune` injects those kwargs automatically."
+            )
         if ast_info["bad_triton3_apis"]:
             bullets.append(
                 f"- INVALID TRITON 3.x API ({ast_info['bad_triton3_apis']}): Replace `tl.math.expm1`/`tl.math.log1p` "
-                "with `tl.extra.cuda.libdevice.expm1`/`log1p`, `tl.math.exp2` with `tl.exp2`, `tl.tanh` with "
+                "with `tl.extra.cuda.libdevice.expm1`/`log1p`, `tl.math.exp2` with `tl.exp2`, `tl.logaddexp(a, b)` "
+                "with `m = tl.maximum(a, b); m + tl.log(tl.exp(a - m) + tl.exp(b - m))`, `tl.tanh` with "
                 "`2.0 * tl.sigmoid(2.0 * x) - 1.0`, and `tl.relu` with `tl.maximum(x, 0.0)`."
             )
         if ast_info["do_not_specialize_args"]:
@@ -390,7 +436,7 @@ def diagnose_kernel_deterministic(
 
     header = (
         f"STATUS: PASS | speedup={ev['speedup']:.4f}x vs torch.compile{timing_str} "
-        f"| spills={ev['n_spills']} | vec4_load_ratio={vec4_str}{regs_str}"
+        f"| spills={ev['n_spills']} | vec4_load_ratio={vec4_str}{regs_str}{occ_str}{smem_str}"
     )
 
     if ev["n_spills"] > 0:
@@ -400,8 +446,16 @@ def diagnose_kernel_deterministic(
         )
     elif ev["n_regs_max"] >= 240:
         bullets.append(
-            f"- HIGH REGISTER PRESSURE (max_regs={ev['n_regs_max']}): Shrink BLOCK tile size or `num_stages` "
+            f"- HIGH REGISTER PRESSURE (max_regs={ev['n_regs_max']}{occ_str}): Shrink BLOCK tile size or `num_stages` "
             f"to cut register pressure and raise SM occupancy on {target_arch}."
+        )
+    elif (not ast_info["uses_tl_dot"]) and (
+        (ev["min_occupancy"] is not None and ev["min_occupancy"] < 0.60) or ev["n_regs_max"] >= 64
+    ):
+        bullets.append(
+            f"- LOW OCCUPANCY / 2D TILE PRESSURE (max_regs={ev['n_regs_max']}{occ_str}{smem_str}): For memory-bound "
+            "row/reduction/gating kernels, replace 2D `[BLOCK_R, BLOCK_D]` tiles with a 1D `BLOCK_D` row-loop "
+            f"targeting `n_regs <= 32`, `smem = 0B`, and `occupancy -> 1.00` on {target_arch}."
         )
 
     dns_args = ast_info["do_not_specialize_args"]

@@ -140,6 +140,27 @@ def test_diagnose_evaluation_result_and_xml_fallback() -> None:
     assert "INVALID TRITON 3.x API" in diag_api
     assert "libdevice.expm1" in diag_api
 
+    # Low occupancy 2D tile rule via raw_verify_summary.kernels_metadata + conflicting autotune meta-param rule
+    ev_occ = EvaluationResult(
+        passed_parity=True,
+        speedup=0.90,
+        n_spills=0,
+        vec4_load_ratio=1.0,
+        cand_ms=0.30,
+        compile_ms=0.27,
+        raw_verify_summary={
+            "kernels_metadata": [{"n_regs": 68, "n_spills": 0, "theoretical_occupancy": 0.44, "shared_bytes": 4096}]
+        },
+    )
+    diag_occ = diagnose_kernel_deterministic(code, ev_occ, target_arch="SM100")
+    assert "LOW OCCUPANCY / 2D TILE PRESSURE" in diag_occ
+    assert "occ=0.44" in diag_occ
+
+    diag_meta = diagnose_kernel_deterministic(
+        code, {"passed": False, "error": "ValueError: Conflicting meta-parameters: BLOCK"}
+    )
+    assert "CONFLICTING `@triton.autotune` META-PARAMETER" in diag_meta
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
