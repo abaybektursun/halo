@@ -68,11 +68,19 @@ from scripts.environments.evaluation.halobench_targets import (
     verify_halo_target_references,
     verify_halobench_zero_contamination,
 )
+from scripts.environments.evaluation.halotrain_targets import (
+    HALOTRAIN_ALL_TARGET_IDS,
+    HALOTRAIN_BUCKET_IDS,
+    build_halotrain_targets,
+    verify_halotrain_disjoint_from_halobench,
+    verify_halotrain_targets,
+)
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "ALL_ARM_NAMES",
+    "ALL_SUITE_NAMES",
     "ARM_NAMES",
     "ARM_PRESETS",
     "ArmName",
@@ -90,7 +98,11 @@ __all__ = [
     "HALOBENCH_ALL_TARGET_IDS",
     "HALOBENCH_BASE_COMMIT",
     "HALOBENCH_CORE14_TARGET_IDS",
+    "HALOBENCH_SUITE_NAMES",
     "HALOBENCH_TRANSFORMERS_VERSION",
+    "HALOTRAIN_ALL_TARGET_IDS",
+    "HALOTRAIN_BUCKET_IDS",
+    "HALOTRAIN_SUITE_NAMES",
     "HaloBenchmarkTarget",
     "HaloBucket",
     "HaloSourceAnchor",
@@ -115,13 +127,16 @@ __all__ = [
     "ZygoteCandidateEvaluator",
     "assert_rediscovery_isolation",
     "build_halo_unfused_targets",
+    "build_halotrain_targets",
     "compute_arm_ledger",
     "compute_target_comparison_ledger",
     "compute_target_seed_comparison_ledger",
     "parse_args",
     "resolve_arm_selection",
+    "resolve_effective_dataset_split",
     "resolve_frontier_pricing",
     "resolve_halobench_target_id",
+    "resolve_suite_targets",
     "run_halobench_3arm",
     "select_halobench_targets",
     "select_tier_b_promotions",
@@ -129,6 +144,8 @@ __all__ = [
     "summarize_halobench_multiseed",
     "verify_halo_target_references",
     "verify_halobench_zero_contamination",
+    "verify_halotrain_disjoint_from_halobench",
+    "verify_halotrain_targets",
 ]
 
 ArmName = Literal[
@@ -252,6 +269,153 @@ HALO_BUCKETS: tuple[HaloBucket, ...] = (
     "mixers_docs_oracles",
     "negative_controls",
 )
+
+HALOBENCH_SUITE_NAMES: tuple[str, ...] = ("all", "core14", "primary")
+HALOTRAIN_SUITE_NAMES: tuple[str, ...] = (
+    "halotrain",
+    "halotrain_moe",
+    "halotrain_losses",
+    "halotrain_mixers",
+    "halotrain_lowp",
+)
+ALL_SUITE_NAMES: tuple[str, ...] = (*HALOBENCH_SUITE_NAMES, *HALOTRAIN_SUITE_NAMES)
+
+
+def _build_all_target_registry() -> dict[str, HaloBenchmarkTarget]:
+    """Return combined metadata registry across HaloBench (eval holdout) and HaloTrain (prod RL train)."""
+    reg = dict(build_halo_unfused_targets())
+    for tid, target in build_halotrain_targets().items():
+        if tid in reg:
+            raise ValueError(f"HaloTrain/HaloBench contamination detected: duplicate target_id {tid!r}")
+        reg[tid] = target
+    return reg
+
+
+def resolve_suite_targets(
+    suite_name: str,
+    target_ids_override: Sequence[str] | None = None,
+) -> tuple[dict[str, HaloBenchmarkTarget], bool]:
+    """Resolve a HaloBench or HaloTrain suite (and optional target ID override) with strict disjointness.
+
+    Returns ``(targets_dict, is_train_suite)``.
+    Never silently mixes HaloBench eval holdouts and HaloTrain training targets in the same run.
+    """
+    suite_norm = (suite_name or "").strip().lower()
+    if suite_norm not in ALL_SUITE_NAMES:
+        raise ValueError(f"Unknown suite_name={suite_name!r}; expected one of {ALL_SUITE_NAMES}")
+
+    is_train_suite = suite_norm.startswith("halotrain")
+    halobench_id_set = set(HALOBENCH_ALL_TARGET_IDS)
+    halotrain_id_set = set(HALOTRAIN_ALL_TARGET_IDS)
+
+    if is_train_suite:
+        train_reg = build_halotrain_targets()
+        overlap = sorted(halobench_id_set.intersection(train_reg.keys()))
+        if overlap:
+            raise ValueError(
+                f"HaloTrain/HaloBench contamination detected: overlapping target_ids={overlap!r}"
+            )
+        if target_ids_override:
+            filtered_train: dict[str, HaloBenchmarkTarget] = {}
+            for raw_tid in target_ids_override:
+                tid = str(raw_tid).strip()
+                if not tid:
+                    continue
+                canon = resolve_halobench_target_id(tid)
+                if tid in halobench_id_set or canon in halobench_id_set:
+                    raise ValueError(
+                        f"Cannot select HaloBench eval holdout target {raw_tid!r} inside HaloTrain suite {suite_name!r}"
+                    )
+                if tid not in train_reg:
+                    raise ValueError(f"Unknown HaloTrain target_id: {raw_tid!r}")
+                filtered_train[tid] = train_reg[tid]
+            if not filtered_train:
+                raise ValueError(f"Empty target_ids_override provided for suite {suite_name!r}")
+            return filtered_train, True
+
+        if suite_norm == "halotrain":
+            selected_train = {tid: train_reg[tid] for tid in HALOTRAIN_ALL_TARGET_IDS if tid in train_reg}
+            for tid, tgt in train_reg.items():
+                if tid not in selected_train:
+                    selected_train[tid] = tgt
+        else:
+            if suite_norm not in HALOTRAIN_BUCKET_IDS:
+                raise ValueError(f"Unknown HaloTrain bucket suite: {suite_name!r}")
+            bucket_tids = HALOTRAIN_BUCKET_IDS[suite_norm]
+            selected_train = {tid: train_reg[tid] for tid in bucket_tids}
+
+        leak = sorted(halobench_id_set.intersection(selected_train.keys()))
+        if leak:
+            raise ValueError(f"HaloTrain/HaloBench contamination detected in suite {suite_name!r}: {leak!r}")
+        return selected_train, True
+
+    if target_ids_override:
+        bench_reg = build_halo_unfused_targets()
+        filtered_bench: dict[str, HaloBenchmarkTarget] = {}
+        for raw_tid in target_ids_override:
+            tid = str(raw_tid).strip()
+            if not tid:
+                continue
+            if tid in halotrain_id_set:
+                raise ValueError(
+                    f"Cannot select HaloTrain target {raw_tid!r} inside HaloBench suite {suite_name!r}; "
+                    "pass --halobench-suite halotrain"
+                )
+            canon = resolve_halobench_target_id(tid)
+            if canon not in bench_reg:
+                raise ValueError(f"Unknown HaloBench target_id: {raw_tid!r}")
+            filtered_bench[canon] = bench_reg[canon]
+        if not filtered_bench:
+            raise ValueError(f"Empty target_ids_override provided for suite {suite_name!r}")
+        return filtered_bench, False
+
+    return select_halobench_targets(suite_norm), False  # type: ignore[arg-type]
+
+
+def resolve_effective_dataset_split(
+    suite_name: str,
+    requested_split: str | None,
+    target_ids: Sequence[str],
+) -> tuple[str, str]:
+    """Resolve ``(dataset_split, eval_suite)`` with a hard fail-closed contamination guard.
+
+    - Any HaloBench eval target ID (or HaloBench suite: ``all`` / ``core14`` / ``primary``)
+      HARD-RAISES ``ValueError`` if ``requested_split`` is trainable (``not is_split_eval_holdout``),
+      and defaults to ``("halobench_eval_holdout", "halobench")``.
+    - HaloTrain suites (``halotrain*``) with zero HaloBench overlap default to
+      ``("prod_rl_train", "halotrain")``.
+    """
+    suite_norm = (suite_name or "").strip().lower()
+    halobench_id_set = set(HALOBENCH_ALL_TARGET_IDS)
+    leaked_eval_ids = sorted(
+        tid
+        for tid in target_ids
+        if tid in halobench_id_set or resolve_halobench_target_id(tid) in halobench_id_set
+    )
+
+    if requested_split is not None and requested_split not in DATASET_SPLITS:
+        raise ValueError(f"Unknown dataset_split={requested_split!r}; expected one of {DATASET_SPLITS}")
+
+    is_halobench_suite = suite_norm in HALOBENCH_SUITE_NAMES
+    is_halotrain_suite = suite_norm.startswith("halotrain")
+
+    if leaked_eval_ids or is_halobench_suite or not is_halotrain_suite:
+        if requested_split is not None and not is_split_eval_holdout(requested_split):
+            raise ValueError(
+                f"Contamination guard blocked trainable dataset_split={requested_split!r} "
+                f"for HaloBench eval suite={suite_name!r} (eval targets={leaked_eval_ids or list(target_ids)!r}). "
+                "HaloBench eval holdout targets may NEVER be tagged as trainable!"
+            )
+        if is_halotrain_suite and leaked_eval_ids:
+            raise ValueError(
+                f"Contamination guard blocked HaloBench eval target(s) {leaked_eval_ids!r} "
+                f"inside HaloTrain suite={suite_name!r}."
+            )
+        eff_split = requested_split if requested_split is not None else "halobench_eval_holdout"
+        return eff_split, "halobench"
+
+    eff_split = requested_split if requested_split is not None else "prod_rl_train"
+    return eff_split, "halotrain"
 
 ABSTAIN_SENTINEL = "ABSTAIN_CUBLAS_OPTIMAL"
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
@@ -811,7 +975,7 @@ def _compute_comparative_metrics(
         else:
             verdict = "tie_or_no_verified_speedup"
 
-    reg = targets_registry if targets_registry is not None else build_halo_unfused_targets()
+    reg = targets_registry if targets_registry is not None else _build_all_target_registry()
     canon_tid = resolve_halobench_target_id(target_id)
     target_meta = reg.get(target_id) or reg.get(canon_tid)
     expected_boundary = target_meta.expected_failure_boundary if target_meta is not None else ""
@@ -1183,7 +1347,7 @@ def summarize_halobench_multiseed(
     compare_frontier_label: str = "compare_frontier",
 ) -> dict[str, Any]:
     """Aggregate multi-seed 3-arm HaloBench traces with transfer_class & bucket stratification + negative-control calibration."""
-    reg = dict(targets_registry) if targets_registry is not None else build_halo_unfused_targets()
+    reg = dict(targets_registry) if targets_registry is not None else _build_all_target_registry()
     ev_list = list(events)
     resolved_tids = list(dict.fromkeys(target_ids if target_ids is not None else [e.target_id for e in ev_list]))
 
@@ -1221,7 +1385,12 @@ def summarize_halobench_multiseed(
 
     # Stratified by transfer_class
     stratified_transfer: dict[str, dict[str, Any]] = {}
-    for tc in TRANSFER_CLASSES:
+    all_transfer_classes: list[str] = list(TRANSFER_CLASSES)
+    for tid in resolved_tids:
+        meta_tc = reg.get(tid) or reg.get(resolve_halobench_target_id(tid))
+        if meta_tc is not None and meta_tc.transfer_class not in all_transfer_classes:
+            all_transfer_classes.append(meta_tc.transfer_class)
+    for tc in all_transfer_classes:
         tids_in_tc = [
             tid
             for tid in resolved_tids
@@ -1233,7 +1402,12 @@ def summarize_halobench_multiseed(
 
     # Stratified by bucket
     stratified_bucket: dict[str, dict[str, Any]] = {}
-    for bkt in HALO_BUCKETS:
+    all_buckets: list[str] = list(HALO_BUCKETS)
+    for tid in resolved_tids:
+        meta_bkt = reg.get(tid) or reg.get(resolve_halobench_target_id(tid))
+        if meta_bkt is not None and meta_bkt.bucket not in all_buckets:
+            all_buckets.append(meta_bkt.bucket)
+    for bkt in all_buckets:
         tids_in_bkt = [
             tid
             for tid in resolved_tids
@@ -1338,7 +1512,7 @@ def select_tier_b_promotions(
     When ``arm`` is ``None`` (default), evaluates all arms honestly and selects the fastest WC-clean
     winner per target (never concealing Arm A or Arm C winners). Pass an explicit ``arm`` to filter.
     """
-    reg = dict(targets_registry) if targets_registry is not None else build_halo_unfused_targets()
+    reg = dict(targets_registry) if targets_registry is not None else _build_all_target_registry()
 
     # Accept either summarize_benchmark_traces() output or summarize_halobench_multiseed() output.
     if "multiseed_summary" in ledger and isinstance(ledger["multiseed_summary"], Mapping):
@@ -1592,6 +1766,7 @@ def summarize_benchmark_traces(
     *,
     primary_frontier_label: str | None = None,
     compare_frontier_label: str | None = None,
+    targets_registry: Mapping[str, HaloBenchmarkTarget] | None = None,
 ) -> dict[str, Any]:
     """Compute complete multi-target 3-arm / 6-arm comparison ledger (v1 compatible + per-seed budget slicing)."""
     budget = MatchedBudgetSpec(**traces_payload.get("budget", {}))
@@ -1609,7 +1784,7 @@ def summarize_benchmark_traces(
         or str(traces_payload.get("compare_frontier_label") or traces_payload.get("compare_frontier_model") or "")
         or "compare_frontier"
     )
-    reg = build_halo_unfused_targets()
+    reg = dict(targets_registry) if targets_registry is not None else _build_all_target_registry()
     multiseed = summarize_halobench_multiseed(
         events,
         budget,
@@ -3983,7 +4158,9 @@ def _append_trace_record(trace_path: Path | None, record: dict[str, Any]) -> Non
 
 def run_halobench_3arm(
     *,
-    targets: Mapping[str, HaloBenchmarkTarget],
+    targets: Mapping[str, HaloBenchmarkTarget] | None = None,
+    targets_override: Mapping[str, HaloBenchmarkTarget] | None = None,
+    target_ids: Sequence[str] | None = None,
     budget: MatchedBudgetSpec = TIER_A_BUDGET_SPEC,
     compare_budget: MatchedBudgetSpec | None = None,
     seeds: Sequence[int] = (42, 43, 44),
@@ -3998,6 +4175,7 @@ def run_halobench_3arm(
     resume: bool = True,
     annotated_jsonl_path: str | Path | None = None,
     dataset_split: str = "halobench_eval_holdout",
+    eval_suite: str = "halobench",
     run_id: str | None = None,
     frontier_model_id: str = "",
     compare_frontier_model_id: str = "",
@@ -4008,8 +4186,67 @@ def run_halobench_3arm(
     share_round0_seed: bool = True,
     share_outer_seed: bool | None = None,
 ) -> dict[str, Any]:
-    """Execute the live 3-arm matched-budget HaloBench loop with strict budget caps, isolation, and JSONL resume."""
-    eff_run_id = run_id or f"halobench_{uuid.uuid4().hex[:12]}"
+    """Execute the live 3-arm matched-budget HaloBench/HaloTrain loop with strict budget caps, isolation, and JSONL resume."""
+    base_targets_map: Mapping[str, HaloBenchmarkTarget] | None = (
+        targets_override if targets_override is not None else targets
+    )
+    if base_targets_map is not None:
+        if target_ids is not None:
+            combined_reg = {**_build_all_target_registry(), **base_targets_map}
+            selected_targets: dict[str, HaloBenchmarkTarget] = {}
+            for raw_tid in target_ids:
+                tid = str(raw_tid).strip()
+                if not tid:
+                    continue
+                canon = resolve_halobench_target_id(tid)
+                if tid in base_targets_map:
+                    selected_targets[tid] = base_targets_map[tid]
+                elif canon in base_targets_map:
+                    selected_targets[canon] = base_targets_map[canon]
+                elif tid in combined_reg:
+                    selected_targets[tid] = combined_reg[tid]
+                elif canon in combined_reg:
+                    selected_targets[canon] = combined_reg[canon]
+                else:
+                    raise ValueError(f"Unknown target_id: {raw_tid!r}")
+        else:
+            selected_targets = dict(base_targets_map)
+    elif target_ids is not None:
+        combined_reg = _build_all_target_registry()
+        selected_targets = {}
+        for raw_tid in target_ids:
+            tid = str(raw_tid).strip()
+            if not tid:
+                continue
+            canon = resolve_halobench_target_id(tid)
+            if tid in combined_reg:
+                selected_targets[tid] = combined_reg[tid]
+            elif canon in combined_reg:
+                selected_targets[canon] = combined_reg[canon]
+            else:
+                raise ValueError(f"Unknown target_id: {raw_tid!r}")
+    else:
+        selected_targets = build_halo_unfused_targets()
+
+    # Hard fail-closed contamination guard: HaloBench eval holdouts may NEVER run under a trainable split.
+    halobench_id_set = set(HALOBENCH_ALL_TARGET_IDS)
+    if not is_split_eval_holdout(dataset_split):
+        leaked_eval_ids = sorted(
+            {
+                cand_id
+                for tid, target_obj in selected_targets.items()
+                for cand_id in (tid, target_obj.target_id)
+                if cand_id in halobench_id_set or resolve_halobench_target_id(cand_id) in halobench_id_set
+            }
+        )
+        if leaked_eval_ids:
+            raise ValueError(
+                f"Contamination guard blocked trainable dataset_split={dataset_split!r} "
+                f"on HaloBench eval holdout target(s): {leaked_eval_ids!r}"
+            )
+
+    targets = selected_targets
+    eff_run_id = run_id or f"{eval_suite}_{uuid.uuid4().hex[:12]}"
     eff_local_cands = max(1, int(local_candidates_per_round))
     eff_share_r0 = bool(share_outer_seed) if share_outer_seed is not None else bool(share_round0_seed)
     trace_path = Path(trace_jsonl_path) if trace_jsonl_path is not None else None
@@ -4114,7 +4351,7 @@ def run_halobench_3arm(
                 run_id=eff_run_id,
                 dataset_split=dataset_split,
                 is_eval_holdout=is_eval_holdout_flag,
-                eval_suite="halobench",
+                eval_suite=eval_suite,
                 target_id=target_obj.target_id,
                 bucket=target_obj.bucket,
                 transfer_class=target_obj.transfer_class,
@@ -5196,11 +5433,14 @@ def run_halobench_3arm(
     dataset_card: dict[str, Any] | None = None
     if export_rl_dir is not None:
         all_records = annotated_store.load_all() if annotated_store is not None else captured_records
+        eval_exclusion_ids = set(HALOBENCH_ALL_TARGET_IDS)
+        if is_eval_holdout_flag:
+            eval_exclusion_ids |= set(targets.keys())
         dataset_card = export_rl_datasets(
             all_records,
             export_rl_dir,
             allow_eval_holdout=False,
-            eval_exclusion_target_ids=set(targets.keys()),
+            eval_exclusion_target_ids=eval_exclusion_ids,
             arch=budget.target_arch,
         )
 
@@ -5219,10 +5459,13 @@ def run_halobench_3arm(
         },
         primary_frontier_label=primary_frontier_label,
         compare_frontier_label=compare_frontier_label,
+        targets_registry={**_build_all_target_registry(), **targets},
     )
     ledger["runner_metadata"] = {
         "run_id": eff_run_id,
         "dataset_split": dataset_split,
+        "eval_suite": eval_suite,
+        "is_eval_holdout": is_eval_holdout_flag,
         "seeds": [int(s) for s in seeds],
         "arms": list(arms),
         "max_rounds": int(max_rounds),
@@ -5255,14 +5498,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--halobench-suite",
-        choices=("all", "core14", "primary"),
+        choices=ALL_SUITE_NAMES,
         default="all",
-        help="HaloBench target suite subset (all=16, core14=14, primary=6).",
+        help=(
+            "Target suite subset: HaloBench eval holdouts (all=16, core14=14, primary=6) "
+            "or HaloTrain prod RL harvest suites (halotrain=16, halotrain_moe, halotrain_losses, "
+            "halotrain_mixers, halotrain_lowp)."
+        ),
     )
     parser.add_argument(
         "--target-ids",
         default=None,
-        help="Optional comma-separated subset of HaloBench target IDs to run/inspect.",
+        help="Optional comma-separated subset of target IDs within the selected suite to run/inspect.",
     )
     parser.add_argument(
         "--arms",
@@ -5272,11 +5519,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             f"({','.join(sorted(ARM_PRESETS))}) from {','.join(ALL_ARM_NAMES)}."
         ),
     )
-    parser.add_argument("--list-targets", action="store_true", help="List verified HaloBench targets.")
+    parser.add_argument("--list-targets", action="store_true", help="List verified targets in the selected suite.")
     parser.add_argument(
         "--verify-targets",
         action="store_true",
         help="Verify HaloBench 2e91de0e source anchors, OperatorSpecs, and CPU micro-input execution.",
+    )
+    parser.add_argument(
+        "--verify-halotrain",
+        action="store_true",
+        help="Verify all 16 HaloTrain 2e91de0e targets (CPU refs) and strict 0%%-overlap disjointness from HaloBench.",
     )
     parser.add_argument(
         "--check-contamination",
@@ -5475,8 +5727,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dataset-split",
         choices=DATASET_SPLITS,
-        default="halobench_eval_holdout",
-        help="Dataset split tag recorded in annotated trajectories (default: halobench_eval_holdout).",
+        default=None,
+        help=(
+            "Dataset split tag recorded in annotated trajectories "
+            "(auto-selected: prod_rl_train for halotrain* suites, halobench_eval_holdout for HaloBench suites; "
+            "prod_rl_train is hard-blocked on any HaloBench eval holdout)."
+        ),
     )
     parser.add_argument(
         "--whitecircle-gate",
@@ -5539,17 +5795,11 @@ def main(argv: list[str] | None = None) -> int:
         md_path.parent.mkdir(parents=True, exist_ok=True)
         md_path.write_text(md_text.rstrip() + "\n", encoding="utf-8")
 
-    targets = select_halobench_targets(args.halobench_suite)
-    if args.target_ids:
-        all_registry = build_halo_unfused_targets()
-        requested_tids = [s.strip() for s in args.target_ids.split(",") if s.strip()]
-        filtered_targets: dict[str, HaloBenchmarkTarget] = {}
-        for raw_tid in requested_tids:
-            canon = resolve_halobench_target_id(raw_tid)
-            if canon not in all_registry:
-                raise SystemExit(f"Unknown HaloBench target_id: {raw_tid!r}")
-            filtered_targets[canon] = all_registry[canon]
-        targets = filtered_targets
+    requested_tids = [s.strip() for s in args.target_ids.split(",") if s.strip()] if args.target_ids else None
+    try:
+        targets, is_train_suite = resolve_suite_targets(args.halobench_suite, requested_tids)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     has_local = bool(args.dry_run or args.base_model)
     try:
@@ -5561,6 +5811,25 @@ def main(argv: list[str] | None = None) -> int:
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
+
+    if args.verify_halotrain:
+        targets_rep = verify_halotrain_targets(
+            args.repo_root,
+            git_ref=args.git_ref,
+            run_cpu_reference=True,
+        )
+        disjoint_rep = verify_halotrain_disjoint_from_halobench()
+        targets_ok = bool(targets_rep.get("all_passed", False))
+        disjoint_ok = bool(
+            disjoint_rep.get("disjoint", disjoint_rep.get("clean", disjoint_rep.get("passed", False)))
+        )
+        combined_rep = {
+            "all_passed": bool(targets_ok and disjoint_ok),
+            "targets_verification": targets_rep,
+            "disjointness_verification": disjoint_rep,
+        }
+        _emit(combined_rep)
+        return 0 if combined_rep["all_passed"] else 1
 
     if args.list_targets:
         summary = [
@@ -5586,13 +5855,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.verify_targets:
-        rep = verify_halo_target_references(
-            args.repo_root,
-            run_cpu_reference=True,
-            git_ref=args.git_ref,
-            use_micro_inputs=True,
-            target_ids=list(targets.keys()),
-        )
+        if is_train_suite:
+            rep = verify_halotrain_targets(
+                args.repo_root,
+                git_ref=args.git_ref,
+                run_cpu_reference=True,
+                use_micro_inputs=True,
+                target_ids=list(targets.keys()),
+            )
+        else:
+            rep = verify_halo_target_references(
+                args.repo_root,
+                run_cpu_reference=True,
+                git_ref=args.git_ref,
+                use_micro_inputs=True,
+                target_ids=list(targets.keys()),
+            )
         _emit(rep)
         return 0 if rep["all_passed"] else 1
 
@@ -5738,6 +6016,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.run_benchmark:
+        eff_dataset_split, eff_eval_suite = resolve_effective_dataset_split(
+            args.halobench_suite,
+            args.dataset_split,
+            list(targets.keys()),
+        )
         raw_seeds = [args.seeds] if isinstance(args.seeds, str) else list(args.seeds)
         seeds = [int(tok.strip()) for item in raw_seeds for tok in str(item).split(",") if tok.strip()]
         budget = MatchedBudgetSpec.for_frontier_model(
@@ -5796,7 +6079,8 @@ def main(argv: list[str] | None = None) -> int:
                 trace_jsonl_path=args.trace_jsonl,
                 resume=not args.no_resume,
                 annotated_jsonl_path=resolved_annotated_jsonl,
-                dataset_split=args.dataset_split,
+                dataset_split=eff_dataset_split,
+                eval_suite=eff_eval_suite,
                 frontier_model_id=args.primary_frontier_label or args.frontier_model,
                 compare_frontier_model_id=args.compare_frontier_label or args.compare_frontier_model or "",
                 local_ft_label=args.ft_adapter or "mock_local_ft",
@@ -5900,7 +6184,8 @@ def main(argv: list[str] | None = None) -> int:
                 trace_jsonl_path=args.trace_jsonl,
                 resume=not args.no_resume,
                 annotated_jsonl_path=resolved_annotated_jsonl,
-                dataset_split=args.dataset_split,
+                dataset_split=eff_dataset_split,
+                eval_suite=eff_eval_suite,
                 frontier_model_id=args.primary_frontier_label or args.frontier_model,
                 compare_frontier_model_id=args.compare_frontier_label or args.compare_frontier_model or "",
                 local_ft_label=args.ft_adapter or (args.base_model or "inkling2_ft"),

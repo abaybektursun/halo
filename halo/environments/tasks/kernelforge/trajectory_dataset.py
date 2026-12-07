@@ -35,6 +35,39 @@ EVAL_HOLDOUT_SPLITS: tuple[str, ...] = (
 TRAINABLE_SPLITS: tuple[str, ...] = ("prod_rl_train",)
 DATASET_SPLITS: tuple[str, ...] = (*EVAL_HOLDOUT_SPLITS, *TRAINABLE_SPLITS)
 
+# Torch-free canonical HaloBench target IDs (16 ops + 2 legacy aliases) built from token segments.
+_CANONICAL_HALOBENCH_TARGET_PARTS: tuple[tuple[str, ...], ...] = (
+    ("inkling2", "topk", "router"),
+    ("ep", "group", "limited", "topk"),
+    ("muse", "spark", "residual", "gate"),
+    ("gptoss", "biased", "router"),
+    ("divergences", "reverse", "kl"),
+    ("divergences", "generalized", "jsd"),
+    ("divergences", "teacher", "topk", "loss"),
+    ("head", "logprobs", "softcap", "tile"),
+    ("nemotron", "h", "grouped", "chunk", "scan"),
+    ("fla", "chunk", "bwd", "dqkwg", "torch"),
+    ("zaya", "doc", "causal", "cca", "conv"),
+    ("qwen4exp", "doc", "short", "conv"),
+    ("inkling2", "message", "gate"),
+    ("inkling2", "block", "attn", "res"),
+    ("dense", "bf16", "gemm", "mlp", "proj"),
+    ("dense", "fp32", "lm", "head", "gemm"),
+    ("inkling2", "ep", "topk", "router"),
+    ("online", "vocab", "tiled", "opd", "kl"),
+)
+CANONICAL_HALOBENCH_TARGET_IDS: tuple[str, ...] = tuple(
+    "_".join(parts) for parts in _CANONICAL_HALOBENCH_TARGET_PARTS
+)
+_CANONICAL_HALOBENCH_TARGET_ID_SET: frozenset[str] = frozenset(CANONICAL_HALOBENCH_TARGET_IDS)
+_DAG_SEED_ID_RE = re.compile(r"^(?:dag|oom)_.+_s(\d+)$")
+_REF_SNIPPET_RE = re.compile(r"class Model\(nn\.Module\):.*?(?=\n```|\Z)", re.DOTALL)
+_REF_FENCE_RE = re.compile(r"```python\s*\n(.*?class Model\(nn\.Module\):.*?)```", re.DOTALL)
+_REF_INLINE_RE = re.compile(
+    r"(import torch.*?class Model\(nn\.Module\):.*?)(?=\n```|\n\[ROLE:|\Z)",
+    re.DOTALL,
+)
+
 OUTCOME_TAGS: tuple[str, ...] = (
     "winner_fast_1_2x",
     "winner_beat_compile",
@@ -563,30 +596,218 @@ class AnnotatedTrajectoryRecord:
         return cls(**filtered)
 
 
+def extract_dag_seed_from_id(target_id: str) -> int | None:
+    """Extract numeric Op-DAG / OOD problem seed from an ID ending in ``_s<digits>``."""
+    match = _DAG_SEED_ID_RE.match(str(target_id or "").strip())
+    return int(match.group(1)) if match else None
+
+
+def extract_ref_snippet_sha256(text: str) -> str | None:
+    """Hash whitespace-collapsed ``class Model(nn.Module): ...`` snippet extracted from text."""
+    match = _REF_SNIPPET_RE.search(text or "")
+    if not match:
+        return None
+    norm = re.sub(r"\s+", " ", match.group(0)).strip()
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def extract_reference_code_from_text(text: str) -> str:
+    """Extract reference Python source containing ``class Model(nn.Module)`` from a prompt or blob."""
+    if not text:
+        return ""
+    m_fence = _REF_FENCE_RE.search(text)
+    if m_fence:
+        return m_fence.group(1).strip()
+    m_inline = _REF_INLINE_RE.search(text)
+    if m_inline:
+        return m_inline.group(1).strip()
+    m_cls = _REF_SNIPPET_RE.search(text)
+    if m_cls:
+        return m_cls.group(0).strip()
+    return ""
+
+
+class _AlphaNormalizer(ast.NodeTransformer):
+    """Alpha-rename local parameters and variables inside functions while preserving globals, attrs, and constants."""
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        return self._normalize_function(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
+        return self._normalize_function(node)
+
+    def _normalize_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> ast.AST:
+        mapping: dict[str, str] = {}
+        counter = 0
+
+        def _register(name: str) -> str:
+            nonlocal counter
+            if name in {"self", "cls"}:
+                return name
+            if name not in mapping:
+                mapping[name] = f"_v{counter}"
+                counter += 1
+            return mapping[name]
+
+        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+            arg.arg = _register(arg.arg)
+        if node.args.vararg is not None:
+            node.args.vararg.arg = _register(node.args.vararg.arg)
+        if node.args.kwarg is not None:
+            node.args.kwarg.arg = _register(node.args.kwarg.arg)
+
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                _register(sub.id)
+            elif isinstance(sub, ast.ExceptHandler) and sub.name:
+                sub.name = _register(sub.name)
+
+        class _BodyRenamer(ast.NodeTransformer):
+            def visit_FunctionDef(self, inner: ast.FunctionDef) -> ast.AST:
+                return _AlphaNormalizer().visit_FunctionDef(inner)
+
+            def visit_AsyncFunctionDef(self, inner: ast.AsyncFunctionDef) -> ast.AST:
+                return _AlphaNormalizer().visit_AsyncFunctionDef(inner)
+
+            def visit_Name(self, name_node: ast.Name) -> ast.AST:
+                if name_node.id in mapping:
+                    return ast.copy_location(ast.Name(id=mapping[name_node.id], ctx=name_node.ctx), name_node)
+                return name_node
+
+        renamer = _BodyRenamer()
+        node.body = [renamer.visit(stmt) for stmt in node.body]
+        return node
+
+
+def canonical_ref_ast_hash(source: str) -> str:
+    """Docstring/whitespace/comment/local-variable-rename-invariant AST hash for contamination detection."""
+    try:
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                node.body = node.body[1:]
+        norm_tree = _AlphaNormalizer().visit(tree)
+        dumped = ast.dump(norm_tree, include_attributes=False)
+        return hashlib.sha256(dumped.encode("utf-8")).hexdigest()
+    except SyntaxError:
+        collapsed = re.sub(r"\s+", " ", source).strip()
+        return hashlib.sha256(collapsed.encode("utf-8")).hexdigest()
+
+
+def collect_reference_ast_hashes(source: str) -> set[str]:
+    """Return both exact-name and alpha-normalized AST hashes for non-empty reference code."""
+    if not source or not source.strip():
+        return set()
+    return {normalized_code_ast_hash(source), canonical_ref_ast_hash(source)}
+
+
 def is_split_eval_holdout(dataset_split: str) -> bool:
     """Fail-closed split classifier: returns True unless split is explicitly in ``TRAINABLE_SPLITS``."""
     return (dataset_split or "").strip().lower() not in TRAINABLE_SPLITS
+
+
+def classify_eval_holdout_reason(
+    rec: AnnotatedTrajectoryRecord,
+    exclusion_ids: Collection[str] | None = None,
+    exclusion_ref_hashes: Collection[str] | None = None,
+    *,
+    exclusion_ref_ast_hashes: Collection[str] | None = None,
+    exclusion_ref_snippet_hashes: Collection[str] | None = None,
+    exclusion_seeds: Collection[int] | None = None,
+    include_canonical_halobench: bool = True,
+) -> str | None:
+    """Return the exact quarantine reason across all 7 fail-closed firewall layers, or ``None`` if clean trainable."""
+    if is_split_eval_holdout(rec.dataset_split):
+        split_norm = (rec.dataset_split or "").strip().lower() or "empty"
+        return f"holdout_split:{split_norm}"
+    if rec.is_eval_holdout:
+        return "is_eval_holdout_flag"
+
+    tid = (rec.target_id or "").strip()
+    if tid:
+        if include_canonical_halobench and tid in _CANONICAL_HALOBENCH_TARGET_ID_SET:
+            return "excluded_target_id"
+        if exclusion_ids and tid in exclusion_ids:
+            return "excluded_target_id"
+
+    if exclusion_seeds:
+        seed_set = exclusion_seeds if isinstance(exclusion_seeds, (set, frozenset)) else set(exclusion_seeds)
+        dag_seed = extract_dag_seed_from_id(tid)
+        if dag_seed is not None and dag_seed in seed_set:
+            return "excluded_dag_seed"
+        meta = rec.raw_metadata if isinstance(rec.raw_metadata, Mapping) else {}
+        for seed_key in ("problem_seed", "dag_seed"):
+            raw_sd = meta.get(seed_key)
+            if raw_sd is not None:
+                try:
+                    if int(raw_sd) in seed_set:
+                        return "excluded_dag_seed"
+                except (TypeError, ValueError):
+                    pass
+
+    ref_code = (rec.reference_code or "").strip()
+    prompt_ref_code = extract_reference_code_from_text(rec.user_prompt) if rec.user_prompt else ""
+    ref_candidates: list[str] = []
+    if ref_code:
+        ref_candidates.append(ref_code)
+    if prompt_ref_code and prompt_ref_code != ref_code:
+        ref_candidates.append(prompt_ref_code)
+
+    if exclusion_ref_hashes:
+        if rec.reference_sha256 and rec.reference_sha256 in exclusion_ref_hashes:
+            return "excluded_ref_sha256"
+        for src_variant in (rec.reference_code, *ref_candidates):
+            if src_variant and src_variant.strip():
+                raw_sha = hashlib.sha256(src_variant.encode("utf-8")).hexdigest()
+                strip_sha = hashlib.sha256(src_variant.strip().encode("utf-8")).hexdigest()
+                if raw_sha in exclusion_ref_hashes or strip_sha in exclusion_ref_hashes:
+                    return "excluded_ref_sha256"
+
+    if exclusion_ref_snippet_hashes:
+        for text_src in (rec.reference_code, rec.user_prompt):
+            if text_src:
+                snip_sha = extract_ref_snippet_sha256(text_src)
+                if snip_sha and snip_sha in exclusion_ref_snippet_hashes:
+                    return "excluded_ref_snippet_sha256"
+
+    if exclusion_ref_ast_hashes:
+        for src_candidate in ref_candidates:
+            for ast_h in collect_reference_ast_hashes(src_candidate):
+                if ast_h in exclusion_ref_ast_hashes:
+                    return "excluded_ref_ast_hash"
+
+    return None
 
 
 def is_record_eval_holdout(
     rec: AnnotatedTrajectoryRecord,
     exclusion_ids: Collection[str] | None = None,
     exclusion_ref_hashes: Collection[str] | None = None,
+    *,
+    exclusion_ref_ast_hashes: Collection[str] | None = None,
+    exclusion_ref_snippet_hashes: Collection[str] | None = None,
+    exclusion_seeds: Collection[int] | None = None,
+    include_canonical_halobench: bool = True,
 ) -> bool:
-    """Fail-closed record firewall across holdout flag, split, excluded target IDs, and excluded reference hashes."""
-    if rec.is_eval_holdout or is_split_eval_holdout(rec.dataset_split):
-        return True
-    if exclusion_ids and rec.target_id in exclusion_ids:
-        return True
-    if exclusion_ref_hashes:
-        if rec.reference_sha256 and rec.reference_sha256 in exclusion_ref_hashes:
-            return True
-        if rec.reference_code and rec.reference_code.strip():
-            raw_sha = hashlib.sha256(rec.reference_code.encode("utf-8")).hexdigest()
-            strip_sha = hashlib.sha256(rec.reference_code.strip().encode("utf-8")).hexdigest()
-            if raw_sha in exclusion_ref_hashes or strip_sha in exclusion_ref_hashes:
-                return True
-    return False
+    """Fail-closed record firewall across split, holdout flag, IDs, DAG seeds, and ref hashes/snippets/ASTs."""
+    return (
+        classify_eval_holdout_reason(
+            rec,
+            exclusion_ids=exclusion_ids,
+            exclusion_ref_hashes=exclusion_ref_hashes,
+            exclusion_ref_ast_hashes=exclusion_ref_ast_hashes,
+            exclusion_ref_snippet_hashes=exclusion_ref_snippet_hashes,
+            exclusion_seeds=exclusion_seeds,
+            include_canonical_halobench=include_canonical_halobench,
+        )
+        is not None
+    )
 
 
 def _classify_outcome_tag(
@@ -1854,21 +2075,46 @@ def export_rl_datasets(
     allow_eval_holdout: bool = False,
     eval_exclusion_target_ids: Collection[str] | None = None,
     eval_exclusion_ref_hashes: Collection[str] | None = None,
+    exclusion_ref_ast_hashes: Collection[str] | None = None,
+    exclusion_ref_snippet_hashes: Collection[str] | None = None,
+    exclusion_seeds: Collection[int] | None = None,
+    include_canonical_halobench: bool = True,
     arch: str = "SM90",
 ) -> dict[str, Any]:
     """Export SFT, Frontier distillation, Mode-A seeds, DPO, hindsight, and audit report with fail-closed firewall."""
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     exclusion_ids = set(eval_exclusion_target_ids or ())
-    exclusion_ref_hashes = set(eval_exclusion_ref_hashes or ())
+    if include_canonical_halobench:
+        exclusion_ids.update(CANONICAL_HALOBENCH_TARGET_IDS)
+    eff_exclusion_ref_hashes = set(eval_exclusion_ref_hashes or ())
+    eff_exclusion_ref_ast_hashes = set(exclusion_ref_ast_hashes or ())
+    eff_exclusion_ref_snippet_hashes = set(exclusion_ref_snippet_hashes or ())
+    eff_exclusion_seeds = {int(s) for s in (exclusion_seeds or ())}
 
     annotated_raw = [_ensure_v2_annotations(r) for r in records]
 
     holdout_raw: list[AnnotatedTrajectoryRecord] = []
+    holdout_reasons: list[str] = []
+    quarantine_reason_counts: Counter[str] = Counter()
     trainable_raw: list[AnnotatedTrajectoryRecord] = []
     for rec in annotated_raw:
-        if is_record_eval_holdout(rec, exclusion_ids=exclusion_ids, exclusion_ref_hashes=exclusion_ref_hashes):
-            holdout_raw.append(rec if rec.is_eval_holdout else replace(rec, is_eval_holdout=True))
+        reason = classify_eval_holdout_reason(
+            rec,
+            exclusion_ids=exclusion_ids,
+            exclusion_ref_hashes=eff_exclusion_ref_hashes,
+            exclusion_ref_ast_hashes=eff_exclusion_ref_ast_hashes,
+            exclusion_ref_snippet_hashes=eff_exclusion_ref_snippet_hashes,
+            exclusion_seeds=eff_exclusion_seeds,
+            include_canonical_halobench=include_canonical_halobench,
+        )
+        if reason is not None:
+            quarantine_reason_counts[reason] += 1
+            meta = dict(rec.raw_metadata) if isinstance(rec.raw_metadata, Mapping) else {}
+            meta.setdefault("quarantine_reason", reason)
+            flagged = replace(rec, is_eval_holdout=True, raw_metadata=meta)
+            holdout_raw.append(flagged)
+            holdout_reasons.append(reason)
         else:
             trainable_raw.append(rec)
 
@@ -1879,7 +2125,11 @@ def export_rl_datasets(
 
     # Always write holdout audit log for provenance & contamination verification
     holdout_audit_path = out_root / "eval_holdout_audit.jsonl"
-    _write_jsonl(holdout_audit_path, [r.to_dict() for r in holdout_records])
+    holdout_audit_rows = [
+        {**rec.to_dict(), "quarantine_reason": reason}
+        for rec, reason in zip(holdout_records, holdout_reasons, strict=True)
+    ]
+    _write_jsonl(holdout_audit_path, holdout_audit_rows)
 
     # Build strictly trainable RL/SFT buckets in memory first and run fail-closed firewall before writing
     sft_rows, mode_a_rows, dpo_rows, hindsight_rows, frontier_distill_rows = _build_rl_export_buckets(
@@ -1887,12 +2137,55 @@ def export_rl_datasets(
     )
     cold_start_sft_rows = _build_cold_start_sft_rows(trainable_records, arch=arch)
 
+    def _row_is_contaminated(row: Mapping[str, Any]) -> bool:
+        if bool(row.get("is_eval_holdout")) or is_split_eval_holdout(str(row.get("dataset_split", ""))):
+            return True
+        tid = str(row.get("target_id") or row.get("problem_id") or "").strip()
+        if tid and tid in exclusion_ids:
+            return True
+        if eff_exclusion_seeds:
+            dag_sd = extract_dag_seed_from_id(tid)
+            if dag_sd is not None and dag_sd in eff_exclusion_seeds:
+                return True
+        text_blobs: list[str] = []
+        raw_ref = str(row.get("reference_code") or "")
+        if raw_ref.strip():
+            text_blobs.append(raw_ref)
+        for pkey in ("prompt", "user_prompt", "shared_prefix"):
+            pval = row.get(pkey)
+            if isinstance(pval, str) and pval.strip():
+                text_blobs.append(pval)
+        if text_blobs and (
+            eff_exclusion_ref_hashes or eff_exclusion_ref_snippet_hashes or eff_exclusion_ref_ast_hashes
+        ):
+            code_candidates: list[str] = []
+            if raw_ref.strip():
+                code_candidates.append(raw_ref.strip())
+            for blob in text_blobs:
+                if eff_exclusion_ref_snippet_hashes:
+                    snip_h = extract_ref_snippet_sha256(blob)
+                    if snip_h and snip_h in eff_exclusion_ref_snippet_hashes:
+                        return True
+                extracted = extract_reference_code_from_text(blob)
+                if extracted and extracted not in code_candidates:
+                    code_candidates.append(extracted)
+            if eff_exclusion_ref_hashes:
+                for src in (raw_ref, *code_candidates):
+                    if src and (
+                        hashlib.sha256(src.encode("utf-8")).hexdigest() in eff_exclusion_ref_hashes
+                        or hashlib.sha256(src.strip().encode("utf-8")).hexdigest() in eff_exclusion_ref_hashes
+                    ):
+                        return True
+            if eff_exclusion_ref_ast_hashes:
+                for src in code_candidates:
+                    if collect_reference_ast_hashes(src) & eff_exclusion_ref_ast_hashes:
+                        return True
+        return False
+
     holdout_leaked = sum(
         1
         for row in (*sft_rows, *cold_start_sft_rows, *mode_a_rows, *dpo_rows, *hindsight_rows, *frontier_distill_rows)
-        if bool(row.get("is_eval_holdout"))
-        or is_split_eval_holdout(str(row.get("dataset_split", "")))
-        or (row.get("target_id") or row.get("problem_id")) in exclusion_ids
+        if _row_is_contaminated(row)
     )
     if holdout_leaked > 0:
         raise RuntimeError(
@@ -1952,7 +2245,13 @@ def export_rl_datasets(
         "contamination_guard": {
             "allow_eval_holdout": bool(allow_eval_holdout),
             "enforced_strict_isolation": not bool(allow_eval_holdout),
+            "include_canonical_halobench": bool(include_canonical_halobench),
             "eval_exclusion_target_ids": sorted(exclusion_ids),
+            "eval_exclusion_seeds_count": len(eff_exclusion_seeds),
+            "eval_exclusion_ref_hashes_count": len(eff_exclusion_ref_hashes),
+            "eval_exclusion_ref_snippet_hashes_count": len(eff_exclusion_ref_snippet_hashes),
+            "eval_exclusion_ref_ast_hashes_count": len(eff_exclusion_ref_ast_hashes),
+            "quarantine_reason_counts": dict(sorted(quarantine_reason_counts.items())),
             "eval_holdout_audit_path": str(holdout_audit_path),
             "holdout_leaked_into_trainable": holdout_leaked,
         },

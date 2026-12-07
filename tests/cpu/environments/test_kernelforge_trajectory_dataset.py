@@ -48,6 +48,7 @@ from scripts.environments.evaluation.benchmark_frontier_vs_kernelforge import (
     main as bench_main,
 )
 from scripts.environments.evaluation.halobench_targets import build_halo_unfused_targets
+from scripts.environments.evaluation.halotrain_targets import build_halotrain_targets
 
 _ANTIPATTERN_KERNEL = """import torch
 import torch.nn as nn
@@ -853,11 +854,12 @@ def test_cli_optimize_captures_annotated_trajectories(tmp_path: Path) -> None:
     assert len(cli_recs) == 2
     assert cli_recs[0].target_id == "custom_scale_op"
 
-    # Also test run_halobench_3arm directly with prod_rl_train split
-    t_map = {"muse_spark_residual_gate": build_halo_unfused_targets()["muse_spark_residual_gate"]}
+    # Also test run_halobench_3arm directly with prod_rl_train split on a HaloTrain target
+    train_tid = "halotrain_moe_weighted_unpermute"
+    t_train_map = {train_tid: build_halotrain_targets()[train_tid]}
     ann_3arm = tmp_path / "direct_3arm.jsonl"
     ledger = run_halobench_3arm(
-        targets=t_map,
+        targets=t_train_map,
         seeds=(42,),
         arms=("arm_a_frontier_alone",),
         frontier_generator=MockFrontierGenerator(),
@@ -867,9 +869,46 @@ def test_cli_optimize_captures_annotated_trajectories(tmp_path: Path) -> None:
         max_rounds=2,
         annotated_jsonl_path=ann_3arm,
         dataset_split="prod_rl_train",
+        eval_suite="halotrain",
     )
     assert ledger["runner_metadata"]["annotated_jsonl_path"] == str(ann_3arm)
-    assert len(OptimizationTrajectoryStore(ann_3arm).load_all()) == 2
+    train_recs = OptimizationTrajectoryStore(ann_3arm).load_all()
+    assert len(train_recs) == 2
+    assert all(r.dataset_split == "prod_rl_train" and r.is_eval_holdout is False for r in train_recs)
+
+    # HaloBench eval holdout target MUST be hard-blocked under prod_rl_train and succeed under halobench_eval_holdout
+    t_eval_map = {"muse_spark_residual_gate": build_halo_unfused_targets()["muse_spark_residual_gate"]}
+    with pytest.raises(ValueError, match="Contamination guard"):
+        run_halobench_3arm(
+            targets=t_eval_map,
+            seeds=(42,),
+            arms=("arm_a_frontier_alone",),
+            frontier_generator=MockFrontierGenerator(),
+            local_ft_generator=MockLocalGenerator(),
+            local_base_generator=MockLocalGenerator(),
+            evaluator=MockCandidateEvaluator(),
+            max_rounds=2,
+            annotated_jsonl_path=tmp_path / "blocked_eval_3arm.jsonl",
+            dataset_split="prod_rl_train",
+        )
+
+    ann_eval_3arm = tmp_path / "direct_eval_3arm.jsonl"
+    eval_ledger = run_halobench_3arm(
+        targets=t_eval_map,
+        seeds=(42,),
+        arms=("arm_a_frontier_alone",),
+        frontier_generator=MockFrontierGenerator(),
+        local_ft_generator=MockLocalGenerator(),
+        local_base_generator=MockLocalGenerator(),
+        evaluator=MockCandidateEvaluator(),
+        max_rounds=2,
+        annotated_jsonl_path=ann_eval_3arm,
+        dataset_split="halobench_eval_holdout",
+    )
+    assert eval_ledger["runner_metadata"]["annotated_jsonl_path"] == str(ann_eval_3arm)
+    eval_recs = OptimizationTrajectoryStore(ann_eval_3arm).load_all()
+    assert len(eval_recs) == 2
+    assert all(r.dataset_split == "halobench_eval_holdout" and r.is_eval_holdout is True for r in eval_recs)
 
 
 def test_v2_classify_failure_taxonomy_all_categories() -> None:

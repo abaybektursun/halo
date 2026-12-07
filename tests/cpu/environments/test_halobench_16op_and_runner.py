@@ -54,6 +54,8 @@ from scripts.environments.evaluation.benchmark_frontier_vs_kernelforge import (
     build_halobench_prompts,
     main,
     parse_args,
+    resolve_effective_dataset_split,
+    resolve_suite_targets,
     run_halobench_3arm,
     select_tier_b_promotions,
     summarize_benchmark_traces,
@@ -66,6 +68,10 @@ from scripts.environments.evaluation.halobench_targets import (
     select_halobench_targets,
     verify_halo_target_references,
     verify_halobench_zero_contamination,
+)
+from scripts.environments.evaluation.halotrain_targets import (
+    HALOTRAIN_ALL_TARGET_IDS,
+    HALOTRAIN_BUCKET_IDS,
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -3249,6 +3255,212 @@ def test_default_on_annotated_capture_cli_and_combine_factorial_annotated(tmp_pa
     assert "records" not in standalone_payload["combined_annotated_summary"]
     assert standalone_payload["combined_annotated_summary"]["num_total_records"] == 12
     assert len(OptimizationTrajectoryStore(comb_ann_standalone).load_all()) == 12
+
+
+# ---------------------------------------------------------------------------
+# HaloTrain 16-Op Recursive Harvest Suite & Hard Contamination Guard Tests
+# ---------------------------------------------------------------------------
+
+
+def test_halotrain_suite_resolution_list_export_and_verify_cli(tmp_path: Path) -> None:
+    """Verify HaloTrain suite resolution, disjointness, --list-targets, --export-specs, and --verify-halotrain."""
+    all_train, is_train = resolve_suite_targets("halotrain")
+    assert is_train is True
+    assert len(all_train) == 16
+    assert tuple(all_train.keys()) == HALOTRAIN_ALL_TARGET_IDS
+    assert set(all_train.keys()).isdisjoint(set(HALOBENCH_ALL_TARGET_IDS))
+
+    bucket_union: set[str] = set()
+    for bkt_suite in ("halotrain_moe", "halotrain_losses", "halotrain_mixers", "halotrain_lowp"):
+        bkt_targets, bkt_is_train = resolve_suite_targets(bkt_suite)
+        assert bkt_is_train is True
+        assert tuple(bkt_targets.keys()) == HALOTRAIN_BUCKET_IDS[bkt_suite]
+        assert len(bkt_targets) >= 1
+        assert set(bkt_targets.keys()).isdisjoint(set(HALOBENCH_ALL_TARGET_IDS))
+        bucket_union |= set(bkt_targets.keys())
+    assert bucket_union == set(HALOTRAIN_ALL_TARGET_IDS)
+
+    # Mixing HaloBench and HaloTrain targets in target_ids_override MUST raise ValueError
+    with pytest.raises(ValueError, match="HaloBench"):
+        resolve_suite_targets("halotrain", target_ids_override=["inkling2_topk_router"])
+    with pytest.raises(ValueError, match="HaloTrain"):
+        resolve_suite_targets("all", target_ids_override=[HALOTRAIN_ALL_TARGET_IDS[0]])
+
+    # --list-targets --halobench-suite halotrain lists all 16 HaloTrain targets cleanly
+    out_list = tmp_path / "halotrain_list.json"
+    assert main(["--list-targets", "--halobench-suite", "halotrain", "--out", str(out_list)]) == 0
+    listed = json.loads(out_list.read_text(encoding="utf-8"))
+    assert len(listed) == 16
+    listed_ids = [item["target_id"] for item in listed]
+    assert tuple(listed_ids) == HALOTRAIN_ALL_TARGET_IDS
+    assert set(listed_ids).isdisjoint(set(HALOBENCH_ALL_TARGET_IDS))
+
+    # --export-specs honors --halobench-suite halotrain_lowp
+    specs_dir = tmp_path / "halotrain_lowp_specs"
+    out_specs = tmp_path / "export_specs.json"
+    assert (
+        main(
+            [
+                "--export-specs",
+                str(specs_dir),
+                "--halobench-suite",
+                "halotrain_lowp",
+                "--out",
+                str(out_specs),
+            ]
+        )
+        == 0
+    )
+    exported = json.loads(out_specs.read_text(encoding="utf-8"))["exported"]
+    assert len(exported) == len(HALOTRAIN_BUCKET_IDS["halotrain_lowp"])
+    for tid in HALOTRAIN_BUCKET_IDS["halotrain_lowp"]:
+        assert (specs_dir / f"{tid}.request.json").is_file()
+
+    # --verify-halotrain runs both target CPU/git verification and disjointness verification
+    out_verify = tmp_path / "verify_halotrain.json"
+    rc_verify = main(
+        [
+            "--verify-halotrain",
+            "--repo-root",
+            str(_REPO_ROOT),
+            "--out",
+            str(out_verify),
+        ]
+    )
+    assert rc_verify == 0
+    v_rep = json.loads(out_verify.read_text(encoding="utf-8"))
+    assert v_rep["all_passed"] is True
+    assert v_rep["targets_verification"]["all_passed"] is True
+    disjoint_info = v_rep["disjointness_verification"]
+    assert disjoint_info.get("disjoint", disjoint_info.get("clean", disjoint_info.get("passed"))) is True
+    assert disjoint_info.get("overlap_count", len(disjoint_info.get("overlap_target_ids", []))) == 0
+
+
+def test_halotrain_dry_run_harvest_exports_trainable_rl_rows(tmp_path: Path) -> None:
+    """Verify HaloTrain dry-run auto-tags prod_rl_train/halotrain and exports non-empty trainable rows with 0 leaks."""
+    out_ledger = tmp_path / "halotrain_moe_ledger.json"
+    expected_ann = tmp_path / "halotrain_moe_ledger_annotated.jsonl"
+    export_dir = tmp_path / "rl_export"
+
+    rc = main(
+        [
+            "--run-benchmark",
+            "--dry-run",
+            "--halobench-suite",
+            "halotrain_moe",
+            "--seeds",
+            "42",
+            "--max-rounds",
+            "2",
+            "--out",
+            str(out_ledger),
+            "--export-rl-dir",
+            str(export_dir),
+        ]
+    )
+    assert rc == 0
+    assert out_ledger.is_file()
+    assert expected_ann.is_file()
+
+    ledger = json.loads(out_ledger.read_text(encoding="utf-8"))
+    assert ledger["runner_metadata"]["dataset_split"] == "prod_rl_train"
+    assert ledger["runner_metadata"]["eval_suite"] == "halotrain"
+    assert ledger["runner_metadata"]["is_eval_holdout"] is False
+    assert set(ledger["target_ids"]) == set(HALOTRAIN_BUCKET_IDS["halotrain_moe"])
+
+    recs = OptimizationTrajectoryStore(expected_ann).load_all()
+    assert len(recs) > 0
+    for rec in recs:
+        assert rec.dataset_split == "prod_rl_train"
+        assert rec.is_eval_holdout is False
+        assert rec.eval_suite == "halotrain"
+        assert rec.target_id not in HALOBENCH_ALL_TARGET_IDS
+
+    sft_gold_path = export_dir / "sft_gold.jsonl"
+    assert sft_gold_path.is_file()
+    sft_rows = [json.loads(ln) for ln in sft_gold_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(sft_rows) > 0
+    for row in sft_rows:
+        assert row["dataset_split"] == "prod_rl_train"
+        assert row["is_eval_holdout"] is False
+        assert row["target_id"] not in HALOBENCH_ALL_TARGET_IDS
+
+    card = ledger["dataset_card"]
+    assert card["trainable_records_count"] == len(recs)
+    assert card["excluded_eval_holdout_count"] == 0
+    assert card["contamination_guard"]["holdout_leaked_into_trainable"] == 0
+    assert card["exports"]["sft_gold_count"] == len(sft_rows)
+
+
+def test_halobench_hard_contamination_guard_blocks_prod_rl_train(tmp_path: Path) -> None:
+    """Verify hard contamination guard blocks prod_rl_train on HaloBench eval targets in both API and CLI."""
+    # 1. Direct helper checks
+    assert resolve_effective_dataset_split("halotrain_moe", None, [HALOTRAIN_ALL_TARGET_IDS[0]]) == (
+        "prod_rl_train",
+        "halotrain",
+    )
+    assert resolve_effective_dataset_split("primary", None, ["inkling2_topk_router"]) == (
+        "halobench_eval_holdout",
+        "halobench",
+    )
+    with pytest.raises(ValueError, match="Contamination guard"):
+        resolve_effective_dataset_split("primary", "prod_rl_train", ["inkling2_topk_router"])
+    with pytest.raises(ValueError, match="Contamination guard"):
+        resolve_effective_dataset_split("halotrain", None, ["inkling2_topk_router"])
+
+    # 2. Direct Python runner guard via target_ids=[...] and targets={...}
+    with pytest.raises(ValueError, match="Contamination guard"):
+        run_halobench_3arm(
+            target_ids=["inkling2_topk_router"],
+            evaluator=MockCandidateEvaluator(),
+            frontier_generator=MockFrontierGenerator(),
+            seeds=(42,),
+            arms=("arm_a_frontier_alone",),
+            max_rounds=1,
+            dataset_split="prod_rl_train",
+        )
+
+    bench_target = build_halo_unfused_targets()["inkling2_topk_router"]
+    with pytest.raises(ValueError, match="Contamination guard"):
+        run_halobench_3arm(
+            targets={"inkling2_topk_router": bench_target},
+            evaluator=MockCandidateEvaluator(),
+            frontier_generator=MockFrontierGenerator(),
+            seeds=(42,),
+            arms=("arm_a_frontier_alone",),
+            max_rounds=1,
+            dataset_split="prod_rl_train",
+        )
+    # Even renaming the dict key wrapping a HaloBench target MUST still be blocked
+    with pytest.raises(ValueError, match="Contamination guard"):
+        run_halobench_3arm(
+            targets={"disguised_key": bench_target},
+            evaluator=MockCandidateEvaluator(),
+            frontier_generator=MockFrontierGenerator(),
+            seeds=(42,),
+            arms=("arm_a_frontier_alone",),
+            max_rounds=1,
+            dataset_split="prod_rl_train",
+        )
+
+    # 3. CLI guard: --run-benchmark --dry-run --halobench-suite primary --dataset-split prod_rl_train MUST raise ValueError
+    with pytest.raises(ValueError, match="Contamination guard"):
+        main(
+            [
+                "--run-benchmark",
+                "--dry-run",
+                "--halobench-suite",
+                "primary",
+                "--dataset-split",
+                "prod_rl_train",
+                "--seeds",
+                "42",
+                "--max-rounds",
+                "1",
+                "--out",
+                str(tmp_path / "blocked.json"),
+            ]
+        )
 
 
 if __name__ == "__main__":
