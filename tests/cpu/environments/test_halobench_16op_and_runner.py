@@ -4076,5 +4076,273 @@ def test_legacy_resume_preserves_already_compiled_and_multislot_r0_ledger() -> N
     assert oq["refinement_delta_vs_r0"] == pytest.approx(0.55)
 
 
+def test_run_halobench_3arm_fixed_verification_seed_across_rounds_slots_and_arms(tmp_path: Path) -> None:
+    """Verification seed passed to evaluator.evaluate MUST stay pinned to seed_i across R0/R1/R2 and all slots/arms,
+    while generation sampling seeds still vary across rounds and slots."""
+    target = build_halo_unfused_targets()["inkling2_topk_router"]
+    selected = {target.target_id: target}
+
+    frontier_sampling_seeds: list[int] = []
+    local_sampling_seeds: list[int] = []
+    eval_seeds_seen: list[int] = []
+
+    class _SpyFrontierGen:
+        model = "spy-frontier"
+
+        def generate(
+            self,
+            *,
+            system_prompt: str,
+            user_prompt: str,
+            seed: int,
+            role: str,
+            target: Any,
+        ) -> GenerationResult:
+            frontier_sampling_seeds.append(int(seed))
+            code = f"# frontier_seed={seed}\nclass ModelNew: pass\n"
+            return GenerationResult(
+                text=f"```python\n{code}```",
+                code=code,
+                in_cached=100,
+                in_uncached=50,
+                out_tokens=40,
+                local_tokens=0,
+                latency_s=0.05,
+            )
+
+    class _SpyLocalBatchGen:
+        model_id = "spy-local"
+        adapter_path = None
+
+        def generate(
+            self,
+            *,
+            system_prompt: str,
+            user_prompt: str,
+            seed: int,
+            arm: str,
+            target: Any,
+        ) -> GenerationResult:
+            local_sampling_seeds.append(int(seed))
+            code = f"# local_seed={seed}\nclass ModelNew: pass\n"
+            return GenerationResult(
+                text=f"```python\n{code}```",
+                code=code,
+                in_cached=0,
+                in_uncached=0,
+                out_tokens=0,
+                local_tokens=40,
+                latency_s=0.02,
+            )
+
+        def generate_batch(
+            self,
+            *,
+            system_prompt: str,
+            user_prompts: list[str],
+            seeds: list[int],
+            arm: str,
+            target: Any,
+        ) -> list[GenerationResult]:
+            out: list[GenerationResult] = []
+            for s in seeds:
+                local_sampling_seeds.append(int(s))
+                code = f"# local_batch_seed={s}\nclass ModelNew: pass\n"
+                out.append(
+                    GenerationResult(
+                        text=f"```python\n{code}```",
+                        code=code,
+                        in_cached=0,
+                        in_uncached=0,
+                        out_tokens=0,
+                        local_tokens=40,
+                        latency_s=0.02,
+                    )
+                )
+            return out
+
+    class _SpyEvaluator:
+        def evaluate(
+            self,
+            *,
+            target: Any,
+            candidate_code: str,
+            seed_code: str | None,
+            seed: int,
+            budget: Any,
+            prompt_text: str = "",
+            completion_text: str = "",
+        ) -> EvaluationResult:
+            eval_seeds_seen.append(int(seed))
+            return EvaluationResult(
+                passed_parity=True,
+                speedup=1.25,
+                verify_s=0.01,
+                diagnostic_xml='<diagnostics status="pass"/>',
+            )
+
+    # Multi-slot local path (K=2) across R0, R1, R2 and all 3 arms on seed=42
+    run_halobench_3arm(
+        targets=selected,
+        budget=TIER_A_BUDGET_SPEC,
+        seeds=(42,),
+        arms=ARM_NAMES,
+        frontier_generator=_SpyFrontierGen(),
+        local_ft_generator=_SpyLocalBatchGen(),
+        local_base_generator=_SpyLocalBatchGen(),
+        evaluator=_SpyEvaluator(),
+        max_rounds=3,
+        local_candidates_per_round=2,
+        share_round0_seed=False,
+        trace_jsonl_path=tmp_path / "seed_pin_k2.jsonl",
+        resume=False,
+    )
+    # 3 arms: Arm A has 3 rounds x 1 slot = 3; Arm B/C each have R0 (1) + R1 (2) + R2 (2) = 5 -> total 13 evals
+    assert len(eval_seeds_seen) == 13
+    assert set(eval_seeds_seen) == {42}, f"Verification seed drifted across rounds/slots/arms: {eval_seeds_seen}"
+    # Sampling seeds MUST still vary across rounds & slots for diversity
+    assert len(set(frontier_sampling_seeds)) >= 3
+    assert len(set(local_sampling_seeds)) >= 4
+    assert 42016 in local_sampling_seeds and 42017 in local_sampling_seeds
+    assert 42032 in local_sampling_seeds and 42033 in local_sampling_seeds
+
+    # Single-slot local path (K=1) on seed=43
+    eval_seeds_seen.clear()
+    frontier_sampling_seeds.clear()
+    local_sampling_seeds.clear()
+    run_halobench_3arm(
+        targets=selected,
+        budget=TIER_A_BUDGET_SPEC,
+        seeds=(43,),
+        arms=ARM_NAMES,
+        frontier_generator=_SpyFrontierGen(),
+        local_ft_generator=_SpyLocalBatchGen(),
+        local_base_generator=_SpyLocalBatchGen(),
+        evaluator=_SpyEvaluator(),
+        max_rounds=3,
+        local_candidates_per_round=1,
+        share_round0_seed=False,
+        trace_jsonl_path=tmp_path / "seed_pin_k1.jsonl",
+        resume=False,
+    )
+    assert len(eval_seeds_seen) == 9
+    assert set(eval_seeds_seen) == {43}, f"Verification seed drifted in K=1 mode: {eval_seeds_seen}"
+    assert len(set(local_sampling_seeds)) >= 2
+
+
+def test_zygote_evaluator_defaults_require_backward_in_tier2_true() -> None:
+    """ZygoteCandidateEvaluator and CLI must default to require_backward_in_tier2=True and forward it to verify_tiered."""
+    sig = inspect.signature(ZygoteCandidateEvaluator.__init__)
+    assert sig.parameters["require_backward_in_tier2"].default is True
+
+    verify_calls: list[dict[str, Any]] = []
+
+    class _SpyPool:
+        def verify_tiered(
+            self,
+            *,
+            require_backward_in_tier2: bool = False,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            verify_calls.append({"require_backward_in_tier2": require_backward_in_tier2, "diff_mode": kwargs.get("diff_mode")})
+            return {"passed": True, "tier2": {"speedup_vs_baseline": 1.5}}
+
+    target = build_halo_unfused_targets()["inkling2_topk_router"]
+    assert target.diff_mode == "differentiable_fb"
+
+    ev_default = ZygoteCandidateEvaluator(_SpyPool())
+    assert ev_default.require_backward_in_tier2 is True
+    ev_default.evaluate(
+        target=target,
+        candidate_code="class ModelNew: pass",
+        seed_code=None,
+        seed=42,
+        budget=TIER_A_BUDGET_SPEC,
+    )
+    assert verify_calls[-1]["require_backward_in_tier2"] is True
+    assert verify_calls[-1]["diff_mode"] == "differentiable_fb"
+
+    assert parse_args(["--run-benchmark"]).require_backward_in_tier2 is True
+    assert parse_args(["--run-benchmark", "--require-backward-in-tier2"]).require_backward_in_tier2 is True
+    assert parse_args(["--run-benchmark", "--no-require-backward-in-tier2"]).require_backward_in_tier2 is False
+
+
+def test_tier_b_ab_benchmark_dry_run_produces_valid_json_and_markdown(tmp_path: Path) -> None:
+    """tier_b_ab_benchmark.py --dry-run must validate CLI, gates, and write valid JSON + Markdown reports on CPU."""
+    from scripts.environments.evaluation import tier_b_ab_benchmark  # noqa: PLC0415
+
+    out_json = tmp_path / "tier_b_ab.json"
+    out_md = tmp_path / "tier_b_ab.md"
+    rc = tier_b_ab_benchmark.main([
+        "--mode",
+        "all",
+        "--dry-run",
+        "--point",
+        "4096x1",
+        "--repeats",
+        "3",
+        "--sft-steps",
+        "10",
+        "--out-json",
+        str(out_json),
+        "--out-md",
+        str(out_md),
+    ])
+    assert rc == 0
+    assert out_json.is_file()
+    assert out_md.is_file()
+
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    assert report["dry_run"] is True
+    assert report["all_passed"] is True
+    assert report["mode"] == "all"
+    assert set(report["sections"].keys()) == {"micro", "sdpo", "decode", "sft"}
+
+    micro = report["sections"]["micro"]
+    assert [r["M"] for r in micro["router"]] == [1, 16, 4096]
+    assert micro["router_heavy_tail_42017"]["seed"] == 42017
+    assert micro["router_heavy_tail_42017"]["index_set_flips"] == 0
+    assert {d["divergence"] for d in micro["distillation_divergences"]} == {"reverse_kl", "generalized_jsd"}
+    assert all(d["V"] == 200058 and d["R"] == 256 for d in micro["distillation_divergences"])
+
+    sdpo = report["sections"]["sdpo"]
+    assert sdpo["passed"] is True
+    assert {d["loss_fn"] for d in sdpo["divergences"]} == {"reverse_kl_loss", "generalized_jsd_loss"}
+
+    decode = report["sections"]["decode"]
+    assert decode["passed"] is True
+    assert decode["parity"]["token_match_rate_pct"] == pytest.approx(100.0)
+
+    sft = report["sections"]["sft"]
+    assert sft["point"] == "4096x1"
+    assert sft["repeats"] == 3
+    assert sft["judging_gates_passed"] is True
+    assert sft["gates"]["batch_digests_exact_match"]["passed"] is True
+    assert sft["gates"]["step1_loss_drift"]["passed"] is True
+    assert sft["gates"]["loss_mean_drift"]["passed"] is True
+
+    md_text = out_md.read_text(encoding="utf-8")
+    assert "HALO_FUSED_TOPK_ROUTER" in md_text
+    assert "HALO_FUSED_DISTILLATION_DIVERGENCES" in md_text
+    assert "seed=42017" in md_text
+    assert "4096x1" in md_text
+    assert "PASS" in md_text
+
+    # Verify Tier-B SFT gate logic catches digest mismatch & loss drift violations
+    bad_sft = tier_b_ab_benchmark.evaluate_sft_tier_b_gates(
+        [{"rate_tok_s_gpu": 5000.0, "step1_loss": 2.0, "loss_mean": 1.5, "batch_digests_sha256": "aaa"}],
+        [{"rate_tok_s_gpu": 5100.0, "step1_loss": 2.05, "loss_mean": 1.52, "batch_digests_sha256": "bbb"}],
+    )
+    assert bad_sft["judging_gates_passed"] is False
+    assert bad_sft["gates"]["batch_digests_exact_match"]["passed"] is False
+    assert bad_sft["gates"]["step1_loss_drift"]["passed"] is False
+    assert bad_sft["gates"]["loss_mean_drift"]["passed"] is False
+
+    # Verify decode token parity helper catches single-token mismatch
+    bad_dec = tier_b_ab_benchmark.compare_decode_token_sequences([[1, 2, 3, 4]], [[1, 2, 99, 4]])
+    assert bad_dec["passed"] is False
+    assert bad_dec["token_match_rate_pct"] == pytest.approx(75.0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

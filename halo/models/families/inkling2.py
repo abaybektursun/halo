@@ -16,6 +16,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.kernels.block_attn_residual import fused_block_attention_residual
 from halo.kernels.fused_glu import SoftcappedSwiGLUCombine, fused_glu_enabled
+from halo.kernels.inkling2_topk_router import fused_sigmoid_topk_renormalize
 from halo.kernels.message_gate import fused_dual_rmsnorm_cat, fused_message_gate_enabled, fused_tanh_gate_mix
 from halo.kernels.short_conv import fused_short_conv_enabled, triton_short_conv
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
@@ -39,11 +40,25 @@ _RESTARTS_ATTR = "_inkling2_restarts"
 _SEQ_IDX_ATTR = "_inkling2_seq_idx"
 
 
+def _is_sigmoid_score_fn(score_fn: object) -> bool:
+    """True for ``torch.sigmoid``, ``F.sigmoid``, and ``ACT2FN["sigmoid"]`` (``nn.Sigmoid``)."""
+    return score_fn is torch.sigmoid or score_fn is F.sigmoid or type(score_fn) is nn.Sigmoid
+
+
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The upstream router matmuls fp32 hidden states against a weight transformers pins to fp32; the toolkit trains
     that weight at the run dtype (FSDP2 takes one dtype per shard group), so it is upcast at use."""
     flat = hidden_states.float().reshape(-1, self.hidden_dim)
     logits = F.linear(flat, self.weight.float())
+    if _is_sigmoid_score_fn(self.score_fn) and logits.is_cuda:
+        weights, indices = fused_sigmoid_topk_renormalize(
+            logits,
+            self.e_score_correction_bias,
+            self.top_k,
+            self.routed_scaling_factor,
+            eps=_TOPK_WEIGHT_NORM_EPS,
+        )
+        return logits, weights, indices
     scores = self.score_fn(logits)
     indices = torch.topk(scores + self.e_score_correction_bias, self.top_k, dim=-1, sorted=False).indices
     weights = scores.gather(1, indices)

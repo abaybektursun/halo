@@ -11,6 +11,11 @@ from typing import Any
 import torch
 from torch.nn.functional import cosine_similarity, cross_entropy, log_softmax, mse_loss
 
+from halo.kernels.distillation_divergences import (
+    fused_distillation_divergences_enabled,
+    fused_generalized_jsd_vocab_sum,
+    fused_reverse_kl_vocab_sum,
+)
 from halo.kernels.logprobs import (
     LABEL_IGNORE_INDEX,
     at_least_fp32,
@@ -365,6 +370,23 @@ def _vocab_summed_divergence(
     temperature: float,
     hard_labels: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if student.is_cuda and teacher.is_cuda and fused_distillation_divergences_enabled():
+        if loss_fn is reverse_kl_loss:
+            return fused_reverse_kl_vocab_sum(student, teacher, temperature=temperature)
+        if loss_fn is generalized_jsd_loss:
+            return fused_generalized_jsd_vocab_sum(student, teacher, temperature=temperature, beta=0.5)
+        if (
+            isinstance(loss_fn, functools.partial)
+            and loss_fn.func is generalized_jsd_loss
+            and not loss_fn.args
+            and set(loss_fn.keywords) <= {"jsd_beta"}
+        ):
+            return fused_generalized_jsd_vocab_sum(
+                student,
+                teacher,
+                temperature=temperature,
+                beta=loss_fn.keywords.get("jsd_beta", 0.5),
+            )
     loss = call_divergence(loss_fn, student, teacher, temperature, hard_labels)
     return loss.sum(-1) if loss.dim() == student.dim() else loss
 
