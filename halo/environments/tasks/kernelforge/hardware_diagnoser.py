@@ -466,8 +466,10 @@ def diagnose_kernel_deterministic(
             f"- HIGH REGISTER PRESSURE (max_regs={ev['n_regs_max']}{occ_str}): Shrink BLOCK tile size or `num_stages` "
             f"to cut register pressure and raise SM occupancy on {target_arch}."
         )
-    elif (not ast_info["uses_tl_dot"]) and (
-        (ev["min_occupancy"] is not None and ev["min_occupancy"] < 0.60) or ev["n_regs_max"] >= 64
+    elif (
+        (not ast_info["uses_tl_dot"])
+        and ev["speedup"] < 1.05
+        and ((ev["min_occupancy"] is not None and ev["min_occupancy"] < 0.60) or ev["n_regs_max"] >= 64)
     ):
         bullets.append(
             f"- LOW OCCUPANCY / 2D TILE PRESSURE (max_regs={ev['n_regs_max']}{occ_str}{smem_str}): For memory-bound "

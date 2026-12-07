@@ -163,6 +163,21 @@ def test_diagnose_evaluation_result_and_xml_fallback() -> None:
     assert "LOW OCCUPANCY / 2D TILE PRESSURE" in diag_occ
     assert "occ=0.44" in diag_occ
 
+    # Must NOT fire on already-fast (>=1.05x) 0-spill kernels relying on register-resident ILP!
+    ev_fast_occ = EvaluationResult(
+        passed_parity=True,
+        speedup=1.38,
+        n_spills=0,
+        vec4_load_ratio=1.0,
+        cand_ms=0.20,
+        compile_ms=0.276,
+        raw_verify_summary={
+            "kernels_metadata": [{"n_regs": 77, "n_spills": 0, "occupancy": {"theoretical_occupancy": 0.375}}]
+        },
+    )
+    diag_fast_occ = diagnose_kernel_deterministic(code, ev_fast_occ, target_arch="SM100")
+    assert "LOW OCCUPANCY / 2D TILE PRESSURE" not in diag_fast_occ
+
     diag_meta = diagnose_kernel_deterministic(
         code, {"passed": False, "error": "ValueError: Conflicting meta-parameters: BLOCK"}
     )
