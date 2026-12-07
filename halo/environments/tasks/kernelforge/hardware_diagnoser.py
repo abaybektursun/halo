@@ -22,13 +22,15 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 _DO_NOT_SPEC_RE = re.compile(r"do_not_specialize\s*=\s*[\[\(\{]([^\]\)\}]+)[\]\)\}]")
-_BAD_TRITON3_API_RE = re.compile(r"\btl\.(?:math\.(?:expm1|log1p|exp2|tanh)|tanh|relu|logaddexp)\b")
+_BAD_TRITON3_API_RE = re.compile(r"\btl\.(?:math\.(?:expm1|log1p|exp2|rsqrt|tanh)|tanh|relu|logaddexp)\b")
 _INNER_DIM_NAMES = frozenset({"n", "v", "d", "h", "k", "c", "dim", "cols", "vocab", "hidden", "n_cols", "d_model"})
 _XML_SPILLS_RE = re.compile(r"(?:n_?spills|register_spills)\s*=\s*['\"]?(\d+)['\"]?", re.IGNORECASE)
 _XML_VEC4_RE = re.compile(r"vec4(?:_load)?_ratio\s*=\s*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?", re.IGNORECASE)
 _XML_REGS_RE = re.compile(r"(?:n_?regs|registers)\s*=\s*['\"]?(\d+)['\"]?", re.IGNORECASE)
 _XML_OCC_RE = re.compile(r"(?:theoretical_)?occupancy\s*=\s*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?", re.IGNORECASE)
 _XML_SMEM_RE = re.compile(r"shared_bytes\s*=\s*['\"]?(\d+)['\"]?", re.IGNORECASE)
+_XML_WGMMA_RE = re.compile(r"\bwgmma(?:_count)?\s*=\s*['\"]?(\d+)['\"]?", re.IGNORECASE)
+_XML_MMA_SYNC_RE = re.compile(r"\bmma(?:_sync)?(?:_count)?\s*=\s*['\"]?(\d+)['\"]?", re.IGNORECASE)
 _XML_CAND_MS_RE = re.compile(r"(?:cand|candidate)_ms\s*=\s*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?", re.IGNORECASE)
 _XML_COMP_MS_RE = re.compile(r"(?:comp|compile|baseline)_ms\s*=\s*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?", re.IGNORECASE)
 
@@ -76,6 +78,9 @@ def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
             "n_regs_max": 0,
             "min_occupancy": None,
             "max_shared_bytes": 0,
+            "wgmma_count": 0,
+            "mma_sync_count": 0,
+            "has_wgmma_metric": False,
             "n_compiled_kernels": 0,
             "triton_executed": True,
             "ast_passed": True,
@@ -137,6 +142,11 @@ def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
     max_shared_bytes = int(_extract_attr_or_key(eval_dict_or_obj, "max_shared_bytes", "shared_bytes", default=0) or 0)
     raw_occ = _extract_attr_or_key(eval_dict_or_obj, "min_occupancy", "theoretical_occupancy", "occupancy", default=None)
     min_occupancy = _extract_occupancy_float(raw_occ)
+    raw_wgmma = _extract_attr_or_key(eval_dict_or_obj, "wgmma_count", default=None)
+    raw_mma = _extract_attr_or_key(eval_dict_or_obj, "mma_sync_count", default=None)
+    wgmma_count = int(raw_wgmma) if raw_wgmma is not None else 0
+    mma_sync_count = int(raw_mma) if raw_mma is not None else 0
+    has_wgmma_metric = (raw_wgmma is not None) or (raw_mma is not None)
     if kms:
         n_spills = sum(int(km.get("n_spills", 0) or 0) for km in kms if isinstance(km, Mapping))
         regs_list = [int(km.get("n_regs", 0) or 0) for km in kms if isinstance(km, Mapping)]
@@ -156,6 +166,30 @@ def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
         ]
         if occ_list:
             min_occupancy = min(occ_list) if min_occupancy is None else min(min_occupancy, min(occ_list))
+        wgmma_vals = [
+            int((km.get("ptx") or {}).get("wgmma_count", km.get("wgmma_count", 0)) or 0)
+            for km in kms
+            if isinstance(km, Mapping)
+            and (
+                (isinstance(km.get("ptx"), Mapping) and "wgmma_count" in km["ptx"])
+                or "wgmma_count" in km
+            )
+        ]
+        if wgmma_vals:
+            wgmma_count = max(wgmma_count, sum(wgmma_vals))
+            has_wgmma_metric = True
+        mma_vals = [
+            int((km.get("ptx") or {}).get("mma_sync_count", km.get("mma_sync_count", 0)) or 0)
+            for km in kms
+            if isinstance(km, Mapping)
+            and (
+                (isinstance(km.get("ptx"), Mapping) and "mma_sync_count" in km["ptx"])
+                or "mma_sync_count" in km
+            )
+        ]
+        if mma_vals:
+            mma_sync_count = max(mma_sync_count, sum(mma_vals))
+            has_wgmma_metric = True
         vec_vals = [
             float((km.get("ptx") or {}).get("vec4_load_ratio", 0.0) or 0.0)
             for km in kms
@@ -201,6 +235,15 @@ def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
             m_sm = _XML_SMEM_RE.findall(diag_xml_raw)
             if m_sm:
                 max_shared_bytes = max(int(x) for x in m_sm)
+        if not has_wgmma_metric:
+            m_wg = _XML_WGMMA_RE.findall(diag_xml_raw)
+            if m_wg:
+                wgmma_count = sum(int(x) for x in m_wg)
+                has_wgmma_metric = True
+            m_mm = _XML_MMA_SYNC_RE.findall(diag_xml_raw)
+            if m_mm:
+                mma_sync_count = sum(int(x) for x in m_mm)
+                has_wgmma_metric = True
         if cand_ms_f is None:
             m_cm = _XML_CAND_MS_RE.search(diag_xml_raw)
             if m_cm and float(m_cm.group(1)) > 0.0:
@@ -254,6 +297,9 @@ def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
         "n_regs_max": n_regs_max,
         "min_occupancy": min_occupancy,
         "max_shared_bytes": max_shared_bytes,
+        "wgmma_count": wgmma_count,
+        "mma_sync_count": mma_sync_count,
+        "has_wgmma_metric": has_wgmma_metric,
         "n_compiled_kernels": n_compiled_kernels,
         "triton_executed": triton_executed,
         "ast_passed": ast_passed,
@@ -268,6 +314,81 @@ def _decorator_name(dec: ast.AST) -> str:
     if isinstance(node, ast.Name):
         return node.id
     return ""
+
+
+def _attr_chain(node: ast.AST) -> list[str]:
+    parts: list[str] = []
+    cur: ast.AST | None = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+    parts.reverse()
+    return parts
+
+
+def _is_constexpr_annotation(ann: ast.AST | None, tl_aliases: set[str]) -> bool:
+    if ann is None:
+        return False
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        parts = [p.strip() for p in ann.value.strip().split(".") if p.strip()]
+    else:
+        parts = _attr_chain(ann)
+    return (len(parts) == 2 and parts[0] in tl_aliases and parts[1] == "constexpr") or parts in (
+        ["constexpr"],
+        ["triton", "language", "constexpr"],
+    )
+
+
+def _is_constexpr_call(val: ast.AST | None, tl_aliases: set[str]) -> bool:
+    if not isinstance(val, ast.Call):
+        return False
+    parts = _attr_chain(val.func)
+    return (len(parts) == 2 and parts[0] in tl_aliases and parts[1] == "constexpr") or parts in (
+        ["constexpr"],
+        ["triton", "language", "constexpr"],
+    )
+
+
+def _collect_target_names(target: ast.AST, out: set[str]) -> None:
+    if isinstance(target, ast.Name):
+        out.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _collect_target_names(elt, out)
+    elif isinstance(target, ast.Starred):
+        _collect_target_names(target.value, out)
+
+
+def _collect_local_bindings(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    locals_set: set[str] = set()
+    for arg in (
+        list(fn_node.args.posonlyargs)
+        + list(fn_node.args.args)
+        + list(fn_node.args.kwonlyargs)
+        + ([fn_node.args.vararg] if fn_node.args.vararg else [])
+        + ([fn_node.args.kwarg] if fn_node.args.kwarg else [])
+    ):
+        locals_set.add(arg.arg)
+    for sub in ast.walk(fn_node):
+        if isinstance(sub, ast.Assign):
+            for tgt in sub.targets:
+                _collect_target_names(tgt, locals_set)
+        elif isinstance(sub, (ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+            _collect_target_names(sub.target, locals_set)
+        elif isinstance(sub, (ast.With, ast.AsyncWith)):
+            for item in sub.items:
+                if item.optional_vars is not None:
+                    _collect_target_names(item.optional_vars, locals_set)
+        elif isinstance(sub, ast.ExceptHandler) and sub.name:
+            locals_set.add(sub.name)
+        elif isinstance(sub, ast.comprehension):
+            _collect_target_names(sub.target, locals_set)
+        elif isinstance(sub, (ast.Import, ast.ImportFrom)):
+            for alias in sub.names:
+                locals_set.add(alias.asname or alias.name.split(".")[0])
+    return locals_set
 
 
 def inspect_triton_ast(code: str) -> dict[str, Any]:
@@ -288,6 +409,8 @@ def inspect_triton_ast(code: str) -> dict[str, Any]:
         "fwd_reduction_loops": 0,
         "uses_tl_dot": False,
         "bad_triton3_apis": [],
+        "bad_tl_clamp_calls": [],
+        "non_constexpr_jit_globals": [],
     }
     if info["empty"]:
         info["likely_truncated"] = True
@@ -317,6 +440,41 @@ def inspect_triton_ast(code: str) -> dict[str, Any]:
         info["do_not_specialize_args"] = dns_args
         return info
 
+    tl_aliases: set[str] = {"tl"}
+    non_constexpr_globals: set[str] = set()
+    constexpr_globals: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.name == "triton.language" and alias.asname:
+                    tl_aliases.add(alias.asname)
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.module == "triton":
+                for alias in stmt.names:
+                    if alias.name == "language":
+                        tl_aliases.add(alias.asname or "language")
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            gname = stmt.target.id
+            if not gname.startswith("__"):
+                if _is_constexpr_annotation(stmt.annotation, tl_aliases) or _is_constexpr_call(stmt.value, tl_aliases):
+                    constexpr_globals.add(gname)
+                    non_constexpr_globals.discard(gname)
+                else:
+                    non_constexpr_globals.add(gname)
+        elif isinstance(stmt, ast.Assign):
+            is_ce = _is_constexpr_call(stmt.value, tl_aliases)
+            names: set[str] = set()
+            for tgt in stmt.targets:
+                _collect_target_names(tgt, names)
+            for gname in names:
+                if gname.startswith("__"):
+                    continue
+                if is_ce:
+                    constexpr_globals.add(gname)
+                    non_constexpr_globals.discard(gname)
+                elif gname not in constexpr_globals:
+                    non_constexpr_globals.add(gname)
+
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and node.name == "ModelNew":
             info["has_model_new"] = True
@@ -325,6 +483,8 @@ def inspect_triton_ast(code: str) -> dict[str, Any]:
     fwd_red_loops = 0
     n_launches = 0
     has_collapse_loop = False
+    bad_tl_clamp_calls: list[str] = []
+    non_constexpr_jit_globals: list[str] = []
 
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -345,6 +505,31 @@ def inspect_triton_ast(code: str) -> dict[str, Any]:
                                     and elt.value not in dns_args
                                 ):
                                     dns_args.append(elt.value)
+            local_bindings = _collect_local_bindings(node)
+            for body_stmt in node.body:
+                for sub in ast.walk(body_stmt):
+                    if isinstance(sub, ast.Call):
+                        parts = _attr_chain(sub.func)
+                        is_tl_clamp = (
+                            (len(parts) == 2 and parts[0] in tl_aliases and parts[1] == "clamp")
+                            or parts == ["triton", "language", "clamp"]
+                        )
+                        if is_tl_clamp:
+                            has_star = any(isinstance(a, ast.Starred) for a in sub.args) or any(
+                                kw.arg is None for kw in sub.keywords
+                            )
+                            if not has_star and (len(sub.args) + len(sub.keywords)) < 3:
+                                call_s = ast.unparse(sub)
+                                if call_s not in bad_tl_clamp_calls:
+                                    bad_tl_clamp_calls.append(call_s)
+                    elif (
+                        isinstance(sub, ast.Name)
+                        and isinstance(sub.ctx, ast.Load)
+                        and sub.id in non_constexpr_globals
+                        and sub.id not in local_bindings
+                        and sub.id not in non_constexpr_jit_globals
+                    ):
+                        non_constexpr_jit_globals.append(sub.id)
             for_nodes = [sub for sub in ast.walk(node) if isinstance(sub, ast.For)]
             is_bwd = ("bwd" in node.name.lower()) or ("backward" in node.name.lower())
             if not is_bwd:
@@ -371,6 +556,8 @@ def inspect_triton_ast(code: str) -> dict[str, Any]:
     info["do_not_specialize_args"] = dns_args
     info["has_python_collapse_loop"] = has_collapse_loop
     info["fwd_reduction_loops"] = fwd_red_loops
+    info["bad_tl_clamp_calls"] = bad_tl_clamp_calls
+    info["non_constexpr_jit_globals"] = sorted(non_constexpr_jit_globals)
     return info
 
 
@@ -393,6 +580,11 @@ def diagnose_kernel_deterministic(
     regs_str = f" | max_regs={ev['n_regs_max']}" if ev["n_regs_max"] > 0 else ""
     occ_str = f" | occ={ev['min_occupancy']:.2f}" if ev["min_occupancy"] is not None else ""
     smem_str = f" | smem={ev['max_shared_bytes']}B" if ev["max_shared_bytes"] > 0 else ""
+    wgmma_str = (
+        f" | wgmma={ev['wgmma_count']}"
+        if (ast_info["uses_tl_dot"] and ev["has_wgmma_metric"])
+        else ""
+    )
 
     bullets: list[str] = []
     if not ev["passed"]:
@@ -440,9 +632,22 @@ def diagnose_kernel_deterministic(
         if ast_info["bad_triton3_apis"]:
             bullets.append(
                 f"- INVALID TRITON 3.x API ({ast_info['bad_triton3_apis']}): Replace `tl.math.expm1`/`tl.math.log1p` "
-                "with `tl.extra.cuda.libdevice.expm1`/`log1p`, `tl.math.exp2` with `tl.exp2`, `tl.logaddexp(a, b)` "
-                "with `m = tl.maximum(a, b); m + tl.log(tl.exp(a - m) + tl.exp(b - m))`, `tl.tanh` with "
-                "`2.0 * tl.sigmoid(2.0 * x) - 1.0`, and `tl.relu` with `tl.maximum(x, 0.0)`."
+                "with `tl.extra.cuda.libdevice.expm1`/`log1p`, `tl.math.exp2` with `tl.exp2`, `tl.math.rsqrt` with "
+                "`tl.rsqrt`, `tl.logaddexp(a, b)` with `m = tl.maximum(a, b); m + tl.extra.cuda.libdevice.log1p("
+                "tl.exp(-tl.abs(a - b)))`, `tl.tanh` with `2.0 * tl.sigmoid(2.0 * x) - 1.0`, and `tl.relu` with "
+                "`tl.maximum(x, 0.0)`."
+            )
+        if ast_info["bad_tl_clamp_calls"]:
+            bullets.append(
+                f"- INVALID 2-ARG `tl.clamp` ({ast_info['bad_tl_clamp_calls'][:2]}): Triton 3.x `tl.clamp(x, min, max)` "
+                "requires all 3 arguments; use `tl.maximum(x, a)` for lower-bound clamping or `tl.minimum(x, b)` for "
+                "upper-bound clamping."
+            )
+        if ast_info["non_constexpr_jit_globals"]:
+            bullets.append(
+                f"- NON-CONSTEXPR MODULE GLOBAL IN `@triton.jit` ({ast_info['non_constexpr_jit_globals']}): "
+                "Pass constants as `: tl.constexpr` kernel parameters or define them with `tl.constexpr(...)` "
+                "instead of referencing plain module globals inside `@triton.jit`."
             )
         if ast_info["do_not_specialize_args"]:
             bullets.append(
@@ -453,7 +658,7 @@ def diagnose_kernel_deterministic(
 
     header = (
         f"STATUS: PASS | speedup={ev['speedup']:.4f}x vs torch.compile{timing_str} "
-        f"| spills={ev['n_spills']} | vec4_load_ratio={vec4_str}{regs_str}{occ_str}{smem_str}"
+        f"| spills={ev['n_spills']} | vec4_load_ratio={vec4_str}{regs_str}{occ_str}{smem_str}{wgmma_str}"
     )
 
     if ev["n_spills"] > 0:
@@ -475,6 +680,18 @@ def diagnose_kernel_deterministic(
             f"- LOW OCCUPANCY / 2D TILE PRESSURE (max_regs={ev['n_regs_max']}{occ_str}{smem_str}): For memory-bound "
             "row/reduction/gating kernels, replace 2D `[BLOCK_R, BLOCK_D]` tiles with a 1D `BLOCK_D` row-loop "
             f"targeting `n_regs <= 32`, `smem = 0B`, and `occupancy -> 1.00` on {target_arch}."
+        )
+
+    if (
+        ast_info["uses_tl_dot"]
+        and target_arch.upper() in ("SM90", "SM100")
+        and ev["has_wgmma_metric"]
+        and ev["wgmma_count"] == 0
+    ):
+        bullets.append(
+            f"- MISSING TENSOR CORE WGMMA (wgmma=0, mma_sync={ev['mma_sync_count']} on {target_arch}): "
+            "`tl.dot` fell back to slow `mma.sync`; enforce `BLOCK_M >= 64`, `BLOCK_N >= 64`, `BLOCK_K >= 32`, "
+            "and `num_warps >= 4` so Hopper/Blackwell emits `wgmma.mma_async` / `tcgen05`."
         )
 
     dns_args = ast_info["do_not_specialize_args"]

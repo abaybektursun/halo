@@ -2372,6 +2372,11 @@ class EvaluationResult:
     speedup_vs_halo_default: float | None = None
     speedup_vs_halo_best: float | None = None
     already_compiled_in_base: bool = False
+    n_regs_max: int = 0
+    min_occupancy: float | None = None
+    max_shared_bytes: int = 0
+    wgmma_count: int | None = None
+    mma_sync_count: int | None = None
 
 
 class FrontierCandidateGenerator(Protocol):
@@ -3014,6 +3019,7 @@ class LocalInklingCandidateGenerator:
         compile_decode_mode: str | None = None,
         think_cap: int | None = 256,
         suppress_tool_calls: bool = True,
+        force_python_code_fence: bool = False,
         use_base_via_disable_adapter: bool = False,
         shared_from: LocalInklingCandidateGenerator | None = None,
         loader_fn: Callable[..., tuple[Any, Any]] | None = None,
@@ -3032,6 +3038,7 @@ class LocalInklingCandidateGenerator:
         self.compile_decode_mode = compile_decode_mode
         self.think_cap = int(think_cap) if think_cap is not None and int(think_cap) > 0 else None
         self.suppress_tool_calls = bool(suppress_tool_calls)
+        self.force_python_code_fence = bool(force_python_code_fence)
         self.use_base_via_disable_adapter = bool(use_base_via_disable_adapter)
         self.shared_from = shared_from
         self._loader_fn = loader_fn
@@ -3080,15 +3087,19 @@ class LocalInklingCandidateGenerator:
                 gen_params = inspect.signature(gen_cls).parameters
                 has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in gen_params.values())
                 accepts_suppress = "suppress_tool_calls" in gen_params or has_varkw
+                accepts_force_code_fence = "force_python_code_fence" in gen_params or has_varkw
                 accepts_compile_buckets = (
                     ("compile_bucket_sizes" in gen_params and "compile_prompt_bucket_sizes" in gen_params)
                     or has_varkw
                 )
             except (TypeError, ValueError):
                 accepts_suppress = True
+                accepts_force_code_fence = False
                 accepts_compile_buckets = False
             if accepts_suppress:
                 gen_kwargs["suppress_tool_calls"] = self.suppress_tool_calls
+            if accepts_force_code_fence and self.force_python_code_fence:
+                gen_kwargs["force_python_code_fence"] = True
             if self.compile_decode_mode and accepts_compile_buckets:
                 # Pad prompts up to 8192 (bounded by max_cache_len - max_tokens) into one fixed compile bucket so
                 # warmup compiles the exact Inductor StaticCache graph reused across long F+B targets without recompiles.
@@ -3537,6 +3548,28 @@ class _ZygoteTelemetry:
     already_compiled_in_base: bool
     diagnostic_xml: str
     failure_boundary: str
+    n_regs_max: int = 0
+    min_occupancy: float | None = None
+    max_shared_bytes: int = 0
+    wgmma_count: int | None = None
+    mma_sync_count: int | None = None
+
+
+def _extract_occupancy_float(val: Any) -> float | None:
+    if isinstance(val, Mapping):
+        for k in ("theoretical_occupancy", "occupancy", "achieved_occupancy"):
+            sub = val.get(k)
+            if isinstance(sub, (int, float)):
+                return float(sub)
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        try:
+            return float(val)
+        except ValueError:
+            return None
+    return None
 
 
 def _extract_zygote_telemetry(
@@ -3663,14 +3696,71 @@ def _extract_zygote_telemetry(
         hbm_saved_gib = 0.0
 
     kernels_meta = res.get("kernels_metadata") if isinstance(res.get("kernels_metadata"), Sequence) else ()
+    if not kernels_meta and isinstance(t2_res.get("kernels_metadata"), Sequence):
+        kernels_meta = t2_res["kernels_metadata"]
+    n_regs_max = int(res.get("n_regs_max", t2_res.get("n_regs_max", 0)) or 0)
+    max_shared_bytes = int(
+        res.get("max_shared_bytes", res.get("shared_bytes", t2_res.get("max_shared_bytes", 0))) or 0
+    )
+    min_occupancy = _extract_occupancy_float(
+        res.get(
+            "min_occupancy",
+            res.get("theoretical_occupancy", res.get("occupancy", t2_res.get("min_occupancy"))),
+        )
+    )
+    raw_wgmma = res.get("wgmma_count", t2_res.get("wgmma_count"))
+    raw_mma = res.get("mma_sync_count", t2_res.get("mma_sync_count"))
+    wgmma_count: int | None = int(raw_wgmma) if raw_wgmma is not None else None
+    mma_sync_count: int | None = int(raw_mma) if raw_mma is not None else None
     if kernels_meta:
         n_spills = sum(int(km.get("n_spills", 0) or 0) for km in kernels_meta if isinstance(km, Mapping))
+        regs_vals = [int(km.get("n_regs", 0) or 0) for km in kernels_meta if isinstance(km, Mapping)]
+        if regs_vals:
+            n_regs_max = max(n_regs_max, max(regs_vals))
+        smem_vals = [
+            int(km.get("shared_bytes", km.get("shared", 0)) or 0)
+            for km in kernels_meta
+            if isinstance(km, Mapping)
+        ]
+        if smem_vals:
+            max_shared_bytes = max(max_shared_bytes, max(smem_vals))
+        occ_vals = [
+            occ_v
+            for km in kernels_meta
+            if isinstance(km, Mapping)
+            for occ_v in (_extract_occupancy_float(km.get("theoretical_occupancy", km.get("occupancy"))),)
+            if occ_v is not None
+        ]
+        if occ_vals:
+            min_occupancy = min(occ_vals) if min_occupancy is None else min(min_occupancy, min(occ_vals))
         vec_vals = [
             float((km.get("ptx") or {}).get("vec4_load_ratio", 0.0) or 0.0)
             for km in kernels_meta
             if isinstance(km, Mapping) and isinstance(km.get("ptx"), Mapping)
         ]
         vec4_load_ratio = min(vec_vals) if vec_vals else 0.0
+        wgmma_vals = [
+            int((km.get("ptx") or {}).get("wgmma_count", km.get("wgmma_count", 0)) or 0)
+            for km in kernels_meta
+            if isinstance(km, Mapping)
+            and (
+                (isinstance(km.get("ptx"), Mapping) and "wgmma_count" in km["ptx"])
+                or "wgmma_count" in km
+            )
+        ]
+        if wgmma_vals:
+            wgmma_count = max(wgmma_count or 0, sum(wgmma_vals))
+        mma_vals = [
+            int((km.get("ptx") or {}).get("mma_sync_count", km.get("mma_sync_count", 0)) or 0)
+            for km in kernels_meta
+            if isinstance(km, Mapping)
+            and (
+                (isinstance(km.get("ptx"), Mapping) and "mma_sync_count" in km["ptx"])
+                or "mma_sync_count" in km
+            )
+        ]
+        if mma_vals:
+            mma_sync_count = max(mma_sync_count or 0, sum(mma_vals))
     else:
         n_spills = int(res.get("n_spills", t2_res.get("n_spills", 0)) or 0)
         vec4_load_ratio = float(res.get("vec4_load_ratio", t2_res.get("vec4_load_ratio", 0.0)) or 0.0)
@@ -3737,11 +3827,34 @@ def _extract_zygote_telemetry(
             diag_lines.append(
                 f"timing_ms: candidate={cand_ms:.4f} compile={compile_ms:.4f} speedup_vs_compile={speedup:.3f}x"
             )
-        if n_spills > 0 or vec4_load_ratio > 0.0 or cand_hbm_gib > 0.0 or hbm_saved_gib > 0.0:
-            diag_lines.append(
-                f"telemetry: spills={n_spills} vec4_ratio={vec4_load_ratio:.3f} "
-                f"cand_hbm_gib={cand_hbm_gib:.4f} hbm_saved_gib={hbm_saved_gib:.4f}"
-            )
+        if (
+            n_spills > 0
+            or vec4_load_ratio > 0.0
+            or cand_hbm_gib > 0.0
+            or hbm_saved_gib > 0.0
+            or n_regs_max > 0
+            or min_occupancy is not None
+            or max_shared_bytes > 0
+            or wgmma_count is not None
+            or mma_sync_count is not None
+        ):
+            telem_parts = [
+                f"spills={n_spills}",
+                f"vec4_ratio={vec4_load_ratio:.3f}",
+                f"cand_hbm_gib={cand_hbm_gib:.4f}",
+                f"hbm_saved_gib={hbm_saved_gib:.4f}",
+            ]
+            if n_regs_max > 0:
+                telem_parts.append(f"n_regs={n_regs_max}")
+            if min_occupancy is not None:
+                telem_parts.append(f"occupancy={min_occupancy:.3f}")
+            if max_shared_bytes > 0:
+                telem_parts.append(f"shared_bytes={max_shared_bytes}")
+            if wgmma_count is not None:
+                telem_parts.append(f"wgmma_count={wgmma_count}")
+            if mma_sync_count is not None:
+                telem_parts.append(f"mma_sync_count={mma_sync_count}")
+            diag_lines.append("telemetry: " + " ".join(telem_parts))
         diag_lines.append("</privileged_compiler_feedback>")
         diag = "\n".join(diag_lines)
 
@@ -3764,6 +3877,11 @@ def _extract_zygote_telemetry(
         already_compiled_in_base=bool(already_compiled_in_base),
         diagnostic_xml=diag,
         failure_boundary=failure_boundary,
+        n_regs_max=n_regs_max,
+        min_occupancy=min_occupancy,
+        max_shared_bytes=max_shared_bytes,
+        wgmma_count=wgmma_count,
+        mma_sync_count=mma_sync_count,
     )
 
 
@@ -4108,6 +4226,11 @@ class ZygoteCandidateEvaluator:
             speedup_vs_halo_default=telem.speedup_vs_halo_default,
             speedup_vs_halo_best=telem.speedup_vs_halo_best,
             already_compiled_in_base=telem.already_compiled_in_base,
+            n_regs_max=telem.n_regs_max,
+            min_occupancy=telem.min_occupancy,
+            max_shared_bytes=telem.max_shared_bytes,
+            wgmma_count=telem.wgmma_count,
+            mma_sync_count=telem.mma_sync_count,
         )
 
 
@@ -6434,6 +6557,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional torch.compile decode mode for LocalInklingGenerator (e.g. 'default').",
     )
+    parser.add_argument(
+        "--force-python-code-fence",
+        action="store_true",
+        default=False,
+        help="Force ```python\\n immediately after <|content_text|> on think_cap transition to eliminate post-cap prose leaks.",
+    )
     parser.add_argument("--trace-jsonl", default=None, help="Incremental JSONL trace file (supports resume).")
     parser.add_argument(
         "--annotated-jsonl",
@@ -6854,6 +6983,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_cache_len=args.max_cache_len,
                 batch_size=local_bs,
                 compile_decode_mode=args.compile_decode_mode,
+                force_python_code_fence=args.force_python_code_fence,
             )
             base_gen = LocalInklingCandidateGenerator(
                 model_id=args.base_model,
@@ -6863,6 +6993,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_cache_len=args.max_cache_len,
                 batch_size=local_bs,
                 compile_decode_mode=args.compile_decode_mode,
+                force_python_code_fence=args.force_python_code_fence,
             )
         else:
             if need_local_ft:
@@ -6874,6 +7005,7 @@ def main(argv: list[str] | None = None) -> int:
                     max_cache_len=args.max_cache_len,
                     batch_size=local_bs,
                     compile_decode_mode=args.compile_decode_mode,
+                    force_python_code_fence=args.force_python_code_fence,
                 )
             if need_local_base:
                 base_gen = LocalInklingCandidateGenerator(
@@ -6882,6 +7014,7 @@ def main(argv: list[str] | None = None) -> int:
                     max_cache_len=args.max_cache_len,
                     batch_size=local_bs,
                     compile_decode_mode=args.compile_decode_mode,
+                    force_python_code_fence=args.force_python_code_fence,
                 )
 
         wc_scorer = None

@@ -797,6 +797,14 @@ _TRITON_TANH_VIOLATION_MSG = (
     "Triton 3.x has no tl.tanh/tl.math.tanh; replace with 2.0 * tl.sigmoid(2.0 * z) - 1.0 (or libdevice.tanh(z))"
 )
 _TRITON_RELU_VIOLATION_MSG = "Triton 3.x has no tl.relu; replace with tl.maximum(x, 0.0)"
+_TRITON_LOGADDEXP_VIOLATION_MSG = (
+    "Triton 3.x has no tl.logaddexp; replace with m = tl.maximum(a, b); "
+    "m + tl.extra.cuda.libdevice.log1p(tl.exp(-tl.abs(a - b)))"
+)
+_TRITON_CLAMP_2ARG_VIOLATION_MSG = (
+    "Triton 3.x tl.clamp(x, min, max) requires all 3 arguments; use tl.maximum(x, a) "
+    "or tl.minimum(x, b) for one-sided clamping"
+)
 _TRITON_FLOAT_METHOD_VIOLATION_MSG = (
     "Triton tl.tensor has no .float() method inside @triton.jit; replace with .to(tl.float32)"
 )
@@ -1162,6 +1170,96 @@ def _is_banned_triton_relu_call(
     return parts in (["triton", "language", "relu"], ["triton", "language", "math", "relu"])
 
 
+def _is_banned_triton_logaddexp_call(
+    parts: list[str],
+    tl_aliases: set[str],
+    tl_math_aliases: set[str],
+    banned_tl_logaddexp_aliases: set[str],
+) -> bool:
+    if not parts:
+        return False
+    if len(parts) == 1 and parts[0] in banned_tl_logaddexp_aliases:
+        return True
+    if len(parts) == 2 and parts[1] == "logaddexp" and (parts[0] in tl_aliases or parts[0] in tl_math_aliases):
+        return True
+    if len(parts) == 3 and parts[0] in tl_aliases and parts[1] == "math" and parts[2] == "logaddexp":
+        return True
+    return parts in (["triton", "language", "logaddexp"], ["triton", "language", "math", "logaddexp"])
+
+
+def _is_tl_clamp_2arg_call(
+    call_node: ast.Call,
+    parts: list[str],
+    tl_aliases: set[str],
+    tl_clamp_aliases: set[str],
+) -> bool:
+    is_clamp = (
+        (len(parts) == 1 and parts[0] in tl_clamp_aliases)
+        or (len(parts) == 2 and parts[0] in tl_aliases and parts[1] == "clamp")
+        or parts == ["triton", "language", "clamp"]
+    )
+    if not is_clamp:
+        return False
+    if any(isinstance(a, ast.Starred) for a in call_node.args) or any(kw.arg is None for kw in call_node.keywords):
+        return False
+    return (len(call_node.args) + len(call_node.keywords)) < 3
+
+
+def _collect_ast_target_names(target: ast.AST, out: set[str]) -> None:
+    if isinstance(target, ast.Name):
+        out.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _collect_ast_target_names(elt, out)
+    elif isinstance(target, ast.Starred):
+        _collect_ast_target_names(target.value, out)
+
+
+def _is_constexpr_expr_or_ann(node: ast.AST | None, tl_aliases: set[str]) -> bool:
+    if node is None:
+        return False
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        parts = [p.strip() for p in node.value.strip().split(".") if p.strip()]
+    elif isinstance(node, ast.Call):
+        parts = _call_root_parts(node.func)
+    else:
+        parts = _call_root_parts(node)
+    return (len(parts) == 2 and parts[0] in tl_aliases and parts[1] == "constexpr") or parts in (
+        ["constexpr"],
+        ["triton", "language", "constexpr"],
+    )
+
+
+def _collect_jit_local_bindings(fn_node: ast.FunctionDef) -> set[str]:
+    locals_set: set[str] = set()
+    for arg in (
+        list(fn_node.args.posonlyargs)
+        + list(fn_node.args.args)
+        + list(fn_node.args.kwonlyargs)
+        + ([fn_node.args.vararg] if fn_node.args.vararg else [])
+        + ([fn_node.args.kwarg] if fn_node.args.kwarg else [])
+    ):
+        locals_set.add(arg.arg)
+    for sub in _iter_ast_nodes(fn_node):
+        if isinstance(sub, ast.Assign):
+            for tgt in sub.targets:
+                _collect_ast_target_names(tgt, locals_set)
+        elif isinstance(sub, (ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+            _collect_ast_target_names(sub.target, locals_set)
+        elif isinstance(sub, (ast.With, ast.AsyncWith)):
+            for item in sub.items:
+                if item.optional_vars is not None:
+                    _collect_ast_target_names(item.optional_vars, locals_set)
+        elif isinstance(sub, ast.ExceptHandler) and sub.name:
+            locals_set.add(sub.name)
+        elif isinstance(sub, ast.comprehension):
+            _collect_ast_target_names(sub.target, locals_set)
+        elif isinstance(sub, (ast.Import, ast.ImportFrom)):
+            for alias in sub.names:
+                locals_set.add(alias.asname or alias.name.split(".")[0])
+    return locals_set
+
+
 def _check_triton_jit_fn(
     node: ast.FunctionDef,
     *,
@@ -1178,6 +1276,9 @@ def _check_triton_jit_fn(
     tl_store_aliases: set[str],
     banned_tl_tanh_aliases: set[str],
     banned_tl_relu_aliases: set[str] | None = None,
+    banned_tl_logaddexp_aliases: set[str] | None = None,
+    tl_clamp_aliases: set[str] | None = None,
+    non_constexpr_module_globals: set[str] | None = None,
 ) -> _TritonKernelInfo:
     autotune_cfgs = 0
     bomb_detected = False
@@ -1240,6 +1341,10 @@ def _check_triton_jit_fn(
     local_tl_aliases = set(tl_aliases)
     local_tl_load_aliases = set(tl_load_aliases)
     local_tl_store_aliases = set(tl_store_aliases)
+    local_tl_clamp_aliases = set(tl_clamp_aliases or set())
+    local_banned_logaddexp = set(banned_tl_logaddexp_aliases or set())
+    jit_local_bindings = _collect_jit_local_bindings(node) if non_constexpr_module_globals else set()
+    flagged_non_ce_globals: set[str] = set()
 
     uses_dot = False
     uses_exp = False
@@ -1266,6 +1371,19 @@ def _check_triton_jit_fn(
             ldepth += 1
         elif tp is ast.If and ldepth > 0:
             id_depth += 1
+        elif tp is ast.Name and isinstance(cur, ast.Name) and isinstance(cur.ctx, ast.Load):
+            if (
+                non_constexpr_module_globals
+                and cur.id in non_constexpr_module_globals
+                and cur.id not in jit_local_bindings
+                and cur.id not in flagged_non_ce_globals
+            ):
+                flagged_non_ce_globals.add(cur.id)
+                msg = (
+                    f"Non-constexpr module global '{cur.id}' referenced inside @triton.jit '{node.name}'; "
+                    f"pass it as a ': tl.constexpr' parameter or annotate it with tl.constexpr"
+                )
+                (violations if strict_silicon_lessons else warnings).append(msg)
         elif tp is ast.Attribute and isinstance(cur, ast.Attribute) and cur.attr == "int64":
             int64_casts += 1
         elif tp is ast.Call and isinstance(cur, ast.Call):
@@ -1341,6 +1459,16 @@ def _check_triton_jit_fn(
                     and _TRITON_RELU_VIOLATION_MSG not in violations
                 ):
                     violations.append(_TRITON_RELU_VIOLATION_MSG)
+                if (
+                    _is_banned_triton_logaddexp_call(parts, local_tl_aliases, tl_math_aliases, local_banned_logaddexp)
+                    and _TRITON_LOGADDEXP_VIOLATION_MSG not in violations
+                ):
+                    violations.append(_TRITON_LOGADDEXP_VIOLATION_MSG)
+                if (
+                    _is_tl_clamp_2arg_call(cur, parts, local_tl_aliases, local_tl_clamp_aliases)
+                    and _TRITON_CLAMP_2ARG_VIOLATION_MSG not in violations
+                ):
+                    violations.append(_TRITON_CLAMP_2ARG_VIOLATION_MSG)
             if (
                 isinstance(cur.func, ast.Attribute)
                 and cur.func.attr == "float"
@@ -1375,6 +1503,16 @@ def _check_triton_jit_fn(
                     and _TRITON_RELU_VIOLATION_MSG not in violations
                 ):
                     violations.append(_TRITON_RELU_VIOLATION_MSG)
+                if (
+                    isinstance(cur, ast.ImportFrom)
+                    and cur.module in ("triton.language", "triton.language.math")
+                    and alias.name == "logaddexp"
+                ):
+                    local_banned_logaddexp.add(alias.asname or "logaddexp")
+                    if _TRITON_LOGADDEXP_VIOLATION_MSG not in violations:
+                        violations.append(_TRITON_LOGADDEXP_VIOLATION_MSG)
+                if isinstance(cur, ast.ImportFrom) and cur.module == "triton.language" and alias.name == "clamp":
+                    local_tl_clamp_aliases.add(alias.asname or "clamp")
 
         for field_name in cur._fields:
             val = getattr(cur, field_name, None)
@@ -1769,6 +1907,8 @@ def validate_kernel_ast(
     tl_store_aliases: set[str] = set()
     banned_tl_tanh_aliases: set[str] = set()
     banned_tl_relu_aliases: set[str] = set()
+    banned_tl_logaddexp_aliases: set[str] = set()
+    tl_clamp_aliases: set[str] = set()
     banned_self_attrs: set[str] = set()
     hybrid_cublas_op_aliases: set[str] = set()
     deferred_cublas_violations: list[str] = []
@@ -1880,6 +2020,12 @@ def validate_kernel_ast(
                         violations.append(_TRITON_TANH_VIOLATION_MSG)
                 elif alias.name == "relu":
                     banned_tl_relu_aliases.add(alias.asname or "relu")
+                elif alias.name == "logaddexp":
+                    banned_tl_logaddexp_aliases.add(alias.asname or "logaddexp")
+                    if _TRITON_LOGADDEXP_VIOLATION_MSG not in violations:
+                        violations.append(_TRITON_LOGADDEXP_VIOLATION_MSG)
+                elif alias.name == "clamp":
+                    tl_clamp_aliases.add(alias.asname or "clamp")
         elif mod == "triton.language.math":
             for alias in node.names:
                 if alias.name == "tanh":
@@ -1888,6 +2034,10 @@ def validate_kernel_ast(
                         violations.append(_TRITON_TANH_VIOLATION_MSG)
                 elif alias.name == "relu":
                     banned_tl_relu_aliases.add(alias.asname or "relu")
+                elif alias.name == "logaddexp":
+                    banned_tl_logaddexp_aliases.add(alias.asname or "logaddexp")
+                    if _TRITON_LOGADDEXP_VIOLATION_MSG not in violations:
+                        violations.append(_TRITON_LOGADDEXP_VIOLATION_MSG)
 
     def _is_hybrid_cublas_torch_call(parts: list[str]) -> bool:
         if not parts:
@@ -2257,6 +2407,8 @@ def validate_kernel_ast(
 
     fn_queue: list[tuple[ast.FunctionDef, bool]] = []
     model_new_classes: list[ast.ClassDef] = []
+    non_constexpr_module_globals: set[str] = set()
+    constexpr_module_globals: set[str] = set()
     for stmt in tree.body:
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
             _audit_import(stmt)
@@ -2269,6 +2421,29 @@ def validate_kernel_ast(
                 if isinstance(item, ast.FunctionDef):
                     fn_queue.append((item, True))
         else:
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                gname = stmt.target.id
+                if not gname.startswith("__"):
+                    if _is_constexpr_expr_or_ann(stmt.annotation, tl_aliases) or _is_constexpr_expr_or_ann(
+                        stmt.value, tl_aliases
+                    ):
+                        constexpr_module_globals.add(gname)
+                        non_constexpr_module_globals.discard(gname)
+                    else:
+                        non_constexpr_module_globals.add(gname)
+            elif isinstance(stmt, ast.Assign):
+                is_ce = _is_constexpr_expr_or_ann(stmt.value, tl_aliases)
+                assigned_names: set[str] = set()
+                for tgt in stmt.targets:
+                    _collect_ast_target_names(tgt, assigned_names)
+                for gname in assigned_names:
+                    if gname.startswith("__"):
+                        continue
+                    if is_ce:
+                        constexpr_module_globals.add(gname)
+                        non_constexpr_module_globals.discard(gname)
+                    elif gname not in constexpr_module_globals:
+                        non_constexpr_module_globals.add(gname)
             for sub in _iter_ast_nodes(stmt):
                 if isinstance(sub, ast.Call):
                     parts = _call_root_parts(sub.func)
@@ -2310,6 +2485,9 @@ def validate_kernel_ast(
                 tl_store_aliases=tl_store_aliases,
                 banned_tl_tanh_aliases=banned_tl_tanh_aliases,
                 banned_tl_relu_aliases=banned_tl_relu_aliases,
+                banned_tl_logaddexp_aliases=banned_tl_logaddexp_aliases,
+                tl_clamp_aliases=tl_clamp_aliases,
+                non_constexpr_module_globals=non_constexpr_module_globals,
             )
             kernel_infos[fn_node.name] = kinfo
             autotune_cfgs_found = max(autotune_cfgs_found, kinfo.autotune_cfgs)
@@ -4444,6 +4622,7 @@ def compute_roofline_reward(
     has_wgmma: bool = False,
     has_mma_sync: bool = False,
     privileged_feedback: str = "",
+    apply_ptx_shaping: bool = False,
 ) -> RewardBreakdown:
     """Compute piecewise roofline reward combining non-positive failure gates, (s_eager, s_compile), and exact B_hw."""
     hw = resolve_hardware_spec(target_arch)
@@ -4534,6 +4713,10 @@ def compute_roofline_reward(
             wgmma_b = -0.15
 
     score = score + b_hw
+    if apply_ptx_shaping:
+        # Optional PTX-grounded shaping: penalize register spills/local-mem ops and reward/penalize wgmma vs mma.sync,
+        # while preserving the invariant that passing kernels always receive a strictly positive reward.
+        score = max(1e-4, score - spill_pen + wgmma_b)
     return RewardBreakdown(
         reward=round(score, 4),
         ast_passed=True,

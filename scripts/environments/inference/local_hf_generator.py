@@ -203,13 +203,31 @@ class ThinkCapTransitionProcessor(LogitsProcessor):
         end_msg_id: int | None = None,
         eos_token_id: int | Sequence[int] | None = None,
         banned_token_ids: Sequence[int] | None = None,
+        force_python_code_fence: bool = False,
+        code_fence_ids: Sequence[int] | None = None,
+        tokenizer: Any = None,
     ) -> None:
         if not transition_ids:
             raise ValueError("transition_ids must be non-empty")
         self.prompt_len = int(prompt_len)
         self.think_cap = max(0, int(think_cap))
         self.content_text_id = int(content_text_id)
-        self.transition_ids: tuple[int, ...] = tuple(int(t) for t in transition_ids)
+        base_trans: tuple[int, ...] = tuple(int(t) for t in transition_ids)
+        self.force_python_code_fence: bool = bool(force_python_code_fence)
+        fence_ids: tuple[int, ...] = ()
+        if self.force_python_code_fence:
+            if code_fence_ids is not None:
+                fence_ids = tuple(int(t) for t in code_fence_ids)
+            elif tokenizer is not None:
+                fence_ids = tuple(int(t) for t in tokenizer.encode("```python\n", add_special_tokens=False))
+            else:
+                raise ValueError("force_python_code_fence=True requires code_fence_ids or tokenizer")
+            if not fence_ids:
+                raise ValueError("force_python_code_fence=True resolved empty code_fence_ids")
+            if len(base_trans) < len(fence_ids) or base_trans[-len(fence_ids) :] != fence_ids:
+                base_trans = base_trans + fence_ids
+        self.code_fence_ids: tuple[int, ...] = fence_ids
+        self.transition_ids: tuple[int, ...] = base_trans
         self._n_trans = len(self.transition_ids)
         self.end_msg_id = int(end_msg_id) if end_msg_id is not None else None
         if eos_token_id is None:
@@ -741,6 +759,7 @@ class LocalInklingGenerator:
         compact_finished: bool = True,
         stop_check_interval: int = 8,
         suppress_tool_calls: bool = False,
+        force_python_code_fence: bool = False,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -776,11 +795,13 @@ class LocalInklingGenerator:
         self.compact_finished = bool(compact_finished)
         self.stop_check_interval = max(1, int(stop_check_interval))
         self.suppress_tool_calls = bool(suppress_tool_calls)
+        self.force_python_code_fence = bool(force_python_code_fence)
         self.raw_history: dict[tuple[str, str], tuple[str, str, str, dict[str, Any]]] = {}
         self.last_batch_raw_records: list[tuple[str, str, str, dict[str, Any]]] = []
         self._role_stats: dict[str, dict[str, Any]] = {}
         self._ct_id, self._end_msg_id, self._msg_model_id = self._resolve_special_ids()
         self._tool_invoke_ids: tuple[int, ...] = self._resolve_tool_invoke_ids()
+        self._code_fence_ids: tuple[int, ...] = self._resolve_python_code_fence_ids()
         self.reset_stats()
 
     def _resolve_special_ids(self) -> tuple[int | None, int | None, int | None]:
@@ -862,24 +883,44 @@ class LocalInklingGenerator:
                 resolved.add(tid)
         return tuple(sorted(resolved))
 
-    def _build_transition_ids(self) -> list[int]:
+    def _resolve_python_code_fence_ids(self) -> tuple[int, ...]:
+        """Resolve token IDs for `````python\\n`` to optionally append after ``<|content_text|>``."""
+        if self.tokenizer is None:
+            return ()
+        encode_fn = getattr(self.tokenizer, "encode", None)
+        if not callable(encode_fn):
+            return ()
+        try:
+            ids = encode_fn("```python\n", add_special_tokens=False)
+            if isinstance(ids, (list, tuple)) and ids:
+                return tuple(int(t) for t in ids)
+        except Exception:
+            pass
+        return ()
+
+    def _build_transition_ids(self, *, force_python_code_fence: bool = False) -> list[int]:
+        base: list[int] = []
         if self._ct_id is not None and self._msg_model_id is not None:
             if self._end_msg_id is not None:
-                return [self._end_msg_id, self._msg_model_id, self._ct_id]
-            return [self._msg_model_id, self._ct_id]
-        if self._ct_id is not None:
+                base = [self._end_msg_id, self._msg_model_id, self._ct_id]
+            else:
+                base = [self._msg_model_id, self._ct_id]
+        elif self._ct_id is not None:
             try:
                 enc = self.tokenizer.encode(
                     "<|end_message|><|message_model|><|content_text|>", add_special_tokens=False
                 )
                 if enc and int(enc[-1]) == self._ct_id:
-                    return [int(t) for t in enc]
+                    base = [int(t) for t in enc]
             except Exception:
                 pass
-            if self._end_msg_id is not None:
-                return [self._end_msg_id, self._ct_id]
-            return [self._ct_id]
-        return []
+            if not base:
+                base = [self._end_msg_id, self._ct_id] if self._end_msg_id is not None else [self._ct_id]
+        if base and force_python_code_fence and self._code_fence_ids:
+            fence_list = list(self._code_fence_ids)
+            if len(base) < len(fence_list) or base[-len(fence_list) :] != fence_list:
+                base = base + fence_list
+        return base
 
     def _resolve_compile_buckets(self, max_bs: int) -> tuple[int, ...]:
         if self.compile_bucket_sizes is not None:
@@ -1423,6 +1464,16 @@ class LocalInklingGenerator:
                             self.batch_size,
                         )
 
+                    tok_max_len = max(12288, self.max_cache_len)
+                    use_code_fence = bool(
+                        self.force_python_code_fence and role != "prescriber" and self._code_fence_ids
+                    )
+                    role_transition_ids = (
+                        self._build_transition_ids(force_python_code_fence=use_code_fence)
+                        if self.training_think_cap
+                        else []
+                    )
+
                     for c_i, chunk in enumerate(chunks, start=1):
                         real_bs = len(chunk)
                         rendered_list = [c[2] for c in chunk]
@@ -1431,7 +1482,7 @@ class LocalInklingGenerator:
                             return_tensors="pt",
                             padding=True,
                             truncation=True,
-                            max_length=8192,
+                            max_length=tok_max_len,
                         )
                         input_ids = enc["input_ids"].to(device)
                         attention_mask = enc["attention_mask"].to(device)
@@ -1439,7 +1490,7 @@ class LocalInklingGenerator:
                         prompt_w = raw_prompt_w
 
                         use_single_pass_think_cap = bool(
-                            self.training_think_cap and self._ct_id is not None and transition_ids
+                            self.training_think_cap and self._ct_id is not None and role_transition_ids
                         )
                         base_t_cap = self.prescriber_think_cap if role == "prescriber" else self.coder_think_cap
                         if self.training_think_cap and self.think_cap_jitter:
@@ -1449,7 +1500,7 @@ class LocalInklingGenerator:
                             t_cap = base_t_cap
                         c_cap = self.prescriber_code_cap if role == "prescriber" else self.coder_code_cap
                         eff_max_new = (
-                            min(max_tok, t_cap + len(transition_ids) + c_cap)
+                            min(max_tok, t_cap + len(role_transition_ids) + c_cap)
                             if use_single_pass_think_cap
                             else max_tok
                         )
@@ -1543,6 +1594,8 @@ class LocalInklingGenerator:
                                 end_msg_id=self._end_msg_id,
                                 eos_token_id=eos_id,
                                 banned_token_ids=banned_tool_ids,
+                                force_python_code_fence=use_code_fence,
+                                code_fence_ids=self._code_fence_ids if use_code_fence else None,
                             )
                             processors.append(think_proc)
                         elif banned_tool_ids:
