@@ -4344,5 +4344,75 @@ def test_tier_b_ab_benchmark_dry_run_produces_valid_json_and_markdown(tmp_path: 
     assert bad_dec["token_match_rate_pct"] == pytest.approx(75.0)
 
 
+def test_skip_unfinishable_rounds_prevents_over_budget_gpu_decode_waste(tmp_path: Path) -> None:
+    """Verify adaptive pre-round guard skips doomed local decode rounds (saving 100% of wasted GPU calls)."""
+    all_targets = build_halo_unfused_targets()
+    core_target = all_targets["muse_spark_residual_gate"]
+    base_code = core_target.reference_code.replace("class Model(", "class ModelNew(")
+
+    class _FixedFrontier:
+        def generate(self, **_kwargs: Any) -> GenerationResult:
+            return GenerationResult(
+                text=f"```python\n{base_code}\n```",
+                code=base_code,
+                in_cached=100,
+                in_uncached=100,
+                out_tokens=100,
+                latency_s=100.0,
+            )
+
+    class _CountingLocal:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(self, **_kwargs: Any) -> GenerationResult:
+            self.calls += 1
+            return GenerationResult(
+                text=f"```python\n{base_code}\n```",
+                code=base_code,
+                local_tokens=1500,
+                latency_s=120.0,
+            )
+
+    class _FastEval:
+        def evaluate(self, **_kwargs: Any) -> EvaluationResult:
+            return EvaluationResult(passed_parity=True, speedup=1.2, verify_s=5.0, diagnostic_xml="<ok/>")
+
+    # Max wall = 260s: R0 (100+5=105s) + R1 local (120+5=125s) -> elapsed=230s (30s left).
+    # 30s < 70% of 120s (84s), so R2 is physically unfinishable!
+    budget = MatchedBudgetSpec(max_wall_clock_s=260.0, max_total_usd=5.0, gpu_hourly_usd=1.50)
+
+    loc_guarded = _CountingLocal()
+    res_guarded = run_halobench_3arm(
+        targets={"muse_spark_residual_gate": core_target},
+        budget=budget,
+        seeds=[42],
+        arms=("arm_b_frontier_plus_kernelforge_ft",),
+        frontier_generator=_FixedFrontier(),
+        local_ft_generator=loc_guarded,
+        evaluator=_FastEval(),
+        max_rounds=5,
+        trace_jsonl_path=tmp_path / "guarded.jsonl",
+        skip_unfinishable_rounds=True,
+    )
+    assert loc_guarded.calls == 1, f"Expected doomed R2 skipped, got {loc_guarded.calls} local GPU calls"
+    assert res_guarded["runner_metadata"]["tandem_v2"]["counters"]["unfinishable_rounds_skipped"] == 1
+
+    loc_unguarded = _CountingLocal()
+    run_halobench_3arm(
+        targets={"muse_spark_residual_gate": core_target},
+        budget=budget,
+        seeds=[42],
+        arms=("arm_b_frontier_plus_kernelforge_ft",),
+        frontier_generator=_FixedFrontier(),
+        local_ft_generator=loc_unguarded,
+        evaluator=_FastEval(),
+        max_rounds=5,
+        trace_jsonl_path=tmp_path / "unguarded.jsonl",
+        skip_unfinishable_rounds=False,
+    )
+    assert loc_unguarded.calls == 2, "Without guard, doomed R2 wastes a 2nd local GPU decode call"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

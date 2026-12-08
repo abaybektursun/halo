@@ -1652,6 +1652,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--general_check_jsonl", default=None, help="Optional Gate #4 general check JSONL to score alongside."
     )
+    p.add_argument(
+        "--baseline_cache_path",
+        "--baseline-cache-path",
+        dest="baseline_cache_path",
+        default=None,
+        help=(
+            "Persistent Zygote baseline cache JSON path (auto-defaults to $HALO_BASELINE_CACHE_PATH or "
+            "/mnt/shared/baseline_caches/$HALO_GPU_SKU/zygote_baseline_cache.json when mounted)."
+        ),
+    )
     p.add_argument("--training_config", default=None, help="Optional YAML contract for rollout sampling defaults.")
     p.add_argument(
         "--mode",
@@ -1815,12 +1825,21 @@ def main() -> None:
         )
     arch = resolve_hardware_spec(args.target_arch).arch_key
     dataset_rows = _load_jsonl(Path(args.dataset), limit=args.num_examples)
+    eff_baseline_cache = getattr(args, "baseline_cache_path", None) or os.environ.get("HALO_BASELINE_CACHE_PATH")
+    if not eff_baseline_cache:
+        _sku = os.environ.get("HALO_GPU_SKU", "").strip()
+        _shared_bc_root = Path("/mnt/shared/baseline_caches")
+        if _sku and _shared_bc_root.is_dir():
+            _sku_dir = _shared_bc_root / _sku
+            _sku_dir.mkdir(parents=True, exist_ok=True)
+            eff_baseline_cache = str(_sku_dir / "zygote_baseline_cache.json")
     env = KernelForgeEnvironment(
         target_arch=arch,
         solve_speedup_threshold=args.solve_speedup_threshold,
         l2_flush_mb=args.l2_flush_mb,
         allow_tf32=bool(args.allow_tf32),
         allow_hybrid_cublas_triton=bool(args.allow_hybrid_cublas_triton),
+        baseline_cache_path=eff_baseline_cache,
         **(({"max_turns": args.max_turns}) if args.max_turns is not None else {}),
     )
     loop_cd_alpha = float(getattr(args, "loop_cd_alpha", 0.0))

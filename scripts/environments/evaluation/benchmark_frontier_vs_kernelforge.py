@@ -5366,6 +5366,8 @@ def run_halobench_3arm(
     frontier_escalate_mode: Literal["architect_plan", "full_code", "hybrid"] = "architect_plan",
     frontier_escalate_min_rel_gain: float = 0.03,
     tandem_architect_r0: bool = False,
+    skip_unfinishable_rounds: bool = True,
+    unfinishable_headroom_ratio: float = 0.70,
 ) -> dict[str, Any]:
     """Execute the live 3-arm matched-budget HaloBench/HaloTrain loop with strict budget caps, isolation, and JSONL resume."""
     base_targets_map: Mapping[str, HaloBenchmarkTarget] | None = (
@@ -5450,6 +5452,7 @@ def run_halobench_3arm(
         "full_code_escalations": 0,
         "hybrid_full_code_escalations": 0,
         "hybrid_architect_plans": 0,
+        "unfinishable_rounds_skipped": 0,
     }
     trace_path = Path(trace_jsonl_path) if trace_jsonl_path is not None else None
     if trace_path is not None and resume:
@@ -5785,16 +5788,60 @@ def run_halobench_3arm(
                 escalations_used = 0
                 prev_round_used_architect_plan = False
                 prev_round_had_ast_sig_crash = False
+                min_observed_local_decode_s: float | None = None
+                min_observed_frontier_api_s: float | None = None
 
                 for r_idx in range(max(1, int(max_rounds))):
+                    rem_wall_s = active_budget.max_wall_clock_s - elapsed_wall_s
                     if (
-                        elapsed_wall_s >= active_budget.max_wall_clock_s
+                        rem_wall_s <= 0.0
                         or running_usd >= active_budget.max_total_usd - 1e-9
                     ):
                         break
 
                     role: Literal["outer_seed", "inner_refine"] = "outer_seed" if r_idx == 0 else "inner_refine"
                     use_frontier = (not is_tandem_local_arm) or r_idx == 0
+
+                    # GPU-saver guard: skip launching a round that physically cannot finish inside remaining wall cap
+                    # (eliminates wasted `over_budget_before_verify` GPU decode with zero effect on verified scores).
+                    if skip_unfinishable_rounds and r_idx >= 1:
+                        eff_ratio = max(0.0, min(0.95, float(unfinishable_headroom_ratio)))
+                        if (
+                            not use_frontier
+                            and min_observed_local_decode_s is not None
+                            and min_observed_local_decode_s > 0.0
+                            and rem_wall_s < eff_ratio * min_observed_local_decode_s
+                        ):
+                            tandem_stats["unfinishable_rounds_skipped"] += 1
+                            logger.info(
+                                "Skipping unfinishable local round %d on target=%s arm=%s "
+                                "(rem_wall=%.1fs < %.0f%% of min_decode=%.1fs)",
+                                r_idx,
+                                tid,
+                                arm,
+                                rem_wall_s,
+                                100.0 * eff_ratio,
+                                min_observed_local_decode_s,
+                            )
+                            break
+                        if (
+                            use_frontier
+                            and min_observed_frontier_api_s is not None
+                            and min_observed_frontier_api_s > 0.0
+                            and rem_wall_s < min(0.55, eff_ratio) * min_observed_frontier_api_s
+                        ):
+                            tandem_stats["unfinishable_rounds_skipped"] += 1
+                            logger.info(
+                                "Skipping unfinishable frontier round %d on target=%s arm=%s "
+                                "(rem_wall=%.1fs < %.0f%% of min_api=%.1fs)",
+                                r_idx,
+                                tid,
+                                arm,
+                                rem_wall_s,
+                                100.0 * min(0.55, eff_ratio),
+                                min_observed_frontier_api_s,
+                            )
+                            break
                     is_full_code_escalation = False
                     round_architect_plan = ""
                     plan_extra_api_wait_s = 0.0
@@ -6309,6 +6356,18 @@ def run_halobench_3arm(
 
                     batch_api_wait_s = sum(slot_api_waits)
                     batch_decode_s = sum(slot_local_decodes)
+                    if not use_frontier and batch_decode_s > 0.0:
+                        min_observed_local_decode_s = (
+                            batch_decode_s
+                            if min_observed_local_decode_s is None
+                            else min(min_observed_local_decode_s, batch_decode_s)
+                        )
+                    elif use_frontier and r_idx >= 1 and batch_api_wait_s > 0.0:
+                        min_observed_frontier_api_s = (
+                            batch_api_wait_s
+                            if min_observed_frontier_api_s is None
+                            else min(min_observed_frontier_api_s, batch_api_wait_s)
+                        )
                     slot_api_usds = [
                         active_budget.compute_api_usd(
                             in_cached=gr.in_cached,
@@ -7513,6 +7572,28 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "while keeping Frontier-Alone arms (A/D) on the standard prompt."
         ),
     )
+    skip_ob_group = parser.add_mutually_exclusive_group()
+    skip_ob_group.add_argument(
+        "--skip-unfinishable-rounds",
+        dest="skip_unfinishable_rounds",
+        action="store_true",
+        default=True,
+        help="Skip launching rounds when remaining wall-clock budget is below 70%% of observed round latency (default: enabled).",
+    )
+    skip_ob_group.add_argument(
+        "--no-skip-unfinishable-rounds",
+        dest="skip_unfinishable_rounds",
+        action="store_false",
+        help="Disable pre-round remaining-budget guard.",
+    )
+    parser.add_argument(
+        "--baseline-cache-path",
+        default=None,
+        help=(
+            "Persistent Zygote baseline cache JSON path (defaults to $HALO_BASELINE_CACHE_PATH or "
+            "/mnt/shared/baseline_caches/$HALO_GPU_SKU/zygote_baseline_cache.json when mounted)."
+        ),
+    )
     parser.add_argument("--trace-jsonl", default=None, help="Incremental JSONL trace file (supports resume).")
     parser.add_argument(
         "--annotated-jsonl",
@@ -7905,6 +7986,7 @@ def main(argv: list[str] | None = None) -> int:
                 frontier_escalate_mode=args.frontier_escalate_mode,
                 frontier_escalate_min_rel_gain=args.frontier_escalate_min_rel_gain,
                 tandem_architect_r0=args.tandem_architect_r0,
+                skip_unfinishable_rounds=args.skip_unfinishable_rounds,
             )
             _write_markdown_if_requested(ledger)
             _emit(ledger)
@@ -7985,10 +8067,20 @@ def main(argv: list[str] | None = None) -> int:
                 repo_root=Path(args.repo_root),
             )
 
+        eff_baseline_cache = args.baseline_cache_path or os.environ.get("HALO_BASELINE_CACHE_PATH")
+        if not eff_baseline_cache:
+            _sku = os.environ.get("HALO_GPU_SKU", "").strip()
+            _shared_bc_root = Path("/mnt/shared/baseline_caches")
+            if _sku and _shared_bc_root.is_dir():
+                _sku_dir = _shared_bc_root / _sku
+                _sku_dir.mkdir(parents=True, exist_ok=True)
+                eff_baseline_cache = str(_sku_dir / "zygote_baseline_cache.json")
+
         with CUDAZygotePool(
             num_workers=1,
             allow_tf32=budget.allow_tf32,
             eval_timeout_s=args.eval_timeout_s,
+            baseline_cache_path=eff_baseline_cache,
         ) as pool:
             evaluator = ZygoteCandidateEvaluator(
                 pool,
@@ -8028,6 +8120,7 @@ def main(argv: list[str] | None = None) -> int:
                 frontier_escalate_mode=args.frontier_escalate_mode,
                 frontier_escalate_min_rel_gain=args.frontier_escalate_min_rel_gain,
                 tandem_architect_r0=args.tandem_architect_r0,
+                skip_unfinishable_rounds=args.skip_unfinishable_rounds,
             )
         _write_markdown_if_requested(ledger)
         _emit(ledger)
