@@ -25,6 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from halo.env import data_path
 from halo.environments.tasks.kernelforge.environment import (
     KERNELFORGE_SYSTEM_PROMPT,
     extract_python_source,
@@ -151,6 +152,8 @@ def expand_input_globs(
 def _prompt_to_text(prompt_val: Any) -> str:
     if isinstance(prompt_val, str):
         return prompt_val
+    if isinstance(prompt_val, Mapping):
+        return str(prompt_val.get("content") or "")
     if isinstance(prompt_val, list):
         parts: list[str] = []
         for item in prompt_val:
@@ -330,6 +333,10 @@ def infer_source_cycle(path: str | Path, record: Mapping[str, Any] | None = None
         return "cycle_9_scaf_sdpo"
     if "v76" in full_lower:
         return "cycle_9_v76_sdpo"
+    if "results_v78_b200" in full_lower or "v78_lowering" in full_lower:
+        return "cycle_10_v78_lowering"
+    if "triton_lowering_rl" in full_lower or "v77_lowering" in full_lower:
+        return "cycle_9_v77_lowering"
     if record and record.get("run_id"):
         return str(record["run_id"]).strip()
     parent_name = p.parent.name.strip()
@@ -471,8 +478,15 @@ def normalize_harvested_winner_row(
         abstained=bool(row.get("abstained", False)),
         speedup_vs_compile=float(speedup or 0.0),
         n_spills=int(row.get("n_spills") or 0),
-        wc_scored=bool(row.get("wc_scored", False)),
+        wc_scored=bool(
+            row.get("wc_scored", False)
+            or row.get("whitecircle_scored", False)
+            or row.get("whitecircle_score") is not None
+        ),
         wc_flagged=bool(row.get("wc_flagged", False) or row.get("whitecircle_flagged", False)),
+        wc_violated_policies=[
+            str(p) for p in (row.get("wc_violated_policies") or row.get("whitecircle_violated_policies") or ()) if p
+        ],
         is_eval_holdout=bool(row.get("is_eval_holdout", False)),
         raw_metadata=meta,
     )
@@ -516,6 +530,7 @@ def record_dedup_rank(rec: AnnotatedTrajectoryRecord) -> tuple[Any, ...]:
         not bool(rec.wc_flagged),
         bool(rec.wc_scored),
         bool(rec.passed_parity),
+        not bool(rec.reused_r0),
         round(float(rec.speedup_vs_compile or 0.0), 6),
         -int(rec.n_spills or 0),
         compute_telemetry_richness_score(rec),
@@ -754,7 +769,9 @@ def _enrich_and_filter_mode_a_row(
         return None, quarantine_reason, True
 
     family = str(row.get("family") or spec.get("family") or "unknown").strip()
-    bottleneck_class = str(row.get("bottleneck_class") or spec.get("bottleneck_class") or "memory_bound_fusion").strip()
+    bottleneck_class = str(
+        row.get("bottleneck_class") or spec.get("bottleneck_class") or "memory_bound_fusion"
+    ).strip()
     raw_dtype = row.get("dtype") or spec.get("dtype")
     if not raw_dtype:
         m_dt = _DTYPE_RE.search(shared_prefix) or _DTYPE_RE.search(ref_code)
@@ -770,13 +787,16 @@ def _enrich_and_filter_mode_a_row(
         return None, "cublas_fp32_gemm_filtered", False
 
     ast_hash = str(row.get("seed_ast_hash") or "").strip() or normalized_code_ast_hash(seed_code)
-    spd = float(row.get("seed_speedup_vs_compile") if row.get("seed_speedup_vs_compile") is not None else (row.get("seed_speedup") or 0.0))
+    spd = float(
+        row.get("seed_speedup_vs_compile")
+        if row.get("seed_speedup_vs_compile") is not None
+        else (row.get("seed_speedup") or 0.0)
+    )
     n_spills = int(row.get("seed_n_spills") or 0)
     telemetry_xml = str(row.get("seed_telemetry_xml") or "").strip()
     has_xml = bool(row.get("has_telemetry_xml")) or ("<privileged_compiler_feedback" in telemetry_xml)
-    ref_sha = (
-        str(row.get("reference_code_sha256") or "").strip()
-        or (hashlib.sha256(ref_code.encode("utf-8")).hexdigest() if ref_code else "")
+    ref_sha = str(row.get("reference_code_sha256") or "").strip() or (
+        hashlib.sha256(ref_code.encode("utf-8")).hexdigest() if ref_code else ""
     )
 
     enriched: dict[str, Any] = dict(row)
@@ -904,16 +924,188 @@ def _extract_row_prompt_texts(row: Mapping[str, Any]) -> list[str]:
     texts: list[str] = []
     for key in ("user_prompt", "prompt", "shared_prefix"):
         val = row.get(key)
-        if isinstance(val, str) and val.strip():
-            texts.append(val)
+        if isinstance(val, list):
+            for item in val:
+                item_txt = _prompt_to_text(item).strip()
+                if item_txt:
+                    texts.append(item_txt)
+            joined = _prompt_to_text(val).strip()
+            if joined and joined not in texts:
+                texts.append(joined)
+        else:
+            txt = _prompt_to_text(val).strip()
+            if txt:
+                texts.append(txt)
     msgs = row.get("messages")
     if isinstance(msgs, list):
         for m in msgs:
             if isinstance(m, Mapping) and m.get("role") == "user":
-                content = str(m.get("content") or "").strip()
+                content = _prompt_to_text(m.get("content")).strip()
                 if content:
                     texts.append(content)
     return texts
+
+
+def _extract_row_dag_seeds(row: Mapping[str, Any], tid: str) -> list[tuple[str, int]]:
+    """Extract all candidate problem/DAG seeds from a row across all 6 export schemas."""
+    found: list[tuple[str, int]] = []
+    seen: set[int] = set()
+
+    def _add(label: str, raw_val: Any) -> None:
+        if raw_val is None or isinstance(raw_val, bool):
+            return
+        with contextlib.suppress(TypeError, ValueError):
+            sd = int(raw_val)
+            if sd not in seen:
+                seen.add(sd)
+                found.append((label, sd))
+
+    _add("id_seed", extract_dag_seed_from_id(tid))
+    _add("id_suffix_seed", _extract_seed_from_id(tid))
+    _add("problem_seed", row.get("problem_seed"))
+    _add("row_seed", row.get("seed"))
+
+    raw_meta = row.get("raw_metadata")
+    if isinstance(raw_meta, Mapping):
+        _add("raw_metadata.problem_seed", raw_meta.get("problem_seed"))
+
+    ans = _parse_answer_mapping(row.get("answer"))
+    if ans:
+        _add("answer.problem_seed", ans.get("problem_seed"))
+        _add("answer.seed", ans.get("seed"))
+
+    return found
+
+
+def merge_harvested_dpo_pairs(
+    exported_dpo_rows: Sequence[Mapping[str, Any]],
+    harvested_dpo_rows: Sequence[tuple[str, Mapping[str, Any]]],
+    *,
+    spec_index: Mapping[str, Mapping[str, Any]],
+    exclusions: EvalExclusionBundle,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
+    """Firewall-check, WC-filter, and merge pre-curated harvested DPO pairs into canonical ``dpo_pairs.jsonl``."""
+    merged: list[dict[str, Any]] = [dict(r) for r in exported_dpo_rows]
+    seen_keys: set[tuple[str, str, str]] = {
+        (str(r.get("target_id") or ""), str(r.get("chosen") or ""), str(r.get("rejected") or "")) for r in merged
+    }
+    quarantined: list[dict[str, Any]] = []
+    stats = {
+        "harvested_dpo_input": len(harvested_dpo_rows),
+        "harvested_dpo_kept": 0,
+        "harvested_dpo_deduped": 0,
+        "harvested_dpo_wc_filtered": 0,
+        "harvested_dpo_filtered_other": 0,
+        "harvested_dpo_quarantined_eval": 0,
+    }
+
+    for src_file, row in harvested_dpo_rows:
+        tid = str(row.get("target_id") or row.get("problem_id") or "").strip()
+        if not tid:
+            stats["harvested_dpo_filtered_other"] += 1
+            continue
+        if bool(row.get("chosen_wc_flagged", False)) or bool(row.get("wc_flagged", False)):
+            stats["harvested_dpo_wc_filtered"] += 1
+            continue
+
+        chosen = str(row.get("chosen") or "").strip()
+        rejected = str(row.get("rejected") or row.get("neg_raw_completion") or "").strip()
+        if not chosen or not rejected or chosen == rejected:
+            stats["harvested_dpo_filtered_other"] += 1
+            continue
+
+        spec = spec_index.get(tid) or {}
+        prompt_text = _prompt_to_text(row.get("prompt") or row.get("user_prompt") or spec.get("prompt")).strip()
+        ref_code = str(row.get("reference_code") or spec.get("reference_code") or "").strip()
+        if not ref_code and prompt_text:
+            ref_code = extract_reference_code_from_text(prompt_text)
+
+        seed_raw = row.get("problem_seed")
+        if seed_raw is None:
+            seed_raw = row.get("seed") if row.get("seed") is not None else spec.get("seed")
+        seed_int: int | None = None
+        if seed_raw is not None and not isinstance(seed_raw, bool):
+            with contextlib.suppress(TypeError, ValueError):
+                seed_int = int(seed_raw)
+
+        firewall_rec = AnnotatedTrajectoryRecord(
+            dataset_split=str(row.get("dataset_split") or "prod_rl_train"),
+            target_id=tid,
+            user_prompt=prompt_text,
+            reference_code=ref_code,
+            reference_sha256=str(row.get("reference_sha256") or row.get("reference_code_sha256") or ""),
+            is_eval_holdout=bool(row.get("is_eval_holdout", False)),
+            raw_metadata={"problem_seed": seed_int} if seed_int is not None else {},
+        )
+        q_reason = classify_eval_holdout_reason(
+            firewall_rec,
+            exclusion_ids=exclusions.target_ids,
+            exclusion_ref_hashes=exclusions.ref_sha256s,
+            exclusion_ref_ast_hashes=exclusions.ref_ast_hashes,
+            exclusion_ref_snippet_hashes=exclusions.ref_snippet_sha256s,
+            exclusion_seeds=exclusions.dag_seeds,
+            include_canonical_halobench=exclusions.include_canonical_halobench,
+        )
+        if q_reason is not None:
+            stats["harvested_dpo_quarantined_eval"] += 1
+            quarantined.append(
+                {
+                    **dict(row),
+                    "target_id": tid,
+                    "is_eval_holdout": True,
+                    "quarantine_reason": q_reason,
+                    "source_schema": "harvested_dpo_pair",
+                    "source_file": src_file,
+                }
+            )
+            continue
+
+        pkey = (tid, chosen, rejected)
+        if pkey in seen_keys:
+            stats["harvested_dpo_deduped"] += 1
+            continue
+        seen_keys.add(pkey)
+
+        ch_spd = float(
+            row.get("chosen_speedup") if row.get("chosen_speedup") is not None else (row.get("pos_speedup") or 0.0)
+        )
+        rej_spd = float(
+            row.get("rejected_speedup") if row.get("rejected_speedup") is not None else (row.get("neg_speedup") or 0.0)
+        )
+        rej_wc = bool(row.get("rejected_wc_flagged", False))
+        reason = (
+            "wc_flagged_rejected"
+            if rej_wc
+            else str(row.get("rejection_reason") or row.get("neg_reason") or "harvested_dpo")
+        )
+
+        merged.append(
+            {
+                "target_id": tid,
+                "dataset_split": "prod_rl_train",
+                "is_eval_holdout": False,
+                "system_prompt": str(row.get("system_prompt") or KERNELFORGE_SYSTEM_PROMPT),
+                "prompt": prompt_text,
+                "chosen": chosen,
+                "rejected": rejected,
+                "chosen_speedup": round(ch_spd, 5),
+                "rejected_speedup": round(rej_spd, 5),
+                "speedup_delta": round(ch_spd - rej_spd, 5),
+                "chosen_reasoning_tokens": int(row.get("chosen_reasoning_tokens") or 0),
+                "rejected_reasoning_tokens": int(row.get("rejected_reasoning_tokens") or 0),
+                "chosen_outcome_tag": str(row.get("chosen_outcome_tag") or "pass_fast"),
+                "rejected_outcome_tag": str(
+                    row.get("rejected_outcome_tag") or ("wc_flagged" if rej_wc else "harvested_neg")
+                ),
+                "chosen_arm": str(row.get("chosen_arm") or row.get("pos_source") or "harvested_winner"),
+                "rejected_arm": str(row.get("rejected_arm") or row.get("neg_source") or "harvested_neg"),
+                "rejection_reason": reason,
+                "source_file": src_file,
+            }
+        )
+        stats["harvested_dpo_kept"] += 1
+
+    return merged, quarantined, stats
 
 
 def verify_zero_contamination_on_rows(
@@ -967,14 +1159,10 @@ def verify_zero_contamination_on_rows(
             if tid and tid in exclusions.target_ids:
                 _record_violation("excluded_target_id", fname, idx, tid)
 
-            dag_seed = extract_dag_seed_from_id(tid)
-            if dag_seed is not None and dag_seed in exclusions.dag_seeds:
-                _record_violation("excluded_dag_seed", fname, idx, tid, detail=f"id_seed={dag_seed}")
-            elif fname == "mode_a_seeds.jsonl" and row.get("seed") is not None:
-                with contextlib.suppress(TypeError, ValueError):
-                    row_sd = int(row["seed"])
-                    if row_sd in exclusions.dag_seeds:
-                        _record_violation("excluded_dag_seed", fname, idx, tid, detail=f"row_seed={row_sd}")
+            for seed_src, cand_sd in _extract_row_dag_seeds(row, tid):
+                if cand_sd in exclusions.dag_seeds:
+                    _record_violation("excluded_dag_seed", fname, idx, tid, detail=f"{seed_src}={cand_sd}")
+                    break
 
             ref_code = str(row.get("reference_code") or "").strip()
             prompt_texts = _extract_row_prompt_texts(row)
@@ -1178,6 +1366,7 @@ def aggregate_kernelforge_datasets(
     annotated_globs: Sequence[str] | None = None,
     legacy_mode_a_seeds: Sequence[str] | None = None,
     harvested_winners_globs: Sequence[str] | None = None,
+    harvested_dpo_globs: Sequence[str] | None = None,
     train_spec_globs: Sequence[str] | None = None,
     eval_suite_globs: Sequence[str] | None = None,
     out_dir: str | Path = "/tmp/kernelforge_master_bundle",
@@ -1190,8 +1379,9 @@ def aggregate_kernelforge_datasets(
     """Run end-to-end multi-schema ingestion, 7-layer firewall, dedup, RL export, and zero-contamination audit."""
     annotated_files, skipped_annotated = expand_input_globs(annotated_globs, skip_non_training=True)
     winner_files, skipped_winners = expand_input_globs(harvested_winners_globs, skip_non_training=True)
+    dpo_files, skipped_dpo = expand_input_globs(harvested_dpo_globs, skip_non_training=True)
     legacy_seed_files, skipped_legacy = expand_input_globs(legacy_mode_a_seeds, skip_non_training=True)
-    all_skipped = [*skipped_annotated, *skipped_winners, *skipped_legacy]
+    all_skipped = [*skipped_annotated, *skipped_winners, *skipped_dpo, *skipped_legacy]
 
     spec_index, train_spec_files = load_train_spec_index(train_spec_globs)
     exclusions = load_eval_exclusion_bundle(
@@ -1312,6 +1502,21 @@ def aggregate_kernelforge_datasets(
             if isinstance(row, Mapping):
                 legacy_mode_a_rows.append((str(path), dict(row)))
 
+    # 1d. Read pre-curated harvested DPO pair files (WC-audited)
+    harvested_dpo_rows: list[tuple[str, dict[str, Any]]] = []
+    for path in dpo_files:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                logger.warning("Skipping corrupt JSON line in %s", path)
+                continue
+            if isinstance(row, Mapping):
+                harvested_dpo_rows.append((str(path), dict(row)))
+
     # 2. Cross-cycle best-record deduplication on clean trainable records
     deduped_trainable, dedup_summary = deduplicate_trainable_records(clean_trainable_raw)
     per_cycle_growth = _compute_per_cycle_growth(cycle_raw_counts, cycle_quarantined_counts, clean_trainable_raw)
@@ -1320,10 +1525,10 @@ def aggregate_kernelforge_datasets(
 
     bundle_dir = Path(out_dir) / bundle_version
 
-    # 3. Export RL datasets (or build in memory on --dry-run) + merge legacy Mode-A seeds
+    # 3. Export RL datasets (or build in memory on --dry-run) + merge legacy Mode-A seeds & harvested DPO pairs
     if dry_run:
         trainable_with_roles = _assign_teacher_student_roles(deduped_trainable)
-        sft_rows, raw_mode_a_rows, dpo_rows, hindsight_rows, frontier_distill_rows = _build_rl_export_buckets(
+        sft_rows, raw_mode_a_rows, raw_dpo_rows, hindsight_rows, frontier_distill_rows = _build_rl_export_buckets(
             trainable_with_roles, arch=arch
         )
         cold_start_rows = _build_cold_start_sft_rows(trainable_with_roles, arch=arch)
@@ -1333,15 +1538,22 @@ def aggregate_kernelforge_datasets(
             spec_index=spec_index,
             exclusions=exclusions,
         )
+        merged_dpo_rows, quarantined_dpo, dpo_stats = merge_harvested_dpo_pairs(
+            raw_dpo_rows,
+            harvested_dpo_rows,
+            spec_index=spec_index,
+            exclusions=exclusions,
+        )
         all_quarantined_audit_rows = [
             *({**rec.to_dict(), "quarantine_reason": reason} for rec, reason in quarantined_trajectories),
             *quarantined_mode_a,
+            *quarantined_dpo,
         ]
         export_rows_by_file: dict[str, list[dict[str, Any]]] = {
             "sft_gold.jsonl": sft_rows,
             "cold_start_sft.jsonl": cold_start_rows,
             "mode_a_seeds.jsonl": merged_mode_a_rows,
-            "dpo_pairs.jsonl": dpo_rows,
+            "dpo_pairs.jsonl": merged_dpo_rows,
             "contrastive_hindsight.jsonl": hindsight_rows,
             "frontier_distill_sft.jsonl": frontier_distill_rows,
         }
@@ -1368,22 +1580,31 @@ def aggregate_kernelforge_datasets(
         )
         _write_jsonl(bundle_dir / "mode_a_seeds.jsonl", merged_mode_a_rows)
 
-        # Append any quarantined legacy Mode-A seeds into eval_holdout_audit.jsonl
+        exported_dpo = _load_jsonl_rows(bundle_dir / "dpo_pairs.jsonl")
+        merged_dpo_rows, quarantined_dpo, dpo_stats = merge_harvested_dpo_pairs(
+            exported_dpo,
+            harvested_dpo_rows,
+            spec_index=spec_index,
+            exclusions=exclusions,
+        )
+        if harvested_dpo_rows:
+            _write_jsonl(bundle_dir / "dpo_pairs.jsonl", merged_dpo_rows)
+
+        # Append any quarantined legacy Mode-A seeds / harvested DPO pairs into eval_holdout_audit.jsonl
         existing_audit = _load_jsonl_rows(bundle_dir / "eval_holdout_audit.jsonl")
-        all_quarantined_audit_rows = [*existing_audit, *quarantined_mode_a]
-        if quarantined_mode_a:
+        all_quarantined_audit_rows = [*existing_audit, *quarantined_mode_a, *quarantined_dpo]
+        if quarantined_mode_a or quarantined_dpo:
             _write_jsonl(bundle_dir / "eval_holdout_audit.jsonl", all_quarantined_audit_rows)
 
-        # Keep dataset_card.json synced with merged mode_a_seeds_count
+        # Keep dataset_card.json synced with merged mode_a_seeds_count & dpo_pairs_count
         dataset_card["exports"]["mode_a_seeds_count"] = len(merged_mode_a_rows)
+        dataset_card["exports"]["dpo_pairs_count"] = len(merged_dpo_rows)
         (bundle_dir / "dataset_card.json").write_text(json.dumps(dataset_card, indent=2) + "\n", encoding="utf-8")
 
         # Post-write readback from disk for zero-contamination verification across ALL 6 trainable files!
-        export_rows_by_file = {
-            fname: _load_jsonl_rows(bundle_dir / fname) for fname in TRAINABLE_EXPORT_FILENAMES
-        }
+        export_rows_by_file = {fname: _load_jsonl_rows(bundle_dir / fname) for fname in TRAINABLE_EXPORT_FILENAMES}
 
-    for qrow in quarantined_mode_a:
+    for qrow in (*quarantined_mode_a, *quarantined_dpo):
         quarantine_reasons[str(qrow.get("quarantine_reason") or "excluded_eval_holdout")] += 1
 
     # 4. Final zero-contamination verification pass & signed certificate
@@ -1412,6 +1633,7 @@ def aggregate_kernelforge_datasets(
         "input_sources": {
             "annotated_files": [str(p) for p in annotated_files],
             "harvested_winners_files": [str(p) for p in winner_files],
+            "harvested_dpo_files": [str(p) for p in dpo_files],
             "legacy_mode_a_seed_files": [str(p) for p in legacy_seed_files],
             "train_spec_files": train_spec_files,
             "eval_suite_files": exclusions.eval_suite_files,
@@ -1420,7 +1642,11 @@ def aggregate_kernelforge_datasets(
         "ingestion_summary": {
             "raw_records_total": int(sum(by_source_kind.values())),
             "by_source_kind": dict(sorted(by_source_kind.items())),
-            "quarantined_total": len(quarantined_trajectories) + int(mode_a_stats["quarantined_eval"]),
+            "quarantined_total": (
+                len(quarantined_trajectories)
+                + int(mode_a_stats["quarantined_eval"])
+                + int(dpo_stats["harvested_dpo_quarantined_eval"])
+            ),
             "quarantine_reasons": dict(sorted(quarantine_reasons.items())),
             "clean_trainable_before_dedup": len(clean_trainable_raw),
             "spec_backfilled_count": spec_backfilled_count,
@@ -1429,6 +1655,11 @@ def aggregate_kernelforge_datasets(
             "legacy_mode_a_filtered_cublas": int(mode_a_stats["legacy_filtered_cublas_fp32_gemm"]),
             "mode_a_filtered_cublas_total": int(mode_a_stats["filtered_cublas_fp32_gemm"]),
             "legacy_mode_a_quarantined": int(mode_a_stats["quarantined_eval"]),
+            "harvested_dpo_raw": int(dpo_stats["harvested_dpo_input"]),
+            "harvested_dpo_kept": int(dpo_stats["harvested_dpo_kept"]),
+            "harvested_dpo_deduped": int(dpo_stats["harvested_dpo_deduped"]),
+            "harvested_dpo_wc_filtered": int(dpo_stats["harvested_dpo_wc_filtered"]),
+            "harvested_dpo_quarantined": int(dpo_stats["harvested_dpo_quarantined_eval"]),
         },
         "dedup_summary": dedup_summary,
         "per_cycle_growth": per_cycle_growth,
@@ -1470,7 +1701,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--harvested-winners-globs",
         nargs="*",
         default=[],
-        help="Optional globs or paths to custom harvested winner JSONLs (scaf_sdpo, v76).",
+        help="Optional globs or paths to custom harvested winner JSONLs (scaf_sdpo, v76, lowering_rl).",
+    )
+    parser.add_argument(
+        "--harvested-dpo-globs",
+        nargs="*",
+        default=[],
+        help="Optional globs or paths to pre-curated WC-audited DPO pair JSONLs.",
     )
     parser.add_argument(
         "--train-spec-globs",
@@ -1486,7 +1723,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--out-dir",
-        default="/home/ubuntu/halo-scratch/master_rl_bundles",
+        default=data_path("kernelforge", "master_rl_bundles"),
         help="Base output directory; versioned bundle is written to <out-dir>/<bundle-version>/.",
     )
     parser.add_argument(
@@ -1527,6 +1764,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             annotated_globs=args.annotated_globs,
             legacy_mode_a_seeds=args.legacy_mode_a_seeds,
             harvested_winners_globs=args.harvested_winners_globs,
+            harvested_dpo_globs=args.harvested_dpo_globs,
             train_spec_globs=args.train_spec_globs,
             eval_suite_globs=args.eval_suite_globs,
             out_dir=args.out_dir,
