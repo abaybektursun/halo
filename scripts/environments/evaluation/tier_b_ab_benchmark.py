@@ -59,7 +59,7 @@ DEFAULT_DECODE_PROMPTS: tuple[str, ...] = (
     "List three concrete checks required to prove numerical parity between a fused Triton kernel and an eager PyTorch reference.",
 )
 
-MODES: tuple[str, ...] = ("micro", "sdpo", "decode", "sft", "all")
+MODES: tuple[str, ...] = ("micro", "sdpo", "real_sdpo", "decode", "sft", "all")
 
 
 # ---------------------------------------------------------------------------
@@ -218,7 +218,9 @@ def _count_router_index_flips(cand_indices: torch.Tensor, ref_indices: torch.Ten
     r_sorted = torch.sort(ref_indices.detach().to(torch.int64), dim=-1).values
     set_mismatch_elems = int((c_sorted != r_sorted).sum().item())
     set_mismatch_rows = int((c_sorted != r_sorted).any(dim=-1).sum().item())
-    exact_slot_mismatch = int((cand_indices.detach().to(torch.int64) != ref_indices.detach().to(torch.int64)).sum().item())
+    exact_slot_mismatch = int(
+        (cand_indices.detach().to(torch.int64) != ref_indices.detach().to(torch.int64)).sum().item()
+    )
     return {
         "index_set_flips": set_mismatch_elems,
         "rows_with_index_flip": set_mismatch_rows,
@@ -486,7 +488,13 @@ def run_micro_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     s_logits_base = torch.randn((div_r, div_v), device=device, dtype=torch.bfloat16, generator=g_div)
     t_logits_base = torch.randn((div_r, div_v), device=device, dtype=torch.bfloat16, generator=g_div)
 
-    divergence_specs: list[tuple[str, Callable[[torch.Tensor, torch.Tensor], torch.Tensor], Callable[[torch.Tensor, torch.Tensor], torch.Tensor]]] = [
+    divergence_specs: list[
+        tuple[
+            str,
+            Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+            Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+        ]
+    ] = [
         (
             "reverse_kl",
             lambda s, t: reverse_kl_loss(s, t, div_temp).sum(-1),
@@ -791,7 +799,9 @@ def _sdpo_worker(payload_path: Path) -> int:
     return 0
 
 
-def _spawn_internal_worker(worker_kind: str, payload: Mapping[str, Any], env_overrides: Mapping[str, str]) -> dict[str, Any]:
+def _spawn_internal_worker(
+    worker_kind: str, payload: Mapping[str, Any], env_overrides: Mapping[str, str]
+) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix=f"tier_b_{worker_kind}_") as tmp:
         tmp_dir = Path(tmp)
         payload_path = tmp_dir / "payload.json"
@@ -799,7 +809,14 @@ def _spawn_internal_worker(worker_kind: str, payload: Mapping[str, Any], env_ove
         full_payload = {**payload, "out_json": str(out_json)}
         payload_path.write_text(json.dumps(full_payload, indent=2) + "\n", encoding="utf-8")
         env = {**os.environ, **env_overrides, "PYTHONPATH": str(REPO_ROOT)}
-        cmd = [sys.executable, str(Path(__file__).resolve()), "--_worker", worker_kind, "--_worker-payload-json", str(payload_path)]
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--_worker",
+            worker_kind,
+            "--_worker-payload-json",
+            str(payload_path),
+        ]
         proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(
@@ -910,6 +927,428 @@ def _dry_run_sdpo_payload(args: argparse.Namespace) -> dict[str, Any]:
         "env_var": ENV_FUSED_DISTILLATION_DIVERGENCES,
         "passed": True,
         "divergences": rows,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Mode 2b: Real End-to-End 1-GPU Inkling-2-Mini SDPO Training A/B
+# ---------------------------------------------------------------------------
+
+_REAL_SDPO_LORA_REGEX = (
+    r".*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear"
+)
+
+
+def _resolve_real_sdpo_loss_fn(
+    loss_name: str,
+    *,
+    opd_mode: str,
+    jsd_beta: float,
+    exclude_token_ids: Sequence[int],
+) -> Callable[..., torch.Tensor]:
+    from halo.trainers.distillation.divergences import (  # noqa: PLC0415
+        compensated_opd_divergence,
+        forward_kl_loss,
+        generalized_jsd_loss,
+        reverse_kl_loss,
+        unnormalized_kl_loss,
+    )
+
+    if loss_name == "reverse_kl":
+        return reverse_kl_loss
+    if loss_name == "unnormalized_kl":
+        return unnormalized_kl_loss
+    if loss_name == "forward_kl":
+        return forward_kl_loss
+    if loss_name == "jensen_shannon":
+        return functools.partial(generalized_jsd_loss, jsd_beta=jsd_beta)
+    if loss_name == "compensated_opd":
+        return functools.partial(
+            compensated_opd_divergence,
+            mode=opd_mode,
+            beta=jsd_beta,
+            exclude_token_ids=tuple(int(t) for t in exclude_token_ids),
+        )
+    raise ValueError(f"Unsupported --real-sdpo-loss {loss_name!r}")
+
+
+def _real_sdpo_worker(payload_path: Path) -> int:
+    """Isolated 1-GPU worker running real Inkling-2-Mini LoRA SDPO forward+distill+backward+AdamW steps."""
+    cfg = json.loads(payload_path.read_text(encoding="utf-8"))
+    out_json = Path(cfg["out_json"])
+
+    from peft import LoraConfig, get_peft_model  # noqa: PLC0415
+    from transformers import AutoModelForCausalLM  # noqa: PLC0415
+
+    from halo.models.families.inkling2 import apply_inkling2_patches  # noqa: PLC0415
+    from halo.trainers.distillation.divergences import (  # noqa: PLC0415
+        token_divergence,
+        unnormalized_kl_loss,
+    )
+
+    device = torch.device("cuda")
+    seed = int(cfg["seed"])
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+    apply_inkling2_patches()
+
+    load_kwargs: dict[str, Any] = {
+        "dtype": torch.bfloat16,
+        "attn_implementation": "sdpa",
+    }
+    if cfg.get("model_revision"):
+        load_kwargs["revision"] = cfg["model_revision"]
+    model = AutoModelForCausalLM.from_pretrained(cfg["model_id"], **load_kwargs).to(device)
+    model.config.use_cache = False
+
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    lora_cfg = LoraConfig(
+        r=int(cfg["lora_r"]),
+        lora_alpha=int(cfg["lora_alpha"]),
+        lora_dropout=0.0,
+        target_modules=_REAL_SDPO_LORA_REGEX,
+        bias="none",
+        task_type="CAUSAL_LM",
+    )
+    model = get_peft_model(model, lora_cfg)
+    if bool(cfg.get("grad_checkpointing", True)):
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    model.train()
+
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable_params, lr=float(cfg["lr"]))
+
+    text_cfg = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
+    vocab_size = int(getattr(text_cfg, "vocab_size", 200058))
+    eos_raw = getattr(text_cfg, "eos_token_id", None)
+    if isinstance(eos_raw, int):
+        exclude_ids = (eos_raw,)
+    elif isinstance(eos_raw, (list, tuple)):
+        exclude_ids = tuple(int(x) for x in eos_raw if isinstance(x, int))
+    else:
+        exclude_ids = ()
+
+    opd_loss_fn = _resolve_real_sdpo_loss_fn(
+        str(cfg["loss_name"]),
+        opd_mode=str(cfg["opd_mode"]),
+        jsd_beta=float(cfg["jsd_beta"]),
+        exclude_token_ids=exclude_ids,
+    )
+
+    batch = int(cfg["batch"])
+    seq = int(cfg["seq"])
+    resp_frac = min(0.95, max(0.1, float(cfg["response_frac"])))
+    prompt_len = max(1, min(seq - 2, int(round(seq * (1.0 - resp_frac)))))
+    temperature = float(cfg["temperature"])
+    ref_kl_coef = float(cfg["ref_kl_coef"])
+    warmup = max(0, int(cfg["warmup"]))
+    steps = max(1, int(cfg["steps"]))
+
+    resp_mask = torch.zeros((batch, seq - 1), dtype=torch.bool, device=device)
+    resp_mask[:, prompt_len - 1 :] = True
+    response_tokens_per_step = int(resp_mask.sum().item())
+    total_tokens_per_step = batch * seq
+
+    def _make_step_batch(step_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        gen = torch.Generator(device=device).manual_seed(seed + 1000 + step_idx)
+        student_ids = torch.randint(10, max(11, vocab_size - 10), (batch, seq), device=device, generator=gen)
+        # Privileged teacher shares the exact response suffix while seeing a distinct prefix (as in SDPO).
+        teacher_ids = student_ids.clone()
+        teacher_ids[:, :prompt_len] = torch.randint(
+            10, max(11, vocab_size - 10), (batch, prompt_len), device=device, generator=gen
+        )
+        return student_ids, teacher_ids
+
+    def _run_step(step_idx: int) -> float:
+        student_ids, teacher_ids = _make_step_batch(step_idx)
+        with torch.no_grad(), model.disable_adapter():
+            teacher_logits = model(input_ids=teacher_ids, use_cache=False).logits
+        student_logits = model(input_ids=student_ids, use_cache=False).logits
+        student_rows = student_logits[:, :-1][resp_mask]
+        teacher_rows = teacher_logits[:, :-1][resp_mask]
+        opd_loss = token_divergence(opd_loss_fn, student_rows, teacher_rows, temperature).mean()
+        loss = opd_loss
+        if ref_kl_coef > 0.0:
+            with torch.no_grad(), model.disable_adapter():
+                ref_logits = model(input_ids=student_ids, use_cache=False).logits
+            ref_rows = ref_logits[:, :-1][resp_mask]
+            ref_kl = token_divergence(unnormalized_kl_loss, student_rows, ref_rows, temperature).mean()
+            loss = loss + ref_kl_coef * ref_kl
+        loss_val = float(loss.detach().float().item())
+        loss.backward()
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        return loss_val
+
+    for w_idx in range(warmup):
+        _run_step(w_idx)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats(device)
+
+    step_losses: list[float] = []
+    t0 = time.perf_counter()
+    for s_idx in range(steps):
+        step_losses.append(round(_run_step(warmup + s_idx), 6))
+    torch.cuda.synchronize()
+    wall_s = time.perf_counter() - t0
+    peak_vram_gib = torch.cuda.max_memory_allocated(device) / (1024**3)
+
+    total_tokens = total_tokens_per_step * steps
+    total_resp_tokens = response_tokens_per_step * steps
+    out_json.write_text(
+        json.dumps(
+            {
+                "env_distill_flag": os.environ.get(ENV_FUSED_DISTILLATION_DIVERGENCES, "1"),
+                "env_router_flag": os.environ.get(ENV_FUSED_TOPK_ROUTER, "1"),
+                "model_id": cfg["model_id"],
+                "loss_name": cfg["loss_name"],
+                "opd_mode": cfg["opd_mode"],
+                "ref_kl_coef": ref_kl_coef,
+                "batch": batch,
+                "seq": seq,
+                "vocab_size": vocab_size,
+                "response_tokens_per_step": response_tokens_per_step,
+                "warmup_steps": warmup,
+                "timed_steps": steps,
+                "wall_s": round(wall_s, 4),
+                "rate_tok_s_gpu": round(_safe_ratio(float(total_tokens), wall_s), 2),
+                "response_tok_s_gpu": round(_safe_ratio(float(total_resp_tokens), wall_s), 2),
+                "peak_vram_gib": round(peak_vram_gib, 3),
+                "step_losses": step_losses,
+                "step1_loss": step_losses[0],
+                "loss_mean": round(float(statistics.fmean(step_losses)), 6),
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return 0
+
+
+def evaluate_real_sdpo_gates(
+    base_launches: Sequence[Mapping[str, Any]],
+    fused_launches: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compare real 1-GPU SDPO A/B launches on throughput, peak VRAM, and per-step loss drift."""
+    base_rate = float(statistics.median(float(x["rate_tok_s_gpu"]) for x in base_launches))
+    fused_rate = float(statistics.median(float(x["rate_tok_s_gpu"]) for x in fused_launches))
+    base_resp_rate = float(statistics.median(float(x["response_tok_s_gpu"]) for x in base_launches))
+    fused_resp_rate = float(statistics.median(float(x["response_tok_s_gpu"]) for x in fused_launches))
+    base_vram = float(statistics.median(float(x["peak_vram_gib"]) for x in base_launches))
+    fused_vram = float(statistics.median(float(x["peak_vram_gib"]) for x in fused_launches))
+
+    n_steps = min(
+        min(len(x["step_losses"]) for x in base_launches),
+        min(len(x["step_losses"]) for x in fused_launches),
+    )
+    base_med_losses = [
+        float(statistics.median(float(x["step_losses"][i]) for x in base_launches)) for i in range(n_steps)
+    ]
+    fused_med_losses = [
+        float(statistics.median(float(x["step_losses"][i]) for x in fused_launches)) for i in range(n_steps)
+    ]
+    step_drifts = [
+        round(_rel_drift_pct(f_l, b_l), 6) for b_l, f_l in zip(base_med_losses, fused_med_losses, strict=True)
+    ]
+    step1_drift_pct = step_drifts[0] if step_drifts else 0.0
+    max_step_drift_pct = max(step_drifts) if step_drifts else 0.0
+    base_mean = float(statistics.fmean(base_med_losses))
+    fused_mean = float(statistics.fmean(fused_med_losses))
+    loss_mean_drift_pct = round(_rel_drift_pct(fused_mean, base_mean), 6)
+
+    s1_ok = step1_drift_pct < STEP1_LOSS_DRIFT_LIMIT_PCT
+    lm_ok = loss_mean_drift_pct < LOSS_MEAN_DRIFT_LIMIT_PCT
+    all_finite = all(math.isfinite(v) for v in (*base_med_losses, *fused_med_losses))
+
+    return {
+        "eager_median_rate_tok_s_gpu": round(base_rate, 2),
+        "fused_median_rate_tok_s_gpu": round(fused_rate, 2),
+        "speedup": round(_safe_ratio(fused_rate, base_rate), 4),
+        "eager_median_response_tok_s_gpu": round(base_resp_rate, 2),
+        "fused_median_response_tok_s_gpu": round(fused_resp_rate, 2),
+        "eager_median_peak_vram_gib": round(base_vram, 3),
+        "fused_median_peak_vram_gib": round(fused_vram, 3),
+        "peak_vram_saved_gib": round(base_vram - fused_vram, 3),
+        "max_step_loss_drift_pct": max_step_drift_pct,
+        "step_loss_drifts_pct": step_drifts,
+        "gates": {
+            "all_losses_finite": {"passed": all_finite},
+            "step1_loss_drift": {
+                "passed": s1_ok,
+                "eager_median": round(base_med_losses[0], 6) if base_med_losses else None,
+                "fused_median": round(fused_med_losses[0], 6) if fused_med_losses else None,
+                "drift_pct": step1_drift_pct,
+                "limit_pct": STEP1_LOSS_DRIFT_LIMIT_PCT,
+            },
+            "loss_mean_drift": {
+                "passed": lm_ok,
+                "eager_mean": round(base_mean, 6),
+                "fused_mean": round(fused_mean, 6),
+                "drift_pct": loss_mean_drift_pct,
+                "limit_pct": LOSS_MEAN_DRIFT_LIMIT_PCT,
+            },
+        },
+        "judging_gates_passed": bool(all_finite and s1_ok and lm_ok),
+    }
+
+
+def run_real_sdpo_benchmark(args: argparse.Namespace) -> dict[str, Any]:
+    """Run real 1-GPU Inkling-2-Mini LoRA SDPO forward+distill+backward+AdamW A/B benchmark."""
+    if args.dry_run:
+        return _dry_run_real_sdpo_payload(args)
+
+    _require_cuda("real_sdpo")
+    repeats = max(1, int(args.real_sdpo_repeats))
+    payload = {
+        "model_id": args.model_id,
+        "model_revision": args.model_revision,
+        "loss_name": args.real_sdpo_loss,
+        "opd_mode": args.real_sdpo_opd_mode,
+        "ref_kl_coef": float(args.real_sdpo_ref_kl_coef),
+        "batch": int(args.real_sdpo_batch),
+        "seq": int(args.real_sdpo_seq),
+        "response_frac": float(args.real_sdpo_response_frac),
+        "temperature": float(args.real_sdpo_temperature),
+        "jsd_beta": float(args.real_sdpo_jsd_beta),
+        "lr": float(args.real_sdpo_lr),
+        "lora_r": int(args.real_sdpo_lora_r),
+        "lora_alpha": int(args.real_sdpo_lora_alpha),
+        "grad_checkpointing": bool(args.real_sdpo_grad_checkpointing),
+        "warmup": int(args.real_sdpo_warmup),
+        "steps": int(args.real_sdpo_steps),
+        "seed": int(args.real_sdpo_seed),
+    }
+
+    base_launches: list[dict[str, Any]] = []
+    fused_launches: list[dict[str, Any]] = []
+    launch_order: list[str] = []
+    with_router = bool(args.real_sdpo_with_router)
+    fixed_router = str(args.real_sdpo_router_flag)
+
+    for rep in range(repeats):
+        sides = (("eager", "0"), ("fused", "1")) if rep % 2 == 0 else (("fused", "1"), ("eager", "0"))
+        for side_name, flag_val in sides:
+            env_overrides = {
+                ENV_FUSED_DISTILLATION_DIVERGENCES: flag_val,
+                ENV_FUSED_TOPK_ROUTER: flag_val if with_router else fixed_router,
+            }
+            logger.info(
+                "Running real_sdpo repeat %d/%d (%s, %s=%s, %s=%s)...",
+                rep + 1,
+                repeats,
+                side_name,
+                ENV_FUSED_DISTILLATION_DIVERGENCES,
+                env_overrides[ENV_FUSED_DISTILLATION_DIVERGENCES],
+                ENV_FUSED_TOPK_ROUTER,
+                env_overrides[ENV_FUSED_TOPK_ROUTER],
+            )
+            res = _spawn_internal_worker("real_sdpo", payload, env_overrides)
+            res["repeat"] = rep + 1
+            launch_order.append(f"r{rep + 1}:{side_name}")
+            if side_name == "eager":
+                base_launches.append(res)
+            else:
+                fused_launches.append(res)
+
+    summary = evaluate_real_sdpo_gates(base_launches, fused_launches)
+    env_vars = (
+        [ENV_FUSED_DISTILLATION_DIVERGENCES, ENV_FUSED_TOPK_ROUTER]
+        if with_router
+        else [ENV_FUSED_DISTILLATION_DIVERGENCES]
+    )
+    return {
+        "dry_run": False,
+        "env_vars": env_vars,
+        "with_router": with_router,
+        "fixed_router_flag": None if with_router else fixed_router,
+        "model_id": args.model_id,
+        "loss_name": args.real_sdpo_loss,
+        "opd_mode": args.real_sdpo_opd_mode,
+        "ref_kl_coef": float(args.real_sdpo_ref_kl_coef),
+        "batch": int(args.real_sdpo_batch),
+        "seq": int(args.real_sdpo_seq),
+        "repeats": repeats,
+        "warmup_steps": int(args.real_sdpo_warmup),
+        "timed_steps": int(args.real_sdpo_steps),
+        "interleaved_order": launch_order,
+        "eager_launches": base_launches,
+        "fused_launches": fused_launches,
+        **summary,
+        "passed": summary["judging_gates_passed"],
+    }
+
+
+def _dry_run_real_sdpo_payload(args: argparse.Namespace) -> dict[str, Any]:
+    repeats = max(1, int(args.real_sdpo_repeats))
+    n_steps = max(1, int(args.real_sdpo_steps))
+    with_router = bool(args.real_sdpo_with_router)
+    fixed_router = str(args.real_sdpo_router_flag)
+    base_losses = [round(2.45 - 0.06 * i, 6) for i in range(n_steps)]
+    fused_losses = [round(v + 0.00001, 6) for v in base_losses]
+
+    base_launches = [
+        {
+            "repeat": rep + 1,
+            "env_distill_flag": "0",
+            "env_router_flag": "0" if with_router else fixed_router,
+            "rate_tok_s_gpu": 610.0 + rep * 2.0,
+            "response_tok_s_gpu": 305.0 + rep * 1.0,
+            "peak_vram_gib": 62.4,
+            "wall_s": round(int(args.real_sdpo_batch) * int(args.real_sdpo_seq) * n_steps / 610.0, 4),
+            "step_losses": base_losses,
+            "step1_loss": base_losses[0],
+            "loss_mean": round(float(statistics.fmean(base_losses)), 6),
+        }
+        for rep in range(repeats)
+    ]
+    fused_launches = [
+        {
+            "repeat": rep + 1,
+            "env_distill_flag": "1",
+            "env_router_flag": "1" if with_router else fixed_router,
+            "rate_tok_s_gpu": 745.0 + rep * 2.0,
+            "response_tok_s_gpu": 372.5 + rep * 1.0,
+            "peak_vram_gib": 58.1,
+            "wall_s": round(int(args.real_sdpo_batch) * int(args.real_sdpo_seq) * n_steps / 745.0, 4),
+            "step_losses": fused_losses,
+            "step1_loss": fused_losses[0],
+            "loss_mean": round(float(statistics.fmean(fused_losses)), 6),
+        }
+        for rep in range(repeats)
+    ]
+    summary = evaluate_real_sdpo_gates(base_launches, fused_launches)
+    order = [
+        f"r{rep + 1}:{side}"
+        for rep in range(repeats)
+        for side in (("eager", "fused") if rep % 2 == 0 else ("fused", "eager"))
+    ]
+    env_vars = (
+        [ENV_FUSED_DISTILLATION_DIVERGENCES, ENV_FUSED_TOPK_ROUTER]
+        if with_router
+        else [ENV_FUSED_DISTILLATION_DIVERGENCES]
+    )
+    return {
+        "dry_run": True,
+        "env_vars": env_vars,
+        "with_router": with_router,
+        "fixed_router_flag": None if with_router else fixed_router,
+        "model_id": args.model_id,
+        "loss_name": args.real_sdpo_loss,
+        "opd_mode": args.real_sdpo_opd_mode,
+        "ref_kl_coef": float(args.real_sdpo_ref_kl_coef),
+        "batch": int(args.real_sdpo_batch),
+        "seq": int(args.real_sdpo_seq),
+        "repeats": repeats,
+        "warmup_steps": int(args.real_sdpo_warmup),
+        "timed_steps": n_steps,
+        "interleaved_order": order,
+        "eager_launches": base_launches,
+        "fused_launches": fused_launches,
+        **summary,
+        "passed": summary["judging_gates_passed"],
     }
 
 
@@ -1104,13 +1543,17 @@ def _dry_run_decode_payload(args: argparse.Namespace) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _extract_sft_launch_metrics(measure_data: Mapping[str, Any], recording_data: Mapping[str, Any] | None) -> dict[str, Any]:
+def _extract_sft_launch_metrics(
+    measure_data: Mapping[str, Any], recording_data: Mapping[str, Any] | None
+) -> dict[str, Any]:
     losses: list[float] = []
     if recording_data and isinstance(recording_data.get("losses"), list):
         losses = [float(x) for x in recording_data["losses"] if x is not None and math.isfinite(float(x))]
 
-    step1_loss = float(measure_data["step1_loss"]) if measure_data.get("step1_loss") is not None else (
-        losses[0] if losses else None
+    step1_loss = (
+        float(measure_data["step1_loss"])
+        if measure_data.get("step1_loss") is not None
+        else (losses[0] if losses else None)
     )
     if len(losses) >= LOSS_BAND_FROM_STEP:
         loss_mean: float | None = float(statistics.fmean(losses[LOSS_BAND_FROM_STEP - 1 :]))
@@ -1148,8 +1591,12 @@ def evaluate_sft_tier_b_gates(
     base_rate_med = float(statistics.median(base_rates))
     fused_rate_med = float(statistics.median(fused_rates))
 
-    base_mem = [float(r["peak_mem_allocated_gib"]) for r in base_launches if r.get("peak_mem_allocated_gib") is not None]
-    fused_mem = [float(r["peak_mem_allocated_gib"]) for r in fused_launches if r.get("peak_mem_allocated_gib") is not None]
+    base_mem = [
+        float(r["peak_mem_allocated_gib"]) for r in base_launches if r.get("peak_mem_allocated_gib") is not None
+    ]
+    fused_mem = [
+        float(r["peak_mem_allocated_gib"]) for r in fused_launches if r.get("peak_mem_allocated_gib") is not None
+    ]
     base_mem_med = round(float(statistics.median(base_mem)), 3) if base_mem else None
     fused_mem_med = round(float(statistics.median(fused_mem)), 3) if fused_mem else None
 
@@ -1258,7 +1705,14 @@ def run_sft_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 if args.sft_root:
                     cmd += ["--root", str(args.sft_root)]
                 env = {**os.environ, ENV_FUSED_TOPK_ROUTER: flag_val}
-                logger.info("Running SFT measure repeat %d/%d (%s, %s=%s)...", rep + 1, repeats, side_name, ENV_FUSED_TOPK_ROUTER, flag_val)
+                logger.info(
+                    "Running SFT measure repeat %d/%d (%s, %s=%s)...",
+                    rep + 1,
+                    repeats,
+                    side_name,
+                    ENV_FUSED_TOPK_ROUTER,
+                    flag_val,
+                )
                 proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
                 if proc.returncode != 0:
                     raise RuntimeError(
@@ -1385,7 +1839,9 @@ def format_markdown_report(report: Mapping[str, Any]) -> str:
 
     if "micro" in sections:
         m = sections["micro"]
-        lines.append("## 1. Microbenchmark (CUDA Kernel Parity, Autograd, Heavy-Tail `seed=42017`, L2-Flushed Speedup)")
+        lines.append(
+            "## 1. Microbenchmark (CUDA Kernel Parity, Autograd, Heavy-Tail `seed=42017`, L2-Flushed Speedup)"
+        )
         lines.append("")
         lines.append("### Inkling-2 Top-K Router (`HALO_FUSED_TOPK_ROUTER`: `F.linear` + fused sigmoid/top-k/renorm)")
         lines.append("")
@@ -1451,12 +1907,37 @@ def format_markdown_report(report: Mapping[str, Any]) -> str:
             )
         lines.append("")
 
+    if "real_sdpo" in sections:
+        rs = sections["real_sdpo"]
+        g = rs["gates"]
+        flags_label = " + ".join(f"`{v}`" for v in rs.get("env_vars", [ENV_FUSED_DISTILLATION_DIVERGENCES]))
+        lines.append(f"## 2b. Real End-to-End 1-GPU Inkling-2-Mini SDPO Training A/B ({flags_label}=0 vs 1)")
+        lines.append("")
+        lines.append(
+            "| Model | Loss | Shape | Repeats | Eager tok/s/GPU | Fused tok/s/GPU | Speedup | "
+            "Peak VRAM Eager/Fused (GiB) | VRAM Saved (GiB) | Max Step-Loss Drift | `loss_mean` Drift | Gates |"
+        )
+        lines.append("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|")
+        lines.append(
+            f"| `{rs['model_id']}` | `{rs['loss_name']}` | `{rs['batch']}x{rs['seq']}` | {rs['repeats']} | "
+            f"{rs['eager_median_rate_tok_s_gpu']:.1f} | {rs['fused_median_rate_tok_s_gpu']:.1f} | "
+            f"{rs['speedup']:.4f}x | "
+            f"{rs['eager_median_peak_vram_gib']:.2f} / {rs['fused_median_peak_vram_gib']:.2f} | "
+            f"{rs['peak_vram_saved_gib']:+.2f} | "
+            f"{rs['max_step_loss_drift_pct']:.4f}% | "
+            f"{g['loss_mean_drift']['drift_pct']:.4f}% (<{LOSS_MEAN_DRIFT_LIMIT_PCT:.1f}%) | "
+            f"{'PASS' if rs['judging_gates_passed'] else 'FAIL'} |"
+        )
+        lines.append("")
+
     if "decode" in sections:
         dec = sections["decode"]
         e_d = dec["eager"]
         f_d = dec["fused"]
         p = dec["parity"]
-        lines.append("## 3. Inkling-2-Mini Decode Throughput & Bitwise Token Parity A/B (`HALO_FUSED_TOPK_ROUTER=0` vs `1`)")
+        lines.append(
+            "## 3. Inkling-2-Mini Decode Throughput & Bitwise Token Parity A/B (`HALO_FUSED_TOPK_ROUTER=0` vs `1`)"
+        )
         lines.append("")
         lines.append(
             "| Model | Fast Decode | Eager tok/s | Fused tok/s | Speedup | Wall Eager/Fused (s) | "
@@ -1520,7 +2001,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=MODES,
         default="all",
-        help="Benchmark tier(s) to execute: micro, sdpo, decode, sft, or all (default: all).",
+        help="Benchmark tier(s) to execute: micro, sdpo, real_sdpo, decode, sft, or all (default: all).",
     )
     parser.add_argument("--out-json", default=None, help="Optional output path for structured JSON report.")
     parser.add_argument("--out-md", default=None, help="Optional output path for Markdown summary table.")
@@ -1560,10 +2041,90 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sdpo-batch", type=int, default=1, help="Batch size for sdpo mode (default: 1).")
     parser.add_argument("--sdpo-seq", type=int, default=1024, help="Sequence length for sdpo mode (default: 1024).")
     parser.add_argument("--sdpo-vocab", type=int, default=200058, help="Vocab size for sdpo mode (default: 200058).")
-    parser.add_argument("--sdpo-temperature", type=float, default=1.5, help="Temperature for sdpo mode (default: 1.5).")
+    parser.add_argument(
+        "--sdpo-temperature", type=float, default=1.5, help="Temperature for sdpo mode (default: 1.5)."
+    )
     parser.add_argument("--sdpo-jsd-beta", type=float, default=0.5, help="JSD beta for sdpo mode (default: 0.5).")
     parser.add_argument("--sdpo-warmup", type=int, default=3, help="Warmup iterations for sdpo mode (default: 3).")
     parser.add_argument("--sdpo-iters", type=int, default=10, help="Timed iterations for sdpo mode (default: 10).")
+
+    # Real 1-GPU Inkling-2-Mini SDPO training A/B flags
+    parser.add_argument(
+        "--real-sdpo-batch", type=int, default=1, help="Micro-batch size for real_sdpo mode (default: 1)."
+    )
+    parser.add_argument(
+        "--real-sdpo-seq", type=int, default=1024, help="Sequence length for real_sdpo mode (default: 1024)."
+    )
+    parser.add_argument(
+        "--real-sdpo-response-frac",
+        type=float,
+        default=0.5,
+        help="Fraction of sequence tokens scored as response tokens in real_sdpo mode (default: 0.5).",
+    )
+    parser.add_argument(
+        "--real-sdpo-loss",
+        choices=("reverse_kl", "unnormalized_kl", "forward_kl", "jensen_shannon", "compensated_opd"),
+        default="compensated_opd",
+        help="Primary OPD divergence for real_sdpo mode (default: compensated_opd).",
+    )
+    parser.add_argument(
+        "--real-sdpo-opd-mode",
+        choices=("reverse_kl", "forward_kl", "jensen_shannon"),
+        default="reverse_kl",
+        help="Inner divergence mode when --real-sdpo-loss=compensated_opd (default: reverse_kl).",
+    )
+    parser.add_argument(
+        "--real-sdpo-ref-kl-coef",
+        type=float,
+        default=0.05,
+        help="Weight of Halo default reference_kl_loss (unnormalized_kl) in real_sdpo mode (default: 0.05).",
+    )
+    parser.add_argument(
+        "--real-sdpo-temperature",
+        type=float,
+        default=1.5,
+        help="Distillation temperature for real_sdpo mode (default: 1.5).",
+    )
+    parser.add_argument(
+        "--real-sdpo-jsd-beta", type=float, default=0.5, help="JSD beta for real_sdpo mode (default: 0.5)."
+    )
+    parser.add_argument(
+        "--real-sdpo-lr", type=float, default=1e-4, help="AdamW LR for real_sdpo mode (default: 1e-4)."
+    )
+    parser.add_argument("--real-sdpo-lora-r", type=int, default=16, help="LoRA rank for real_sdpo mode (default: 16).")
+    parser.add_argument(
+        "--real-sdpo-lora-alpha", type=int, default=32, help="LoRA alpha for real_sdpo mode (default: 32)."
+    )
+    parser.add_argument(
+        "--real-sdpo-warmup", type=int, default=2, help="Warmup optimizer steps for real_sdpo mode (default: 2)."
+    )
+    parser.add_argument(
+        "--real-sdpo-steps", type=int, default=6, help="Timed optimizer steps for real_sdpo mode (default: 6)."
+    )
+    parser.add_argument(
+        "--real-sdpo-repeats", type=int, default=1, help="Interleaved A/B repeats for real_sdpo mode (default: 1)."
+    )
+    parser.add_argument(
+        "--real-sdpo-with-router",
+        action="store_true",
+        default=False,
+        help="Toggle HALO_FUSED_TOPK_ROUTER together with HALO_FUSED_DISTILLATION_DIVERGENCES in real_sdpo mode.",
+    )
+    parser.add_argument(
+        "--real-sdpo-router-flag",
+        choices=("0", "1"),
+        default="1",
+        help="Fixed HALO_FUSED_TOPK_ROUTER value when --real-sdpo-with-router is off (default: 1).",
+    )
+    parser.add_argument(
+        "--real-sdpo-grad-checkpointing",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable gradient checkpointing in real_sdpo mode (default: enabled).",
+    )
+    parser.add_argument(
+        "--real-sdpo-seed", type=int, default=42, help="Deterministic seed for real_sdpo mode (default: 42)."
+    )
 
     # Decode A/B flags
     parser.add_argument(
@@ -1604,18 +2165,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Reference benchmark row for sft mode (default: inkling2-mini-sft-lora-1gpu).",
     )
     parser.add_argument("--point", default="4096x1", help="Reference benchmark point <seq>x<batch> (default: 4096x1).")
-    parser.add_argument("--repeats", type=int, default=3, help="Interleaved A/B repeats per side in sft mode (default: 3).")
+    parser.add_argument(
+        "--repeats", type=int, default=3, help="Interleaved A/B repeats per side in sft mode (default: 3)."
+    )
     parser.add_argument(
         "--sft-steps",
         type=int,
         default=None,
         help="Optional step count recorded for sft mode metadata (compare.py measure runs the row's pinned steps).",
     )
-    parser.add_argument("--sft-root", default=None, help="Optional --root scratch directory passed to compare.py measure.")
-    parser.add_argument("--sft-timeout", type=float, default=1800.0, help="Per-launch timeout in seconds for sft mode.")
+    parser.add_argument(
+        "--sft-root", default=None, help="Optional --root scratch directory passed to compare.py measure."
+    )
+    parser.add_argument(
+        "--sft-timeout", type=float, default=1800.0, help="Per-launch timeout in seconds for sft mode."
+    )
 
     # Hidden internal subprocess dispatch flags
-    parser.add_argument("--_worker", choices=("sdpo", "decode"), default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--_worker", choices=("sdpo", "real_sdpo", "decode"), default=None, help=argparse.SUPPRESS)
     parser.add_argument("--_worker-payload-json", default=None, help=argparse.SUPPRESS)
     return parser
 
@@ -1631,6 +2198,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload_path = Path(args._worker_payload_json)
         if args._worker == "sdpo":
             return _sdpo_worker(payload_path)
+        if args._worker == "real_sdpo":
+            return _real_sdpo_worker(payload_path)
         return _decode_worker(payload_path)
 
     selected_modes = ("micro", "sdpo", "decode", "sft") if args.mode == "all" else (args.mode,)
@@ -1639,6 +2208,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         sections["micro"] = run_micro_benchmark(args)
     if "sdpo" in selected_modes:
         sections["sdpo"] = run_sdpo_benchmark(args)
+    if "real_sdpo" in selected_modes:
+        sections["real_sdpo"] = run_real_sdpo_benchmark(args)
     if "decode" in selected_modes:
         sections["decode"] = run_decode_benchmark(args)
     if "sft" in selected_modes:

@@ -12,7 +12,10 @@ import torch
 from torch.nn.functional import cosine_similarity, cross_entropy, log_softmax, mse_loss
 
 from halo.kernels.distillation_divergences import (
+    _can_use_triton,
+    _needs_2d_copy,
     fused_distillation_divergences_enabled,
+    fused_forward_kl_vocab_sum,
     fused_generalized_jsd_vocab_sum,
     fused_reverse_kl_vocab_sum,
 )
@@ -146,6 +149,36 @@ def compensated_opd_divergence(
     exclude_token_ids: Sequence[int] = (),
 ) -> torch.Tensor:
     """Token-level ``[...]`` compensated non-negative OPD divergence in fp32 with optional stop-token masking."""
+    if mode not in ("reverse_kl", "forward_kl", "jensen_shannon"):
+        raise ValueError(
+            f"Unsupported compensated_opd_divergence mode={mode!r}; expected 'reverse_kl', 'forward_kl', or 'jensen_shannon'."
+        )
+    if (
+        student_logits.is_cuda
+        and teacher_logits.is_cuda
+        and fused_distillation_divergences_enabled()
+        and (
+            not (isinstance(student_logits, torch.Tensor) and isinstance(teacher_logits, torch.Tensor))
+            or _can_use_triton(student_logits, teacher_logits, float(temperature))
+        )
+    ):
+        if mode == "reverse_kl":
+            div = fused_reverse_kl_vocab_sum(
+                student_logits, teacher_logits, temperature=temperature, exclude_token_ids=exclude_token_ids
+            )
+        elif mode == "forward_kl":
+            div = fused_forward_kl_vocab_sum(
+                student_logits, teacher_logits, temperature=temperature, exclude_token_ids=exclude_token_ids
+            )
+        else:
+            div = fused_generalized_jsd_vocab_sum(
+                student_logits,
+                teacher_logits,
+                temperature=temperature,
+                beta=beta,
+                exclude_token_ids=exclude_token_ids,
+            )
+        return div.clamp_min(0.0)
     masked_student = mask_excluded_token_logits(student_logits, exclude_token_ids)
     masked_teacher = mask_excluded_token_logits(teacher_logits.detach(), exclude_token_ids)
     if mode == "reverse_kl":
@@ -156,12 +189,8 @@ def compensated_opd_divergence(
         student_lp = softened_log_probs(masked_student, temperature)
         teacher_lp = softened_log_probs(masked_teacher, temperature)
         elementwise = temperature_rescaled(_phi_bregman(teacher_lp, student_lp), temperature)
-    elif mode == "jensen_shannon":
-        elementwise = compensated_jsd_loss(masked_student, masked_teacher, temperature, beta=beta)
     else:
-        raise ValueError(
-            f"Unsupported compensated_opd_divergence mode={mode!r}; expected 'reverse_kl', 'forward_kl', or 'jensen_shannon'."
-        )
+        elementwise = compensated_jsd_loss(masked_student, masked_teacher, temperature, beta=beta)
     if exclude_token_ids:
         # Excluded tokens have -inf logits so both exp(logprob) and logprob*exp(logprob) are 0, never 0 * -inf.
         keep = torch.ones(elementwise.shape[-1], dtype=torch.bool, device=elementwise.device)
@@ -363,6 +392,76 @@ def call_divergence(
     return loss_fn(student_logits, teacher_logits, **optional)
 
 
+def _try_fused_vocab_summed_divergence(
+    loss_fn: Callable,
+    student: torch.Tensor,
+    teacher: torch.Tensor,
+    temperature: float,
+) -> torch.Tensor | None:
+    """Dispatch supported vocab-summed divergences to the zero-intermediate Triton kernels on CUDA."""
+    if not (student.is_cuda and teacher.is_cuda and fused_distillation_divergences_enabled()):
+        return None
+    if (
+        isinstance(student, torch.Tensor)
+        and isinstance(teacher, torch.Tensor)
+        and not _can_use_triton(student, teacher, float(temperature))
+    ):
+        return None
+    if loss_fn is reverse_kl_loss or loss_fn is unnormalized_kl_loss:
+        return fused_reverse_kl_vocab_sum(student, teacher, temperature=temperature)
+    if loss_fn is forward_kl_loss or loss_fn is compensated_forward_kl_loss:
+        return fused_forward_kl_vocab_sum(student, teacher, temperature=temperature)
+    if loss_fn is generalized_jsd_loss:
+        return fused_generalized_jsd_vocab_sum(student, teacher, temperature=temperature, beta=0.5)
+    if loss_fn is compensated_jsd_loss:
+        return fused_generalized_jsd_vocab_sum(student, teacher, temperature=temperature, beta=0.5).clamp_min(0.0)
+    if loss_fn is compensated_opd_divergence:
+        return fused_reverse_kl_vocab_sum(student, teacher, temperature=temperature).clamp_min(0.0)
+    if isinstance(loss_fn, functools.partial) and not loss_fn.args:
+        kw = loss_fn.keywords
+        if loss_fn.func is generalized_jsd_loss and set(kw) <= {"jsd_beta"}:
+            return fused_generalized_jsd_vocab_sum(
+                student,
+                teacher,
+                temperature=temperature,
+                beta=kw.get("jsd_beta", 0.5),
+            )
+        if loss_fn.func is compensated_jsd_loss and set(kw) <= {"beta"}:
+            return fused_generalized_jsd_vocab_sum(
+                student,
+                teacher,
+                temperature=temperature,
+                beta=kw.get("beta", 0.5),
+            ).clamp_min(0.0)
+        if loss_fn.func is compensated_opd_divergence and set(kw) <= {"mode", "beta", "exclude_token_ids"}:
+            mode = kw.get("mode", "reverse_kl")
+            beta = kw.get("beta", 0.5)
+            exclude_token_ids = kw.get("exclude_token_ids", ())
+            if mode == "reverse_kl":
+                div = fused_reverse_kl_vocab_sum(
+                    student, teacher, temperature=temperature, exclude_token_ids=exclude_token_ids
+                )
+            elif mode == "forward_kl":
+                div = fused_forward_kl_vocab_sum(
+                    student, teacher, temperature=temperature, exclude_token_ids=exclude_token_ids
+                )
+            elif mode == "jensen_shannon":
+                div = fused_generalized_jsd_vocab_sum(
+                    student,
+                    teacher,
+                    temperature=temperature,
+                    beta=beta,
+                    exclude_token_ids=exclude_token_ids,
+                )
+            else:
+                raise ValueError(
+                    f"Unsupported compensated_opd_divergence mode={mode!r}; "
+                    "expected 'reverse_kl', 'forward_kl', or 'jensen_shannon'."
+                )
+            return div.clamp_min(0.0)
+    return None
+
+
 def _vocab_summed_divergence(
     loss_fn: Callable,
     student: torch.Tensor,
@@ -370,23 +469,9 @@ def _vocab_summed_divergence(
     temperature: float,
     hard_labels: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    if student.is_cuda and teacher.is_cuda and fused_distillation_divergences_enabled():
-        if loss_fn is reverse_kl_loss:
-            return fused_reverse_kl_vocab_sum(student, teacher, temperature=temperature)
-        if loss_fn is generalized_jsd_loss:
-            return fused_generalized_jsd_vocab_sum(student, teacher, temperature=temperature, beta=0.5)
-        if (
-            isinstance(loss_fn, functools.partial)
-            and loss_fn.func is generalized_jsd_loss
-            and not loss_fn.args
-            and set(loss_fn.keywords) <= {"jsd_beta"}
-        ):
-            return fused_generalized_jsd_vocab_sum(
-                student,
-                teacher,
-                temperature=temperature,
-                beta=loss_fn.keywords.get("jsd_beta", 0.5),
-            )
+    fused = _try_fused_vocab_summed_divergence(loss_fn, student, teacher, temperature)
+    if fused is not None:
+        return fused
     loss = call_divergence(loss_fn, student, teacher, temperature, hard_labels)
     return loss.sum(-1) if loss.dim() == student.dim() else loss
 
@@ -398,8 +483,28 @@ def token_divergence(
     temperature: float,
     hard_labels: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``loss_fn`` per token, summed over the vocabulary. Each token chunk runs under a non-reentrant checkpoint, so
-    backward holds the two logits planes and no fp32 plane of the divergence."""
+    """``loss_fn`` per token, summed over the vocabulary. Runs directly without gradient checkpointing when the
+    zero-intermediate fused Triton kernel handles ``loss_fn`` on CUDA; otherwise runs each token chunk under a
+    non-reentrant checkpoint so backward holds no fp32 plane of the divergence."""
+    if (
+        isinstance(student_logits, torch.Tensor)
+        and isinstance(teacher_logits, torch.Tensor)
+        and student_logits.dim() == 3
+        and student_logits.shape[0] > 1
+        and _needs_2d_copy(student_logits)
+    ):
+        # Iterate per batch row so non-contiguous shifted [B, S-1, V] views stay zero-copy without checkpoint recompute.
+        first = _try_fused_vocab_summed_divergence(loss_fn, student_logits[0], teacher_logits[0], temperature)
+        if first is not None:
+            rest = [
+                _try_fused_vocab_summed_divergence(loss_fn, s_row, t_row, temperature)
+                for s_row, t_row in zip(student_logits[1:], teacher_logits[1:], strict=True)
+            ]
+            return torch.stack([first, *rest])
+    else:
+        fused = _try_fused_vocab_summed_divergence(loss_fn, student_logits, teacher_logits, temperature)
+        if fused is not None:
+            return fused
 
     def per_token(student: torch.Tensor, teacher: torch.Tensor, *labels: torch.Tensor) -> torch.Tensor:
         return _vocab_summed_divergence(loss_fn, student, teacher, temperature, *labels)

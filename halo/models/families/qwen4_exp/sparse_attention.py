@@ -22,6 +22,7 @@ from halo.kernels.block_sparse_attention import (
     warm_block_sparse_kernels,
 )
 from halo.kernels.fp32_matmul import to_autocast_dtype
+from halo.kernels.qsa_block_scores_select import fused_qsa_block_scores_enabled, fused_qsa_block_scores_select
 from halo.log import warn_once
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import active_recompute_scope
@@ -75,6 +76,8 @@ def _select_tile(
     queries: torch.Tensor, pooled: torch.Tensor, complete: torch.Tensor, blocks: int, block_topk: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``[tile, block_topk]`` selected block ids, ``-1`` unused, and per query whether its k-th and next block tie."""
+    if queries.is_cuda and fused_qsa_block_scores_enabled():
+        return fused_qsa_block_scores_select(queries, pooled, complete, blocks, block_topk)
     columns = torch.arange(block_topk, device=queries.device)
     every_block = torch.where(columns < complete.unsqueeze(-1), columns, -1)
     if blocks <= block_topk:

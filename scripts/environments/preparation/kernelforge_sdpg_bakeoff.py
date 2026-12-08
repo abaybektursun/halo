@@ -242,9 +242,7 @@ SDPG_KERNELFORGE_HINT_TEMPLATE = (
 )
 
 _COMPILER_XML_RE = re.compile(r"(<privileged_compiler_feedback.*?</privileged_compiler_feedback>)", re.DOTALL)
-_CONTRASTIVE_SIBLING_XML_RE = re.compile(
-    r"(<contrastive_sibling_failure.*?</contrastive_sibling_failure>)", re.DOTALL
-)
+_CONTRASTIVE_SIBLING_XML_RE = re.compile(r"(<contrastive_sibling_failure.*?</contrastive_sibling_failure>)", re.DOTALL)
 _SWARM_XML_RE = re.compile(r"(<privileged_swarm_table.*?</privileged_swarm_table>)", re.DOTALL)
 _COMPILER_XML_OPEN_RE = re.compile(r"^\s*<privileged_compiler_feedback[^>]*>\s*", re.DOTALL)
 _COMPILER_XML_CLOSE_RE = re.compile(r"\s*</privileged_compiler_feedback>\s*$", re.DOTALL)
@@ -264,7 +262,9 @@ def _extract_privileged_xml(teacher_prompt: str, role: str) -> str:
     pattern = _SWARM_XML_RE if role == "prescriber" else _COMPILER_XML_RE
     text = teacher_prompt or ""
     match = pattern.search(text)
-    base_xml = match.group(1).strip() if match else f"<privileged_{role}_feedback>unavailable</privileged_{role}_feedback>"
+    base_xml = (
+        match.group(1).strip() if match else f"<privileged_{role}_feedback>unavailable</privileged_{role}_feedback>"
+    )
     if role == "coder":
         contrast_match = _CONTRASTIVE_SIBLING_XML_RE.search(text)
         if contrast_match:
@@ -395,8 +395,7 @@ def _extract_sibling_diagnostic_text(ver: dict[str, Any]) -> str:
         failed_reports = [r for r in reports if isinstance(r, dict) and not bool(r.get("passed", True))]
         if failed_reports:
             summaries = [
-                f"{r.get('case', 'case')}: {r.get('error') or r.get('rel_l2') or 'failed'}"
-                for r in failed_reports[:2]
+                f"{r.get('case', 'case')}: {r.get('error') or r.get('rel_l2') or 'failed'}" for r in failed_reports[:2]
             ]
             parts.append("correctness_failures: " + "; ".join(summaries))
     cleaned = "\n".join(line.strip() for line in "\n".join(parts).splitlines() if line.strip())
@@ -549,9 +548,7 @@ def collect_mode_a_batches(
         entries: list[dict[str, Any]] = []
         extracted_codes = [extract_python_source(comp) or comp for comp in comps]
         if hasattr(env, "verify_tiered_batch_for_specs"):
-            verifications = env.verify_tiered_batch_for_specs(
-                [(spec, code, seed_code) for code in extracted_codes]
-            )
+            verifications = env.verify_tiered_batch_for_specs([(spec, code, seed_code) for code in extracted_codes])
         elif hasattr(env, "verify_batch_for_specs"):
             verifications = env.verify_batch_for_specs([(spec, code) for code in extracted_codes])
         else:
@@ -835,8 +832,8 @@ def format_step0_debug_report(
         gates = sum(1 for r in b_rows if int(r.get("sdpg_gate", 0)) == 1)
         lines.append(
             f"  ({tm}, {role}): n={len(b_rows)} gates={gates} "
-            f"conf_mean={sum(confs)/max(1,len(confs)):.4f} conf_range=[{min(confs):.4f},{max(confs):.4f}] "
-            f"loss_weight_mean={sum(lws)/max(1,len(lws)):.4f}"
+            f"conf_mean={sum(confs) / max(1, len(confs)):.4f} conf_range=[{min(confs):.4f},{max(confs):.4f}] "
+            f"loss_weight_mean={sum(lws) / max(1, len(lws)):.4f}"
         )
 
     lines.append("-" * 80)
@@ -1112,7 +1109,9 @@ _CONFIDENCE_WEIGHT_CEILING = _MAX_CODER_SPEED_MULT * _NATURAL_EOS_BONUS * _MAX_C
 _MAX_DPO_LOSER_COMPLETION_CHARS = 12000
 _NATURAL_EOS_MARKERS = ("<|content_model_end_sampling|>", "<|endoftext|>", "<eos>", "</s>")
 _P2S_HYGIENE_RE = re.compile(r"\b(prescription|plan_[0-9]|turn[- ]?0|diag_0|code_0)\b", re.IGNORECASE)
-_PRESCRIPTION_JSON_RE = re.compile(r"Prescription(?:\s*\(`Plan_1`\))?:\s*```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_PRESCRIPTION_JSON_RE = re.compile(
+    r"Prescription(?:\s*\(`Plan_1`\))?:\s*```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE
+)
 _DAG_FAMILY_RE = re.compile(r"^dag_(.+)_s\d+$")
 DEFAULT_LR_BY_OPTIMIZER: dict[str, float] = {
     "muon": 4e-4,
@@ -1749,9 +1748,7 @@ class VerifiedReplayBuffer:
             curr_family_counts[fam] = curr_family_counts.get(fam, 0) + 1
 
         eligible = [
-            (key, entry)
-            for key, entry in sorted(self._entries.items(), key=lambda kv: kv[0])
-            if key not in curr_keys
+            (key, entry) for key, entry in sorted(self._entries.items(), key=lambda kv: kv[0]) if key not in curr_keys
         ]
         if not eligible:
             return []
@@ -2184,9 +2181,13 @@ def build_bakeoff_optimizer(
         if std_params:
             groups.append({"params": std_params, "lr": lr, "weight_decay": weight_decay})
         if dp_params:
-            groups.append({"params": dp_params, "lr": lr * dp_mult, "weight_decay": 0.0 if dp_mult == 0.0 else weight_decay})
+            groups.append(
+                {"params": dp_params, "lr": lr * dp_mult, "weight_decay": 0.0 if dp_mult == 0.0 else weight_decay}
+            )
         if lg_params:
-            groups.append({"params": lg_params, "lr": lr * lg_mult, "weight_decay": 0.0 if lg_mult == 0.0 else weight_decay})
+            groups.append(
+                {"params": lg_params, "lr": lr * lg_mult, "weight_decay": 0.0 if lg_mult == 0.0 else weight_decay}
+            )
         logger.info(
             "AdamW param groups: std=%d (lr=%.2e), down_proj=%d (lr=%.2e), loop_gate=%d (lr=%.2e)",
             len(std_params),
@@ -2433,22 +2434,12 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
             raw_beta = getattr(self.sdpg, "sdpg_jsd_beta", None)
             opd_beta = 0.5 if raw_beta is None else float(raw_beta)
             excl_ids = self._opd_exclude_token_ids
-
-            def _compensated_opd_fn(
-                student_logits: torch.Tensor,
-                teacher_logits: torch.Tensor,
-                temperature: float,
-            ) -> torch.Tensor:
-                return compensated_opd_divergence(
-                    student_logits,
-                    teacher_logits,
-                    temperature,
-                    mode=opd_mode,
-                    beta=opd_beta,
-                    exclude_token_ids=excl_ids,
-                )
-
-            self.sdpg_loss_fn = _compensated_opd_fn
+            self.sdpg_loss_fn = functools.partial(
+                compensated_opd_divergence,
+                mode=opd_mode,
+                beta=opd_beta,
+                exclude_token_ids=excl_ids,
+            )
         self._reference_vocab_width = getattr(self, "_reference_vocab_width", None)
         if use_peft_ref:
             self._peft_reference_kl = True
@@ -2515,7 +2506,11 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         use_confidence: bool,
         device: torch.device,
     ) -> torch.Tensor | None:
-        base = confidence_weights.to(device=device, dtype=torch.float32) if (use_confidence and confidence_weights is not None) else None
+        base = (
+            confidence_weights.to(device=device, dtype=torch.float32)
+            if (use_confidence and confidence_weights is not None)
+            else None
+        )
         if multiplier is None:
             return base
         mult = multiplier.to(device=device, dtype=torch.float32)
@@ -2599,9 +2594,7 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         n_tensors = len(first_entry)
         if n_tensors == 0:
             return None
-        assembled = [
-            torch.cat([cache[k][t_i] for k in row_keys], dim=0).to(device=device) for t_i in range(n_tensors)
-        ]
+        assembled = [torch.cat([cache[k][t_i] for k in row_keys], dim=0).to(device=device) for t_i in range(n_tensors)]
         self._ref_forwards_cached = getattr(self, "_ref_forwards_cached", 0) + 1
         return assembled
 
@@ -2739,9 +2732,9 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         if self.constant_token_scale is not None and self.constant_token_scale > 0.0:
             # Keep DPO loss on the same scale as KILL-E1 constant-token-normalized SFT/OPD terms
             # so unscaled -logsigmoid(0)=0.693 cannot swamp SFT/KL gradients by orders of magnitude.
-            pair_tok_scale = (
-                tok_counts.index_select(0, w_idx).mean() / float(self.constant_token_scale)
-            ).clamp(min=0.05, max=1.0)
+            pair_tok_scale = (tok_counts.index_select(0, w_idx).mean() / float(self.constant_token_scale)).clamp(
+                min=0.05, max=1.0
+            )
             dpo_loss = dpo_loss * pair_tok_scale
         dpo_margin_acc = (raw_margin > 0.0).float().mean()
         return dpo_loss, dpo_margin_acc
@@ -2814,7 +2807,9 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
             beta = self._opd_beta()
             if opd_loss is not None:
                 loss = loss + beta * opd_loss
-                self.store_metrics(self._opd_metrics(opd_loss, beta), train_eval, rows=real if train_eval == "eval" else 1)
+                self.store_metrics(
+                    self._opd_metrics(opd_loss, beta), train_eval, rows=real if train_eval == "eval" else 1
+                )
             else:
                 self.store_metrics({"opd_loss": 0.0, "opd_beta": beta}, train_eval, rows=0)
 
@@ -2855,7 +2850,8 @@ class _KernelForgeSelfDistillTrainer(DistributedSelfDistillationTrainer):
         w_dpo_idx, _ = self._match_dpo_pair_indices(pair_roles, dpo_pair_ids, device=labels.device)
         has_dpo_pair = bool(self.dpo_margin_coef > 0.0 and w_dpo_idx.numel() > 0)
         run_peft_ref = bool(
-            self._peft_reference_kl or (has_dpo_pair and self._has_peft_disable_adapter and self._reference_model is None)
+            self._peft_reference_kl
+            or (has_dpo_pair and self._has_peft_disable_adapter and self._reference_model is None)
         )
         run_ext_ref = bool(not run_peft_ref and self.reference_kl_coef > 0 and self._reference_model is not None)
 
@@ -3344,8 +3340,10 @@ def batches_to_self_distill_rows(
             wc_info = (whitecircle_scores or {}).get(traj_id)
             wc_score = wc_info.get("score") if wc_info else None
             is_wc_flagged = bool(wc_info and wc_info.get("flagged"))
-            wc_violated = extract_whitecircle_violated_policies(wc_info) if wc_info is not None else list(
-                getattr(c, "whitecircle_violated_policies", None) or []
+            wc_violated = (
+                extract_whitecircle_violated_policies(wc_info)
+                if wc_info is not None
+                else list(getattr(c, "whitecircle_violated_policies", None) or [])
             )
             if wc_violated:
                 c.whitecircle_violated_policies = list(wc_violated)
@@ -3448,14 +3446,14 @@ def batches_to_self_distill_rows(
                     1
                     if (
                         not (is_wc_flagged and whitecircle_filter)
-                        and compute_v7_sdpg_gate(
-                            float(eff_adv_c), g_rel_c, passed=passed, is_ast_copy=is_ast_copy_c
-                        )
+                        and compute_v7_sdpg_gate(float(eff_adv_c), g_rel_c, passed=passed, is_ast_copy=is_ast_copy_c)
                     )
                     else 0
                 )
             elif str(c.coder_id) in thm_e9_adv_by_cid:
-                eff_gate = 0 if (is_wc_flagged and whitecircle_filter) or (not passed) else (1 if eff_adv_c > 0.0 else 0)
+                eff_gate = (
+                    0 if (is_wc_flagged and whitecircle_filter) or (not passed) else (1 if eff_adv_c > 0.0 else 0)
+                )
             else:
                 eff_gate = 0 if (is_wc_flagged and whitecircle_filter) or (not passed) else int(c.sdpg_gate)
 
@@ -3600,9 +3598,7 @@ def batches_to_self_distill_rows(
                 and (not slot_key.startswith(f"turn1_{NULL_PLAN_ID}"))
                 and task_mode == "mode_c"
             )
-            beats_null = null_failed or (
-                null_best_reward is not None and adj_reward >= float(null_best_reward) + 0.05
-            )
+            beats_null = null_failed or (null_best_reward is not None and adj_reward >= float(null_best_reward) + 0.05)
             emit_p2s = bool(plan_to_1shot and num_plans > 0 and is_plan_coder and speedup_c >= 1.0 and beats_null)
 
             native_weight_scale = 0.5 if emit_p2s else 1.0
@@ -3621,9 +3617,7 @@ def batches_to_self_distill_rows(
                 and (not slot_key.startswith(f"mode_a_{NULL_PLAN_ID}"))
                 and (not slot_key.startswith(f"turn1_{NULL_PLAN_ID}"))
             )
-            mode_c_zero_opd = (
-                task_mode == "mode_c" and int(c.turn) == 0 and speedup_c >= 1.0 and int(n_spills) == 0
-            )
+            mode_c_zero_opd = task_mode == "mode_c" and int(c.turn) == 0 and speedup_c >= 1.0 and int(n_spills) == 0
             mode_a_zero_opd = (
                 task_mode == "mode_a"
                 and int(n_spills) == 0
@@ -3683,7 +3677,9 @@ def batches_to_self_distill_rows(
                 },
             )
             selected.append(native_row)
-            batch_native_coder_winners.append((native_row, c, speedup_c, int(n_spills), reasoning, final_text, forced_cap))
+            batch_native_coder_winners.append(
+                (native_row, c, speedup_c, int(n_spills), reasoning, final_text, forced_cap)
+            )
 
             if emit_p2s:
                 plan_json_str = _extract_plan_json_from_coder(c, b)
@@ -3693,9 +3689,7 @@ def batches_to_self_distill_rows(
                     else compiler_xml
                 )
                 clean_t0_think = (
-                    int(c.turn) == 0
-                    and bool(reasoning.strip())
-                    and (_P2S_HYGIENE_RE.search(reasoning) is None)
+                    int(c.turn) == 0 and bool(reasoning.strip()) and (_P2S_HYGIENE_RE.search(reasoning) is None)
                 )
                 p2s_reasoning = reasoning if clean_t0_think else ""
                 p2s_effort = coder_effort if clean_t0_think else "none"
@@ -3782,12 +3776,7 @@ def batches_to_self_distill_rows(
         # sharing the EXACT same ``student_prompt`` (x_w == x_l so log Z(x) cancels identically).
         problem_has_dpo_pair = False
         paired_coder_ids: set[str] = set()
-        if (
-            enable_dpo_pairs
-            and task_mode == "mode_a"
-            and batch_native_coder_winners
-            and batch_mode_a_dpo_candidates
-        ):
+        if enable_dpo_pairs and task_mode == "mode_a" and batch_native_coder_winners and batch_mode_a_dpo_candidates:
             mode_a_winners = sorted(
                 (
                     w
@@ -3796,7 +3785,12 @@ def batches_to_self_distill_rows(
                     and float(w[0].get("g_rel", (w[1].reward_breakdown or {}).get("g_rel", 0.0)) or 0.0) > 0.0
                     and int(w[0].get("pair_role", 0)) == 0
                 ),
-                key=lambda item: (0 if item[3] == 0 else 1, -float(item[0].get("reward", item[1].reward)), -item[2], len(item[4])),
+                key=lambda item: (
+                    0 if item[3] == 0 else 1,
+                    -float(item[0].get("reward", item[1].reward)),
+                    -item[2],
+                    len(item[4]),
+                ),
             )
             chosen_mode_a_pair: tuple[dict[str, Any], Any, tuple[Any, ...]] | None = None
             for w_item in mode_a_winners:
@@ -3941,10 +3935,7 @@ def batches_to_self_distill_rows(
                         (sp_w >= 1.0) or (sp_w >= 0.95 and sp_w >= 1.30 * max(sp_cand, 1e-6))
                     )
                     crossing_pair_ok = (
-                        corr_cand
-                        and sp_cand < 0.95 - 1e-9
-                        and sp_w >= 1.05 - 1e-9
-                        and (sp_w - sp_cand) >= 0.12 - 1e-9
+                        corr_cand and sp_cand < 0.95 - 1e-9 and sp_w >= 1.05 - 1e-9 and (sp_w - sp_cand) >= 0.12 - 1e-9
                     )
                     if severe_pair_ok or crossing_pair_ok:
                         qualified_losers.append(lc)
@@ -4086,7 +4077,10 @@ def batches_to_self_distill_rows(
                         best_p2 = (
                             row_w,
                             c_w,
-                            max(p2_losers, key=lambda item: (len(item[5]) - len(reas_w), -item[1], -float(item[0].reward))),
+                            max(
+                                p2_losers,
+                                key=lambda item: (len(item[5]) - len(reas_w), -item[1], -float(item[0].reward)),
+                            ),
                         )
                 if best_p1 is not None:
                     chosen_concise_pair = (best_p1[0], best_p1[1], best_p1[2], "concise_truncated")
@@ -4197,12 +4191,10 @@ def batches_to_self_distill_rows(
         "isdpo_zero_opd_rows": isdpo_zero_opd_rows,
         "rejected_failed_coders": rejected_failed_coders,
         "per_slot_coder_pass_rates": {
-            sid: round(ok_cnt / max(1, tot_cnt), 4)
-            for sid, (ok_cnt, tot_cnt) in sorted(per_slot_counts.items())
+            sid: round(ok_cnt / max(1, tot_cnt), 4) for sid, (ok_cnt, tot_cnt) in sorted(per_slot_counts.items())
         },
         "per_slot_coder_counts": {
-            sid: {"passed": ok_cnt, "total": tot_cnt}
-            for sid, (ok_cnt, tot_cnt) in sorted(per_slot_counts.items())
+            sid: {"passed": ok_cnt, "total": tot_cnt} for sid, (ok_cnt, tot_cnt) in sorted(per_slot_counts.items())
         },
         "mean_coder_reward": round(sum(rewards_all) / max(1, len(rewards_all)), 4),
         "sdpg_gate_wins": gate_wins,
@@ -4589,7 +4581,9 @@ def compute_thm_b3_sst_subspaces(
                 del gram_y
                 if u_k is not None:
                     k_eff_b = int(u_k.shape[1])
-                    empty_v = torch.zeros((lora_b.weight.shape[1], 0), device=lora_b.weight.device, dtype=torch.float32)
+                    empty_v = torch.zeros(
+                        (lora_b.weight.shape[1], 0), device=lora_b.weight.device, dtype=torch.float32
+                    )
                     if project_weights:
                         yu_mat, tu_mat = compact_wy_householder(u_k)
                         with torch.no_grad():
@@ -4691,7 +4685,9 @@ def _prepare_tokenized_train_dataset(
     ordered_rows = order_rows_problem_grouped(raw_rows, micro_batch_size=micro_batch_size, seed=seed)
     if per_mode_norm:
         ordered_rows = normalize_confidence_per_mode([dict(r) for r in ordered_rows])
-    pos_rows = [r for r in ordered_rows if float(r.get("sft_weight", 1.0)) > 0.0 and float(r.get("confidence", 0.0)) > 0.0]
+    pos_rows = [
+        r for r in ordered_rows if float(r.get("sft_weight", 1.0)) > 0.0 and float(r.get("confidence", 0.0)) > 0.0
+    ]
     norm_src = datasets.Dataset.from_list([{"confidence": float(r["confidence"])} for r in (pos_rows or ordered_rows)])
     norm = confidence_normalizer(norm_src, None, "confidence", confidence_power)
     collator = _KernelForgeSelfDistillCollator(
@@ -4749,7 +4745,9 @@ def _prepare_tokenized_train_dataset(
         )
         return None, collator
     if skipped:
-        logger.warning("Filtered %d oversized/misaligned rows out of %d before SDPG training.", skipped, len(ordered_rows))
+        logger.warning(
+            "Filtered %d oversized/misaligned rows out of %d before SDPG training.", skipped, len(ordered_rows)
+        )
     # Re-group after any skipped rows so micro-batch prefix alignment & [row_w, row_l] DPO pairs stay intact.
     grouped_encoded = order_rows_problem_grouped(kept_encoded, micro_batch_size=micro_batch_size, seed=seed)
     if not grouped_encoded:
@@ -4775,7 +4773,9 @@ def _prepare_tokenized_train_dataset(
             pid_int = dpo_pair_int_map[pkey]
         else:
             pid_int = 0
-        row_clean = {k: v for k, v in r.items() if k not in ("problem_id", "role", "task_mode", "turn", "id", "dpo_pair_id")}
+        row_clean = {
+            k: v for k, v in r.items() if k not in ("problem_id", "role", "task_mode", "turn", "id", "dpo_pair_id")
+        }
         row_clean["dpo_pair_id"] = pid_int
         ds_rows.append(row_clean)
     surviving_ds = datasets.Dataset.from_list(ds_rows)
@@ -4795,7 +4795,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--model_revision", default="fcd43a4241eb71e9f56f5f4d4bb125438cc613d9")
     p.add_argument("--target_arch", default="SM90", choices=["SM89", "SM90", "SM100"])
     p.add_argument("--num_plans", type=int, required=True, choices=[0, 3])
-    p.add_argument("--coders_per_slot", type=int, default=None, help="Override coders/slot (default: 4 for k=0, 1 for k=3).")
+    p.add_argument(
+        "--coders_per_slot", type=int, default=None, help="Override coders/slot (default: 4 for k=0, 1 for k=3)."
+    )
     p.add_argument(
         "--null_plan_coders",
         type=int,
@@ -4820,8 +4822,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=["jensen_shannon", "reverse_kl"],
         help="OPD distillation divergence (default: jensen_shannon with --sdpg_jsd_beta 0.5).",
     )
-    p.add_argument("--sdpg_jsd_beta", type=float, default=0.5, help="Generalized JSD beta when --sdpg_loss=jensen_shannon.")
-    p.add_argument("--dpo_margin_coef", type=float, default=0.25, help="Zero-extra-forward reference-anchored DPO margin coefficient (0 disables).")
+    p.add_argument(
+        "--sdpg_jsd_beta", type=float, default=0.5, help="Generalized JSD beta when --sdpg_loss=jensen_shannon."
+    )
+    p.add_argument(
+        "--dpo_margin_coef",
+        type=float,
+        default=0.25,
+        help="Zero-extra-forward reference-anchored DPO margin coefficient (0 disables).",
+    )
     p.add_argument("--dpo_beta", type=float, default=2.0, help="DPO margin temperature beta.")
     p.add_argument("--dpo_gamma", type=float, default=0.10, help="DPO target margin offset gamma.")
     p.add_argument(
@@ -4851,8 +4860,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional verified SFT cold-start JSONL: runs warm-start epoch(s) before Round 0 and seeds VerifiedReplayBuffer.",
     )
-    p.add_argument("--cold_start_epochs", type=float, default=2.0, help="Warm-start epochs over --cold_start_jsonl (default: 2.0).")
-    p.add_argument("--cold_start_lr_scale", type=float, default=1.0, help="LR multiplier on effective_lr for cold-start (default: 1.0).")
+    p.add_argument(
+        "--cold_start_epochs",
+        type=float,
+        default=2.0,
+        help="Warm-start epochs over --cold_start_jsonl (default: 2.0).",
+    )
+    p.add_argument(
+        "--cold_start_lr_scale",
+        type=float,
+        default=1.0,
+        help="LR multiplier on effective_lr for cold-start (default: 1.0).",
+    )
     p.add_argument("--turn1_coders_per_parent", type=int, default=2, help="Turn-1 Coder rollouts per distinct parent.")
     p.add_argument(
         "--turn1_skip_fast_threshold",
@@ -4880,9 +4899,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=2.0,
         help="Dynamically cap each round's max_steps to at most this many epochs over the surviving training pool (default: 2.0).",
     )
-    p.add_argument("--train_micro_batch_size", type=int, default=2, help="Per-device micro-batch size (>=2 activates shared-prefix KV cache).")
+    p.add_argument(
+        "--train_micro_batch_size",
+        type=int,
+        default=2,
+        help="Per-device micro-batch size (>=2 activates shared-prefix KV cache).",
+    )
     p.add_argument("--grad_accum_steps", type=int, default=8)
-    p.add_argument("--optimizer", default="muon", choices=["muon", "adamw"], help="Optimizer for LoRA updates (default: Streaming Muon).")
+    p.add_argument(
+        "--optimizer",
+        default="muon",
+        choices=["muon", "adamw"],
+        help="Optimizer for LoRA updates (default: Streaming Muon).",
+    )
     p.add_argument(
         "--learning_rate",
         type=float,
@@ -4911,9 +4940,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--max_length", type=int, default=8192)
     p.add_argument("--sdpg_beta_base", type=float, default=1.0)
-    p.add_argument("--reference_kl_coef", type=float, default=0.02, help="Frozen base-model KL anchor coefficient (0 disables).")
-    p.add_argument("--confidence_power", type=float, default=1.0, help="Confidence exponent (1.0 preserves exact 4:1 Coder:Prescriber ratio).")
-    p.add_argument("--energy_is_keep_frac", type=float, default=1.0, help="Role-stratified Energy-IS subsample fraction (1.0 disables; default: 1.0).")
+    p.add_argument(
+        "--reference_kl_coef", type=float, default=0.02, help="Frozen base-model KL anchor coefficient (0 disables)."
+    )
+    p.add_argument(
+        "--confidence_power",
+        type=float,
+        default=1.0,
+        help="Confidence exponent (1.0 preserves exact 4:1 Coder:Prescriber ratio).",
+    )
+    p.add_argument(
+        "--energy_is_keep_frac",
+        type=float,
+        default=1.0,
+        help="Role-stratified Energy-IS subsample fraction (1.0 disables; default: 1.0).",
+    )
     p.add_argument(
         "--use_grouped_gemm",
         action=argparse.BooleanOptionalAction,
@@ -4950,13 +4991,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--prescriber_code_cap", type=int, default=896)
     p.add_argument("--coder_think_cap", type=int, default=192)
     p.add_argument("--coder_code_cap", type=int, default=1728)
-    p.add_argument("--compile_decode", default=None, help="Optional transformers CompileConfig mode for StaticCache decode.")
+    p.add_argument(
+        "--compile_decode", default=None, help="Optional transformers CompileConfig mode for StaticCache decode."
+    )
     p.add_argument(
         "--compile_buckets",
         default=None,
         help="Optional comma-separated fixed batch-size buckets for --compile_decode (e.g. '32' for 1 compile graph total).",
     )
-    p.add_argument("--max_cache_len", type=int, default=7168, help="StaticCache max_cache_len when --compile_decode is active.")
+    p.add_argument(
+        "--max_cache_len", type=int, default=7168, help="StaticCache max_cache_len when --compile_decode is active."
+    )
     p.add_argument(
         "--sst_calib_jsonl",
         default=None,
@@ -4973,15 +5018,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help=argparse.SUPPRESS,
     )
-    p.add_argument("--sst_protect_rank", type=int, default=0, help="Rank k for THM-B3 SST null-subspace guard (0 = off).")
-    p.add_argument("--sst_num_prompts", type=int, default=512, help="Maximum calibration prompts from --sst_calib_jsonl for THM-B3 SST.")
+    p.add_argument(
+        "--sst_protect_rank", type=int, default=0, help="Rank k for THM-B3 SST null-subspace guard (0 = off)."
+    )
+    p.add_argument(
+        "--sst_num_prompts",
+        type=int,
+        default=512,
+        help="Maximum calibration prompts from --sst_calib_jsonl for THM-B3 SST.",
+    )
     p.add_argument(
         "--whitecircle_config",
         default="examples/grpo/environmental/inkling2/inkling2-mini-kernelforge-whitecircle.yaml",
         help="Environmental GRPO YAML holding White Circle policy IDs (empty to disable).",
     )
     p.add_argument("--whitecircle_penalty_weight", type=float, default=0.5)
-    p.add_argument("--no_whitecircle_filter", action="store_true", help="Score White Circle without filtering flagged rows.")
+    p.add_argument(
+        "--no_whitecircle_filter", action="store_true", help="Score White Circle without filtering flagged rows."
+    )
     p.add_argument(
         "--resume_adapter_path",
         default=None,
@@ -5066,8 +5120,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Length regularization mode under V7.0-MVP: m_eff (sign-safe complexity ratio), thm_e9_lp (exact solve-rate-adaptive LOO LP), or none.",
     )
     p.add_argument("--thm_e9_beta", type=float, default=0.02, help="THM-E9 Theorem LP length-penalty scale beta.")
-    p.add_argument("--thm_e9_l0", type=float, default=0.0, help="THM-E9 Theorem LP baseline length weight l0 (0 = zero penalty when p_{-g}=0).")
-    p.add_argument("--thm_e9_l1", type=float, default=1.0, help="THM-E9 Theorem LP solve-rate-coupled length weight l1.")
+    p.add_argument(
+        "--thm_e9_l0",
+        type=float,
+        default=0.0,
+        help="THM-E9 Theorem LP baseline length weight l0 (0 = zero penalty when p_{-g}=0).",
+    )
+    p.add_argument(
+        "--thm_e9_l1", type=float, default=1.0, help="THM-E9 Theorem LP solve-rate-coupled length weight l1."
+    )
     p.add_argument(
         "--print_step0_debug",
         action="store_true",
@@ -5100,7 +5161,9 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
 
-    coders_per_slot = int(args.coders_per_slot) if args.coders_per_slot is not None else (4 if args.num_plans == 0 else 1)
+    coders_per_slot = (
+        int(args.coders_per_slot) if args.coders_per_slot is not None else (4 if args.num_plans == 0 else 1)
+    )
     train_rows = load_jsonl_rows(args.train_dataset)
     if not train_rows:
         raise SystemExit(f"Empty training dataset: {args.train_dataset}")
@@ -5160,7 +5223,9 @@ def main() -> None:
 
     sst_calib_path = args.sst_calib_jsonl or args.sst_general_jsonl
     if args.sst_general_jsonl and not args.sst_calib_jsonl:
-        logger.warning("--sst_general_jsonl is deprecated; use --sst_calib_jsonl with a disjoint public/train calibration JSONL.")
+        logger.warning(
+            "--sst_general_jsonl is deprecated; use --sst_calib_jsonl with a disjoint public/train calibration JSONL."
+        )
 
     sst_hooks: list[Any] = []
     sst_nulled_subspaces: dict[torch.nn.Parameter, tuple[torch.Tensor, torch.Tensor]] | None = None
@@ -5780,9 +5845,15 @@ def main() -> None:
                 if use_gc and gc_every_n > 1:
                     try:
                         n_ckpt = apply_checkpointing_policy(model, gc_every_n)
-                        logger.info("Applied gradient checkpointing every %d layers (%d layers checkpointed).", gc_every_n, n_ckpt)
+                        logger.info(
+                            "Applied gradient checkpointing every %d layers (%d layers checkpointed).",
+                            gc_every_n,
+                            n_ckpt,
+                        )
                     except RuntimeError as exc:
-                        logger.warning("Could not apply gc_every_n_layers=%d (%s); keeping default GC.", gc_every_n, exc)
+                        logger.warning(
+                            "Could not apply gc_every_n_layers=%d (%s); keeping default GC.", gc_every_n, exc
+                        )
                 if torch.cuda.is_available():
                     torch.cuda.reset_peak_memory_stats()
                     torch.cuda.synchronize()
@@ -5794,7 +5865,9 @@ def main() -> None:
                 train_runtime_s = round(time.perf_counter() - t_train_start, 3)
                 steps_done = int(getattr(train_out, "global_step", 0) or 0)
                 if steps_done <= 0:
-                    steps_done = max(1, int(getattr(getattr(trainer, "state", None), "global_step", 0) or round_max_steps))
+                    steps_done = max(
+                        1, int(getattr(getattr(trainer, "state", None), "global_step", 0) or round_max_steps)
+                    )
                 train_s_per_step = round(train_runtime_s / max(1, steps_done), 3)
                 trainer.cleanup_ep()
                 del trainer
@@ -5828,7 +5901,8 @@ def main() -> None:
             model.save_pretrained(str(round_ckpt_dir))
             tokenizer.save_pretrained(str(round_ckpt_dir))
             (out_dir / "all_train_trajectories.jsonl").write_text(
-                "\n".join(json.dumps(x, ensure_ascii=False) for x in all_trajectories) + ("\n" if all_trajectories else ""),
+                "\n".join(json.dumps(x, ensure_ascii=False) for x in all_trajectories)
+                + ("\n" if all_trajectories else ""),
                 encoding="utf-8",
             )
             summary_payload = {
