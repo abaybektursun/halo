@@ -978,9 +978,16 @@ def _real_sdpo_worker(payload_path: Path) -> int:
     out_json = Path(cfg["out_json"])
 
     from peft import LoraConfig, get_peft_model  # noqa: PLC0415
-    from transformers import AutoModelForCausalLM  # noqa: PLC0415
 
-    from halo.models.families.inkling2 import apply_inkling2_patches  # noqa: PLC0415
+    from halo.model_loading.finalization import finalize_loaded_model  # noqa: PLC0415
+    from halo.model_loading.model_preparation import (  # noqa: PLC0415
+        apply_family_patches,
+        resolve_auto_model_class,
+        resolve_build_config,
+    )
+    from halo.models.attention.backend_setup import ensure_cudnn_sdpa_off_on_affected_hopper  # noqa: PLC0415
+    from halo.models.attention.gpt_oss_sinks import SinksPolicy  # noqa: PLC0415
+    from halo.models.attention.selection import resolve_attn_implementation  # noqa: PLC0415
     from halo.trainers.distillation.divergences import (  # noqa: PLC0415
         token_divergence,
         unnormalized_kl_loss,
@@ -991,15 +998,21 @@ def _real_sdpo_worker(payload_path: Path) -> int:
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
-    apply_inkling2_patches()
+    ensure_cudnn_sdpa_off_on_affected_hopper()
+    build_cfg = resolve_build_config(cfg["model_id"], revision=cfg.get("model_revision"), trust_remote_code=False)
+    resolved_attn = resolve_attn_implementation(build_cfg, None, torch.bfloat16, sinks_policy=SinksPolicy.LIVE)
+    build_attn = apply_family_patches(build_cfg, resolved_attn)
+    model_cls = resolve_auto_model_class(build_cfg)
 
     load_kwargs: dict[str, Any] = {
         "dtype": torch.bfloat16,
-        "attn_implementation": "sdpa",
+        "attn_implementation": build_attn,
+        "device_map": str(device),
     }
     if cfg.get("model_revision"):
         load_kwargs["revision"] = cfg["model_revision"]
-    model = AutoModelForCausalLM.from_pretrained(cfg["model_id"], **load_kwargs).to(device)
+    model = model_cls.from_pretrained(cfg["model_id"], **load_kwargs)
+    finalize_loaded_model(model)
     model.config.use_cache = False
 
     torch.manual_seed(seed)
