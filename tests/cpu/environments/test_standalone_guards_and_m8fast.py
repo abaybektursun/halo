@@ -808,5 +808,37 @@ def test_eval_prescriber_coder_mode_runs_ast_stub_retry_and_triton_guards() -> N
     assert ".to(tl.float32)" in seen_codes[0]
 
 
+def test_unclosed_fence_eos_mask_never_creates_all_neg_inf_row_after_forced_transition() -> None:
+    """Regression: fence inside thinking + ThinkCapTransitionProcessor forcing <|end_message|> must never produce all -inf."""
+    end_msg_id = 12
+    fence_id = 5
+    ct_id = 13
+    proc = UnclosedFenceEOSMaskProcessor(
+        prompt_len=2,
+        fence_token_ids=(fence_id,),
+        eos_token_ids=(end_msg_id,),
+        content_text_id=ct_id,
+        max_new_tokens=64,
+    )
+    # Row 0 opened a fence inside thinking (before <|content_text|>); Row 1 also opened a fence.
+    input_ids = torch.tensor([[1, 2, fence_id, 7], [1, 2, fence_id, 8]], dtype=torch.long)
+    # Row 0: upstream ThinkCapTransitionProcessor forced ONLY end_msg_id finite (0.0), all other logits -inf.
+    # Row 1: normal logits where other tokens remain finite -> end_msg_id should still be masked.
+    scores = torch.full((2, 20), float("-inf"), dtype=torch.float32)
+    scores[0, end_msg_id] = 0.0
+    scores[1, :] = 1.0
+
+    out = proc(input_ids, scores)
+    # Row 0 MUST preserve finite end_msg_id (zero chance of softmax -> NaN -> CUDA multinomial assert!)
+    assert torch.isfinite(out[0]).any()
+    assert out[0, end_msg_id] == 0.0
+    probs0 = torch.softmax(out[0], dim=-1)
+    assert torch.isfinite(probs0).all()
+    assert float(probs0[end_msg_id]) == 1.0
+    # Row 1 still masks end_msg_id normally because other logits are finite.
+    assert out[1, end_msg_id] == float("-inf")
+    assert torch.isfinite(out[1, 3])
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

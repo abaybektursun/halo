@@ -822,7 +822,8 @@ class UnclosedFenceEOSMaskProcessor(LogitsProcessor):
                 return scores
 
         masked = scores.index_fill(1, eos_idx, -math.inf)
-        return torch.where(self._in_fence.unsqueeze(1), masked, scores)
+        safe_mask = self._in_fence & torch.isfinite(masked).any(dim=-1)
+        return torch.where(safe_mask.unsqueeze(1), masked, scores)
 
 
 def build_unclosed_fence_eos_processor(

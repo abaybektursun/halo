@@ -1624,23 +1624,6 @@ class LocalInklingGenerator:
                         think_proc: ThinkCapTransitionProcessor | None = None
                         tool_proc: ToolCallSuppressionProcessor | None = None
                         processors: list[LogitsProcessor] = [timer_proc]
-                        if use_single_pass_think_cap:
-                            assert self._ct_id is not None
-                            think_proc = ThinkCapTransitionProcessor(
-                                prompt_len=prompt_w,
-                                think_cap=min(t_cap, eff_max_new),
-                                content_text_id=self._ct_id,
-                                transition_ids=transition_ids,
-                                end_msg_id=self._end_msg_id,
-                                eos_token_id=eos_id,
-                                banned_token_ids=banned_tool_ids,
-                                force_python_code_fence=use_code_fence,
-                                code_fence_ids=self._code_fence_ids if use_code_fence else None,
-                            )
-                            processors.append(think_proc)
-                        elif banned_tool_ids:
-                            tool_proc = ToolCallSuppressionProcessor(banned_tool_ids)
-                            processors.append(tool_proc)
                         fence_proc: UnclosedFenceEOSMaskProcessor | None = None
                         if self.mask_eos_in_unclosed_fence and role != "prescriber":
                             eos_candidates = list(self._fence_eos_mask_ids)
@@ -1665,6 +1648,23 @@ class LocalInklingGenerator:
                                     max_new_tokens=eff_max_new,
                                 )
                                 processors.append(fence_proc)
+                        if use_single_pass_think_cap:
+                            assert self._ct_id is not None
+                            think_proc = ThinkCapTransitionProcessor(
+                                prompt_len=prompt_w,
+                                think_cap=min(t_cap, eff_max_new),
+                                content_text_id=self._ct_id,
+                                transition_ids=transition_ids,
+                                end_msg_id=self._end_msg_id,
+                                eos_token_id=eos_id,
+                                banned_token_ids=banned_tool_ids,
+                                force_python_code_fence=use_code_fence,
+                                code_fence_ids=self._code_fence_ids if use_code_fence else None,
+                            )
+                            processors.append(think_proc)
+                        elif banned_tool_ids:
+                            tool_proc = ToolCallSuppressionProcessor(banned_tool_ids)
+                            processors.append(tool_proc)
                         gen_kwargs["logits_processor"] = LogitsProcessorList(processors)
 
                         if is_cuda:
