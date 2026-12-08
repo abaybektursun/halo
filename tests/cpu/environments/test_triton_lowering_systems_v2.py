@@ -1,9 +1,24 @@
-"""Comprehensive unit tests for Zero-Training Systems & Pre-Gate v2 upgrades."""
+# Copyright 2026 Halo Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Comprehensive unit tests for Zero-Training Systems, Pre-Gate v2, and Tandem v3 upgrades."""
 
 from __future__ import annotations
 
 import ast
 import math
+import time
 from typing import Any
 
 import pytest
@@ -18,11 +33,13 @@ from halo.environments.tasks.kernelforge.search_space import (
     validate_kernel_ast,
 )
 from halo.environments.tasks.kernelforge.triton_lowering import (
+    DONE_EDIT_SENTINEL,
     apply_function_patch,
     build_nan_planted_probe_spec,
     check_nan_planted_output,
     lint_and_repair_triton3,
     plant_nan_padding,
+    validate_module_call_signatures,
 )
 from scripts.environments.evaluation.benchmark_frontier_vs_kernelforge import (
     EvaluationResult,
@@ -60,7 +77,14 @@ class _MiniTokenizer:
         return [30 + (i % 50) for i, _ in enumerate(text.split())]
 
     def decode(self, ids: Any, skip_special_tokens: bool = False) -> str:
-        rev = {10: "<|end_message|>", 11: "<|message_model|>", 12: "<|content_text|>", 20: "```", 21: "python", 22: "\n"}
+        rev = {
+            10: "<|end_message|>",
+            11: "<|message_model|>",
+            12: "<|content_text|>",
+            20: "```",
+            21: "python",
+            22: "\n",
+        }
         seq = ids.tolist() if hasattr(ids, "tolist") else list(ids)
         return "".join(rev.get(int(t), f"t{int(t)} ") for t in seq)
 
@@ -268,7 +292,9 @@ class ModelNew(torch.nn.Module):
     assert any("tl.clamp" in c for c in info["bad_tl_clamp_calls"])
     assert info["non_constexpr_jit_globals"] == ["GLOBAL_EPS"]
 
-    diag_fail = diagnose_kernel_deterministic(bad_code, {"passed": False, "error": "CompilationError"}, target_arch="SM100")
+    diag_fail = diagnose_kernel_deterministic(
+        bad_code, {"passed": False, "error": "CompilationError"}, target_arch="SM100"
+    )
     assert "INVALID TRITON 3.x API" in diag_fail
     assert "INVALID 2-ARG `tl.clamp`" in diag_fail
     assert "NON-CONSTEXPR MODULE GLOBAL" in diag_fail
@@ -681,3 +707,338 @@ def test_benchmark_telemetry_extracts_ptx_fields_and_forwards_code_fence() -> No
     )
     cand_gen._ensure_generator()
     assert captured_kwargs["force_python_code_fence"] is True
+
+
+# ---------------------------------------------------------------------------
+# (E) Tandem v3 triton_lowering.py & hardware_diagnoser.py tests
+# ---------------------------------------------------------------------------
+
+
+def test_apply_function_patch_strips_do_not_specialize_trap_and_respects_done_edit() -> None:
+    parent = """import torch
+import triton
+import triton.language as tl
+
+@triton.autotune(configs=[triton.Config({"BLOCK": 1024})], key=["V"])
+@triton.jit(do_not_specialize=["V", "R"])
+def _jsd_fwd_kernel(x_ptr, out_ptr, V, R, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs, mask=offs < V, other=0.0)
+    tl.store(out_ptr + offs, x, mask=offs < V)
+
+def helper(n: int) -> int:
+    return n + 1
+"""
+    # 1. Starting with `def` and introducing vectorization (`tl.multiple_of` / `tl.max_contiguous`) auto-strips
+    #    `do_not_specialize` while preserving `@triton.autotune`, and stops cleanly at `<<<DONE_EDIT>>>`.
+    patch_vec = f"""
+<<<EDIT_FUNC: _jsd_fwd_kernel>>>
+def _jsd_fwd_kernel(x_ptr, out_ptr, V, R, BLOCK: tl.constexpr):
+    offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK), BLOCK), BLOCK)
+    x = tl.load(x_ptr + offs, mask=offs < V, other=0.0)
+    tl.store(out_ptr + offs, x, mask=offs < V)
+<<<END_EDIT>>>
+
+<<<EDIT_FUNC: helper>>>
+def helper(n: int) -> int:
+    return n + 2
+<<<END_EDIT>>>
+{DONE_EDIT_SENTINEL}
+<|content_thinking|>Second runaway draft that must be ignored:
+<<<EDIT_FUNC: helper>>>
+def helper(n: int) -> int:
+    return n + 999
+<<<END_EDIT>>>
+"""
+    patched, applied = apply_function_patch(parent, patch_vec, strict=False)
+    assert applied == ["_jsd_fwd_kernel", "helper"]
+    assert "@triton.autotune" in patched
+    assert "@triton.jit\ndef _jsd_fwd_kernel" in patched
+    assert "do_not_specialize" not in patched
+    assert "return n + 2" in patched
+    assert "999" not in patched
+    ast.parse(patched)
+
+    # 2. Introducing a new `tl.constexpr` parameter (e.g. MASKED: tl.constexpr) also strips `do_not_specialize`.
+    patch_ce = """
+<<<EDIT_FUNC: _jsd_fwd_kernel>>>
+def _jsd_fwd_kernel(x_ptr, out_ptr, V, R, BLOCK: tl.constexpr, MASKED: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs, mask=offs < V, other=0.0) if MASKED else tl.load(x_ptr + offs)
+    tl.store(out_ptr + offs, x, mask=offs < V)
+<<<END_EDIT>>>
+<<<DONE_EDIT>>>
+"""
+    patched_ce, applied_ce = apply_function_patch(parent, patch_ce, strict=True)
+    assert applied_ce == ["_jsd_fwd_kernel"]
+    assert "do_not_specialize" not in patched_ce
+    assert "@triton.jit\ndef _jsd_fwd_kernel" in patched_ce
+    ast.parse(patched_ce)
+
+    # 3. Dropping a parameter listed in `do_not_specialize` without vectorization prunes only the dropped arg.
+    patch_drop_arg = """
+<<<EDIT_FUNC: _jsd_fwd_kernel>>>
+def _jsd_fwd_kernel(x_ptr, out_ptr, V, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    tl.store(out_ptr + offs, tl.load(x_ptr + offs, mask=offs < V), mask=offs < V)
+<<<END_EDIT>>>
+"""
+    patched_drop, _ = apply_function_patch(parent, patch_drop_arg, strict=True)
+    assert "'V'" in patched_drop
+    assert "'R'" not in patched_drop
+    ast.parse(patched_drop)
+
+
+def test_validate_module_call_signatures_catches_all_v22_crashes_in_sub_ms() -> None:
+    # Reproduces all 5/5 cross-function signature mismatch crashes from tandem_v22_iter3.
+    broken_module = """
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _load_scaled(ptr, offs, BLOCK_SIZE: tl.constexpr):
+    return tl.load(ptr + offs)
+
+@triton.jit
+def _jsd_fwd_kernel(x_ptr, out_ptr, V, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    val = _load_scaled(x_ptr, offs)
+    tl.store(out_ptr + offs, val)
+
+@triton.jit
+def _mix_fwd_kernel(x_ptr, out_ptr, M, D, ROWS: tl.constexpr, BLOCK_D: tl.constexpr):
+    pass
+
+def _launch_cfg(M, D):
+    return (16, 1024)
+
+class _ResidualGateFn:
+    @staticmethod
+    def forward(x, out):
+        _mix_fwd_kernel[(1,)](x, out, x.shape[0], x.shape[1], BLOCK_M=1, BLOCK_D=1024)
+        return out
+
+    @staticmethod
+    def backward(grad_out):
+        grid, BM, BN = _launch_cfg(grad_out.shape[0], grad_out.shape[1])
+        return grad_out
+"""
+    t0 = time.perf_counter()
+    ok, errors = validate_module_call_signatures(broken_module)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert not ok
+    assert dt_ms < 25.0  # Typically <1 ms on CPU
+    joined = "\n".join(errors)
+    assert "missing required argument(s): BLOCK_SIZE" in joined
+    assert "unrecognized keyword argument 'BLOCK_M'" in joined
+    assert "missing required argument(s): ROWS" in joined
+    assert "Unpacking 3 value(s) from '_launch_cfg'" in joined and "2-tuple" in joined
+
+    # Valid autotuned + heuristics + runtime-kwarg Triton module must have ZERO false positives.
+    valid_module = """
+import torch
+import triton
+import triton.language as tl
+
+@triton.autotune(
+    configs=[triton.Config({"BLOCK_D": 1024, "ROWS": 16}, num_warps=4, num_stages=1)],
+    key=["D"],
+)
+@triton.jit
+def _mix_fwd_kernel(x_ptr, out_ptr, M, D, ROWS: tl.constexpr, BLOCK_D: tl.constexpr, MASKED: tl.constexpr = True):
+    pass
+
+@triton.jit
+def _plain_kernel(x_ptr, out_ptr, N, BLOCK: tl.constexpr):
+    pass
+
+def _launch_cfg(M, D):
+    return ((M + 15) // 16, 16, 1024)
+
+class ModelNew(torch.nn.Module):
+    def _prep(self, x):
+        return x.contiguous()
+
+    def forward(self, x):
+        x = self._prep(x)
+        grid, rows, bd = _launch_cfg(x.shape[0], x.shape[1])
+        out = torch.empty_like(x)
+        _mix_fwd_kernel[(grid,)](x, out, x.shape[0], x.shape[1], MASKED=(x.shape[1] % bd != 0))
+        _plain_kernel[(1,)](x, out, x.numel(), BLOCK=128, num_warps=4, num_stages=2)
+        return out
+"""
+    ok_valid, errs_valid = validate_module_call_signatures(valid_module)
+    assert ok_valid, f"Unexpected false-positive signature errors: {errs_valid}"
+
+
+def test_hardware_diagnoser_three_algorithmic_roofline_rules() -> None:
+    # Rule 1: Per-lane [BLOCK] vector online LSE / reduction amortization.
+    scalar_loop_lse = """
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _jsd_fwd_kernel(s_ptr, t_ptr, out_ptr, V, BLOCK: tl.constexpr):
+    m_s = -float("inf")
+    l_s = 0.0
+    for start in range(0, V, BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        xs = tl.load(s_ptr + offs, mask=offs < V, other=-float("inf"))
+        tile_m = tl.max(xs, axis=0)
+        m_new = tl.maximum(m_s, tile_m)
+        l_s = l_s * tl.exp(m_s - m_new) + tl.sum(tl.exp(xs - m_new), axis=0)
+        m_s = m_new
+    tl.store(out_ptr, m_s + tl.log(l_s))
+
+class ModelNew(torch.nn.Module):
+    def forward(self, s, t):
+        out = torch.empty((1,), device=s.device)
+        _jsd_fwd_kernel[(1,)](s, t, out, s.shape[-1], BLOCK=1024)
+        return out
+"""
+    info_lse = inspect_triton_ast(scalar_loop_lse)
+    assert "tl.max" in info_lse["in_loop_reduction_ops"]
+    assert "tl.sum" in info_lse["in_loop_reduction_ops"]
+    diag_lse = diagnose_kernel_deterministic(
+        scalar_loop_lse,
+        {"passed": True, "speedup": 0.89, "cand_ms": 0.28, "comp_ms": 0.25, "n_spills": 0, "vec4_load_ratio": 1.0},
+        target_arch="SM90",
+    )
+    assert "PER-LANE VECTOR REDUCTION AMORTIZATION" in diag_lse
+    assert "evict_last" in diag_lse
+
+    # Negative check: per-lane vector online LSE (only elementwise tl.maximum inside loop, single tl.max/tl.sum outside)
+    # must NOT trigger Rule 1.
+    vector_lane_lse = """
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _jsd_vec_kernel(s_ptr, out_ptr, V, BLOCK: tl.constexpr, NEED_AUX: tl.constexpr = False):
+    m_s = tl.full([BLOCK], -float("inf"), tl.float32)
+    s_s = tl.zeros([BLOCK], tl.float32)
+    for start in range(0, V, BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        xs = tl.load(s_ptr + offs, mask=offs < V, other=-float("inf"))
+        es = tl.exp(-tl.abs(xs - m_s))
+        s_s = tl.where(xs > m_s, s_s * es + 1.0, s_s + es)
+        m_s = tl.maximum(m_s, xs)
+    M_s = tl.max(m_s, axis=0)
+    S_s = tl.sum(s_s * tl.exp(m_s - M_s), axis=0)
+    tl.store(out_ptr, M_s + tl.log(S_s))
+
+class ModelNew(torch.nn.Module):
+    def forward(self, s):
+        out = torch.empty((1,), device=s.device)
+        _jsd_vec_kernel[(1,)](s, out, s.shape[-1], BLOCK=1024)
+        return out
+"""
+    info_vec = inspect_triton_ast(vector_lane_lse)
+    assert info_vec["in_loop_reduction_ops"] == []
+    assert info_vec["has_fastpath_constexpr"] is True
+    diag_vec = diagnose_kernel_deterministic(
+        vector_lane_lse,
+        {"passed": True, "speedup": 1.36, "cand_ms": 0.19, "comp_ms": 0.26, "n_spills": 0, "vec4_load_ratio": 1.0},
+        target_arch="SM90",
+    )
+    assert "PER-LANE VECTOR REDUCTION AMORTIZATION" not in diag_vec
+
+    # Rule 2 & Rule 3: Column-strip multi-row CTA amortization (ROWS=16) + <150 us micro-kernel host overhead warning.
+    unamortized_gate = """
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _mix_fwd_kernel(x_ptr, y_ptr, gate_ptr, out_ptr, stride_m, D, temperature, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    pid_m = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_N)
+    mask = cols < D
+    w = tl.load(gate_ptr + cols, mask=mask, other=0.0) / temperature
+    alpha = tl.sqrt(tl.sigmoid(w))
+    beta = tl.sqrt(tl.sigmoid(-w))
+    x = tl.load(x_ptr + pid_m * stride_m + cols, mask=mask, other=0.0)
+    y = tl.load(y_ptr + pid_m * stride_m + cols, mask=mask, other=0.0)
+    tl.store(out_ptr + pid_m * stride_m + cols, alpha * x + beta * y, mask=mask)
+
+class ModelNew(torch.nn.Module):
+    def __init__(self, temperature: float = 2.0):
+        super().__init__()
+        self.temperature = temperature
+
+    def forward(self, x, y, gate):
+        shp = torch.broadcast_shapes(x.shape, y.shape)
+        x = torch.broadcast_to(x, shp).contiguous()
+        y = torch.broadcast_to(y, shp).contiguous()
+        bn = triton.next_power_of_2(x.shape[-1])
+        out = torch.empty_like(x)
+        _mix_fwd_kernel[(x.shape[0],)](x, y, gate, out, x.stride(0), x.shape[-1], self.temperature, BLOCK_M=1, BLOCK_N=bn)
+        return out
+"""
+    info_gate = inspect_triton_ast(unamortized_gate)
+    assert info_gate["has_unamortized_broadcast_sfu"] is True
+    assert "broadcast_shapes" in info_gate["host_wrapper_overhead_ops"]
+    assert "next_power_of_2" in info_gate["host_wrapper_overhead_ops"]
+    assert info_gate["has_scalar_inv_recompute"] is True
+    assert info_gate["has_fastpath_constexpr"] is False
+
+    diag_gate = diagnose_kernel_deterministic(
+        unamortized_gate,
+        {"passed": True, "speedup": 0.89, "cand_ms": 0.093, "comp_ms": 0.083, "n_spills": 0, "vec4_load_ratio": 1.0},
+        target_arch="SM90",
+    )
+    assert "COLUMN-STRIP / MULTI-ROW CTA AMORTIZATION" in diag_gate
+    assert "ROWS=16" in diag_gate
+    assert "MICRO-KERNEL HOST OVERHEAD & ZERO-ALLOC FAST PATH" in diag_gate
+    assert "NEED_AUX" in diag_gate
+
+    # Negative check: amortized ROWS=16 strip loop + zero-alloc contiguous fast path + precomputed inv_temp + MASKED constexpr.
+    amortized_gate = """
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _mix_strip_kernel(x_ptr, y_ptr, gate_ptr, out_ptr, stride_m, M, D, inv_temp, ROWS: tl.constexpr, BLOCK_D: tl.constexpr, MASKED: tl.constexpr):
+    pid_d = tl.program_id(0)
+    pid_r = tl.program_id(1)
+    cols = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    w = (tl.load(gate_ptr + cols, mask=cols < D) if MASKED else tl.load(gate_ptr + cols)) * inv_temp
+    alpha = tl.sqrt(tl.sigmoid(w))
+    beta = tl.sqrt(tl.sigmoid(-w))
+    for r in range(ROWS):
+        row = pid_r * ROWS + r
+        if row < M:
+            x = tl.load(x_ptr + row * stride_m + cols)
+            y = tl.load(y_ptr + row * stride_m + cols)
+            tl.store(out_ptr + row * stride_m + cols, alpha * x + beta * y)
+
+class ModelNew(torch.nn.Module):
+    def __init__(self, temperature: float = 2.0):
+        super().__init__()
+        self.inv_temp = 1.0 / temperature
+
+    def forward(self, x, y, gate):
+        out = torch.empty_like(x)
+        _mix_strip_kernel[(1, 1)](x, y, gate, out, x.stride(0), x.shape[0], x.shape[-1], self.inv_temp, ROWS=16, BLOCK_D=1024, MASKED=False)
+        return out
+"""
+    info_fast = inspect_triton_ast(amortized_gate)
+    assert info_fast["has_unamortized_broadcast_sfu"] is False
+    assert info_fast["host_wrapper_overhead_ops"] == []
+    assert info_fast["has_scalar_inv_recompute"] is False
+    assert info_fast["has_fastpath_constexpr"] is True
+    diag_fast = diagnose_kernel_deterministic(
+        amortized_gate,
+        {"passed": True, "speedup": 1.24, "cand_ms": 0.070, "comp_ms": 0.087, "n_spills": 0, "vec4_load_ratio": 1.0},
+        target_arch="SM90",
+    )
+    assert "COLUMN-STRIP / MULTI-ROW CTA AMORTIZATION" not in diag_fast
+    assert "MICRO-KERNEL HOST OVERHEAD & ZERO-ALLOC FAST PATH" not in diag_fast
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

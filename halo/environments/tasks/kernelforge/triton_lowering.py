@@ -26,6 +26,7 @@ from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
 __all__ = [
+    "DONE_EDIT_SENTINEL",
     "NaNPlantedProbeSpec",
     "TensorProbeSpec",
     "apply_function_patch",
@@ -33,9 +34,27 @@ __all__ = [
     "check_nan_planted_output",
     "lint_and_repair_triton3",
     "plant_nan_padding",
+    "validate_module_call_signatures",
 ]
 
+DONE_EDIT_SENTINEL = "<<<DONE_EDIT>>>"
+
 _CONFIG_HOIST_KEYS = frozenset({"num_warps", "num_stages", "num_ctas", "maxnreg"})
+_TRITON_LAUNCH_META_KWARGS = frozenset(
+    {
+        "num_warps",
+        "num_stages",
+        "num_ctas",
+        "maxnreg",
+        "enable_fp_fusion",
+        "debug",
+        "num_consumer_groups",
+        "num_buffers_warp_spec",
+        "waves_per_eu",
+        "matrix_instr_nonkdim",
+        "kpack",
+    }
+)
 _BM_KEYS = frozenset({"BLOCK_M", "BM"})
 _WGMMA_ARCHS = frozenset({"SM90", "SM100"})
 
@@ -43,6 +62,8 @@ _EDIT_FUNC_BLOCK_RE = re.compile(
     r"<<<\s*EDIT_FUNC\s*:\s*([A-Za-z_][A-Za-z0-9_.]*)\s*>>>(.*?)<<<\s*END_EDIT\s*>>>",
     re.DOTALL,
 )
+_DONE_EDIT_RE = re.compile(r"<<<\s*DONE_EDIT\s*>>>")
+_DNS_MENTION_RE = re.compile(r"do_not_specialize|vec4", re.IGNORECASE)
 _FENCE_START_RE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\s*\n")
 _FENCE_END_RE = re.compile(r"\n\s*```\s*$")
 
@@ -72,26 +93,19 @@ def _decorator_chain(dec: ast.AST) -> list[str]:
 
 def _is_triton_jit_dec(dec: ast.AST, triton_aliases: set[str]) -> bool:
     parts = _decorator_chain(dec)
-    return (
-        (len(parts) == 2 and parts[0] in triton_aliases and parts[1] == "jit")
-        or parts == ["jit"]
-    )
+    return (len(parts) == 2 and parts[0] in triton_aliases and parts[1] == "jit") or parts == ["jit"]
 
 
 def _is_triton_autotune_dec(dec: ast.AST, triton_aliases: set[str]) -> bool:
     parts = _decorator_chain(dec)
-    return (
-        (len(parts) == 2 and parts[0] in triton_aliases and parts[1] == "autotune")
-        or parts == ["autotune"]
-    )
+    return (len(parts) == 2 and parts[0] in triton_aliases and parts[1] == "autotune") or parts == ["autotune"]
 
 
 def _is_triton_config_call(call: ast.Call, triton_aliases: set[str], tl_aliases: set[str]) -> bool:
     parts = _attr_chain(call.func)
-    return (
-        (len(parts) == 2 and parts[0] in (triton_aliases | tl_aliases) and parts[1] == "Config")
-        or parts == ["Config"]
-    )
+    return (len(parts) == 2 and parts[0] in (triton_aliases | tl_aliases) and parts[1] == "Config") or parts == [
+        "Config"
+    ]
 
 
 def _get_config_dict_arg(call: ast.Call) -> ast.Dict | None:
@@ -236,11 +250,7 @@ def _resolve_inlineable_constant_expr(node: ast.AST | None) -> ast.expr | None:
         if len(parts) == 2 and parts[0] == "math" and parts[1] in _MATH_CONSTANTS:
             return ast.Constant(value=_MATH_CONSTANTS[parts[1]])
     # Pure unary math calls on numeric literals: math.log(2.0), math.sqrt(2.0), math.exp(...)
-    if (
-        isinstance(node, ast.Call)
-        and len(node.args) == 1
-        and not node.keywords
-    ):
+    if isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords:
         fn_parts = _attr_chain(node.func)
         if len(fn_parts) == 2 and fn_parts[0] == "math" and fn_parts[1] in ("log", "log2", "log10", "exp", "sqrt"):
             arg_expr = _resolve_inlineable_constant_expr(node.args[0])
@@ -358,7 +368,11 @@ def _collect_inlineable_numeric_module_globals(
                 counts[name] = counts.get(name, 0) + 1
             if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
                 gname = stmt.targets[0].id
-                resolved_val = None if (gname.startswith("__") or _is_constexpr_ann_or_call(stmt.value, tl_aliases)) else _resolve_inlineable_constant_expr(stmt.value)
+                resolved_val = (
+                    None
+                    if (gname.startswith("__") or _is_constexpr_ann_or_call(stmt.value, tl_aliases))
+                    else _resolve_inlineable_constant_expr(stmt.value)
+                )
                 if resolved_val is not None:
                     candidates[gname] = resolved_val
                 else:
@@ -383,11 +397,7 @@ def _collect_inlineable_numeric_module_globals(
         elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
             disqualified.add(stmt.target.id)
 
-    return {
-        name: expr
-        for name, expr in candidates.items()
-        if counts.get(name, 0) == 1 and name not in disqualified
-    }
+    return {name: expr for name, expr in candidates.items() if counts.get(name, 0) == 1 and name not in disqualified}
 
 
 class _Triton3PreGateTransformer(ast.NodeTransformer):
@@ -454,7 +464,12 @@ class _Triton3PreGateTransformer(ast.NodeTransformer):
 
     def _rewrite_triton_config(self, node: ast.Call) -> ast.Call:
         parts = _attr_chain(node.func)
-        if len(parts) == 2 and parts[0] in self.tl_aliases and parts[0] not in self.triton_aliases and parts[1] == "Config":
+        if (
+            len(parts) == 2
+            and parts[0] in self.tl_aliases
+            and parts[0] not in self.triton_aliases
+            and parts[1] == "Config"
+        ):
             node.func = _build_attr(self.primary_triton, "Config")
             self.repairs.append("rewrite_tl_config_to_triton_config")
         d = _get_config_dict_arg(node)
@@ -492,9 +507,8 @@ class _Triton3PreGateTransformer(ast.NodeTransformer):
             or (len(parts) == 2 and parts[0] in self.tl_math_aliases)
             or (len(parts) == 4 and parts[:3] == ["triton", "language", "math"])
         )
-        is_tl_root = (
-            (len(parts) == 2 and parts[0] in self.tl_aliases)
-            or (len(parts) == 3 and parts[:2] == ["triton", "language"])
+        is_tl_root = (len(parts) == 2 and parts[0] in self.tl_aliases) or (
+            len(parts) == 3 and parts[:2] == ["triton", "language"]
         )
         op_name = parts[-1]
         tl_root = parts[0] if (parts[0] in self.tl_aliases) else self.primary_tl
@@ -865,6 +879,17 @@ _CONTENT_TEXT_SEG_RE = re.compile(
 )
 
 
+def _truncate_at_done_edit(text: str) -> str:
+    """Truncate surgical patch text at the first ``<<<DONE_EDIT>>>`` sentinel following a valid edit block."""
+    if not text:
+        return ""
+    for m in _DONE_EDIT_RE.finditer(text):
+        prefix = text[: m.start()]
+        if _EDIT_FUNC_BLOCK_RE.search(prefix):
+            return prefix
+    return text
+
+
 def _extract_final_patch_region(patch_text: str) -> str:
     """Collect all `<|content_text|>` segments (excluding `<|content_thinking|>` drafts) when present."""
     if not patch_text:
@@ -873,12 +898,150 @@ def _extract_final_patch_region(patch_text: str) -> str:
         segs = [m.group(1) for m in _CONTENT_TEXT_SEG_RE.finditer(patch_text)]
         joined = "\n".join(segs)
         if _EDIT_FUNC_BLOCK_RE.search(joined):
-            return joined
+            return _truncate_at_done_edit(joined)
     if "</think>" in patch_text:
         after_think = patch_text.rsplit("</think>", 1)[-1]
         if _EDIT_FUNC_BLOCK_RE.search(after_think):
-            return after_think
-    return patch_text
+            return _truncate_at_done_edit(after_think)
+    return _truncate_at_done_edit(patch_text)
+
+
+def _collect_triton_aliases(tree: ast.Module) -> tuple[set[str], set[str], set[str], str, str]:
+    """Collect module-level import aliases for ``triton``, ``triton.language``, and ``triton.language.math``."""
+    triton_aliases: set[str] = {"triton"}
+    tl_aliases: set[str] = {"tl"}
+    tl_math_aliases: set[str] = set()
+    primary_tl = "tl"
+    primary_triton = "triton"
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.name == "triton" and alias.asname:
+                    triton_aliases.add(alias.asname)
+                    primary_triton = alias.asname
+                elif alias.name == "triton.language" and alias.asname:
+                    tl_aliases.add(alias.asname)
+                    primary_tl = alias.asname
+                elif alias.name == "triton.language.math" and alias.asname:
+                    tl_math_aliases.add(alias.asname)
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.module == "triton":
+                for alias in stmt.names:
+                    if alias.name == "language":
+                        name = alias.asname or "language"
+                        tl_aliases.add(name)
+                        primary_tl = name
+            elif stmt.module == "triton.language":
+                for alias in stmt.names:
+                    if alias.name == "math":
+                        tl_math_aliases.add(alias.asname or "math")
+    return triton_aliases, tl_aliases, tl_math_aliases, primary_triton, primary_tl
+
+
+def _fn_param_and_constexpr_sets(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    tl_aliases: set[str],
+) -> tuple[set[str], set[str]]:
+    """Return ``(all_param_names, constexpr_param_names)`` for a function definition."""
+    all_params: set[str] = set()
+    ce_params: set[str] = set()
+    for arg in list(fn.args.posonlyargs) + list(fn.args.args) + list(fn.args.kwonlyargs):
+        all_params.add(arg.arg)
+        if _is_constexpr_ann_or_call(arg.annotation, tl_aliases):
+            ce_params.add(arg.arg)
+    if fn.args.vararg is not None:
+        all_params.add(fn.args.vararg.arg)
+    if fn.args.kwarg is not None:
+        all_params.add(fn.args.kwarg.arg)
+    return all_params, ce_params
+
+
+def _maybe_rewrite_preserved_jit_decorators(
+    target_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    repl_fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    replacement_body: str,
+    parent_lines: list[str],
+    triton_aliases: set[str],
+    tl_aliases: set[str],
+    *,
+    strip_do_not_specialize: bool | Sequence[str] = False,
+) -> list[str] | None:
+    """Auto-strip stale or vectorization-trapping ``do_not_specialize`` from preserved ``@triton.jit(...)`` decorators."""
+    target_decs = list(getattr(target_node, "decorator_list", ()))
+    if not target_decs:
+        return None
+
+    has_dns = False
+    for dec in target_decs:
+        if (
+            isinstance(dec, ast.Call)
+            and _is_triton_jit_dec(dec, triton_aliases)
+            and any(kw.arg == "do_not_specialize" for kw in dec.keywords)
+        ):
+            has_dns = True
+            break
+    if not has_dns:
+        return None
+
+    repl_params, repl_ce = _fn_param_and_constexpr_sets(repl_fn, tl_aliases)
+    _orig_params, orig_ce = _fn_param_and_constexpr_sets(target_node, tl_aliases)
+
+    introduces_vec = ("multiple_of" in replacement_body) or ("max_contiguous" in replacement_body)
+    introduces_ce = bool(repl_ce - orig_ce)
+    mentions_dns_or_vec = bool(_DNS_MENTION_RE.search(replacement_body))
+    explicit_strip_all = strip_do_not_specialize is True
+    explicit_strip_names: set[str] = (
+        {str(x) for x in strip_do_not_specialize}
+        if isinstance(strip_do_not_specialize, Sequence) and not isinstance(strip_do_not_specialize, (str, bytes))
+        else set()
+    )
+    force_full_strip = explicit_strip_all or introduces_vec or introduces_ce or mentions_dns_or_vec
+
+    rewritten_lines: list[str] = []
+    any_changed = False
+    for dec in target_decs:
+        if isinstance(dec, ast.Call) and _is_triton_jit_dec(dec, triton_aliases):
+            dec_copy = copy.deepcopy(dec)
+            new_kws: list[ast.keyword] = []
+            dec_changed = False
+            for kw in dec_copy.keywords:
+                if kw.arg != "do_not_specialize":
+                    new_kws.append(kw)
+                    continue
+                if force_full_strip:
+                    dec_changed = True
+                    continue
+                if isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
+                    kept_elts: list[ast.expr] = []
+                    for elt in kw.value.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            arg_name = elt.value
+                            if arg_name in explicit_strip_names or arg_name not in repl_params or arg_name in repl_ce:
+                                dec_changed = True
+                                continue
+                        kept_elts.append(elt)
+                    if not kept_elts:
+                        dec_changed = True
+                        continue
+                    kw.value.elts = kept_elts
+                    new_kws.append(kw)
+                else:
+                    new_kws.append(kw)
+            if dec_changed:
+                any_changed = True
+                dec_copy.keywords = new_kws
+                if not dec_copy.args and not dec_copy.keywords:
+                    rewritten_lines.append(f"@{ast.unparse(dec_copy.func)}")
+                else:
+                    rewritten_lines.append(f"@{ast.unparse(dec_copy)}")
+                continue
+
+        # Preserve untouched decorators (e.g. @triton.autotune) verbatim.
+        end_ln = dec.end_lineno or dec.lineno
+        raw_dec_src = "".join(parent_lines[dec.lineno - 1 : end_ln]).rstrip("\r\n")
+        rewritten_lines.extend(textwrap.dedent(raw_dec_src).splitlines())
+
+    return rewritten_lines if any_changed else None
 
 
 def apply_function_patch(
@@ -886,16 +1049,20 @@ def apply_function_patch(
     patch_text: str,
     *,
     strict: bool = True,
+    strip_do_not_specialize: bool | Sequence[str] = False,
 ) -> tuple[str, list[str]]:
     """Deterministic AST-based function-scoped splicer for ``<<<EDIT_FUNC: name>>> ... <<<END_EDIT>>>`` blocks.
 
     Preserves all untouched functions, imports, comments, and formatting byte-for-byte.
     Supports top-level functions (with or without decorators), ``ClassName.method`` targets,
-    unambiguous class methods (preferring ``ModelNew.<method>``), and top-level classes.
+    unambiguous class methods (preferring ``ModelNew.<method>``), top-level classes, and the
+    ``<<<DONE_EDIT>>>`` stop sentinel.
 
     If a replacement snippet for a decorated function includes ``@`` decorators, the entire
     decorated span is replaced; if it starts directly with ``def``/``async def``, the existing
-    decorator stack on the target is preserved automatically.
+    decorator stack on the target is preserved automatically, EXCEPT stale or vectorization-
+    trapping ``do_not_specialize=[...]`` kwargs on ``@triton.jit(...)`` are auto-stripped when
+    the replacement introduces vectorization/constexpr specialization or drops specialized args.
 
     When ``strict=False``, draft blocks inside ``<|content_thinking|>`` are ignored in favor
     of the final ``<|content_text|>`` segment, and repeated blocks targeting the same resolved
@@ -903,7 +1070,9 @@ def apply_function_patch(
 
     Returns ``(patched_code, applied_targets)``.
     """
-    eff_patch_text = _extract_final_patch_region(patch_text or "") if not strict else (patch_text or "")
+    eff_patch_text = (
+        _extract_final_patch_region(patch_text or "") if not strict else _truncate_at_done_edit(patch_text or "")
+    )
     matches = list(_EDIT_FUNC_BLOCK_RE.finditer(eff_patch_text))
     if not matches:
         return parent_code, []
@@ -915,6 +1084,7 @@ def apply_function_patch(
             raise ValueError(f"Parent code has SyntaxError: {exc}") from exc
         return parent_code, []
 
+    triton_aliases, tl_aliases, _tl_math, _p_triton, _p_tl = _collect_triton_aliases(tree)
     exact, methods_by_short = _index_patch_targets(tree)
     lines = parent_code.splitlines(keepends=True)
     had_trailing_nl = parent_code.endswith("\n")
@@ -950,13 +1120,19 @@ def apply_function_patch(
                 raise ValueError(f"Unsupported AST target type for '{raw_name}'")
             continue
 
-        if isinstance(target_node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not any(
-            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) for stmt in repl_tree.body
+        repl_fn: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+        if isinstance(target_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            repl_fn = next(
+                (stmt for stmt in repl_tree.body if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))),
+                None,
+            )
+            if repl_fn is None:
+                if strict:
+                    raise ValueError(f"Replacement for function '{raw_name}' must contain a 'def' definition")
+                continue
+        if isinstance(target_node, ast.ClassDef) and not any(
+            isinstance(stmt, ast.ClassDef) for stmt in repl_tree.body
         ):
-            if strict:
-                raise ValueError(f"Replacement for function '{raw_name}' must contain a 'def' definition")
-            continue
-        if isinstance(target_node, ast.ClassDef) and not any(isinstance(stmt, ast.ClassDef) for stmt in repl_tree.body):
             if strict:
                 raise ValueError(f"Replacement for class '{raw_name}' must contain a 'class' definition")
             continue
@@ -964,11 +1140,32 @@ def apply_function_patch(
         repl_has_decorator = replacement_body.lstrip().startswith("@")
         if not repl_has_decorator and repl_tree.body:
             first_stmt = repl_tree.body[0]
-            if isinstance(first_stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and first_stmt.decorator_list:
+            if (
+                isinstance(first_stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and first_stmt.decorator_list
+            ):
                 repl_has_decorator = True
 
         target_decs = getattr(target_node, "decorator_list", ())
-        start_lineno = min(d.lineno for d in target_decs) if repl_has_decorator and target_decs else target_node.lineno
+        rewritten_decs: list[str] | None = None
+        if (
+            not repl_has_decorator
+            and target_decs
+            and isinstance(target_node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and repl_fn is not None
+        ):
+            rewritten_decs = _maybe_rewrite_preserved_jit_decorators(
+                target_node,
+                repl_fn,
+                replacement_body,
+                lines,
+                triton_aliases,
+                tl_aliases,
+                strip_do_not_specialize=strip_do_not_specialize,
+            )
+
+        replace_decs = bool(target_decs) and (repl_has_decorator or rewritten_decs is not None)
+        start_lineno = min(d.lineno for d in target_decs) if replace_decs else target_node.lineno
         end_lineno = target_node.end_lineno
         if end_lineno is None:
             if strict:
@@ -977,6 +1174,9 @@ def apply_function_patch(
 
         indent_str = " " * int(getattr(target_node, "col_offset", 0))
         indented_lines: list[str] = []
+        if rewritten_decs is not None:
+            for dln in rewritten_decs:
+                indented_lines.append((indent_str + dln) if dln.strip() else "")
         for ln in replacement_body.splitlines():
             indented_lines.append((indent_str + ln) if ln.strip() else "")
         repl_block = "\n".join(indented_lines) + "\n"
@@ -1019,6 +1219,349 @@ def apply_function_patch(
         return parent_code, []
 
     return patched_code, applied
+
+
+@dataclass(frozen=True)
+class _FunctionSigInfo:
+    name: str
+    pos_only: tuple[str, ...]
+    regular: tuple[str, ...]
+    kw_only: tuple[str, ...]
+    n_defaults: int
+    kw_defaults: frozenset[str]
+    has_vararg: bool
+    has_varkw: bool
+    constexpr_params: frozenset[str]
+    is_jit: bool
+    injected_keys: frozenset[str]
+    has_opaque_injector: bool
+    return_tuple_lens: frozenset[int] | None
+    is_staticmethod: bool = False
+    is_classmethod: bool = False
+
+
+def _is_triton_heuristics_dec(dec: ast.AST, triton_aliases: set[str]) -> bool:
+    parts = _decorator_chain(dec)
+    return (len(parts) == 2 and parts[0] in triton_aliases and parts[1] == "heuristics") or parts == ["heuristics"]
+
+
+def _extract_direct_return_tuple_lens(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[int] | None:
+    """Return the set of literal tuple lengths returned by ``fn`` if every return statement returns a literal tuple."""
+    lens: set[int] = set()
+    found_return = False
+
+    def _visit(node: ast.AST) -> bool:
+        nonlocal found_return
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(child, ast.Return):
+                found_return = True
+                if not isinstance(child.value, ast.Tuple) or any(isinstance(e, ast.Starred) for e in child.value.elts):
+                    return False
+                lens.add(len(child.value.elts))
+            elif not _visit(child):
+                return False
+        return True
+
+    if not _visit(fn) or not found_return:
+        return None
+    return frozenset(lens)
+
+
+def _build_fn_sig_info(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    name: str,
+    triton_aliases: set[str],
+    tl_aliases: set[str],
+    top_level_lists: Mapping[str, ast.List],
+    strip_first_param: bool = False,
+) -> _FunctionSigInfo:
+    pos_only = [a.arg for a in fn.args.posonlyargs]
+    regular = [a.arg for a in fn.args.args]
+    n_defaults = len(fn.args.defaults)
+    if strip_first_param:
+        if pos_only:
+            pos_only = pos_only[1:]
+        elif regular:
+            regular = regular[1:]
+        n_defaults = min(n_defaults, len(pos_only) + len(regular))
+
+    kw_only = [a.arg for a in fn.args.kwonlyargs]
+    kw_defaults = frozenset(
+        a.arg for a, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults, strict=False) if d is not None
+    )
+    _, ce_params = _fn_param_and_constexpr_sets(fn, tl_aliases)
+    is_jit = any(_is_triton_jit_dec(d, triton_aliases) for d in fn.decorator_list)
+    dec_chains = [_decorator_chain(d) for d in fn.decorator_list]
+    is_static = any(ch == ["staticmethod"] for ch in dec_chains)
+    is_cls = any(ch == ["classmethod"] for ch in dec_chains)
+
+    injected_keys: set[str] = set()
+    has_opaque_injector = False
+    for dec in fn.decorator_list:
+        if isinstance(dec, ast.Call) and _is_triton_autotune_dec(dec, triton_aliases):
+            cfg_expr = _extract_config_list_expr(dec)
+            if isinstance(cfg_expr, (ast.List, ast.Tuple)):
+                keys = _extract_keys_from_config_list(cfg_expr, triton_aliases, tl_aliases)
+                if keys:
+                    injected_keys.update(keys)
+                else:
+                    has_opaque_injector = True
+            elif isinstance(cfg_expr, ast.Name) and cfg_expr.id in top_level_lists:
+                keys = _extract_keys_from_config_list(top_level_lists[cfg_expr.id], triton_aliases, tl_aliases)
+                if keys:
+                    injected_keys.update(keys)
+                else:
+                    has_opaque_injector = True
+            else:
+                has_opaque_injector = True
+        elif isinstance(dec, ast.Call) and _is_triton_heuristics_dec(dec, triton_aliases):
+            h_arg = dec.args[0] if dec.args else next((kw.value for kw in dec.keywords if kw.arg == "values"), None)
+            if isinstance(h_arg, ast.Dict):
+                for k in h_arg.keys:
+                    if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                        injected_keys.add(k.value)
+                    else:
+                        has_opaque_injector = True
+            else:
+                has_opaque_injector = True
+
+    return _FunctionSigInfo(
+        name=name,
+        pos_only=tuple(pos_only),
+        regular=tuple(regular),
+        kw_only=tuple(kw_only),
+        n_defaults=n_defaults,
+        kw_defaults=kw_defaults,
+        has_vararg=fn.args.vararg is not None,
+        has_varkw=fn.args.kwarg is not None,
+        constexpr_params=frozenset(ce_params),
+        is_jit=is_jit,
+        injected_keys=frozenset(injected_keys),
+        has_opaque_injector=has_opaque_injector,
+        return_tuple_lens=_extract_direct_return_tuple_lens(fn),
+        is_staticmethod=is_static,
+        is_classmethod=is_cls,
+    )
+
+
+def _check_call_against_sig(
+    call: ast.Call,
+    sig: _FunctionSigInfo,
+    *,
+    is_kernel_launch: bool,
+    errors: list[str],
+) -> None:
+    has_star_args = any(isinstance(a, ast.Starred) for a in call.args)
+    has_star_kwargs = any(kw.arg is None for kw in call.keywords)
+    allowed_kw = set(sig.regular) | set(sig.kw_only)
+    if is_kernel_launch:
+        allowed_kw |= _TRITON_LAUNCH_META_KWARGS
+
+    # Always validate explicit keyword names when the callee has no **kwargs.
+    explicit_kws: list[str] = []
+    for kw in call.keywords:
+        if kw.arg is None:
+            continue
+        explicit_kws.append(kw.arg)
+        if not sig.has_varkw and kw.arg not in allowed_kw:
+            errors.append(f"Call to '{sig.name}' (line {call.lineno}) passes unrecognized keyword argument '{kw.arg}'")
+        elif is_kernel_launch and kw.arg in sig.injected_keys:
+            errors.append(
+                f"Call to autotuned kernel '{sig.name}' (line {call.lineno}) passes conflicting autotune kwarg '{kw.arg}'"
+            )
+
+    if has_star_args or has_star_kwargs:
+        return
+
+    all_pos = list(sig.pos_only) + list(sig.regular)
+    if not sig.has_vararg and len(call.args) > len(all_pos):
+        errors.append(
+            f"Call to '{sig.name}' (line {call.lineno}) passes {len(call.args)} positional argument(s), "
+            f"expected at most {len(all_pos)}"
+        )
+
+    bound_pos = set(all_pos[: len(call.args)])
+    for kw_name in explicit_kws:
+        if kw_name in bound_pos:
+            errors.append(f"Call to '{sig.name}' (line {call.lineno}) got multiple values for argument '{kw_name}'")
+
+    req_pos = all_pos[: max(0, len(all_pos) - sig.n_defaults)]
+    req_kw = [a for a in sig.kw_only if a not in sig.kw_defaults]
+    supplied = bound_pos | set(explicit_kws) | (set(sig.injected_keys) if is_kernel_launch else set())
+    missing: list[str] = []
+    for req in req_pos + req_kw:
+        if req in supplied:
+            continue
+        if is_kernel_launch and sig.has_opaque_injector and req in sig.constexpr_params:
+            continue
+        missing.append(req)
+    if missing:
+        errors.append(f"Call to '{sig.name}' (line {call.lineno}) missing required argument(s): {', '.join(missing)}")
+
+
+def validate_module_call_signatures(code: str) -> tuple[bool, list[str]]:
+    """Fast (<1 ms) static AST cross-function signature and tuple-unpack pre-gate for Triton modules.
+
+    Validates all kernel launch sites (``kernel[grid](...)``), helper calls (``fn(...)``), class/self
+    method calls, and tuple-unpacking assignments (``a, b, c = helper(...)``) against module definitions
+    before dispatching to GPU compilation/verification.
+    """
+    if not code or not code.strip():
+        return False, ["Empty module source"]
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        return False, [f"SyntaxError at line {exc.lineno}: {exc.msg}"]
+
+    triton_aliases, tl_aliases, _tl_math, _p_triton, _p_tl = _collect_triton_aliases(tree)
+    top_level_lists: dict[str, ast.List] = {}
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and isinstance(stmt.value, ast.List)
+        ):
+            top_level_lists[stmt.targets[0].id] = stmt.value
+
+    top_sigs: dict[str, _FunctionSigInfo] = {}
+    class_method_sigs: dict[tuple[str, str], _FunctionSigInfo] = {}
+    class_raw_method_sigs: dict[tuple[str, str], _FunctionSigInfo] = {}
+
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            top_sigs[stmt.name] = _build_fn_sig_info(
+                stmt,
+                name=stmt.name,
+                triton_aliases=triton_aliases,
+                tl_aliases=tl_aliases,
+                top_level_lists=top_level_lists,
+                strip_first_param=False,
+            )
+        elif isinstance(stmt, ast.ClassDef):
+            for item in stmt.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    qname = f"{stmt.name}.{item.name}"
+                    dec_chains = [_decorator_chain(d) for d in item.decorator_list]
+                    is_static = any(ch == ["staticmethod"] for ch in dec_chains)
+                    bound_sig = _build_fn_sig_info(
+                        item,
+                        name=qname,
+                        triton_aliases=triton_aliases,
+                        tl_aliases=tl_aliases,
+                        top_level_lists=top_level_lists,
+                        strip_first_param=not is_static,
+                    )
+                    class_method_sigs[(stmt.name, item.name)] = bound_sig
+                    class_raw_method_sigs[(stmt.name, item.name)] = _build_fn_sig_info(
+                        item,
+                        name=qname,
+                        triton_aliases=triton_aliases,
+                        tl_aliases=tl_aliases,
+                        top_level_lists=top_level_lists,
+                        strip_first_param=False,
+                    )
+
+    errors: list[str] = []
+
+    def _collect_local_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+        names: set[str] = set()
+        for a in (
+            list(fn.args.posonlyargs)
+            + list(fn.args.args)
+            + list(fn.args.kwonlyargs)
+            + ([fn.args.vararg] if fn.args.vararg else [])
+            + ([fn.args.kwarg] if fn.args.kwarg else [])
+        ):
+            names.add(a.arg)
+        for sub in ast.walk(fn):
+            if sub is fn:
+                continue
+            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(sub.name)
+            elif isinstance(sub, ast.Assign):
+                for tgt in sub.targets:
+                    for tnode in ast.walk(tgt):
+                        if isinstance(tnode, ast.Name) and isinstance(tnode.ctx, ast.Store):
+                            names.add(tnode.id)
+            elif isinstance(sub, (ast.For, ast.AsyncFor)):
+                for tnode in ast.walk(sub.target):
+                    if isinstance(tnode, ast.Name) and isinstance(tnode.ctx, ast.Store):
+                        names.add(tnode.id)
+            elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name):
+                names.add(sub.target.id)
+        return names
+
+    def _resolve_call_target(
+        call: ast.Call,
+        *,
+        shadowed: set[str],
+        enclosing_class: str | None,
+    ) -> tuple[_FunctionSigInfo, bool] | None:
+        if isinstance(call.func, ast.Subscript) and isinstance(call.func.value, ast.Name):
+            fname = call.func.value.id
+            if fname not in shadowed and fname in top_sigs and top_sigs[fname].is_jit:
+                return top_sigs[fname], True
+            return None
+        if isinstance(call.func, ast.Name):
+            fname = call.func.id
+            if fname not in shadowed and fname in top_sigs:
+                return top_sigs[fname], False
+            return None
+        if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+            base = call.func.value.id
+            attr = call.func.attr
+            if base == "self" and enclosing_class is not None and (enclosing_class, attr) in class_method_sigs:
+                return class_method_sigs[(enclosing_class, attr)], False
+            if base == "cls" and enclosing_class is not None and (enclosing_class, attr) in class_method_sigs:
+                return class_method_sigs[(enclosing_class, attr)], False
+            if (base, attr) in class_method_sigs:
+                sig = class_method_sigs[(base, attr)]
+                if sig.is_staticmethod or sig.is_classmethod:
+                    return sig, False
+                return class_raw_method_sigs[(base, attr)], False
+        return None
+
+    def _walk_scope(node: ast.AST, *, shadowed: set[str], enclosing_class: str | None) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                for item in child.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        _walk_scope(item, shadowed=_collect_local_names(item), enclosing_class=child.name)
+                    else:
+                        _walk_scope(item, shadowed=shadowed, enclosing_class=child.name)
+                continue
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _walk_scope(child, shadowed=_collect_local_names(child), enclosing_class=enclosing_class)
+                continue
+            if isinstance(child, ast.Assign) and isinstance(child.value, ast.Call):
+                resolved = _resolve_call_target(child.value, shadowed=shadowed, enclosing_class=enclosing_class)
+                if resolved is not None:
+                    sig, is_launch = resolved
+                    if not is_launch and sig.return_tuple_lens is not None:
+                        for tgt in child.targets:
+                            if isinstance(tgt, (ast.Tuple, ast.List)) and not any(
+                                isinstance(e, ast.Starred) for e in tgt.elts
+                            ):
+                                expected_len = len(tgt.elts)
+                                if expected_len not in sig.return_tuple_lens:
+                                    ret_lens = "/".join(str(x) for x in sorted(sig.return_tuple_lens))
+                                    errors.append(
+                                        f"Unpacking {expected_len} value(s) from '{sig.name}' (line {child.lineno}), "
+                                        f"which returns a {ret_lens}-tuple"
+                                    )
+            if isinstance(child, ast.Call):
+                resolved = _resolve_call_target(child, shadowed=shadowed, enclosing_class=enclosing_class)
+                if resolved is not None:
+                    sig, is_launch = resolved
+                    _check_call_against_sig(child, sig, is_kernel_launch=is_launch, errors=errors)
+            _walk_scope(child, shadowed=shadowed, enclosing_class=enclosing_class)
+
+    _walk_scope(tree, shadowed=set(), enclosing_class=None)
+    return (len(errors) == 0), errors
 
 
 @dataclass(frozen=True)

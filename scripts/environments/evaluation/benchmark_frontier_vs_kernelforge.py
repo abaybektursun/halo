@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import ast
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -256,6 +257,7 @@ def resolve_arm_selection(
         primary_selected.append("arm_c_frontier_plus_inkling_base")
     return tuple(primary_selected)
 
+
 TRANSFER_CLASSES: tuple[TransferClass, ...] = (
     "in_family_transfer",
     "structural_ood",
@@ -312,9 +314,7 @@ def resolve_suite_targets(
         train_reg = build_halotrain_targets()
         overlap = sorted(halobench_id_set.intersection(train_reg.keys()))
         if overlap:
-            raise ValueError(
-                f"HaloTrain/HaloBench contamination detected: overlapping target_ids={overlap!r}"
-            )
+            raise ValueError(f"HaloTrain/HaloBench contamination detected: overlapping target_ids={overlap!r}")
         if target_ids_override:
             filtered_train: dict[str, HaloBenchmarkTarget] = {}
             for raw_tid in target_ids_override:
@@ -388,9 +388,7 @@ def resolve_effective_dataset_split(
     suite_norm = (suite_name or "").strip().lower()
     halobench_id_set = set(HALOBENCH_ALL_TARGET_IDS)
     leaked_eval_ids = sorted(
-        tid
-        for tid in target_ids
-        if tid in halobench_id_set or resolve_halobench_target_id(tid) in halobench_id_set
+        tid for tid in target_ids if tid in halobench_id_set or resolve_halobench_target_id(tid) in halobench_id_set
     )
 
     if requested_split is not None and requested_split not in DATASET_SPLITS:
@@ -416,6 +414,7 @@ def resolve_effective_dataset_split(
 
     eff_split = requested_split if requested_split is not None else "prod_rl_train"
     return eff_split, "halotrain"
+
 
 ABSTAIN_SENTINEL = "ABSTAIN_CUBLAS_OPTIMAL"
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
@@ -920,17 +919,13 @@ def compute_arm_ledger(
         best_spd_default = _resolve_event_speedup_vs_halo_default(best_ev, eff_already_compiled)
         best_spd_best = _resolve_event_speedup_vs_halo_best(best_ev)
     elif capped:
-        best_spd_eager = (
-            0.0 if any(_resolve_event_speedup_vs_eager(e) is not None for e in capped) else None
-        )
+        best_spd_eager = 0.0 if any(_resolve_event_speedup_vs_eager(e) is not None for e in capped) else None
         best_spd_default = (
             0.0
             if any(_resolve_event_speedup_vs_halo_default(e, eff_already_compiled) is not None for e in capped)
             else None
         )
-        best_spd_best = (
-            0.0 if any(_resolve_event_speedup_vs_halo_best(e) is not None for e in capped) else None
-        )
+        best_spd_best = 0.0 if any(_resolve_event_speedup_vs_halo_best(e) is not None for e in capped) else None
     else:
         best_spd_eager = None
         best_spd_default = None
@@ -1006,9 +1001,7 @@ def compute_arm_ledger(
     api_usd = budget.compute_api_usd(in_cached=in_cached, in_uncached=in_uncached, out_tokens=out_tok)
     gpu_usd = budget.compute_gpu_usd(local_decode_s + verify_s)
     all_in_usd = api_usd + gpu_usd
-    inc_api_usd = budget.compute_api_usd(
-        in_cached=inc_in_cached, in_uncached=inc_in_uncached, out_tokens=inc_out_tok
-    )
+    inc_api_usd = budget.compute_api_usd(in_cached=inc_in_cached, in_uncached=inc_in_uncached, out_tokens=inc_out_tok)
     inc_gpu_usd = budget.compute_gpu_usd(inc_local_decode_s + inc_verify_s)
     inc_all_in_usd = inc_api_usd + inc_gpu_usd
     verified_winners = 1 if (best_ev is not None and best_ev.speedup > 1.0) else 0
@@ -1169,8 +1162,7 @@ def _compute_comparative_metrics(
     )
 
     present_spds: dict[str, float] = {
-        arm_name: float(arm_data["outcome_quality"]["best_speedup"])
-        for arm_name, arm_data in arms.items()
+        arm_name: float(arm_data["outcome_quality"]["best_speedup"]) for arm_name, arm_data in arms.items()
     }
     max_spd = max(present_spds.values(), default=0.0)
     if max_spd <= 0.0:
@@ -1683,7 +1675,9 @@ def _aggregate_group(
     if has_arm_e:
         e_geo = arms["arm_e_compare_frontier_plus_kernelforge_ft"]["geomean_speedup"]
         e_eff = arms["arm_e_compare_frontier_plus_kernelforge_ft"]["effective_geomean_all_with_baseline_fallback"]
-        e_hd_eff = arms["arm_e_compare_frontier_plus_kernelforge_ft"].get("effective_geomean_speedup_vs_halo_default_all")
+        e_hd_eff = arms["arm_e_compare_frontier_plus_kernelforge_ft"].get(
+            "effective_geomean_speedup_vs_halo_default_all"
+        )
         e_rg = arms["arm_e_compare_frontier_plus_kernelforge_ft"].get("geomean_refinement_gain_vs_r0")
         comparative["arm_e_vs_arm_b_geomean_speedup_delta"] = round(e_geo - b_geo, 5)
         comparative["arm_e_vs_arm_b_effective_geomean_delta"] = round(e_eff - b_eff, 5)
@@ -2068,12 +2062,10 @@ def _merge_multiseed_target_comparison_ledger(
             for r in arm_rows
         )
         inc_gpu_usd = sum(
-            float(r["dollar_cost"].get("incurred_local_gpu_usd", r["dollar_cost"]["local_gpu_usd"]))
-            for r in arm_rows
+            float(r["dollar_cost"].get("incurred_local_gpu_usd", r["dollar_cost"]["local_gpu_usd"])) for r in arm_rows
         )
         inc_all_in_usd = sum(
-            float(r["dollar_cost"].get("incurred_all_in_usd", r["dollar_cost"]["all_in_usd"]))
-            for r in arm_rows
+            float(r["dollar_cost"].get("incurred_all_in_usd", r["dollar_cost"]["all_in_usd"])) for r in arm_rows
         )
         verified_winners = sum(1 for r in arm_rows if float(r["outcome_quality"]["best_speedup"]) > 1.0)
 
@@ -2093,7 +2085,11 @@ def _merge_multiseed_target_comparison_ledger(
             best_oq.get("compile_ms")
             if best_oq.get("compile_ms") is not None
             else next(
-                (r["outcome_quality"].get("compile_ms") for r in arm_rows if r["outcome_quality"].get("compile_ms") is not None),
+                (
+                    r["outcome_quality"].get("compile_ms")
+                    for r in arm_rows
+                    if r["outcome_quality"].get("compile_ms") is not None
+                ),
                 None,
             )
         )
@@ -2101,7 +2097,11 @@ def _merge_multiseed_target_comparison_ledger(
             best_oq.get("eager_ms")
             if best_oq.get("eager_ms") is not None
             else next(
-                (r["outcome_quality"].get("eager_ms") for r in arm_rows if r["outcome_quality"].get("eager_ms") is not None),
+                (
+                    r["outcome_quality"].get("eager_ms")
+                    for r in arm_rows
+                    if r["outcome_quality"].get("eager_ms") is not None
+                ),
                 None,
             )
         )
@@ -2477,8 +2477,9 @@ _HALOBENCH_NO_TOOLS_INSTRUCTION = (
 _HALOBENCH_SURGICAL_NO_TOOLS_INSTRUCTION = (
     "Do NOT call any tools (no bash/python tool calls). "
     "Follow the output format specified in the user prompt: emit concise reasoning followed either by "
-    "`<<<EDIT_FUNC: target_name>>> ... <<<END_EDIT>>>` function patch block(s) when Surgical Function-Edit Mode "
-    "is requested, or ONE complete ```python ... ``` block when synthesizing from scratch "
+    "`<<<EDIT_FUNC: target_name>>> ... <<<END_EDIT>>>` function patch block(s) terminated immediately by "
+    "`<<<DONE_EDIT>>>` when Surgical Function-Edit Mode is requested (do NOT open a second thinking turn "
+    "after `<<<END_EDIT>>>`), or ONE complete ```python ... ``` block when synthesizing from scratch "
     "(never emit `tl.tanh`, `tl.relu`, or `.float()` inside `@triton.jit`)."
 )
 
@@ -2620,7 +2621,11 @@ def build_halobench_prompts(
     tandem_architect_r0: bool = False,
 ) -> tuple[str, str]:
     """Build identical, neutral prompts for Arm A, Arm B, and Arm C (zero negative-control prompt leak + isolation guard)."""
-    sys_prompt = _HALOBENCH_SURGICAL_SYSTEM_PROMPT if (role != "outer_seed" and surgical_patch_targets) else _build_halobench_system_prompt()
+    sys_prompt = (
+        _HALOBENCH_SURGICAL_SYSTEM_PROMPT
+        if (role != "outer_seed" and surgical_patch_targets)
+        else _build_halobench_system_prompt()
+    )
     lines = [
         f"[HALOBENCH TARGET: {target.target_id}]",
         f"Architecture: {budget.target_arch} | allow_tf32={budget.allow_tf32} | compiled_ref_mode={budget.compiled_ref_mode}",
@@ -2741,15 +2746,22 @@ def build_halobench_prompts(
                     f"def {first_tgt.split('.')[-1]}(...):",
                     "    ...",
                     "<<<END_EDIT>>>",
+                    "<<<DONE_EDIT>>>",
                     f"Available editable targets: {tgt_list}.",
-                    "Include `@triton.autotune`/`@triton.jit` decorators ONLY if changing them; starting directly "
-                    "with `def` preserves existing decorators automatically. Always include the full `def ...:` "
-                    "signature and body inside each `<<<EDIT_FUNC>>>` block (never partial snippets).",
+                    "Include `@triton.autotune`/`@triton.jit` decorators whenever changing or stripping "
+                    "`do_not_specialize`; starting directly with `def` preserves existing decorators automatically "
+                    "(and auto-strips `do_not_specialize` when introducing vectorization or `tl.constexpr`). "
+                    "If you rename/add/remove any parameter or change a helper return tuple, co-edit ALL call sites "
+                    "in the same response with additional `<<<EDIT_FUNC: caller>>> ... <<<END_EDIT>>>` blocks. "
+                    "Always include the full `def ...:` signature and body inside each block (never partial snippets), "
+                    "and emit `<<<DONE_EDIT>>>` immediately after your final `<<<END_EDIT>>>` with zero trailing prose "
+                    "or second thinking turn.",
                 ]
             )
             lines.append(
                 "\nDo NOT call any tools. Emit concise reasoning (<=180 tokens) followed immediately by your "
-                "`<<<EDIT_FUNC: target_name>>> ... <<<END_EDIT>>>` block(s) (never emit `tl.tanh`, `tl.relu`, or `.float()` inside `@triton.jit`)."
+                "`<<<EDIT_FUNC: target_name>>> ... <<<END_EDIT>>>` block(s) and `<<<DONE_EDIT>>>` "
+                "(never emit `tl.tanh`, `tl.relu`, or `.float()` inside `@triton.jit`)."
             )
         else:
             lines.append(
@@ -3012,9 +3024,13 @@ class OpenAIFrontierGenerator:
                 )
                 if self._is_gemini or is_param_err:
                     req_retry = dict(req)
-                    if "seed" in req_retry and (self._is_gemini or "seed" in err_lower or "unknown" in err_lower or "invalid" in err_lower):
+                    if "seed" in req_retry and (
+                        self._is_gemini or "seed" in err_lower or "unknown" in err_lower or "invalid" in err_lower
+                    ):
                         req_retry.pop("seed", None)
-                    if "max_tokens" in req_retry and ("max_tokens" in err_lower or "max_completion_tokens" in err_lower):
+                    if "max_tokens" in req_retry and (
+                        "max_tokens" in err_lower or "max_completion_tokens" in err_lower
+                    ):
                         req_retry["max_completion_tokens"] = req_retry.pop("max_tokens")
                     if "temperature" in req_retry and ("temperature" in err_lower or "unsupported" in err_lower):
                         req_retry.pop("temperature", None)
@@ -3025,9 +3041,7 @@ class OpenAIFrontierGenerator:
                         completion = await openai_client.chat_completion(client, **req_retry)
                     except Exception:
                         req_min = {
-                            k: v
-                            for k, v in req_retry.items()
-                            if k not in ("seed", "reasoning_effort", "temperature")
+                            k: v for k, v in req_retry.items() if k not in ("seed", "reasoning_effort", "temperature")
                         }
                         if "max_tokens" in req_min and not self._is_gemini:
                             req_min["max_completion_tokens"] = req_min.pop("max_tokens")
@@ -3135,6 +3149,220 @@ class OpenAIFrontierGenerator:
         return asyncio.run(self._call_async(system_prompt, user_prompt, seed))
 
 
+def _normalize_compile_decode_mode(mode: str | None) -> str | None:
+    """Normalize CLI ``--compile-decode-mode`` values (mapping ``none``/``off``/empty to ``None``)."""
+    if mode is None:
+        return None
+    s = str(mode).strip()
+    if not s or s.lower() in ("none", "off", "false", "disabled", "0"):
+        return None
+    return s
+
+
+def _is_surgical_prompt_batch(system_prompt: str, user_prompts: Sequence[str]) -> bool:
+    """Return True when a local decode batch is operating in Surgical Function-Edit Mode."""
+    if system_prompt == _HALOBENCH_SURGICAL_SYSTEM_PROMPT or "<<<DONE_EDIT>>>" in (system_prompt or ""):
+        return True
+    return any(("SURGICAL FUNCTION-EDIT MODE" in p or "<<<EDIT_FUNC:" in p) for p in user_prompts)
+
+
+def _encode_unique_token_patterns(tokenizer: Any, variants: Sequence[str]) -> tuple[tuple[int, ...], ...]:
+    """Encode string sentinel variants into deduplicated non-empty token-ID tuples."""
+    if tokenizer is None or not hasattr(tokenizer, "encode"):
+        return ()
+    seen: set[tuple[int, ...]] = set()
+    out: list[tuple[int, ...]] = []
+    for text in variants:
+        try:
+            ids = tokenizer.encode(text, add_special_tokens=False)
+        except Exception:
+            continue
+        if not ids:
+            continue
+        tup = tuple(int(t) for t in ids)
+        if tup not in seen:
+            seen.add(tup)
+            out.append(tup)
+    return tuple(out)
+
+
+def _resolve_single_special_token_id(tokenizer: Any, token_text: str) -> int | None:
+    if tokenizer is None:
+        return None
+    conv = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(conv):
+        try:
+            tid = conv(token_text)
+            unk = getattr(tokenizer, "unk_token_id", None)
+            if isinstance(tid, int) and tid >= 0 and (unk is None or tid != unk):
+                return int(tid)
+        except Exception:
+            pass
+    if hasattr(tokenizer, "encode"):
+        try:
+            ids = tokenizer.encode(token_text, add_special_tokens=False)
+            if isinstance(ids, Sequence) and len(ids) == 1:
+                return int(ids[0])
+        except Exception:
+            pass
+    return None
+
+
+class SurgicalEditDecodeGuard:
+    """Logits processor for Tandem v3 surgical mode: stops on ``<<<DONE_EDIT>>>`` and bans a 2nd thinking turn after ``<<<END_EDIT>>>``."""
+
+    def __init__(
+        self,
+        *,
+        prompt_len: int,
+        end_edit_patterns: Sequence[Sequence[int]] = (),
+        done_edit_patterns: Sequence[Sequence[int]] = (),
+        thinking_token_id: int | None = None,
+        eos_token_id: int | None = None,
+    ) -> None:
+        self.prompt_len = max(0, int(prompt_len))
+        self.end_edit_patterns = tuple(tuple(int(t) for t in p) for p in end_edit_patterns if p)
+        self.done_edit_patterns = tuple(tuple(int(t) for t in p) for p in done_edit_patterns if p)
+        self.thinking_token_id = int(thinking_token_id) if thinking_token_id is not None else None
+        self.eos_token_id = int(eos_token_id) if eos_token_id is not None else None
+        all_lens = [len(p) for p in (*self.end_edit_patterns, *self.done_edit_patterns)]
+        self._max_pat_len = max(all_lens) if all_lens else 0
+        self.saw_end_edit: list[bool] = []
+        self.stopped_on_done_edit: list[bool] = []
+        self.steps_called: int = 0
+
+    def select_rows(self, keep_indices: Any) -> None:
+        keep_list = keep_indices.tolist() if hasattr(keep_indices, "tolist") else list(keep_indices)
+        if self.saw_end_edit:
+            self.saw_end_edit = [self.saw_end_edit[int(i)] for i in keep_list]
+        if self.stopped_on_done_edit:
+            self.stopped_on_done_edit = [self.stopped_on_done_edit[int(i)] for i in keep_list]
+
+    @staticmethod
+    def _ends_with_any(tail: Sequence[int], patterns: tuple[tuple[int, ...], ...]) -> bool:
+        tlen = len(tail)
+        for pat in patterns:
+            plen = len(pat)
+            if plen <= tlen and tuple(tail[tlen - plen :]) == pat:
+                return True
+        return False
+
+    def __call__(self, input_ids: Any, scores: Any) -> Any:
+        self.steps_called += 1
+        bs = int(input_ids.shape[0])
+        if len(self.saw_end_edit) != bs:
+            self.saw_end_edit = [False] * bs
+            self.stopped_on_done_edit = [False] * bs
+        if self._max_pat_len <= 0:
+            return scores
+        seq_len = int(input_ids.shape[1])
+        gen_len = seq_len - self.prompt_len
+        if gen_len <= 0:
+            return scores
+        tail_start = max(self.prompt_len, seq_len - self._max_pat_len)
+        vocab_size = int(scores.shape[-1])
+        for b in range(bs):
+            tail = input_ids[b, tail_start:seq_len].tolist()
+            if (
+                not self.saw_end_edit[b]
+                and self.end_edit_patterns
+                and self._ends_with_any(tail, self.end_edit_patterns)
+            ):
+                self.saw_end_edit[b] = True
+            if (
+                not self.stopped_on_done_edit[b]
+                and self.done_edit_patterns
+                and self._ends_with_any(tail, self.done_edit_patterns)
+            ):
+                self.stopped_on_done_edit[b] = True
+            if self.stopped_on_done_edit[b] and self.eos_token_id is not None and 0 <= self.eos_token_id < vocab_size:
+                scores[b, :] = float("-inf")
+                scores[b, self.eos_token_id] = 0.0
+            elif (
+                self.saw_end_edit[b]
+                and self.thinking_token_id is not None
+                and 0 <= self.thinking_token_id < vocab_size
+            ):
+                scores[b, self.thinking_token_id] = float("-inf")
+        return scores
+
+
+def build_surgical_edit_decode_guard(tokenizer: Any, *, prompt_len: int) -> SurgicalEditDecodeGuard | None:
+    """Build a ``SurgicalEditDecodeGuard`` from ``tokenizer`` for ``<<<DONE_EDIT>>>`` and post-``<<<END_EDIT>>>`` thinking ban."""
+    if tokenizer is None:
+        return None
+    end_pats = _encode_unique_token_patterns(tokenizer, ("<<<END_EDIT>>>", "\n<<<END_EDIT>>>", " <<<END_EDIT>>>"))
+    done_pats = _encode_unique_token_patterns(tokenizer, ("<<<DONE_EDIT>>>", "\n<<<DONE_EDIT>>>", " <<<DONE_EDIT>>>"))
+    if not end_pats and not done_pats:
+        return None
+    thinking_id = _resolve_single_special_token_id(tokenizer, "<|content_thinking|>")
+    raw_eos = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(raw_eos, (list, tuple)):
+        eos_id = int(raw_eos[0]) if raw_eos else None
+    elif isinstance(raw_eos, int):
+        eos_id = int(raw_eos)
+    else:
+        eos_id = None
+    return SurgicalEditDecodeGuard(
+        prompt_len=prompt_len,
+        end_edit_patterns=end_pats,
+        done_edit_patterns=done_pats,
+        thinking_token_id=thinking_id,
+        eos_token_id=eos_id,
+    )
+
+
+@contextlib.contextmanager
+def _surgical_decode_guard_ctx(gen: Any, model_obj: Any, *, active: bool) -> Any:
+    """Attach ``SurgicalEditDecodeGuard`` to ``model_obj.generate`` during surgical decode batches."""
+    if not active or model_obj is None or not callable(getattr(model_obj, "generate", None)):
+        yield
+        return
+    tokenizer = getattr(gen, "tokenizer", None)
+    if tokenizer is None:
+        yield
+        return
+    orig_generate = model_obj.generate
+    prev_force_fence = getattr(gen, "force_python_code_fence", None)
+    prev_compact = getattr(gen, "compact_finished", None)
+
+    def _guarded_generate(*args: Any, **kwargs: Any) -> Any:
+        input_ids = kwargs.get("input_ids") if "input_ids" in kwargs else (args[0] if args else None)
+        if input_ids is not None and hasattr(input_ids, "shape") and len(input_ids.shape) >= 2:
+            guard = build_surgical_edit_decode_guard(tokenizer, prompt_len=int(input_ids.shape[1]))
+            if guard is not None:
+                existing = kwargs.get("logits_processor")
+                if existing is None:
+                    try:
+                        from transformers import LogitsProcessorList  # noqa: PLC0415
+
+                        kwargs["logits_processor"] = LogitsProcessorList([guard])
+                    except Exception:
+                        kwargs["logits_processor"] = [guard]
+                else:
+                    try:
+                        from transformers import LogitsProcessorList  # noqa: PLC0415
+
+                        kwargs["logits_processor"] = LogitsProcessorList([*list(existing), guard])
+                    except Exception:
+                        kwargs["logits_processor"] = [*list(existing), guard]
+        return orig_generate(*args, **kwargs)
+
+    try:
+        if prev_force_fence is not None:
+            gen.force_python_code_fence = False
+        if prev_compact is not None:
+            gen.compact_finished = False
+        model_obj.generate = _guarded_generate
+        yield
+    finally:
+        model_obj.generate = orig_generate
+        if prev_force_fence is not None:
+            gen.force_python_code_fence = prev_force_fence
+        if prev_compact is not None:
+            gen.compact_finished = prev_compact
+
+
 class LocalInklingCandidateGenerator:
     """Lazy wrapper around scripts.environments.inference.local_hf_generator.LocalInklingGenerator."""
 
@@ -3149,6 +3377,7 @@ class LocalInklingCandidateGenerator:
         temperature: float = 0.6,
         top_p: float = 0.95,
         max_tokens: int = 4096,
+        surgical_max_tokens: int | None = 1792,
         max_cache_len: int = 7168,
         batch_size: int = 1,
         compile_decode_mode: str | None = None,
@@ -3168,9 +3397,12 @@ class LocalInklingCandidateGenerator:
         self.temperature = float(temperature)
         self.top_p = float(top_p)
         self.max_tokens = int(max_tokens)
+        self.surgical_max_tokens = (
+            int(surgical_max_tokens) if surgical_max_tokens is not None and int(surgical_max_tokens) > 0 else None
+        )
         self.max_cache_len = int(max_cache_len)
         self.batch_size = max(1, int(batch_size))
-        self.compile_decode_mode = compile_decode_mode
+        self.compile_decode_mode = _normalize_compile_decode_mode(compile_decode_mode)
         self.think_cap = int(think_cap) if think_cap is not None and int(think_cap) > 0 else None
         self.suppress_tool_calls = bool(suppress_tool_calls)
         self.force_python_code_fence = bool(force_python_code_fence)
@@ -3224,9 +3456,8 @@ class LocalInklingCandidateGenerator:
                 accepts_suppress = "suppress_tool_calls" in gen_params or has_varkw
                 accepts_force_code_fence = "force_python_code_fence" in gen_params or has_varkw
                 accepts_compile_buckets = (
-                    ("compile_bucket_sizes" in gen_params and "compile_prompt_bucket_sizes" in gen_params)
-                    or has_varkw
-                )
+                    "compile_bucket_sizes" in gen_params and "compile_prompt_bucket_sizes" in gen_params
+                ) or has_varkw
             except (TypeError, ValueError):
                 accepts_suppress = True
                 accepts_force_code_fence = False
@@ -3315,9 +3546,7 @@ class LocalInklingCandidateGenerator:
         if callable(modules_fn):
             for module in modules_fn():
                 if not (
-                    hasattr(module, "get_base_layer")
-                    and callable(module.get_base_layer)
-                    and hasattr(module, "merge")
+                    hasattr(module, "get_base_layer") and callable(module.get_base_layer) and hasattr(module, "merge")
                 ):
                     continue
                 base = module.get_base_layer()
@@ -3425,70 +3654,78 @@ class LocalInklingCandidateGenerator:
         assert_rediscovery_isolation(target, (system_prompt, *prompt_list))
         gen = self._ensure_generator()
         prev_tokens = self._read_total_gen_tokens(gen)
+        is_surgical_batch = _is_surgical_prompt_batch(system_prompt, prompt_list)
+        eff_max_tokens = (
+            min(self.max_tokens, self.surgical_max_tokens)
+            if (is_surgical_batch and self.surgical_max_tokens is not None)
+            else self.max_tokens
+        )
+        prev_coder_code_cap = getattr(gen, "coder_code_cap", None)
         if seeds and hasattr(gen, "seed"):
             gen.seed = int(seeds[0])
         if hasattr(gen, "system_prompt"):
             gen.system_prompt = system_prompt
         if hasattr(gen, "max_tokens_override"):
-            gen.max_tokens_override = self.max_tokens
+            gen.max_tokens_override = eff_max_tokens
+        if prev_coder_code_cap is not None and self.think_cap is not None:
+            gen.coder_code_cap = max(512, eff_max_tokens - self.think_cap)
         if hasattr(gen, "batch_size"):
             gen.batch_size = max(1, n)
         t0 = time.perf_counter()
         model_obj = getattr(gen, "model", None)
-        disable_fn = (
-            getattr(model_obj, "disable_adapter", None)
-            if self.use_base_via_disable_adapter
-            else None
-        )
+        disable_fn = getattr(model_obj, "disable_adapter", None) if self.use_base_via_disable_adapter else None
         # When torch.compile decode is active on a PEFT model, snapshot pristine base weights once before
         # first merge and restore bit-exact base weights on unmerge so repeated toggles incur zero bf16 drift.
         merge_fn = getattr(model_obj, "merge_adapter", None)
         unmerge_fn = getattr(model_obj, "unmerge_adapter", None)
-        use_merged_toggle = bool(
-            self.compile_decode_mode
-            and callable(merge_fn)
-            and callable(unmerge_fn)
-        )
-        if use_merged_toggle:
-            switcher = getattr(model_obj, "_halo_kf_fast_switcher", None)
-            if switcher is None:
-                from halo.environments.tasks.kernelforge.r3_sspo_switcher import (  # noqa: PLC0415
-                    FastAdapterSwitcher,
-                )
+        use_merged_toggle = bool(self.compile_decode_mode and callable(merge_fn) and callable(unmerge_fn))
+        try:
+            with _surgical_decode_guard_ctx(gen, model_obj, active=is_surgical_batch):
+                if use_merged_toggle:
+                    switcher = getattr(model_obj, "_halo_kf_fast_switcher", None)
+                    if switcher is None:
+                        from halo.environments.tasks.kernelforge.r3_sspo_switcher import (  # noqa: PLC0415
+                            FastAdapterSwitcher,
+                        )
 
-                switcher = FastAdapterSwitcher(model_obj)
-                model_obj._halo_kf_fast_switcher = switcher
-            # Only use zero-recompile FastAdapterSwitcher when real PEFT layers were snapped;
-            # otherwise fall back to legacy merge/disable hooks (e.g. lightweight mock models in tests).
-            if switcher.num_snapped_layers > 0:
-                if self.use_base_via_disable_adapter:
-                    switcher.activate_base_for_compiled_decode()
-                else:
-                    switcher.activate_current_lora_for_compiled_decode()
-                outputs = gen(prompt_list)
-            else:
-                is_merged = bool(getattr(model_obj, "_halo_kf_merged_state", False))
-                if self.use_base_via_disable_adapter:
-                    if is_merged:
-                        unmerge_fn()
-                        self._restore_base_weight_snapshots(model_obj)
-                        model_obj._halo_kf_merged_state = False
-                    if callable(disable_fn):
-                        with disable_fn():
-                            outputs = gen(prompt_list)
+                        switcher = FastAdapterSwitcher(model_obj)
+                        model_obj._halo_kf_fast_switcher = switcher
+                    # Only use zero-recompile FastAdapterSwitcher when real PEFT layers were snapped;
+                    # otherwise fall back to legacy merge/disable hooks (e.g. lightweight mock models in tests).
+                    if switcher.num_snapped_layers > 0:
+                        if self.use_base_via_disable_adapter:
+                            switcher.activate_base_for_compiled_decode()
+                        else:
+                            switcher.activate_current_lora_for_compiled_decode()
+                        outputs = gen(prompt_list)
                     else:
+                        is_merged = bool(getattr(model_obj, "_halo_kf_merged_state", False))
+                        if self.use_base_via_disable_adapter:
+                            if is_merged:
+                                unmerge_fn()
+                                self._restore_base_weight_snapshots(model_obj)
+                                model_obj._halo_kf_merged_state = False
+                            if callable(disable_fn):
+                                with disable_fn():
+                                    outputs = gen(prompt_list)
+                            else:
+                                outputs = gen(prompt_list)
+                        else:
+                            if not is_merged:
+                                self._ensure_base_weight_snapshots(model_obj)
+                                merge_fn()
+                                model_obj._halo_kf_merged_state = True
+                            outputs = gen(prompt_list)
+                elif callable(disable_fn):
+                    with disable_fn():
                         outputs = gen(prompt_list)
                 else:
-                    if not is_merged:
-                        self._ensure_base_weight_snapshots(model_obj)
-                        merge_fn()
-                        model_obj._halo_kf_merged_state = True
                     outputs = gen(prompt_list)
-        elif callable(disable_fn):
-            with disable_fn():
-                outputs = gen(prompt_list)
-        else:
-            outputs = gen(prompt_list)
+        finally:
+            if hasattr(gen, "max_tokens_override"):
+                gen.max_tokens_override = self.max_tokens
+            if prev_coder_code_cap is not None:
+                gen.coder_code_cap = prev_coder_code_cap
         batch_latency_s = time.perf_counter() - t0
 
         last_batch_recs = getattr(gen, "last_batch_raw_records", None)
@@ -3512,11 +3749,7 @@ class LocalInklingCandidateGenerator:
             if rec_entry is None and isinstance(raw_hist, Mapping) and (up, text) in raw_hist:
                 rec_entry = raw_hist[(up, text)]
             if isinstance(rec_entry, Mapping):
-                cand_raw = (
-                    rec_entry.get("raw_text")
-                    or rec_entry.get("raw_txt")
-                    or rec_entry.get("raw_completion")
-                )
+                cand_raw = rec_entry.get("raw_text") or rec_entry.get("raw_txt") or rec_entry.get("raw_completion")
                 if cand_raw:
                     raw_text = str(cand_raw)
                 sub_meta = rec_entry.get("meta") or rec_entry.get("metadata")
@@ -3746,9 +3979,7 @@ def _extract_zygote_telemetry(
     )
     raw_eager_ms = eager_timing.get("median_ms") if eager_timing.get("median_ms") is not None else res.get("eager_ms")
     raw_halo_best_ms = (
-        halo_best_timing.get("median_ms")
-        if halo_best_timing.get("median_ms") is not None
-        else res.get("halo_best_ms")
+        halo_best_timing.get("median_ms") if halo_best_timing.get("median_ms") is not None else res.get("halo_best_ms")
     )
     cand_ms = _opt_float(raw_cand_ms)
     compile_ms = _opt_float(raw_compile_ms)
@@ -3853,9 +4084,7 @@ def _extract_zygote_telemetry(
         if regs_vals:
             n_regs_max = max(n_regs_max, max(regs_vals))
         smem_vals = [
-            int(km.get("shared_bytes", km.get("shared", 0)) or 0)
-            for km in kernels_meta
-            if isinstance(km, Mapping)
+            int(km.get("shared_bytes", km.get("shared", 0)) or 0) for km in kernels_meta if isinstance(km, Mapping)
         ]
         if smem_vals:
             max_shared_bytes = max(max_shared_bytes, max(smem_vals))
@@ -3878,10 +4107,7 @@ def _extract_zygote_telemetry(
             int((km.get("ptx") or {}).get("wgmma_count", km.get("wgmma_count", 0)) or 0)
             for km in kernels_meta
             if isinstance(km, Mapping)
-            and (
-                (isinstance(km.get("ptx"), Mapping) and "wgmma_count" in km["ptx"])
-                or "wgmma_count" in km
-            )
+            and ((isinstance(km.get("ptx"), Mapping) and "wgmma_count" in km["ptx"]) or "wgmma_count" in km)
         ]
         if wgmma_vals:
             wgmma_count = max(wgmma_count or 0, sum(wgmma_vals))
@@ -3889,10 +4115,7 @@ def _extract_zygote_telemetry(
             int((km.get("ptx") or {}).get("mma_sync_count", km.get("mma_sync_count", 0)) or 0)
             for km in kernels_meta
             if isinstance(km, Mapping)
-            and (
-                (isinstance(km.get("ptx"), Mapping) and "mma_sync_count" in km["ptx"])
-                or "mma_sync_count" in km
-            )
+            and ((isinstance(km.get("ptx"), Mapping) and "mma_sync_count" in km["ptx"]) or "mma_sync_count" in km)
         ]
         if mma_vals:
             mma_sync_count = max(mma_sync_count or 0, sum(mma_vals))
@@ -4295,7 +4518,9 @@ class ZygoteCandidateEvaluator:
         completion_text: str = "",
     ) -> EvaluationResult:
         t0 = time.perf_counter()
-        eff_allow_hybrid = bool(self.allow_hybrid_cublas_triton and getattr(target, "allow_hybrid_cublas_triton", False))
+        eff_allow_hybrid = bool(
+            self.allow_hybrid_cublas_triton and getattr(target, "allow_hybrid_cublas_triton", False)
+        )
         vt_kwargs: dict[str, Any] = {
             "reference_code": target.reference_code,
             "candidate_code": candidate_code,
@@ -4802,9 +5027,7 @@ def _deserialize_r0_cache_record(
             cand_hbm_gib=float(e.get("cand_hbm_gib", 0.0) or 0.0),
             ref_hbm_gib=float(e.get("ref_hbm_gib", 0.0) or 0.0),
             raw_verify_summary=(
-                dict(e.get("raw_verify_summary") or {})
-                if isinstance(e.get("raw_verify_summary"), Mapping)
-                else {}
+                dict(e.get("raw_verify_summary") or {}) if isinstance(e.get("raw_verify_summary"), Mapping) else {}
             ),
         )
     return gen_res, eval_res, str(obj.get("sys_prompt") or ""), str(obj.get("user_prompt") or "")
@@ -4974,7 +5197,13 @@ def _reconstruct_cached_r0_for_resume(
         s_usr = ann.user_prompt
         if not s_sys or not s_usr:
             def_sys, def_usr = build_halobench_prompts(
-                target, budget=budget, round_idx=0, role="outer_seed", previous_code=None, diagnostic_xml="", best_speedup=0.0
+                target,
+                budget=budget,
+                round_idx=0,
+                role="outer_seed",
+                previous_code=None,
+                diagnostic_xml="",
+                best_speedup=0.0,
             )
             s_sys = s_sys or def_sys
             s_usr = s_usr or def_usr
@@ -5026,9 +5255,7 @@ def _reconstruct_cached_r0_for_resume(
         if eff_hd_ms is None:
             eff_hd_ms = eff_compile_ms if eff_already_compiled else eff_eager_ms
         eff_spd_hd = (
-            ann_spd_hd
-            if ann_spd_hd is not None
-            else (r0_ev.speedup_vs_halo_default if r0_ev is not None else None)
+            ann_spd_hd if ann_spd_hd is not None else (r0_ev.speedup_vs_halo_default if r0_ev is not None else None)
         )
         if eff_spd_hd is None and eff_already_compiled:
             eff_spd_hd = round(ann.speedup_vs_compile, 5) if ann.passed_parity else 0.0
@@ -5055,15 +5282,11 @@ def _reconstruct_cached_r0_for_resume(
             halo_best_ms=ann_hb_ms if ann_hb_ms is not None else (r0_ev.halo_best_ms if r0_ev is not None else None),
             halo_best_error=str(raw_hb_err) if raw_hb_err else None,
             speedup_vs_eager=(
-                ann_spd_eager
-                if ann_spd_eager is not None
-                else (r0_ev.speedup_vs_eager if r0_ev is not None else None)
+                ann_spd_eager if ann_spd_eager is not None else (r0_ev.speedup_vs_eager if r0_ev is not None else None)
             ),
             speedup_vs_halo_default=eff_spd_hd,
             speedup_vs_halo_best=(
-                ann_spd_hb
-                if ann_spd_hb is not None
-                else (r0_ev.speedup_vs_halo_best if r0_ev is not None else None)
+                ann_spd_hb if ann_spd_hb is not None else (r0_ev.speedup_vs_halo_best if r0_ev is not None else None)
             ),
             already_compiled_in_base=eff_already_compiled,
             cand_hbm_gib=ann_cand_hbm if ann_cand_hbm > 0.0 else (r0_ev.cand_hbm_gib if r0_ev is not None else 0.0),
@@ -5074,7 +5297,13 @@ def _reconstruct_cached_r0_for_resume(
 
     if r0_ev is not None and r0_ev.abstained:
         def_sys, def_usr = build_halobench_prompts(
-            target, budget=budget, round_idx=0, role="outer_seed", previous_code=None, diagnostic_xml="", best_speedup=0.0
+            target,
+            budget=budget,
+            round_idx=0,
+            role="outer_seed",
+            previous_code=None,
+            diagnostic_xml="",
+            best_speedup=0.0,
         )
         gen_res = GenerationResult(
             text=ABSTAIN_SENTINEL,
@@ -5131,9 +5360,10 @@ def run_halobench_3arm(
     share_outer_seed: bool | None = None,
     pregate_triton_repair: bool = False,
     surgical_patch_threshold_chars: int = 0,
+    surgical_max_tokens: int = 1792,
     frontier_escalate_after_stalls: int = 0,
     frontier_escalate_max_calls: int = 1,
-    frontier_escalate_mode: Literal["architect_plan", "full_code"] = "architect_plan",
+    frontier_escalate_mode: Literal["architect_plan", "full_code", "hybrid"] = "architect_plan",
     frontier_escalate_min_rel_gain: float = 0.03,
     tandem_architect_r0: bool = False,
 ) -> dict[str, Any]:
@@ -5202,19 +5432,24 @@ def run_halobench_3arm(
     eff_share_r0 = bool(share_outer_seed) if share_outer_seed is not None else bool(share_round0_seed)
     eff_pregate_repair = bool(pregate_triton_repair)
     eff_surgical_thresh = max(0, int(surgical_patch_threshold_chars))
+    eff_surgical_max_tokens = max(0, int(surgical_max_tokens))
     eff_esc_stalls = max(0, int(frontier_escalate_after_stalls))
     eff_esc_max = max(0, int(frontier_escalate_max_calls))
-    eff_esc_mode: Literal["architect_plan", "full_code"] = (
-        "full_code" if str(frontier_escalate_mode).strip().lower() == "full_code" else "architect_plan"
+    _raw_esc_mode = str(frontier_escalate_mode).strip().lower()
+    eff_esc_mode: Literal["architect_plan", "full_code", "hybrid"] = (
+        "full_code" if _raw_esc_mode == "full_code" else ("hybrid" if _raw_esc_mode == "hybrid" else "architect_plan")
     )
     eff_esc_min_rel_gain = max(0.0, float(frontier_escalate_min_rel_gain))
     eff_tandem_r0 = bool(tandem_architect_r0)
     tandem_stats: dict[str, int] = {
         "pregate_repairs": 0,
         "surgical_patches_applied": 0,
+        "ast_signature_pregate_catches": 0,
         "frontier_escalations": 0,
         "architect_plans_applied": 0,
         "full_code_escalations": 0,
+        "hybrid_full_code_escalations": 0,
+        "hybrid_architect_plans": 0,
     }
     trace_path = Path(trace_jsonl_path) if trace_jsonl_path is not None else None
     if trace_path is not None and resume:
@@ -5452,9 +5687,7 @@ def run_halobench_3arm(
 
     for tid, target in targets.items():
         has_pending_for_target = any(
-            not (resume and (tid, int(s), arm) in completed_keys)
-            for s in seeds
-            for arm in arms
+            not (resume and (tid, int(s), arm) in completed_keys) for s in seeds for arm in arms
         )
         if has_pending_for_target and callable(prewarm_fn):
             # Pre-warm compiled baseline ONCE per target BEFORE iterating over seeds/arms so Arm A
@@ -5550,6 +5783,8 @@ def run_halobench_3arm(
                 last_attempt_failed_or_slower = False
                 local_stall_streak = 0
                 escalations_used = 0
+                prev_round_used_architect_plan = False
+                prev_round_had_ast_sig_crash = False
 
                 for r_idx in range(max(1, int(max_rounds))):
                     if (
@@ -5567,12 +5802,16 @@ def run_halobench_3arm(
                     plan_extra_in_uncached = 0
                     plan_extra_out = 0
                     plan_extra_api_usd = 0.0
+                    round_had_ast_sig_mismatch = False
 
+                    hybrid_sig_crash_trigger = (
+                        eff_esc_mode == "hybrid" and prev_round_used_architect_plan and prev_round_had_ast_sig_crash
+                    )
                     if (
                         r_idx > 0
                         and is_tandem_local_arm
                         and eff_esc_stalls > 0
-                        and local_stall_streak >= eff_esc_stalls
+                        and (local_stall_streak >= eff_esc_stalls or hybrid_sig_crash_trigger)
                         and escalations_used < eff_esc_max
                     ):
                         esc_frontier_gen = compare_frontier_generator if is_compare_arm else frontier_generator
@@ -5586,11 +5825,18 @@ def run_halobench_3arm(
                             escalations_used += 1
                             tandem_stats["frontier_escalations"] += 1
                             local_stall_streak = 0
-                            if eff_esc_mode == "full_code":
+                            use_full_code_this_esc = (eff_esc_mode == "full_code") or (
+                                eff_esc_mode == "hybrid" and (best_speedup < 1.0 or hybrid_sig_crash_trigger)
+                            )
+                            if use_full_code_this_esc:
                                 use_frontier = True
                                 is_full_code_escalation = True
                                 tandem_stats["full_code_escalations"] += 1
+                                if eff_esc_mode == "hybrid":
+                                    tandem_stats["hybrid_full_code_escalations"] += 1
                             else:
+                                if eff_esc_mode == "hybrid":
+                                    tandem_stats["hybrid_architect_plans"] += 1
                                 esc_code = best_passing_code or latest_compiling_code or latest_code
                                 esc_diag = best_diag if best_passing_code is not None else last_diag
                                 esc_hw_diag = ""
@@ -5690,7 +5936,9 @@ def run_halobench_3arm(
                                         compiled_ref_mode=active_budget.compiled_ref_mode,
                                         cand_hbm_gib=0.0,
                                         ref_hbm_gib=0.0,
-                                        already_compiled_in_base=bool(getattr(target, "already_compiled_in_base", False)),
+                                        already_compiled_in_base=bool(
+                                            getattr(target, "already_compiled_in_base", False)
+                                        ),
                                         round_idx=r_idx,
                                     )
                                     all_events.append(over_plan_ev)
@@ -5729,7 +5977,9 @@ def run_halobench_3arm(
                                 getattr(compare_frontier_generator, "model", "compare_frontier")
                             )
                         else:
-                            active_model_id = frontier_model_id or str(getattr(frontier_generator, "model", "frontier"))
+                            active_model_id = frontier_model_id or str(
+                                getattr(frontier_generator, "model", "frontier")
+                            )
                         active_adapter_path: str | None = None
                     elif use_frontier:
                         if r_idx == 0:
@@ -5823,7 +6073,9 @@ def run_halobench_3arm(
                                 getattr(active_frontier_gen, "model", "compare_frontier")
                             )
                         else:
-                            active_model_id = frontier_model_id or str(getattr(active_frontier_gen, "model", "frontier"))
+                            active_model_id = frontier_model_id or str(
+                                getattr(active_frontier_gen, "model", "frontier")
+                            )
                         active_adapter_path = None
                     else:
                         is_ft_arm = arm in LOCAL_FT_ARMS
@@ -5831,13 +6083,13 @@ def run_halobench_3arm(
                         if local_gen is None:
                             raise ValueError(f"Missing local generator for arm {arm!r}")
                         if is_ft_arm:
-                            active_model_id = (
-                                local_ft_label or str(getattr(local_gen, "model_id", "") or "inkling2_ft")
+                            active_model_id = local_ft_label or str(
+                                getattr(local_gen, "model_id", "") or "inkling2_ft"
                             )
                             active_adapter_path = getattr(local_gen, "adapter_path", None)
                         else:
-                            active_model_id = (
-                                local_base_label or str(getattr(local_gen, "model_id", "") or "inkling2_base")
+                            active_model_id = local_base_label or str(
+                                getattr(local_gen, "model_id", "") or "inkling2_base"
                             )
                             active_adapter_path = None
 
@@ -6397,6 +6649,23 @@ def run_halobench_3arm(
                                 gen_res.raw_metadata["pregate_repair_tags"] = list(repair_tags)
                                 tandem_stats["pregate_repairs"] += 1
 
+                        ast_sig_errors: list[str] = []
+                        if (
+                            bool(gen_res.raw_metadata.get("surgical_patch_used"))
+                            and not is_r0_replayed
+                            and not api_err_boundary
+                            and cand_code is not None
+                        ):
+                            from halo.environments.tasks.kernelforge.triton_lowering import (  # noqa: PLC0415
+                                validate_module_call_signatures,
+                            )
+
+                            sig_ok, ast_sig_errors = validate_module_call_signatures(cand_code)
+                            if not sig_ok:
+                                gen_res.raw_metadata["ast_signature_mismatch"] = list(ast_sig_errors[:5])
+                                tandem_stats["ast_signature_pregate_catches"] += 1
+                                round_had_ast_sig_mismatch = True
+
                         if is_r0_replayed and cached_r0_eval is not None:
                             eval_res = cached_r0_eval
                         elif api_err_boundary:
@@ -6414,6 +6683,17 @@ def run_halobench_3arm(
                                 verify_s=0.0,
                                 diagnostic_xml='<diagnostics status="parse_error">No Python code block extracted.</diagnostics>',
                                 failure_boundary="no_python_code_extracted",
+                            )
+                        elif ast_sig_errors:
+                            sig_summary = "; ".join(ast_sig_errors[:3])
+                            eval_res = EvaluationResult(
+                                passed_parity=False,
+                                speedup=0.0,
+                                verify_s=0.0,
+                                diagnostic_xml=(
+                                    f'<diagnostics status="ast_signature_mismatch">{sig_summary[:500]}</diagnostics>'
+                                ),
+                                failure_boundary="ast_signature_mismatch",
                             )
                         else:
                             # Always verify against the fixed per-(target, seed_i) benchmark seed so
@@ -6797,7 +7077,11 @@ def run_halobench_3arm(
                                 last_attempt_failed_or_slower = True
                         else:
                             rep_eval = next(
-                                (c_eval for c_code, c_eval in reversed(round_evaluated) if _is_valid_python_syntax(c_code)),
+                                (
+                                    c_eval
+                                    for c_code, c_eval in reversed(round_evaluated)
+                                    if _is_valid_python_syntax(c_code)
+                                ),
                                 None,
                             )
                             if rep_eval is None:
@@ -6817,6 +7101,11 @@ def run_halobench_3arm(
                             local_stall_streak = 0
                         elif r_idx > 0 and is_tandem_local_arm and not is_full_code_escalation:
                             local_stall_streak += 1
+                        prev_round_used_architect_plan = bool(round_architect_plan)
+                        prev_round_had_ast_sig_crash = bool(round_had_ast_sig_mismatch and not improved_this_round)
+                    else:
+                        prev_round_used_architect_plan = bool(round_architect_plan)
+                        prev_round_had_ast_sig_crash = bool(round_had_ast_sig_mismatch)
 
                     if budget_exhausted or round_abstain_count == len(batch_gen_results):
                         break
@@ -6881,11 +7170,28 @@ def run_halobench_3arm(
         "tandem_v2": {
             "pregate_triton_repair": eff_pregate_repair,
             "surgical_patch_threshold_chars": eff_surgical_thresh,
+            "surgical_max_tokens": eff_surgical_max_tokens,
             "frontier_escalate_after_stalls": eff_esc_stalls,
             "frontier_escalate_max_calls": eff_esc_max,
             "frontier_escalate_mode": eff_esc_mode,
             "frontier_escalate_min_rel_gain": eff_esc_min_rel_gain,
             "tandem_architect_r0": eff_tandem_r0,
+            "counters": dict(tandem_stats),
+        },
+        "tandem_v3": {
+            "pregate_triton_repair": eff_pregate_repair,
+            "surgical_patch_threshold_chars": eff_surgical_thresh,
+            "surgical_max_tokens": eff_surgical_max_tokens,
+            "frontier_escalate_after_stalls": eff_esc_stalls,
+            "frontier_escalate_max_calls": eff_esc_max,
+            "frontier_escalate_mode": eff_esc_mode,
+            "frontier_escalate_min_rel_gain": eff_esc_min_rel_gain,
+            "tandem_architect_r0": eff_tandem_r0,
+            "compile_decode_mode": (
+                getattr(local_ft_generator, "compile_decode_mode", None)
+                if local_ft_generator is not None
+                else getattr(local_base_generator, "compile_decode_mode", None)
+            ),
             "counters": dict(tandem_stats),
         },
     }
@@ -7073,7 +7379,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override local GPU hourly cost ($/hr, default: 4.54).",
     )
-    parser.add_argument("--frontier-model", default="gpt-5", help="Frontier model ID (or 'claude-code:fable' for local Claude Code CLI).")
+    parser.add_argument(
+        "--frontier-model",
+        default="gpt-5",
+        help="Frontier model ID (or 'claude-code:fable' for local Claude Code CLI).",
+    )
     parser.add_argument("--frontier-base-url", default=None, help="Frontier OpenAI-compatible base URL.")
     parser.add_argument(
         "--compare-frontier-model",
@@ -7124,7 +7434,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--compile-decode-mode",
         default=None,
-        help="Optional torch.compile decode mode for LocalInklingGenerator (e.g. 'default').",
+        help=(
+            "Optional torch.compile decode mode for LocalInklingGenerator "
+            "(e.g. 'none', 'reduce-overhead', 'default'; 'none' disables compiled decode)."
+        ),
     )
     parser.add_argument(
         "--force-python-code-fence",
@@ -7144,7 +7457,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=0,
         help=(
             "When >0 and parent kernel code length >= N chars, enable <<<EDIT_FUNC: name>>> surgical patching "
-            "on local inner-loop refinement rounds (recommended: 4500; 0 disables)."
+            "on local inner-loop refinement rounds (recommended: 2500; 0 disables)."
+        ),
+    )
+    parser.add_argument(
+        "--surgical-max-tokens",
+        type=int,
+        default=1792,
+        help=(
+            "Max generated tokens per local decode pass when Surgical Function-Edit Mode is active "
+            "(default: 1792; capped by --local-max-tokens; 0 inherits --local-max-tokens)."
         ),
     )
     parser.add_argument(
@@ -7153,7 +7475,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=0,
         help=(
             "When >0, escalate local tandem arms back to Frontier after K consecutive non-improving local rounds "
-            "(recommended: 2; 0 disables)."
+            "(recommended: 1-2; 0 disables)."
         ),
     )
     parser.add_argument(
@@ -7164,11 +7486,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--frontier-escalate-mode",
-        choices=("architect_plan", "full_code"),
+        choices=("architect_plan", "full_code", "hybrid"),
         default="architect_plan",
         help=(
             "Stall-escalation mode: 'architect_plan' (compact <=5-bullet Frontier diagnosis fed to local K-batch, "
-            "default) or 'full_code' (single Frontier refinement round before handing back to local)."
+            "default), 'full_code' (single Frontier refinement round before handing back to local), or "
+            "'hybrid' (uses 'full_code' when stalled <1.0x or after an AST signature-mismatch crash on an "
+            "architect-plan round, and 'architect_plan' once >=1.0x)."
         ),
     )
     parser.add_argument(
@@ -7307,9 +7631,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         disjoint_rep = verify_halotrain_disjoint_from_halobench()
         targets_ok = bool(targets_rep.get("all_passed", False))
-        disjoint_ok = bool(
-            disjoint_rep.get("disjoint", disjoint_rep.get("clean", disjoint_rep.get("passed", False)))
-        )
+        disjoint_ok = bool(disjoint_rep.get("disjoint", disjoint_rep.get("clean", disjoint_rep.get("passed", False))))
         combined_rep = {
             "all_passed": bool(targets_ok and disjoint_ok),
             "targets_verification": targets_rep,
@@ -7577,6 +7899,7 @@ def main(argv: list[str] | None = None) -> int:
                 share_round0_seed=args.share_round0_seed,
                 pregate_triton_repair=args.pregate_triton_repair,
                 surgical_patch_threshold_chars=args.surgical_patch_threshold_chars,
+                surgical_max_tokens=args.surgical_max_tokens,
                 frontier_escalate_after_stalls=args.frontier_escalate_after_stalls,
                 frontier_escalate_max_calls=args.frontier_escalate_max_calls,
                 frontier_escalate_mode=args.frontier_escalate_mode,
@@ -7605,6 +7928,7 @@ def main(argv: list[str] | None = None) -> int:
         ft_gen: LocalInklingCandidateGenerator | None = None
         base_gen: LocalInklingCandidateGenerator | None = None
         local_bs = max(1, int(args.local_candidates_per_round))
+        eff_compile_decode_mode = _normalize_compile_decode_mode(args.compile_decode_mode)
         if need_local_ft and need_local_base and args.ft_adapter:
             # Share a single loaded 26.4B Inkling-2-Mini instance (unmerged LoRA) across FT (B/E) & Base (C/F)
             # so Base arms run inside `with model.disable_adapter():`, saving ~52 GiB VRAM.
@@ -7613,9 +7937,10 @@ def main(argv: list[str] | None = None) -> int:
                 adapter_path=args.ft_adapter,
                 merge_adapter=False,
                 max_tokens=args.local_max_tokens,
+                surgical_max_tokens=args.surgical_max_tokens,
                 max_cache_len=args.max_cache_len,
                 batch_size=local_bs,
-                compile_decode_mode=args.compile_decode_mode,
+                compile_decode_mode=eff_compile_decode_mode,
                 force_python_code_fence=args.force_python_code_fence,
             )
             base_gen = LocalInklingCandidateGenerator(
@@ -7623,9 +7948,10 @@ def main(argv: list[str] | None = None) -> int:
                 shared_from=ft_gen,
                 use_base_via_disable_adapter=True,
                 max_tokens=args.local_max_tokens,
+                surgical_max_tokens=args.surgical_max_tokens,
                 max_cache_len=args.max_cache_len,
                 batch_size=local_bs,
-                compile_decode_mode=args.compile_decode_mode,
+                compile_decode_mode=eff_compile_decode_mode,
                 force_python_code_fence=args.force_python_code_fence,
             )
         else:
@@ -7635,18 +7961,20 @@ def main(argv: list[str] | None = None) -> int:
                     adapter_path=args.ft_adapter,
                     merge_adapter=True,
                     max_tokens=args.local_max_tokens,
+                    surgical_max_tokens=args.surgical_max_tokens,
                     max_cache_len=args.max_cache_len,
                     batch_size=local_bs,
-                    compile_decode_mode=args.compile_decode_mode,
+                    compile_decode_mode=eff_compile_decode_mode,
                     force_python_code_fence=args.force_python_code_fence,
                 )
             if need_local_base:
                 base_gen = LocalInklingCandidateGenerator(
                     model_id=args.base_model,
                     max_tokens=args.local_max_tokens,
+                    surgical_max_tokens=args.surgical_max_tokens,
                     max_cache_len=args.max_cache_len,
                     batch_size=local_bs,
-                    compile_decode_mode=args.compile_decode_mode,
+                    compile_decode_mode=eff_compile_decode_mode,
                     force_python_code_fence=args.force_python_code_fence,
                 )
 
@@ -7694,6 +8022,7 @@ def main(argv: list[str] | None = None) -> int:
                 share_round0_seed=args.share_round0_seed,
                 pregate_triton_repair=args.pregate_triton_repair,
                 surgical_patch_threshold_chars=args.surgical_patch_threshold_chars,
+                surgical_max_tokens=args.surgical_max_tokens,
                 frontier_escalate_after_stalls=args.frontier_escalate_after_stalls,
                 frontier_escalate_max_calls=args.frontier_escalate_max_calls,
                 frontier_escalate_mode=args.frontier_escalate_mode,

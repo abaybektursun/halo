@@ -24,6 +24,27 @@ from typing import Any
 _DO_NOT_SPEC_RE = re.compile(r"do_not_specialize\s*=\s*[\[\(\{]([^\]\)\}]+)[\]\)\}]")
 _BAD_TRITON3_API_RE = re.compile(r"\btl\.(?:math\.(?:expm1|log1p|exp2|rsqrt|round|tanh)|tanh|relu|logaddexp|sign)\b")
 _INNER_DIM_NAMES = frozenset({"n", "v", "d", "h", "k", "c", "dim", "cols", "vocab", "hidden", "n_cols", "d_model"})
+_BLOCK_REDUCTION_OPS = frozenset({"max", "sum", "min", "reduce", "argmax", "argmin"})
+_SFU_TRANSCENDENTAL_OPS = frozenset(
+    {"sigmoid", "exp", "exp2", "log", "log2", "sqrt", "rsqrt", "sin", "cos", "expm1", "log1p", "erf"}
+)
+_BROADCAST_PTR_HINTS = ("gate", "bias", "weight", "gamma", "beta", "scale", "alpha", "w_ptr", "g_ptr")
+_ROW_INDEX_HINTS = (
+    "stride_m",
+    "stride_r",
+    "stride_row",
+    "stride_xm",
+    "stride_ym",
+    "row",
+    "pid_m",
+    "pid_r",
+    "base_row",
+)
+_FASTPATH_CONSTEXPR_NAMES = frozenset(
+    {"need_aux", "masked", "has_tail", "exact", "is_contiguous", "save_aux", "return_aux", "use_mask"}
+)
+_HOST_OVERHEAD_CALL_NAMES = frozenset({"broadcast_shapes", "broadcast_to", "next_power_of_2", "contiguous"})
+_SCALAR_INV_DENOM_HINTS = ("temp", "temperature", "tau", "eps", "scale", "denom", "sigma", "std")
 _XML_SPILLS_RE = re.compile(r"(?:n_?spills|register_spills)\s*=\s*['\"]?(\d+)['\"]?", re.IGNORECASE)
 _XML_VEC4_RE = re.compile(r"vec4(?:_load)?_ratio\s*=\s*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?", re.IGNORECASE)
 _XML_REGS_RE = re.compile(r"(?:n_?regs|registers)\s*=\s*['\"]?(\d+)['\"]?", re.IGNORECASE)
@@ -140,7 +161,9 @@ def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
     n_regs_max = int(_extract_attr_or_key(eval_dict_or_obj, "n_regs_max", default=0) or 0)
     min_occupancy: float | None = None
     max_shared_bytes = int(_extract_attr_or_key(eval_dict_or_obj, "max_shared_bytes", "shared_bytes", default=0) or 0)
-    raw_occ = _extract_attr_or_key(eval_dict_or_obj, "min_occupancy", "theoretical_occupancy", "occupancy", default=None)
+    raw_occ = _extract_attr_or_key(
+        eval_dict_or_obj, "min_occupancy", "theoretical_occupancy", "occupancy", default=None
+    )
     min_occupancy = _extract_occupancy_float(raw_occ)
     raw_wgmma = _extract_attr_or_key(eval_dict_or_obj, "wgmma_count", default=None)
     raw_mma = _extract_attr_or_key(eval_dict_or_obj, "mma_sync_count", default=None)
@@ -152,9 +175,7 @@ def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
         regs_list = [int(km.get("n_regs", 0) or 0) for km in kms if isinstance(km, Mapping)]
         if regs_list:
             n_regs_max = max(n_regs_max, max(regs_list))
-        smem_list = [
-            int(km.get("shared_bytes", km.get("shared", 0)) or 0) for km in kms if isinstance(km, Mapping)
-        ]
+        smem_list = [int(km.get("shared_bytes", km.get("shared", 0)) or 0) for km in kms if isinstance(km, Mapping)]
         if smem_list:
             max_shared_bytes = max(max_shared_bytes, max(smem_list))
         occ_list = [
@@ -170,10 +191,7 @@ def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
             int((km.get("ptx") or {}).get("wgmma_count", km.get("wgmma_count", 0)) or 0)
             for km in kms
             if isinstance(km, Mapping)
-            and (
-                (isinstance(km.get("ptx"), Mapping) and "wgmma_count" in km["ptx"])
-                or "wgmma_count" in km
-            )
+            and ((isinstance(km.get("ptx"), Mapping) and "wgmma_count" in km["ptx"]) or "wgmma_count" in km)
         ]
         if wgmma_vals:
             wgmma_count = max(wgmma_count, sum(wgmma_vals))
@@ -182,10 +200,7 @@ def _normalize_eval_info(eval_dict_or_obj: Any) -> dict[str, Any]:
             int((km.get("ptx") or {}).get("mma_sync_count", km.get("mma_sync_count", 0)) or 0)
             for km in kms
             if isinstance(km, Mapping)
-            and (
-                (isinstance(km.get("ptx"), Mapping) and "mma_sync_count" in km["ptx"])
-                or "mma_sync_count" in km
-            )
+            and ((isinstance(km.get("ptx"), Mapping) and "mma_sync_count" in km["ptx"]) or "mma_sync_count" in km)
         ]
         if mma_vals:
             mma_sync_count = max(mma_sync_count, sum(mma_vals))
@@ -411,6 +426,12 @@ def inspect_triton_ast(code: str) -> dict[str, Any]:
         "bad_triton3_apis": [],
         "bad_tl_clamp_calls": [],
         "non_constexpr_jit_globals": [],
+        "in_loop_reduction_ops": [],
+        "has_unamortized_broadcast_sfu": False,
+        "broadcast_sfu_ops": [],
+        "host_wrapper_overhead_ops": [],
+        "has_scalar_inv_recompute": False,
+        "has_fastpath_constexpr": False,
     }
     if info["empty"]:
         info["likely_truncated"] = True
@@ -485,6 +506,28 @@ def inspect_triton_ast(code: str) -> dict[str, Any]:
     has_collapse_loop = False
     bad_tl_clamp_calls: list[str] = []
     non_constexpr_jit_globals: list[str] = []
+    in_loop_reduction_ops: set[str] = set()
+    broadcast_sfu_ops: set[str] = set()
+    has_unamortized_broadcast_sfu = False
+    host_wrapper_overhead_ops: set[str] = set()
+    has_scalar_inv_recompute = False
+    has_fastpath_constexpr = False
+    single_row_launched_kernels: set[str] = set()
+    jit_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+
+    def _is_tl_op_call(call: ast.Call, names: frozenset[str]) -> str | None:
+        parts = _attr_chain(call.func)
+        if len(parts) == 2 and parts[0] in tl_aliases and parts[1] in names:
+            return f"tl.{parts[1]}"
+        if len(parts) == 3 and parts[0] == "triton" and parts[1] == "language" and parts[2] in names:
+            return f"tl.{parts[2]}"
+        if len(parts) >= 3 and parts[-2] == "libdevice" and parts[-1] in names:
+            return f"libdevice.{parts[-1]}"
+        return None
+
+    def _expr_has_scalar_inv_denom(expr: ast.AST) -> bool:
+        txt = ast.unparse(expr).lower()
+        return any(h in txt for h in _SCALAR_INV_DENOM_HINTS)
 
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -493,7 +536,13 @@ def inspect_triton_ast(code: str) -> dict[str, Any]:
         is_jit = any(dn.endswith("jit") or dn == "triton.jit" for dn in dec_names)
 
         if is_jit:
+            jit_nodes.append(node)
             jit_func_names.append(node.name)
+            for arg in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
+                if arg.arg.lower() in _FASTPATH_CONSTEXPR_NAMES and _is_constexpr_annotation(
+                    arg.annotation, tl_aliases
+                ):
+                    has_fastpath_constexpr = True
             for d in node.decorator_list:
                 if isinstance(d, ast.Call):
                     for kw in d.keywords:
@@ -511,9 +560,8 @@ def inspect_triton_ast(code: str) -> dict[str, Any]:
                     if isinstance(sub, ast.Call):
                         parts = _attr_chain(sub.func)
                         is_tl_clamp = (
-                            (len(parts) == 2 and parts[0] in tl_aliases and parts[1] == "clamp")
-                            or parts == ["triton", "language", "clamp"]
-                        )
+                            len(parts) == 2 and parts[0] in tl_aliases and parts[1] == "clamp"
+                        ) or parts == ["triton", "language", "clamp"]
                         if is_tl_clamp:
                             has_star = any(isinstance(a, ast.Starred) for a in sub.args) or any(
                                 kw.arg is None for kw in sub.keywords
@@ -522,6 +570,9 @@ def inspect_triton_ast(code: str) -> dict[str, Any]:
                                 call_s = ast.unparse(sub)
                                 if call_s not in bad_tl_clamp_calls:
                                     bad_tl_clamp_calls.append(call_s)
+                    elif isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Div):
+                        if _expr_has_scalar_inv_denom(sub.right):
+                            has_scalar_inv_recompute = True
                     elif (
                         isinstance(sub, ast.Name)
                         and isinstance(sub.ctx, ast.Load)
@@ -531,14 +582,38 @@ def inspect_triton_ast(code: str) -> dict[str, Any]:
                     ):
                         non_constexpr_jit_globals.append(sub.id)
             for_nodes = [sub for sub in ast.walk(node) if isinstance(sub, ast.For)]
+            for fn_loop in for_nodes:
+                if "range(" in ast.unparse(fn_loop.iter):
+                    for loop_sub in ast.walk(fn_loop):
+                        if isinstance(loop_sub, ast.Call):
+                            red_op = _is_tl_op_call(loop_sub, _BLOCK_REDUCTION_OPS)
+                            if red_op is not None:
+                                in_loop_reduction_ops.add(red_op)
             is_bwd = ("bwd" in node.name.lower()) or ("backward" in node.name.lower())
             if not is_bwd:
                 loop_cnt = sum(1 for fn in for_nodes if "range(" in ast.unparse(fn.iter))
                 fwd_red_loops = max(fwd_red_loops, loop_cnt)
         else:
+            is_init = node.name == "__init__"
             for sub in ast.walk(node):
                 if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Subscript):
                     n_launches += 1
+                    k_name = sub.func.value.id if isinstance(sub.func.value, ast.Name) else ""
+                    for kw in sub.keywords:
+                        if (
+                            kw.arg in ("BLOCK_M", "BM", "ROWS")
+                            and isinstance(kw.value, ast.Constant)
+                            and kw.value.value == 1
+                            and k_name
+                        ):
+                            single_row_launched_kernels.add(k_name)
+                elif isinstance(sub, ast.Call) and not is_init:
+                    c_parts = _attr_chain(sub.func)
+                    if c_parts and c_parts[-1] in _HOST_OVERHEAD_CALL_NAMES:
+                        host_wrapper_overhead_ops.add(c_parts[-1])
+                elif isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Div) and not is_init:
+                    if _expr_has_scalar_inv_denom(sub.right):
+                        has_scalar_inv_recompute = True
             fname_l = node.name.lower()
             if any(k in fname_l for k in ("collapse_dim", "flatten_dim", "merge_dim", "broadcast_stride")):
                 has_collapse_loop = True
@@ -550,6 +625,52 @@ def inspect_triton_ast(code: str) -> dict[str, Any]:
                         has_collapse_loop = True
                         break
 
+    # Detect unamortized 1D broadcast/gate SFU recomputation per row (e.g. BLOCK_M=1 without ROWS=16 strip loop).
+    for jnode in jit_nodes:
+        j_uses_dot = any(
+            isinstance(sub, ast.Call) and _is_tl_op_call(sub, frozenset({"dot"})) is not None
+            for sub in ast.walk(jnode)
+        )
+        if j_uses_dot:
+            continue
+        kernel_sfu: set[str] = set()
+        has_row_store_loop = False
+        has_row_strided_load = False
+        has_1d_broadcast_load = False
+        for sub in ast.walk(jnode):
+            if isinstance(sub, ast.Call):
+                sfu_op = _is_tl_op_call(sub, _SFU_TRANSCENDENTAL_OPS)
+                if sfu_op is not None:
+                    kernel_sfu.add(sfu_op)
+                if _is_tl_op_call(sub, frozenset({"load"})) is not None:
+                    ptr_node = (
+                        sub.args[0]
+                        if sub.args
+                        else next((kw.value for kw in sub.keywords if kw.arg == "pointer"), None)
+                    )
+                    if ptr_node is not None:
+                        ptr_txt = ast.unparse(ptr_node).lower()
+                        looks_row_strided = ("*" in ptr_txt) or any(h in ptr_txt for h in _ROW_INDEX_HINTS)
+                        looks_bcast_ptr = any(h in ptr_txt for h in _BROADCAST_PTR_HINTS)
+                        if looks_row_strided:
+                            has_row_strided_load = True
+                        if (not looks_row_strided) or (
+                            looks_bcast_ptr and not any(h in ptr_txt for h in ("stride_m", "stride_r", "stride_row"))
+                        ):
+                            has_1d_broadcast_load = True
+            elif isinstance(sub, ast.For):
+                for loop_sub in ast.walk(sub):
+                    if isinstance(loop_sub, ast.Call) and _is_tl_op_call(loop_sub, frozenset({"store"})) is not None:
+                        has_row_store_loop = True
+                        break
+        if (
+            kernel_sfu
+            and not has_row_store_loop
+            and ((has_row_strided_load and has_1d_broadcast_load) or (jnode.name in single_row_launched_kernels))
+        ):
+            has_unamortized_broadcast_sfu = True
+            broadcast_sfu_ops.update(kernel_sfu)
+
     info["jit_funcs"] = jit_func_names
     info["n_jit_funcs"] = len(jit_func_names)
     info["n_launches"] = n_launches
@@ -558,6 +679,12 @@ def inspect_triton_ast(code: str) -> dict[str, Any]:
     info["fwd_reduction_loops"] = fwd_red_loops
     info["bad_tl_clamp_calls"] = bad_tl_clamp_calls
     info["non_constexpr_jit_globals"] = sorted(non_constexpr_jit_globals)
+    info["in_loop_reduction_ops"] = sorted(in_loop_reduction_ops)
+    info["has_unamortized_broadcast_sfu"] = has_unamortized_broadcast_sfu
+    info["broadcast_sfu_ops"] = sorted(broadcast_sfu_ops)
+    info["host_wrapper_overhead_ops"] = sorted(host_wrapper_overhead_ops)
+    info["has_scalar_inv_recompute"] = has_scalar_inv_recompute
+    info["has_fastpath_constexpr"] = has_fastpath_constexpr
     return info
 
 
@@ -580,11 +707,7 @@ def diagnose_kernel_deterministic(
     regs_str = f" | max_regs={ev['n_regs_max']}" if ev["n_regs_max"] > 0 else ""
     occ_str = f" | occ={ev['min_occupancy']:.2f}" if ev["min_occupancy"] is not None else ""
     smem_str = f" | smem={ev['max_shared_bytes']}B" if ev["max_shared_bytes"] > 0 else ""
-    wgmma_str = (
-        f" | wgmma={ev['wgmma_count']}"
-        if (ast_info["uses_tl_dot"] and ev["has_wgmma_metric"])
-        else ""
-    )
+    wgmma_str = f" | wgmma={ev['wgmma_count']}" if (ast_info["uses_tl_dot"] and ev["has_wgmma_metric"]) else ""
 
     bullets: list[str] = []
     if not ev["passed"]:
@@ -710,6 +833,41 @@ def diagnose_kernel_deterministic(
             "inner dim and add `tl.multiple_of` / aligned power-of-2 BLOCK sizes for 128-bit vectorized loads."
         )
 
+    if ast_info["in_loop_reduction_ops"]:
+        bullets.append(
+            f"- PER-LANE VECTOR REDUCTION AMORTIZATION (in-loop cross-warp {ast_info['in_loop_reduction_ops']}): "
+            "Replace per-tile scalar `tl.max`/`tl.sum` cross-warp barriers inside the inner reduction loop with "
+            "per-lane `[BLOCK]` vector accumulators (zero-sync elementwise `tl.maximum`/`tl.exp` updates inside the "
+            "loop) plus a single cross-warp merge after the loop, paired with `eviction_policy='evict_last'` (Pass 1) "
+            "/ `'evict_first'` (Pass 2)."
+        )
+
+    if ast_info["has_unamortized_broadcast_sfu"]:
+        sfu_list = ", ".join(ast_info["broadcast_sfu_ops"][:3])
+        bullets.append(
+            f"- COLUMN-STRIP / MULTI-ROW CTA AMORTIZATION (1D broadcast SFU [{sfu_list}] recomputed per row): "
+            "Assign each CTA a column strip that loads the 1D gate/broadcast tensor and computes transcendentals "
+            "ONCE, then loops over `ROWS=16` rows per CTA (pure `ld -> fma -> st`) with `MASKED: tl.constexpr`."
+        )
+
+    if ev["cand_ms"] is not None and ev["cand_ms"] < 0.15:
+        micro_findings: list[str] = []
+        if ast_info["host_wrapper_overhead_ops"]:
+            micro_findings.append(f"wrapper_ops={ast_info['host_wrapper_overhead_ops']}")
+        if ast_info["has_scalar_inv_recompute"]:
+            micro_findings.append("recomputed_scalar_inv")
+        if not ast_info["has_fastpath_constexpr"]:
+            micro_findings.append("missing_NEED_AUX_or_MASKED_constexpr")
+        if micro_findings:
+            bullets.append(
+                f"- MICRO-KERNEL HOST OVERHEAD & ZERO-ALLOC FAST PATH "
+                f"(cand={ev['cand_ms'] * 1000.0:.1f}us < 150us; {', '.join(micro_findings)}): "
+                "Add a zero-alloc contiguous fast path in `ModelNew.forward` (bypassing `broadcast_shapes`/"
+                "`broadcast_to`/`next_power_of_2` and aux buffer allocations during inference), precompute scalar "
+                "inverses (e.g. `inv_temp = 1.0 / temp`) in `__init__`, and specialize `NEED_AUX: tl.constexpr` / "
+                "`MASKED: tl.constexpr` fast paths."
+            )
+
     if ast_info["fwd_reduction_loops"] >= 2:
         bullets.append(
             f"- MULTI-PASS REDUCTION DETECTED ({ast_info['fwd_reduction_loops']} inner range loops): Check if "
@@ -717,13 +875,10 @@ def diagnose_kernel_deterministic(
             "HBM read pass while preserving exact fp32 stability."
         )
 
-    many_kernels = (
-        ast_info["n_jit_funcs"] >= 3 or ast_info["n_launches"] >= 3 or ev["n_compiled_kernels"] >= 3
-    )
+    many_kernels = ast_info["n_jit_funcs"] >= 3 or ast_info["n_launches"] >= 3 or ev["n_compiled_kernels"] >= 3
     if many_kernels or ast_info["has_python_collapse_loop"]:
-        detail = (
-            f"jit_defs={ast_info['n_jit_funcs']}, launches={ast_info['n_launches']}"
-            + (", python_dim_collapse_loop=True" if ast_info["has_python_collapse_loop"] else "")
+        detail = f"jit_defs={ast_info['n_jit_funcs']}, launches={ast_info['n_launches']}" + (
+            ", python_dim_collapse_loop=True" if ast_info["has_python_collapse_loop"] else ""
         )
         bullets.append(
             f"- HOST LAUNCH / DIM-COLLAPSE OVERHEAD ({detail}): Fuse into 1-2 Triton kernels and add a fast "
@@ -748,4 +903,4 @@ def diagnose_kernel_deterministic(
                 "BLOCK_N/BLOCK_V, or removing remaining intermediate HBM writes while maintaining 0 spills."
             )
 
-    return header + "\n" + "\n".join(bullets[:4])
+    return header + "\n" + "\n".join(bullets[:5])
