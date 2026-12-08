@@ -23,8 +23,11 @@ from transformers.generation.logits_process import TemperatureLogitsWarper, TopP
 
 from scripts.environments.inference.fast_inkling2_decode import (
     FAST_DECODE_MODES,
+    UnclosedFenceEOSMaskProcessor,
+    build_compile_decode_config,
     enable_fast_inkling2_decode,
     enable_loop_cd_hidden,
+    resolve_fence_and_eos_token_ids,
 )
 
 try:
@@ -97,6 +100,8 @@ def load_local_hf_model_and_tokenizer(
     revision: str | None = None,
     adapter_path: str | None = None,
     merge_adapter: bool = False,
+    merge_mode: str = "rtn",
+    sr_seed: int = 42,
     dtype_name: str = "bfloat16",
     device: str = "cuda",
     fast_decode: str = "triton_gather_mm",
@@ -149,7 +154,22 @@ def load_local_hf_model_and_tokenizer(
             **load_extra,
         )
         if merge_adapter:
-            model = maybe_merge_peft_adapter(model, merge_adapter=True)
+            if merge_mode in ("m8_fast", "m8_fast_rtn", "sr"):
+                from scripts.environments.preparation.merge_m8_fast import merge_peft_model_m8_fast  # noqa: PLC0415
+
+                model, merge_stats = merge_peft_model_m8_fast(
+                    model,
+                    mode=merge_mode,
+                    sr_seed=sr_seed,
+                )
+                logger.info(
+                    "Applied %s direct PEFT merge_and_unload (sr_seed=%d): %s",
+                    merge_mode,
+                    sr_seed,
+                    merge_stats,
+                )
+            else:
+                model = maybe_merge_peft_adapter(model, merge_adapter=True)
         tok_source = cfg_source or adapter_path
     else:
         model = load_model(
@@ -162,6 +182,17 @@ def load_local_hf_model_and_tokenizer(
             device_map=device,
             **load_extra,
         )
+        if model_id and (Path(model_id) / "m8_fast_merge_meta.json").is_file():
+            from scripts.environments.preparation.merge_m8_fast import (  # noqa: PLC0415
+                restore_m8_fast_fp32_down_proj_from_checkpoint,
+            )
+
+            n_restored = restore_m8_fast_fp32_down_proj_from_checkpoint(model, Path(model_id))
+            logger.info(
+                "Preserved %d M8-Fast float32 *_message_gate.down_proj tensors from %s",
+                n_restored,
+                model_id,
+            )
         tok_source = model_id
 
     base_cfg = getattr(getattr(model, "base_model", model), "config", getattr(model, "config", None))
@@ -632,7 +663,9 @@ def _concat_dynamic_caches(caches: Sequence[Any]) -> Any:
             for state_attr in ("conv_states", "recurrent_states"):
                 state = getattr(layer, state_attr, None)
                 if state is not None:
-                    setattr(layer, state_attr, _concat_state_containers([getattr(pl, state_attr) for pl in peer_layers]))
+                    setattr(
+                        layer, state_attr, _concat_state_containers([getattr(pl, state_attr) for pl in peer_layers])
+                    )
                     for pl in peer_layers[1:]:
                         setattr(pl, state_attr, None)
         return first
@@ -760,6 +793,7 @@ class LocalInklingGenerator:
         stop_check_interval: int = 8,
         suppress_tool_calls: bool = False,
         force_python_code_fence: bool = False,
+        mask_eos_in_unclosed_fence: bool = False,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -796,12 +830,20 @@ class LocalInklingGenerator:
         self.stop_check_interval = max(1, int(stop_check_interval))
         self.suppress_tool_calls = bool(suppress_tool_calls)
         self.force_python_code_fence = bool(force_python_code_fence)
+        self.mask_eos_in_unclosed_fence = bool(mask_eos_in_unclosed_fence)
         self.raw_history: dict[tuple[str, str], tuple[str, str, str, dict[str, Any]]] = {}
         self.last_batch_raw_records: list[tuple[str, str, str, dict[str, Any]]] = []
         self._role_stats: dict[str, dict[str, Any]] = {}
         self._ct_id, self._end_msg_id, self._msg_model_id = self._resolve_special_ids()
         self._tool_invoke_ids: tuple[int, ...] = self._resolve_tool_invoke_ids()
         self._code_fence_ids: tuple[int, ...] = self._resolve_python_code_fence_ids()
+        (
+            self._fence_parity_ids,
+            self._single_backtick_ids,
+            self._double_backtick_ids,
+            self._fence_eos_mask_ids,
+            self._fence_ct_id,
+        ) = resolve_fence_and_eos_token_ids(self.tokenizer)
         self.reset_stats()
 
     def _resolve_special_ids(self) -> tuple[int | None, int | None, int | None]:
@@ -928,13 +970,9 @@ class LocalInklingGenerator:
         return tuple(sorted({*_DEFAULT_COMPILE_BUCKETS, self.batch_size, max_bs}))
 
     def _build_compile_config(self) -> CompileConfig | None:
-        if not self.compile_decode_mode:
-            return None
-        return CompileConfig(mode=self.compile_decode_mode, fullgraph=False)
+        return build_compile_decode_config(self.compile_decode_mode, fullgraph=False)
 
-    def _resolve_prefill_chunk_size(
-        self, eff_bs: int, prompt_len: int, *, static_compile: bool = False
-    ) -> int | None:
+    def _resolve_prefill_chunk_size(self, eff_bs: int, prompt_len: int, *, static_compile: bool = False) -> int | None:
         if prompt_len <= 1 or not _model_supports_prefill_chunk_size(self.model):
             return None
         if self.prefill_chunk_size is not None:
@@ -979,6 +1017,7 @@ class LocalInklingGenerator:
         forced_rows_out: list[bool] | None = None,
         stop_check_interval: int | None = None,
         tool_proc: ToolCallSuppressionProcessor | None = None,
+        fence_proc: UnclosedFenceEOSMaskProcessor | None = None,
     ) -> tuple[list[tuple[list[int], bool]], int, int]:
         """Eager DynamicCache decode with batch-chunked prefill, periodic host sync, and finished-row KV compaction."""
         real_bs = int(input_ids.size(0))
@@ -1068,6 +1107,8 @@ class LocalInklingGenerator:
                     )
             elif tool_proc is not None:
                 scores = tool_proc(active_ids, scores)
+            if fence_proc is not None:
+                scores = fence_proc(active_ids, scores)
 
             if do_sample:
                 warped = warpers(active_ids, scores)
@@ -1114,6 +1155,8 @@ class LocalInklingGenerator:
                 cache = _compact_dynamic_cache(cache, keep_local)
                 if think_proc is not None:
                     think_proc.select_rows(keep_local)
+                if fence_proc is not None:
+                    fence_proc.select_rows(keep_local)
                 compactions += 1
 
             step_kw: dict[str, Any] = {
@@ -1264,9 +1307,7 @@ class LocalInklingGenerator:
             )
             return "prescriber", effort, max_tok
         effort = self.coder_effort or str(CODER_GENERATION_PARAMS["reasoning_effort"])
-        max_tok = int(
-            self.coder_max_tokens or self.max_tokens_override or CODER_GENERATION_PARAMS["max_new_tokens"]
-        )
+        max_tok = int(self.coder_max_tokens or self.max_tokens_override or CODER_GENERATION_PARAMS["max_new_tokens"])
         return "coder", effort, max_tok
 
     def _render_prompt(self, user_prompt: str, effort: str) -> str:
@@ -1326,8 +1367,7 @@ class LocalInklingGenerator:
                 p1_done_by_row.append(True)
                 continue
             has_ct_1 = (self._ct_id is not None and self._ct_id in g1) or (
-                self._ct_id is None
-                and "<|content_text|>" in self.tokenizer.decode(g1, skip_special_tokens=False)
+                self._ct_id is None and "<|content_text|>" in self.tokenizer.decode(g1, skip_special_tokens=False)
             )
             if not has_ct_1:
                 chunk_forced += 1
@@ -1601,6 +1641,30 @@ class LocalInklingGenerator:
                         elif banned_tool_ids:
                             tool_proc = ToolCallSuppressionProcessor(banned_tool_ids)
                             processors.append(tool_proc)
+                        fence_proc: UnclosedFenceEOSMaskProcessor | None = None
+                        if self.mask_eos_in_unclosed_fence and role != "prescriber":
+                            eos_candidates = list(self._fence_eos_mask_ids)
+                            if isinstance(eos_id, int) and eos_id >= 0 and eos_id not in eos_candidates:
+                                eos_candidates.append(eos_id)
+                            elif isinstance(eos_id, (list, tuple, set)):
+                                for eid in eos_id:
+                                    if eid is not None and int(eid) >= 0 and int(eid) not in eos_candidates:
+                                        eos_candidates.append(int(eid))
+                            if self._end_msg_id is not None and self._end_msg_id not in eos_candidates:
+                                eos_candidates.append(self._end_msg_id)
+                            if (
+                                self._fence_parity_ids or self._single_backtick_ids or self._double_backtick_ids
+                            ) and eos_candidates:
+                                fence_proc = UnclosedFenceEOSMaskProcessor(
+                                    prompt_len=prompt_w,
+                                    fence_token_ids=self._fence_parity_ids,
+                                    single_backtick_ids=self._single_backtick_ids,
+                                    double_backtick_ids=self._double_backtick_ids,
+                                    eos_token_ids=eos_candidates,
+                                    content_text_id=self._ct_id if self._ct_id is not None else self._fence_ct_id,
+                                    max_new_tokens=eff_max_new,
+                                )
+                                processors.append(fence_proc)
                         gen_kwargs["logits_processor"] = LogitsProcessorList(processors)
 
                         if is_cuda:
@@ -1655,6 +1719,7 @@ class LocalInklingGenerator:
                                 trim_fn=_trim_gen,
                                 forced_rows_out=chunk_forced_rows,
                                 tool_proc=tool_proc,
+                                fence_proc=fence_proc,
                             )
                         else:
                             prefill_ctx = (
@@ -1908,7 +1973,12 @@ def evaluate_general_check(
             chunk = gsm_items[start : start + batch_size]
             full_seqs, prompt_lens = [], []
             for i, it in enumerate(chunk):
-                msgs_p = [{"role": "user", "content": f"Solve step by step and end with '#### <number>'.\n\n{it['question']}"}]
+                msgs_p = [
+                    {
+                        "role": "user",
+                        "content": f"Solve step by step and end with '#### <number>'.\n\n{it['question']}",
+                    }
+                ]
                 msgs_f = msgs_p + [{"role": "assistant", "content": str(it["answer_text"])}]
                 if getattr(tokenizer, "chat_template", None):
                     p_str = tokenizer.apply_chat_template(msgs_p, tokenize=False, reasoning_effort="none")
@@ -1955,7 +2025,12 @@ def evaluate_general_check(
                 chunk = gsm_items[start : start + batch_size]
                 prompts_g = []
                 for it in chunk:
-                    msgs_p = [{"role": "user", "content": f"Solve step by step and end with '#### <number>'.\n\n{it['question']}"}]
+                    msgs_p = [
+                        {
+                            "role": "user",
+                            "content": f"Solve step by step and end with '#### <number>'.\n\n{it['question']}",
+                        }
+                    ]
                     if getattr(tokenizer, "chat_template", None):
                         prompts_g.append(
                             tokenizer.apply_chat_template(
@@ -2025,7 +2100,9 @@ def evaluate_general_check(
     if was_training:
         model.train()
 
-    arc_acc = sum(mc_results["arc_challenge"]) / len(mc_results["arc_challenge"]) if mc_results["arc_challenge"] else 0.0
+    arc_acc = (
+        sum(mc_results["arc_challenge"]) / len(mc_results["arc_challenge"]) if mc_results["arc_challenge"] else 0.0
+    )
     hs_acc = sum(mc_results["hellaswag"]) / len(mc_results["hellaswag"]) if mc_results["hellaswag"] else 0.0
     gsm_nll = (gsm_nll_sum / gsm_nll_toks) if gsm_nll_toks > 0 else 0.0
     gsm_acc = (gsm_correct / len(gsm_items)) if (gsm_items and eval_gsm8k_gen) else None

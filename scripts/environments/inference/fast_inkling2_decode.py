@@ -6,12 +6,14 @@ from __future__ import annotations
 import contextlib
 import logging
 import math
+from collections.abc import Sequence
 from functools import wraps
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+from transformers import CompileConfig, LogitsProcessor
 from transformers.integrations.moe import (
     ALL_EXPERTS_FUNCTIONS,
     batched_mm_experts_forward,
@@ -33,9 +35,30 @@ except Exception:  # pragma: no cover - CPU-only environments without triton
 logger = logging.getLogger(__name__)
 
 FAST_DECODE_MODES = ("triton_gather_mm", "grouped_mm", "batched_mm")
+COMPILE_DECODE_MODES = ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs")
 # Empirical H200 SM90 crossover: triton_gather wins T<=8 (0.080 vs 0.319 ms), F.grouped_mm wins T>8 (0.745 vs 1.145 ms @32).
 _TRITON_MAX_DECODE_TOKENS = 8
 _GROUPED_MM_SUPPORT_CACHE: dict[str, tuple[bool, str]] = {}
+
+
+def validate_compile_decode_mode(mode: str | None) -> str | None:
+    """Validate optional ``torch.compile`` decode mode (including ``reduce-overhead`` for Tandem v3)."""
+    if mode is None:
+        return None
+    norm = str(mode).strip()
+    if not norm:
+        return None
+    if norm not in COMPILE_DECODE_MODES:
+        raise ValueError(f"Unsupported compile decode mode {mode!r}; expected one of {COMPILE_DECODE_MODES}")
+    return norm
+
+
+def build_compile_decode_config(mode: str | None, *, fullgraph: bool = False) -> CompileConfig | None:
+    """Build a HuggingFace ``CompileConfig`` for compiled StaticCache decode (supports ``reduce-overhead``)."""
+    valid_mode = validate_compile_decode_mode(mode)
+    if valid_mode is None:
+        return None
+    return CompileConfig(mode=valid_mode, fullgraph=bool(fullgraph))
 
 
 def check_grouped_mm_available(device: torch.device | str = "cuda") -> tuple[bool, str]:
@@ -118,7 +141,9 @@ if _HAS_TRITON:
                     wg = tl.load(gate_base + k_offs[None, :] * stride_wk).to(tl.float32)
                     wu = tl.load(up_base + k_offs[None, :] * stride_wk).to(tl.float32)
                 else:
-                    wg = tl.load(gate_base + k_offs[None, :] * stride_wk, mask=n_mask[:, None], other=0.0).to(tl.float32)
+                    wg = tl.load(gate_base + k_offs[None, :] * stride_wk, mask=n_mask[:, None], other=0.0).to(
+                        tl.float32
+                    )
                     wu = tl.load(up_base + k_offs[None, :] * stride_wk, mask=n_mask[:, None], other=0.0).to(tl.float32)
             else:
                 k_mask = k_offs < H
@@ -341,8 +366,8 @@ def _patch_dynamic_short_conv_decode() -> None:
                 **kwargs,
             )
         input_dtype = hidden_states.dtype
-        dynamic_weights = self.weight_proj(dynamic_input).float().view(
-            batch_size, 1, self.num_heads, 1, self.conv_kernel_size
+        dynamic_weights = (
+            self.weight_proj(dynamic_input).float().view(batch_size, 1, self.num_heads, 1, self.conv_kernel_size)
         )
         weights = self.static_weight.float().T.view(self.num_heads, -1, self.conv_kernel_size) + dynamic_weights
         hs_f32 = hidden_states.float()
@@ -393,6 +418,7 @@ def enable_fast_inkling2_decode(model: Any, *, mode: str = "triton_gather_mm") -
             model.set_experts_implementation(effective_mode)
         # Prevent HF generate() from silently overriding grouped_mm/triton_gather_mm back to batched_mm.
         if not getattr(model, "_preserve_fast_experts", False):
+
             @contextlib.contextmanager
             def _noop_optimize_decode():
                 yield
@@ -529,3 +555,296 @@ def enable_loop_cd_hidden(model: Any, *, alpha: float = 0.0) -> bool:
         alpha_val,
     )
     return True
+
+
+def _resolve_single_special_token_id(tokenizer: Any, tok_str: str) -> int | None:
+    """Resolve a single special token string to its integer ID if present as a single token."""
+    if tokenizer is None:
+        return None
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    added_enc = getattr(tokenizer, "added_tokens_encoder", None)
+    if isinstance(added_enc, dict) and tok_str in added_enc:
+        with contextlib.suppress(Exception):
+            tid = int(added_enc[tok_str])
+            if tid >= 0 and tid != unk_id:
+                return tid
+    conv = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(conv):
+        with contextlib.suppress(Exception):
+            raw_id = conv(tok_str)
+            if isinstance(raw_id, int) and raw_id >= 0 and raw_id != unk_id:
+                return int(raw_id)
+    encode_fn = getattr(tokenizer, "encode", None)
+    if callable(encode_fn):
+        with contextlib.suppress(Exception):
+            ids = encode_fn(tok_str, add_special_tokens=False)
+            if isinstance(ids, (list, tuple)) and len(ids) == 1:
+                cand = int(ids[0])
+                if cand >= 0 and cand != unk_id:
+                    return cand
+    return None
+
+
+def resolve_fence_and_eos_token_ids(
+    tokenizer: Any,
+    *,
+    eos_token_id: int | Sequence[int] | None = None,
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], tuple[int, ...], int | None]:
+    """Resolve markdown triple-backtick fence IDs, partial-backtick IDs, EOS/end-message IDs, and content_text ID."""
+    fence_ids: set[int] = set()
+    single_bt_ids: set[int] = set()
+    double_bt_ids: set[int] = set()
+    eos_ids: set[int] = set()
+    content_text_id: int | None = None
+
+    if eos_token_id is not None:
+        if isinstance(eos_token_id, int):
+            if eos_token_id >= 0:
+                eos_ids.add(int(eos_token_id))
+        else:
+            for eid in eos_token_id:
+                if eid is not None and int(eid) >= 0:
+                    eos_ids.add(int(eid))
+
+    if tokenizer is not None:
+        tok_eos = getattr(tokenizer, "eos_token_id", None)
+        if isinstance(tok_eos, int) and tok_eos >= 0:
+            eos_ids.add(int(tok_eos))
+        elif isinstance(tok_eos, (list, tuple, set)):
+            for eid in tok_eos:
+                if eid is not None and int(eid) >= 0:
+                    eos_ids.add(int(eid))
+
+        for special in ("<|end_message|>", "<|content_model_end_sampling|>", "<|endoftext|>"):
+            tid = _resolve_single_special_token_id(tokenizer, special)
+            if tid is not None:
+                eos_ids.add(tid)
+
+        content_text_id = _resolve_single_special_token_id(tokenizer, "<|content_text|>")
+
+        get_vocab = getattr(tokenizer, "get_vocab", None)
+        decode_fn = getattr(tokenizer, "decode", None)
+        if callable(get_vocab):
+            with contextlib.suppress(Exception):
+                vocab = get_vocab()
+                if isinstance(vocab, dict):
+                    for raw_tok, raw_tid in vocab.items():
+                        if not isinstance(raw_tok, str) or "`" not in raw_tok:
+                            continue
+                        tid = int(raw_tid)
+                        if tid < 0:
+                            continue
+                        piece = raw_tok
+                        if callable(decode_fn):
+                            with contextlib.suppress(Exception):
+                                piece = str(decode_fn([tid], skip_special_tokens=False))
+                        n_triple = piece.count("```")
+                        if n_triple % 2 == 1:
+                            fence_ids.add(tid)
+                        elif n_triple == 0:
+                            stripped = piece.lstrip(" \t\r\n")
+                            if stripped == "`":
+                                single_bt_ids.add(tid)
+                            elif stripped == "``":
+                                double_bt_ids.add(tid)
+
+        if not fence_ids:
+            encode_fn = getattr(tokenizer, "encode", None)
+            if callable(encode_fn):
+                for probe in ("```", " ```", "\n```"):
+                    with contextlib.suppress(Exception):
+                        ids = encode_fn(probe, add_special_tokens=False)
+                        if isinstance(ids, (list, tuple)):
+                            if len(ids) == 1 and int(ids[0]) >= 0:
+                                fence_ids.add(int(ids[0]))
+                            elif len(ids) == 3 and ids[0] == ids[1] == ids[2] and int(ids[0]) >= 0:
+                                single_bt_ids.add(int(ids[0]))
+
+    return (
+        tuple(sorted(fence_ids)),
+        tuple(sorted(single_bt_ids)),
+        tuple(sorted(double_bt_ids)),
+        tuple(sorted(eos_ids)),
+        content_text_id,
+    )
+
+
+class UnclosedFenceEOSMaskProcessor(LogitsProcessor):
+    """Zero-FLOPs logits processor masking EOS / ``<|end_message|>`` while inside an unclosed ```` ``` ```` code fence.
+
+    Tracks markdown code-fence parity (``fence_depth % 2 == 1``) across generated tokens after ``prompt_len``
+    using branchless device-side tensor ops (zero CUDA->CPU syncs, StaticCache & ``torch.compile`` safe).
+    Resets fence parity if ``<|content_text|>`` is emitted so any unclosed fence inside thinking never bleeds
+    into the final answer, and releases the mask within ``release_margin_tokens`` of ``max_new_tokens``.
+    """
+
+    def __init__(
+        self,
+        *,
+        prompt_len: int,
+        fence_token_ids: Sequence[int] | None = None,
+        eos_token_ids: Sequence[int] | None = None,
+        single_backtick_ids: Sequence[int] | None = None,
+        double_backtick_ids: Sequence[int] | None = None,
+        content_text_id: int | None = None,
+        max_new_tokens: int | None = None,
+        release_margin_tokens: int = 16,
+        tokenizer: Any = None,
+    ) -> None:
+        self.prompt_len = max(0, int(prompt_len))
+        self.max_new_tokens = int(max_new_tokens) if max_new_tokens is not None else None
+        self.release_margin_tokens = max(0, int(release_margin_tokens))
+
+        if tokenizer is not None and (fence_token_ids is None or eos_token_ids is None):
+            r_fence, r_single, r_double, r_eos, r_ct = resolve_fence_and_eos_token_ids(
+                tokenizer, eos_token_id=eos_token_ids
+            )
+            if fence_token_ids is None:
+                fence_token_ids = r_fence
+            if single_backtick_ids is None:
+                single_backtick_ids = r_single
+            if double_backtick_ids is None:
+                double_backtick_ids = r_double
+            if eos_token_ids is None:
+                eos_token_ids = r_eos
+            if content_text_id is None:
+                content_text_id = r_ct
+
+        self.fence_token_ids: tuple[int, ...] = tuple(sorted({int(t) for t in (fence_token_ids or ()) if int(t) >= 0}))
+        self.single_backtick_ids: tuple[int, ...] = tuple(
+            sorted({int(t) for t in (single_backtick_ids or ()) if int(t) >= 0})
+        )
+        self.double_backtick_ids: tuple[int, ...] = tuple(
+            sorted({int(t) for t in (double_backtick_ids or ()) if int(t) >= 0})
+        )
+        self.eos_token_ids: tuple[int, ...] = tuple(sorted({int(t) for t in (eos_token_ids or ()) if int(t) >= 0}))
+        self.content_text_id: int | None = int(content_text_id) if content_text_id is not None else None
+
+        self.steps_called: int = 0
+        self._in_fence: torch.Tensor | None = None
+        self._bt_run: torch.Tensor | None = None
+        self._last_gen_len: int = -1
+        self._tensor_cache: dict[tuple[str, torch.device], torch.Tensor] = {}
+
+    def _cached_id_tensor(self, key: str, ids: tuple[int, ...], device: torch.device) -> torch.Tensor:
+        cache_key = (key, device)
+        t = self._tensor_cache.get(cache_key)
+        if t is None:
+            t = torch.tensor(ids, dtype=torch.long, device=device)
+            self._tensor_cache[cache_key] = t
+        return t
+
+    @property
+    def in_fence(self) -> torch.Tensor | None:
+        return self._in_fence
+
+    def select_rows(self, keep_indices: torch.Tensor) -> None:
+        """Compact internal per-row fence state after mid-decode finished-row pruning."""
+        if self._in_fence is not None:
+            self._in_fence = self._in_fence.index_select(0, keep_indices.to(self._in_fence.device))
+        if self._bt_run is not None:
+            self._bt_run = self._bt_run.index_select(0, keep_indices.to(self._bt_run.device))
+
+    def _advance_token(self, tok: torch.Tensor) -> None:
+        assert self._in_fence is not None and self._bt_run is not None
+        device = tok.device
+
+        if self.content_text_id is not None:
+            is_ct = tok == self.content_text_id
+            self._in_fence = torch.where(is_ct, torch.zeros_like(self._in_fence), self._in_fence)
+            self._bt_run = torch.where(is_ct, torch.zeros_like(self._bt_run), self._bt_run)
+
+        is_fence = torch.zeros_like(self._in_fence)
+        if self.fence_token_ids:
+            f_ids = self._cached_id_tensor("fence", self.fence_token_ids, device)
+            is_fence = (tok.unsqueeze(-1) == f_ids).any(dim=-1)
+            self._in_fence = self._in_fence ^ is_fence
+
+        if self.single_backtick_ids or self.double_backtick_ids:
+            add_bt = torch.zeros_like(self._bt_run)
+            if self.single_backtick_ids:
+                s_ids = self._cached_id_tensor("single_bt", self.single_backtick_ids, device)
+                add_bt = add_bt + (tok.unsqueeze(-1) == s_ids).any(dim=-1).to(self._bt_run.dtype)
+            if self.double_backtick_ids:
+                d_ids = self._cached_id_tensor("double_bt", self.double_backtick_ids, device)
+                add_bt = add_bt + 2 * (tok.unsqueeze(-1) == d_ids).any(dim=-1).to(self._bt_run.dtype)
+            has_bt = (add_bt > 0) & (~is_fence)
+            new_run = torch.where(has_bt, self._bt_run + add_bt, torch.zeros_like(self._bt_run))
+            completed_triple = new_run >= 3
+            self._in_fence = self._in_fence ^ completed_triple
+            self._bt_run = torch.where(completed_triple, new_run - 3, new_run)
+        elif self.fence_token_ids:
+            self._bt_run = torch.zeros_like(self._bt_run)
+
+    def _sync_state(self, input_ids: torch.LongTensor, device: torch.device) -> int:
+        batch_size = int(input_ids.shape[0])
+        gen_len = max(0, int(input_ids.shape[1]) - self.prompt_len)
+
+        if (
+            self._in_fence is not None
+            and self._bt_run is not None
+            and int(self._in_fence.shape[0]) == batch_size
+            and self._in_fence.device == device
+            and gen_len == self._last_gen_len + 1
+            and gen_len > 0
+        ):
+            self._advance_token(input_ids[:, -1].to(device=device))
+            self._last_gen_len = gen_len
+            return gen_len
+
+        self._in_fence = torch.zeros(batch_size, dtype=torch.bool, device=device)
+        self._bt_run = torch.zeros(batch_size, dtype=torch.int32, device=device)
+        if gen_len > 0:
+            generated = input_ids[:, self.prompt_len :].to(device=device)
+            for col in range(gen_len):
+                self._advance_token(generated[:, col])
+        self._last_gen_len = gen_len
+        return gen_len
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
+        self.steps_called += 1
+        if not self.eos_token_ids or (
+            not self.fence_token_ids and not self.single_backtick_ids and not self.double_backtick_ids
+        ):
+            return scores
+
+        device = scores.device
+        gen_len = self._sync_state(input_ids, device)
+        if self.max_new_tokens is not None and gen_len >= max(0, self.max_new_tokens - self.release_margin_tokens):
+            return scores
+
+        assert self._in_fence is not None
+        eos_idx = self._cached_id_tensor("eos", self.eos_token_ids, device)
+        vocab_size = int(scores.shape[-1])
+        if self.eos_token_ids[-1] >= vocab_size:
+            eos_idx = eos_idx[eos_idx < vocab_size]
+            if eos_idx.numel() == 0:
+                return scores
+
+        masked = scores.index_fill(1, eos_idx, -math.inf)
+        return torch.where(self._in_fence.unsqueeze(1), masked, scores)
+
+
+def build_unclosed_fence_eos_processor(
+    *,
+    prompt_len: int,
+    mask_eos_in_unclosed_fence: bool = False,
+    tokenizer: Any = None,
+    eos_token_ids: Sequence[int] | None = None,
+    fence_token_ids: Sequence[int] | None = None,
+    content_text_id: int | None = None,
+    max_new_tokens: int | None = None,
+    release_margin_tokens: int = 16,
+) -> UnclosedFenceEOSMaskProcessor | None:
+    """Opt-in factory for ``UnclosedFenceEOSMaskProcessor`` (returns ``None`` when disabled)."""
+    if not mask_eos_in_unclosed_fence:
+        return None
+    return UnclosedFenceEOSMaskProcessor(
+        prompt_len=prompt_len,
+        fence_token_ids=fence_token_ids,
+        eos_token_ids=eos_token_ids,
+        content_text_id=content_text_id,
+        max_new_tokens=max_new_tokens,
+        release_margin_tokens=release_margin_tokens,
+        tokenizer=tokenizer,
+    )

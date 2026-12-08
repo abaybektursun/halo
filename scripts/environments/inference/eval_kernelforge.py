@@ -48,6 +48,10 @@ from halo.environments.tasks.kernelforge.search_space import (
     parse_strategist_portfolio_lenient,
     resolve_hardware_spec,
 )
+from halo.environments.tasks.kernelforge.standalone_guards import (
+    repair_standalone_triton3_and_shmem,
+    run_single_ast_stub_retry,
+)
 from halo.environments.tasks.kernelforge.trajectory_dataset import (
     AnnotatedTrajectoryRecord,
     annotate_optimization_record,
@@ -286,7 +290,11 @@ def _extract_ver_telemetry(ver: dict[str, Any]) -> tuple[float | None, float | N
     vec4 = float(ver.get("vec4_load_ratio", 0.0) or 0.0)
     if vec4 == 0.0:
         kms = ver.get("kernels_metadata") or []
-        ratios = [float(km["vec4_load_ratio"]) for km in kms if isinstance(km, dict) and km.get("vec4_load_ratio") is not None]
+        ratios = [
+            float(km["vec4_load_ratio"])
+            for km in kms
+            if isinstance(km, dict) and km.get("vec4_load_ratio") is not None
+        ]
         if ratios:
             vec4 = sum(ratios) / len(ratios)
     hbm_saved = float(ver.get("hbm_saved_gib", 0.0) or 0.0)
@@ -569,7 +577,16 @@ class EvalDataCaptureStore:
             "verifier_receipt": None,
             "metrics": metrics,
         }
-        for key in ("choices", "choice_norm_lls", "pred_idx", "gold_idx", "nll", "pred_answer", "gold_number", "correct"):
+        for key in (
+            "choices",
+            "choice_norm_lls",
+            "pred_idx",
+            "gold_idx",
+            "nll",
+            "pred_answer",
+            "gold_number",
+            "correct",
+        ):
             if key in item:
                 row[key] = item[key]
         return self._append_row(row)
@@ -624,9 +641,7 @@ class EvalDataCaptureStore:
         if not extracted_code and content_joined:
             extracted_code = extract_python_source(content_joined)
         raw_completion = (
-            f"<|thought|>{reasoning_joined}<|/thought|>\n{content_joined}"
-            if reasoning_joined
-            else content_joined
+            f"<|thought|>{reasoning_joined}<|/thought|>\n{content_joined}" if reasoning_joined else content_joined
         )
         return self.record_kernel_candidate(
             record_type="endpoint_episode",
@@ -817,7 +832,9 @@ def _evaluate_worker_candidate(
     return rec, ver
 
 
-def _summarize_worker_record(pid: str, env: KernelForgeEnvironment, spec: dict[str, Any], code: str, elapsed_ms: float) -> dict[str, Any]:
+def _summarize_worker_record(
+    pid: str, env: KernelForgeEnvironment, spec: dict[str, Any], code: str, elapsed_ms: float
+) -> dict[str, Any]:
     rec, _ = _evaluate_worker_candidate(pid, env, spec, code, elapsed_ms)
     return rec
 
@@ -853,8 +870,33 @@ def _trajectory_entry(
         "completions": [[{"role": "assistant", "content": completion_text}]],
         "answer": row.get(ANSWER_KEY, ""),
         "reward": best["reward"],
-        "metrics": {k: best[k] for k in ("ast_passed", "correctness_passed", "fast_1_0", "fast_1_2", "fast_1_5", "speedup_vs_compile")},
+        "metrics": {
+            k: best[k]
+            for k in ("ast_passed", "correctness_passed", "fast_1_0", "fast_1_2", "fast_1_5", "speedup_vs_compile")
+        },
     }
+
+
+def _resolve_guards_target_arch(requested: str | None, fallback_arch: str) -> str:
+    """Resolve effective target architecture for standalone Triton/shmem guards (auto-detects SM120 on Blackwell)."""
+    if requested and str(requested).strip().lower() != "auto":
+        return str(requested).strip().upper()
+    try:
+        import torch  # noqa: PLC0415
+
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            if int(props.major) == 12:
+                return "SM120"
+            if int(props.major) == 10:
+                return "SM100"
+            if (int(props.major), int(props.minor)) == (9, 0):
+                return "SM90"
+            if (int(props.major), int(props.minor)) == (8, 9):
+                return "SM89"
+    except Exception:
+        pass
+    return str(fallback_arch or "SM90").strip().upper()
 
 
 def evaluate_prescriber_coder_mode(
@@ -871,6 +913,9 @@ def evaluate_prescriber_coder_mode(
     trajectories_out: list[dict[str, Any]] | None = None,
     capture_store: EvalDataCaptureStore | None = None,
     system_prompt: str | None = None,
+    ast_stub_retry: bool = False,
+    standalone_triton_guards: bool = False,
+    guards_target_arch: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Zero-confound Prescriber-Coder evaluation: ``oneshot`` (0 retries) vs ``swarm`` (k plans + NULL_PLAN + optional Turn-1)."""
     if mode not in ("oneshot", "swarm", "single_agent"):
@@ -883,7 +928,11 @@ def evaluate_prescriber_coder_mode(
     eff_system_prompt = (
         system_prompt
         if system_prompt is not None
-        else str(getattr(generate_fn, "system_prompt", None) or getattr(env, "system_prompt", None) or KERNELFORGE_SYSTEM_PROMPT)
+        else str(
+            getattr(generate_fn, "system_prompt", None)
+            or getattr(env, "system_prompt", None)
+            or KERNELFORGE_SYSTEM_PROMPT
+        )
     )
 
     direct_single_agent = mode == "single_agent" or (mode in ("oneshot", "swarm") and int(num_plans) == 0)
@@ -1006,6 +1055,44 @@ def evaluate_prescriber_coder_mode(
     coder_replies, coder_raw_recs = _batched_gen_with_raw(coder_prompts)
     coder_gen_s += time.perf_counter() - t_cg
 
+    ast_stub_retry_stats: dict[str, Any] | None = None
+    if ast_stub_retry and coder_replies:
+        retry_raw_holder: list[list[tuple[str, str, str, dict[str, Any]]]] = []
+
+        def _retry_regen(sub_prompts: list[str]) -> list[str]:
+            set_seed_fn = getattr(generate_fn, "set_seed", None)
+            if callable(set_seed_fn):
+                set_seed_fn(int(seed) + 1009)
+            try:
+                t_r = time.perf_counter()
+                r_outs, r_raws = _batched_gen_with_raw(sub_prompts)
+                nonlocal coder_gen_s
+                coder_gen_s += time.perf_counter() - t_r
+                retry_raw_holder.append(r_raws)
+                return r_outs
+            finally:
+                if callable(set_seed_fn):
+                    set_seed_fn(int(seed))
+
+        orig_replies = list(coder_replies)
+        coder_replies, ast_stub_retry_stats = run_single_ast_stub_retry(
+            coder_prompts,
+            coder_replies,
+            extract_code_fn=lambda txt: extract_python_source(txt) or txt,
+            regenerate_fn=_retry_regen,
+            max_retries=1,
+        )
+        if retry_raw_holder:
+            flagged_indices = ast_stub_retry_stats.get("flagged_indices") or []
+            for pos_r, idx_r in enumerate(flagged_indices):
+                if pos_r < len(retry_raw_holder[0]) and coder_replies[idx_r] != orig_replies[idx_r]:
+                    coder_raw_recs[idx_r] = retry_raw_holder[0][pos_r]
+        logger.info("AST-stub single-retry summary (seed=%d): %s", seed, json.dumps(ast_stub_retry_stats))
+
+    eff_guards_arch = _resolve_guards_target_arch(guards_target_arch, env.target_arch)
+    guard_repairs_applied = 0
+    guard_repair_tags_total: list[str] = []
+
     # Phase 3: Deterministic CUDAZygotePool verification & Turn-0 selection.
     records: list[dict[str, Any]] = []
     best_state_by_pos: list[dict[str, Any]] = []
@@ -1078,20 +1165,34 @@ def evaluate_prescriber_coder_mode(
         c_slots_i = coder_slot_labels[lo:hi]
         t0 = time.perf_counter_ns()
         t_zev = time.perf_counter()
-        evals: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+        evals: list[tuple[dict[str, Any], dict[str, Any], str, list[str]]] = []
         if len(c_replies_i) == 1:
             code = extract_python_source(c_replies_i[0]) or c_replies_i[0]
-            best, best_ver = _evaluate_worker_candidate(pid, env, parsed_spec, code, (time.perf_counter_ns() - t0) / 1e6)
+            rep_tags: list[str] = []
+            if standalone_triton_guards and code:
+                code, rep_tags = repair_standalone_triton3_and_shmem(code, target_arch=eff_guards_arch)
+                if rep_tags:
+                    guard_repairs_applied += 1
+                    guard_repair_tags_total.extend(rep_tags)
+            best, best_ver = _evaluate_worker_candidate(
+                pid, env, parsed_spec, code, (time.perf_counter_ns() - t0) / 1e6
+            )
             best_idx = 0
             best_code = code
-            evals.append((best, best_ver, code))
+            evals.append((best, best_ver, code, rep_tags))
         else:
             for rep in c_replies_i:
                 code_i = extract_python_source(rep) or rep
+                rep_tags_i: list[str] = []
+                if standalone_triton_guards and code_i:
+                    code_i, rep_tags_i = repair_standalone_triton3_and_shmem(code_i, target_arch=eff_guards_arch)
+                    if rep_tags_i:
+                        guard_repairs_applied += 1
+                        guard_repair_tags_total.extend(rep_tags_i)
                 rec_i, ver_i = _evaluate_worker_candidate(
                     pid, env, parsed_spec, code_i, (time.perf_counter_ns() - t0) / 1e6
                 )
-                evals.append((rec_i, ver_i, code_i))
+                evals.append((rec_i, ver_i, code_i, rep_tags_i))
             candidates = [ev[0] for ev in evals]
             best = _best_candidate_record(candidates)
             best_idx = candidates.index(best)
@@ -1102,7 +1203,7 @@ def evaluate_prescriber_coder_mode(
         best["eval_mode"] = tag_mode
         records.append(best)
         if capture_store is not None:
-            for c_i, ((rec_i, ver_i, code_i), c_p, c_raw, c_slot) in enumerate(
+            for c_i, ((rec_i, ver_i, code_i, rep_tags_i), c_p, c_raw, c_slot) in enumerate(
                 zip(evals, c_prompts_i, c_raw_i, c_slots_i, strict=True)
             ):
                 c_reasoning, c_content, c_raw_txt, c_meta = c_raw
@@ -1127,6 +1228,7 @@ def evaluate_prescriber_coder_mode(
                     spec=parsed_spec,
                     forced_think_cap=bool(c_meta.get("forced_think_cap", False)),
                     usage=c_meta.get("usage") if isinstance(c_meta.get("usage"), dict) else None,
+                    extra_fields={"standalone_guard_repairs": rep_tags_i} if rep_tags_i else None,
                 )
         needs_repair, tflags = _worker_telemetry_flags(
             best_ver,
@@ -1230,6 +1332,12 @@ def evaluate_prescriber_coder_mode(
                 t1_ns = time.perf_counter_ns()
                 t_zev1 = time.perf_counter()
                 code_1 = extract_python_source(c_r1) or c_r1
+                rep_tags_1: list[str] = []
+                if standalone_triton_guards and code_1:
+                    code_1, rep_tags_1 = repair_standalone_triton3_and_shmem(code_1, target_arch=eff_guards_arch)
+                    if rep_tags_1:
+                        guard_repairs_applied += 1
+                        guard_repair_tags_total.extend(rep_tags_1)
                 cand_1, ver_1 = _evaluate_worker_candidate(
                     st["pid"], env, st["parsed_spec"], code_1, (time.perf_counter_ns() - t1_ns) / 1e6
                 )
@@ -1304,6 +1412,14 @@ def evaluate_prescriber_coder_mode(
         summary_out["turn1_refine_attempted"] = turn1_attempted
         summary_out["turn1_speed_triggered"] = turn1_speed_triggered
         summary_out["turn1_refine_improved"] = turn1_improved
+    if ast_stub_retry_stats is not None:
+        summary_out["ast_stub_retry_stats"] = ast_stub_retry_stats
+    if standalone_triton_guards:
+        summary_out["standalone_triton_guards_stats"] = {
+            "target_arch": eff_guards_arch,
+            "candidates_repaired": guard_repairs_applied,
+            "total_repairs": len(guard_repair_tags_total),
+        }
     summary_out["timing_s"] = {
         "prescriber_gen_s": round(prescriber_gen_s, 3),
         "coder_gen_s": round(coder_gen_s, 3),
@@ -1431,14 +1547,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Evaluate KernelForge-SDPG policies on PyTorch Op-DAG tasks.")
     p.add_argument("--dataset", required=True, help="JSONL eval split produced by generate_kernelforge_dataset.py.")
     add_openai_endpoint_args(p, model_help=None)
-    p.add_argument("--model", default=None, help="Served model name (required unless --predictions_jsonl or --local_hf_model is set).")
+    p.add_argument(
+        "--model",
+        default=None,
+        help="Served model name (required unless --predictions_jsonl or --local_hf_model is set).",
+    )
     p.add_argument("--local_hf_model", default=None, help="Run inference directly on a local/HF model in-process.")
     p.add_argument("--model_revision", default=None, help="Optional Hub revision commit when using --local_hf_model.")
-    p.add_argument("--adapter_path", default=None, help="Optional PEFT LoRA adapter directory on top of --local_hf_model.")
+    p.add_argument(
+        "--adapter_path", default=None, help="Optional PEFT LoRA adapter directory on top of --local_hf_model."
+    )
     p.add_argument(
         "--no_merge_adapter",
         action="store_true",
         help="Keep PEFT LoRA adapter wrappers unmerged instead of calling merge_and_unload() for read-only eval.",
+    )
+    p.add_argument(
+        "--merge_mode",
+        "--merge-mode",
+        dest="merge_mode",
+        default="rtn",
+        choices=["rtn", "sr", "m8_fast", "m8_fast_rtn"],
+        help="PEFT adapter merge precision mode: standard BF16 RTN (default), Fair Cast SR (sr), or M8-Fast (m8_fast / m8_fast_rtn).",
+    )
+    p.add_argument(
+        "--sr_seed",
+        "--sr-seed",
+        dest="sr_seed",
+        type=int,
+        default=42,
+        help="Deterministic RNG seed for Fair Cast Stochastic Rounding when --merge_mode is sr or m8_fast (default: 42).",
     )
     p.add_argument("--batch_size", type=int, default=8, help="Prompt batch size for --local_hf_model or batched mode.")
     p.add_argument(
@@ -1457,7 +1595,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--coder_effort", default=None, help="Override reasoning_effort for [ROLE: CODER].")
     p.add_argument("--prescriber_max_tokens", type=int, default=None, help="Max new tokens for [ROLE: PRESCRIBER].")
     p.add_argument("--coder_max_tokens", type=int, default=None, help="Max new tokens for [ROLE: CODER].")
-    p.add_argument("--compile_decode", default=None, help="Optional transformers CompileConfig mode for StaticCache decode (e.g. default, reduce-overhead).")
+    p.add_argument(
+        "--compile_decode",
+        "--compile-decode-mode",
+        dest="compile_decode",
+        default=None,
+        help="Optional transformers CompileConfig mode for StaticCache decode (e.g. default, reduce-overhead).",
+    )
+    p.add_argument(
+        "--unclosed-fence-eos-mask",
+        "--unclosed_fence_eos_mask",
+        dest="unclosed_fence_eos_mask",
+        action="store_true",
+        default=False,
+        help="Opt-in zero-FLOPs logit mask suppressing EOS / <|end_message|> inside an unclosed ``` code fence (KernelForge Coder only).",
+    )
+    p.add_argument(
+        "--ast-stub-retry",
+        "--ast_stub_retry",
+        dest="ast_stub_retry",
+        action="store_true",
+        default=False,
+        help="Opt-in <2 ms AST stub / missing-Triton-launch single-retry before GPU verification.",
+    )
+    p.add_argument(
+        "--standalone-triton-guards",
+        "--standalone_triton_guards",
+        dest="standalone_triton_guards",
+        action="store_true",
+        default=False,
+        help="Opt-in deterministic Triton 3.x API/SSA and SM120 shared-memory pre-gate auto-repair.",
+    )
+    p.add_argument(
+        "--guards_target_arch",
+        "--guards-target-arch",
+        dest="guards_target_arch",
+        default="auto",
+        help="Target arch for --standalone-triton-guards ('auto' detects live SM120/SM100/SM90/SM89 GPU, default: auto).",
+    )
     p.add_argument(
         "--compile_buckets",
         default=None,
@@ -1474,7 +1649,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=7168,
         help="StaticCache max_cache_len when --compile_decode is active (default: 7168).",
     )
-    p.add_argument("--general_check_jsonl", default=None, help="Optional Gate #4 general check JSONL to score alongside.")
+    p.add_argument(
+        "--general_check_jsonl", default=None, help="Optional Gate #4 general check JSONL to score alongside."
+    )
     p.add_argument("--training_config", default=None, help="Optional YAML contract for rollout sampling defaults.")
     p.add_argument(
         "--mode",
@@ -1520,12 +1697,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Allow hybrid cuBLAS GEMM + Triton epilogue kernels in AST/verifier checks (default: False).",
     )
-    p.add_argument("--solve_speedup_threshold", type=float, default=1.0, help="Minimum speedup vs torch.compile required to count as solved.")
-    p.add_argument("--l2_flush_mb", type=int, default=160, help="Cold L2 cache flush buffer size in MiB (must exceed L2 capacity).")
-    p.add_argument("--max_turns", type=int, default=None, help="Maximum tool interaction turns per episode in endpoint mode.")
+    p.add_argument(
+        "--solve_speedup_threshold",
+        type=float,
+        default=1.0,
+        help="Minimum speedup vs torch.compile required to count as solved.",
+    )
+    p.add_argument(
+        "--l2_flush_mb",
+        type=int,
+        default=160,
+        help="Cold L2 cache flush buffer size in MiB (must exceed L2 capacity).",
+    )
+    p.add_argument(
+        "--max_turns", type=int, default=None, help="Maximum tool interaction turns per episode in endpoint mode."
+    )
     p.add_argument("--num_examples", type=int, default=60, help="Maximum number of dataset problems to evaluate.")
     p.add_argument("--num_samples", type=int, default=1, help="Rollout samples per problem in endpoint mode.")
-    p.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44], help="Evaluation seeds reported in endpoint mode.")
+    p.add_argument(
+        "--seeds", type=int, nargs="+", default=[42, 43, 44], help="Evaluation seeds reported in endpoint mode."
+    )
     p.add_argument("--temperature", type=float, default=None, help="Sampling temperature override.")
     p.add_argument("--top_p", type=float, default=None, help="Nucleus top-p sampling override.")
     p.add_argument("--max_tokens", type=int, default=None, help="Maximum generated tokens override per completion.")
@@ -1544,8 +1735,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Explicit opt-out to disable automatic 100%% eval generation capture JSONL.",
     )
     trajectories = p.add_mutually_exclusive_group()
-    trajectories.add_argument("--save_trajectories", default=None, help="Output JSONL file path for collected trajectories.")
-    trajectories.add_argument("--trajectory_dir", default=None, help="Directory to write per-episode trajectory JSON files.")
+    trajectories.add_argument(
+        "--save_trajectories", default=None, help="Output JSONL file path for collected trajectories."
+    )
+    trajectories.add_argument(
+        "--trajectory_dir", default=None, help="Directory to write per-episode trajectory JSON files."
+    )
     p.add_argument("--predictions_jsonl", default=None, help="Optional JSONL {id, code} for offline verification.")
     return p.parse_args(argv)
 
@@ -1615,7 +1810,9 @@ def main() -> None:
     args = parse_args()
     t_main_start = time.perf_counter()
     if not args.predictions_jsonl and args.mode != "offline" and not args.model and not args.local_hf_model:
-        raise SystemExit("--model or --local_hf_model is required when running live rollouts (without --predictions_jsonl).")
+        raise SystemExit(
+            "--model or --local_hf_model is required when running live rollouts (without --predictions_jsonl)."
+        )
     arch = resolve_hardware_spec(args.target_arch).arch_key
     dataset_rows = _load_jsonl(Path(args.dataset), limit=args.num_examples)
     env = KernelForgeEnvironment(
@@ -1634,7 +1831,11 @@ def main() -> None:
             dataset_split=infer_eval_dataset_split(args.dataset),
             eval_suite=str(args.dataset),
             target_arch=arch,
-            model_id=str(args.local_hf_model or args.model or ("offline" if (args.predictions_jsonl or args.mode == "offline") else "")),
+            model_id=str(
+                args.local_hf_model
+                or args.model
+                or ("offline" if (args.predictions_jsonl or args.mode == "offline") else "")
+            ),
             adapter_path=getattr(args, "adapter_path", None),
         )
         if captured_path is not None
@@ -1650,9 +1851,7 @@ def main() -> None:
                 for r in _load_jsonl(Path(args.predictions_jsonl))
             }
             if _callable_accepts_kwarg(evaluate_predictions_offline, "capture_store"):
-                summary, records = evaluate_predictions_offline(
-                    env, dataset_rows, preds, capture_store=capture_store
-                )
+                summary, records = evaluate_predictions_offline(env, dataset_rows, preds, capture_store=capture_store)
             else:
                 summary, records = evaluate_predictions_offline(env, dataset_rows, preds)
             payload: dict[str, Any] = {
@@ -1683,6 +1882,8 @@ def main() -> None:
                     revision=args.model_revision,
                     adapter_path=args.adapter_path,
                     merge_adapter=not args.no_merge_adapter,
+                    merge_mode=str(getattr(args, "merge_mode", "rtn")),
+                    sr_seed=int(getattr(args, "sr_seed", 42)),
                     fast_decode=args.fast_decode,
                     loop_cd_alpha=args.loop_cd_alpha,
                 )
@@ -1707,6 +1908,7 @@ def main() -> None:
                     compile_bucket_sizes=compile_bucket_sizes,
                     compile_prompt_bucket_sizes=compile_prompt_bucket_sizes,
                     tail_absorb_ratio=1.0 if compile_bucket_sizes else 1.25,
+                    mask_eos_in_unclosed_fence=bool(getattr(args, "unclosed_fence_eos_mask", False)),
                 )
                 gen_fn = local_gen
             else:
@@ -1728,6 +1930,12 @@ def main() -> None:
                 "allow_tf32": bool(args.allow_tf32),
                 "allow_hybrid_cublas_triton": bool(args.allow_hybrid_cublas_triton),
                 "loop_cd_alpha": loop_cd_alpha,
+                "merge_mode": str(getattr(args, "merge_mode", "rtn")),
+                "sr_seed": int(getattr(args, "sr_seed", 42)),
+                "unclosed_fence_eos_mask": bool(getattr(args, "unclosed_fence_eos_mask", False)),
+                "ast_stub_retry": bool(getattr(args, "ast_stub_retry", False)),
+                "standalone_triton_guards": bool(getattr(args, "standalone_triton_guards", False)),
+                "guards_target_arch": _resolve_guards_target_arch(getattr(args, "guards_target_arch", "auto"), arch),
                 "num_plans": args.portfolio_size,
                 "swarm_refine_turn1": bool(args.swarm_refine_turn1),
                 "swarm_speed_threshold": float(args.swarm_speed_threshold),
@@ -1738,12 +1946,16 @@ def main() -> None:
                     "prescriber": {
                         **PRESCRIBER_GENERATION_PARAMS,
                         "effort_used": args.prescriber_effort or PRESCRIBER_GENERATION_PARAMS["reasoning_effort"],
-                        "max_tokens_used": args.prescriber_max_tokens or args.max_tokens or PRESCRIBER_GENERATION_PARAMS["max_new_tokens"],
+                        "max_tokens_used": args.prescriber_max_tokens
+                        or args.max_tokens
+                        or PRESCRIBER_GENERATION_PARAMS["max_new_tokens"],
                     },
                     "coder": {
                         **CODER_GENERATION_PARAMS,
                         "effort_used": args.coder_effort or CODER_GENERATION_PARAMS["reasoning_effort"],
-                        "max_tokens_used": args.coder_max_tokens or args.max_tokens or CODER_GENERATION_PARAMS["max_new_tokens"],
+                        "max_tokens_used": args.coder_max_tokens
+                        or args.max_tokens
+                        or CODER_GENERATION_PARAMS["max_new_tokens"],
                     },
                 },
                 "results": results_by_mode,
@@ -1766,6 +1978,12 @@ def main() -> None:
                     }
                     if _callable_accepts_kwarg(evaluate_prescriber_coder_mode, "capture_store"):
                         pc_kwargs["capture_store"] = capture_store
+                    if _callable_accepts_kwarg(evaluate_prescriber_coder_mode, "ast_stub_retry"):
+                        pc_kwargs["ast_stub_retry"] = bool(getattr(args, "ast_stub_retry", False))
+                    if _callable_accepts_kwarg(evaluate_prescriber_coder_mode, "standalone_triton_guards"):
+                        pc_kwargs["standalone_triton_guards"] = bool(getattr(args, "standalone_triton_guards", False))
+                    if _callable_accepts_kwarg(evaluate_prescriber_coder_mode, "guards_target_arch"):
+                        pc_kwargs["guards_target_arch"] = getattr(args, "guards_target_arch", "auto")
                     summary_s, recs_s = evaluate_prescriber_coder_mode(env, dataset_rows, **pc_kwargs)
                     ts = summary_s.get("timing_s") or {}
                     tot_presc_gen_s += float(ts.get("prescriber_gen_s", 0.0))
@@ -1858,12 +2076,13 @@ def main() -> None:
             seed_records_by_seed: dict[int, list[dict[str, Any]]] = {}
             all_endpoint_traj_results: list[dict[str, Any]] = []
             row_specs_by_id = {
-                str(row.get("id") or f"row_{i}"): _row_to_spec(row, arch, i)
-                for i, row in enumerate(dataset_rows)
+                str(row.get("id") or f"row_{i}"): _row_to_spec(row, arch, i) for i, row in enumerate(dataset_rows)
             }
             row_prompts_by_id = {
                 str(row.get("id") or f"row_{i}"): (
-                    row["prompt"] if isinstance(row.get("prompt"), str) else json.dumps(row.get("prompt", ""), ensure_ascii=False)
+                    row["prompt"]
+                    if isinstance(row.get("prompt"), str)
+                    else json.dumps(row.get("prompt", ""), ensure_ascii=False)
                 )
                 for i, row in enumerate(dataset_rows)
             }
@@ -1908,7 +2127,11 @@ def main() -> None:
                         s0 = samples_list[0] if isinstance(samples_list[0], dict) else {}
                         t0 = s0.get("trajectory") if isinstance(s0.get("trajectory"), dict) else {}
                         info0 = t0.get("info") if isinstance(t0.get("info"), dict) else {}
-                        ver0 = info0.get("submitted_verification") if isinstance(info0.get("submitted_verification"), dict) else {}
+                        ver0 = (
+                            info0.get("submitted_verification")
+                            if isinstance(info0.get("submitted_verification"), dict)
+                            else {}
+                        )
                         rb0 = info0.get("reward_breakdown") if isinstance(info0.get("reward_breakdown"), dict) else {}
                         seed_rec = {
                             "id": r.get("id"),
@@ -1961,19 +2184,33 @@ def main() -> None:
                                 s_dict = sample_item if isinstance(sample_item, dict) else {}
                                 t_i = s_dict.get("trajectory") if isinstance(s_dict.get("trajectory"), dict) else {}
                                 info_i = t_i.get("info") if isinstance(t_i.get("info"), dict) else {}
-                                ver_i = info_i.get("submitted_verification") if isinstance(info_i.get("submitted_verification"), dict) else {}
-                                rb_i = info_i.get("reward_breakdown") if isinstance(info_i.get("reward_breakdown"), dict) else {}
+                                ver_i = (
+                                    info_i.get("submitted_verification")
+                                    if isinstance(info_i.get("submitted_verification"), dict)
+                                    else {}
+                                )
+                                rb_i = (
+                                    info_i.get("reward_breakdown")
+                                    if isinstance(info_i.get("reward_breakdown"), dict)
+                                    else {}
+                                )
                                 s_metrics = (
                                     {
                                         "reward": float(s_dict.get("reward", 0.0) or 0.0),
-                                        "solve_rate": float(info_i.get(SOLVE_RATE_KEY, 1.0 if s_dict.get("success") else 0.0)),
+                                        "solve_rate": float(
+                                            info_i.get(SOLVE_RATE_KEY, 1.0 if s_dict.get("success") else 0.0)
+                                        ),
                                         "ast_passed": bool(ver_i.get("ast_passed", seed_rec["ast_passed"])),
-                                        "correctness_passed": bool(ver_i.get("correctness_passed", seed_rec["correctness_passed"])),
+                                        "correctness_passed": bool(
+                                            ver_i.get("correctness_passed", seed_rec["correctness_passed"])
+                                        ),
                                         "n_spills": _extract_n_spills(ver_i) if ver_i else seed_rec["n_spills"],
                                         "fast_1_0": bool(rb_i.get("fast_1_0", seed_rec["fast_1_0"])),
                                         "fast_1_2": bool(rb_i.get("fast_1_2", seed_rec["fast_1_2"])),
                                         "fast_1_5": bool(rb_i.get("fast_1_5", seed_rec["fast_1_5"])),
-                                        "speedup_vs_compile": float(rb_i.get("speedup_vs_compile", seed_rec["speedup_vs_compile"])),
+                                        "speedup_vs_compile": float(
+                                            rb_i.get("speedup_vs_compile", seed_rec["speedup_vs_compile"])
+                                        ),
                                     }
                                     if (ver_i or rb_i)
                                     else seed_rec
