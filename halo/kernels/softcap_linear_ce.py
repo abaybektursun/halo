@@ -510,21 +510,29 @@ def _eager_softcap_linear_ce(
     return loss, acc
 
 
+# Datacenter Hopper / Blackwell GPUs with 228 KiB SMEM per SM (SM120 consumer Blackwell caps at 99 KiB).
+_LARGE_SMEM_CCS = ((9, 0), (10, 0), (10, 3))
+
+
 def _fwd_tile_config(n_rows: int, vocab_size: int, hidden_dim: int, cc: tuple[int, int], use_ieee: bool):
     if use_ieee:
         return 64, 64, 32, 4, 2
-    if cc >= (9, 0) and hidden_dim >= 1024 and vocab_size >= 32768:
+    if cc in _LARGE_SMEM_CCS and hidden_dim >= 1024 and vocab_size >= 32768:
         return (64 if n_rows <= 1024 else 128), 256, 64, 8, 3
-    if cc >= (9, 0):
+    if cc in _LARGE_SMEM_CCS:
         return 64, 128, 64, 4, 3
+    if cc >= (9, 0):
+        return 64, 128, 64, 4, 2
     return 64, 128, 32, 4, 3
 
 
 def _dh_tile_config(m_rows: int, vocab_size: int, hidden_dim: int, cc: tuple[int, int], use_ieee: bool):
     if use_ieee:
         bm, bn, bk, nw, ns = 64, max(16, min(64, triton.next_power_of_2(hidden_dim))), 32, 4, 2
-    elif cc >= (9, 0) and hidden_dim >= 256:
+    elif cc in _LARGE_SMEM_CCS and hidden_dim >= 256:
         bm, bn, bk, nw, ns = 64 if m_rows <= 1024 else 128, 128, 64, 8, 3
+    elif cc >= (9, 0) and hidden_dim >= 256:
+        bm, bn, bk, nw, ns = 64, 128, 64, 4, 2
     else:
         bm, bn, bk, nw, ns = 64, max(16, min(128, triton.next_power_of_2(hidden_dim))), 32, 4, 2
     if vocab_size >= 65536 and m_rows <= 1024 and hidden_dim <= 4096:
@@ -539,8 +547,10 @@ def _dh_tile_config(m_rows: int, vocab_size: int, hidden_dim: int, cc: tuple[int
 def _dw_tile_config(vocab_size: int, hidden_dim: int, cc: tuple[int, int], use_ieee: bool):
     if use_ieee:
         return 64, max(16, min(64, triton.next_power_of_2(hidden_dim))), 32, 4, 2
-    if cc >= (9, 0) and vocab_size >= 128 and hidden_dim >= 256:
+    if cc in _LARGE_SMEM_CCS and vocab_size >= 128 and hidden_dim >= 256:
         return 128, 256, 64, 8, 3
+    if cc >= (9, 0) and vocab_size >= 128 and hidden_dim >= 256:
+        return 64, 128, 64, 4, 2
     return 64, 128, 32, 4, 3
 
 

@@ -69,7 +69,7 @@ def _momentum_nesterov_kernel(
 ):
     """Fused momentum update and Nesterov lookahead for one param."""
     pid = tl.program_id(0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = pid.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < n_elements
     m_mask = mask
     if HAS_SKIP:
@@ -102,7 +102,7 @@ def _weight_decay_update_kernel(
     """Fused ``p = p * decay - u`` with a stochastically rounded write. The orthogonalized update is ~lr, below the
     bf16 weight ULP, so nearest rounding would truncate it to zero."""
     pid = tl.program_id(0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = pid.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < n_elements
     if HAS_SKIP:
         mask = mask & (tl.load(skip_ptr) == 0)
@@ -230,7 +230,7 @@ class Muon(DeviceStepSkipMixin, UpstreamMuon):
             n = m_local.numel()
             _momentum_nesterov_kernel[(triton.cdiv(n, SR_BLOCK_SIZE),)](
                 m_local.view(-1),
-                to_local(p.grad).view(-1),
+                to_local(p.grad).reshape(-1),
                 u.view(-1),
                 momentum,
                 n,
