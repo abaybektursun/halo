@@ -117,11 +117,11 @@ def load_local_hf_model_and_tokenizer(
     from halo.model_loading.finalization import finalize_loaded_model  # noqa: PLC0415
     from halo.model_loading.model_preparation import (  # noqa: PLC0415
         apply_family_patches,
+        resolve_and_patch_attn_implementation,
         resolve_build_config,
     )
     from halo.models.attention.backend_setup import ensure_cudnn_sdpa_off_on_affected_hopper  # noqa: PLC0415
     from halo.models.attention.gpt_oss_sinks import SinksPolicy  # noqa: PLC0415
-    from halo.models.attention.selection import resolve_attn_implementation  # noqa: PLC0415
     from halo.models.families.inkling2 import apply_inkling2_patches  # noqa: PLC0415
     from halo.models.introspection.config_access import model_type_matches  # noqa: PLC0415
 
@@ -141,8 +141,7 @@ def load_local_hf_model_and_tokenizer(
     build_attn: str | None = None
     if use_cuda and cfg_source:
         build_cfg = resolve_build_config(cfg_source, revision=cfg_rev, trust_remote_code=False)
-        resolved_attn = resolve_attn_implementation(build_cfg, None, torch_dtype, sinks_policy=SinksPolicy.LIVE)
-        build_attn = apply_family_patches(build_cfg, resolved_attn)
+        build_attn = resolve_and_patch_attn_implementation(build_cfg, None, torch_dtype, sinks_policy=SinksPolicy.LIVE)
 
     load_extra = {"attn_implementation": build_attn} if build_attn else {}
     if adapter_path:

@@ -404,7 +404,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=18765, help="Loopback bind port (default: 18765).")
     parser.add_argument("--default-model", default="fable", help="Default Claude Code model alias (default: fable).")
     parser.add_argument("--claude-bin", default=None, help="Optional explicit path to claude binary.")
-    parser.add_argument("--effort", default=None, help="Optional Claude Code --effort level (low/medium/high/xhigh/max).")
+    parser.add_argument(
+        "--effort", default=None, help="Optional Claude Code --effort level (low/medium/high/xhigh/max)."
+    )
     parser.add_argument("--timeout-s", type=float, default=360.0, help="Per-call subprocess timeout in seconds.")
     return parser.parse_args(argv)
 

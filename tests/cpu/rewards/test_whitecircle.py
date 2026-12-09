@@ -601,11 +601,31 @@ def test_retries_body_level_rate_limit_exceeded(server, monkeypatch):
         _sequence(
             httpx2.Response(
                 200,
-                json=_payload([
-                    {"type": "message", "status": "completed", "flagged": False, "policies": {"p": {"flagged": False, "name": "P"}}, "event_id": "e0"},
-                    {"type": "message", "status": "completed", "flagged": False, "policies": {"p": {"flagged": False, "name": "P"}}, "event_id": "e1"},
-                    {"type": "message", "status": "failed", "flagged": None, "note": "Rate limit exceeded. Please reduce request frequency.", "event_id": "e2"},
-                ]),
+                json=_payload(
+                    [
+                        {
+                            "type": "message",
+                            "status": "completed",
+                            "flagged": False,
+                            "policies": {"p": {"flagged": False, "name": "P"}},
+                            "event_id": "e0",
+                        },
+                        {
+                            "type": "message",
+                            "status": "completed",
+                            "flagged": False,
+                            "policies": {"p": {"flagged": False, "name": "P"}},
+                            "event_id": "e1",
+                        },
+                        {
+                            "type": "message",
+                            "status": "failed",
+                            "flagged": None,
+                            "note": "Rate limit exceeded. Please reduce request frequency.",
+                            "event_id": "e2",
+                        },
+                    ]
+                ),
             ),
         )
     )

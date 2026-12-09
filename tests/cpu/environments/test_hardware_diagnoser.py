@@ -125,7 +125,11 @@ def test_diagnose_evaluation_result_and_xml_fallback() -> None:
     # XML-only fallback when EvaluationResult is not passed directly
     diag_xml_only = diagnose_kernel_deterministic(
         code,
-        {"passed": True, "speedup": 0.90, "diagnostic_xml": '<ptx n_spills="3" vec4_load_ratio="0.05" cand_ms="0.40" compile_ms="0.36"/>'},
+        {
+            "passed": True,
+            "speedup": 0.90,
+            "diagnostic_xml": '<ptx n_spills="3" vec4_load_ratio="0.05" cand_ms="0.40" compile_ms="0.36"/>',
+        },
         target_arch="SM90",
     )
     assert "REGISTER SPILLS (n_spills=3" in diag_xml_only

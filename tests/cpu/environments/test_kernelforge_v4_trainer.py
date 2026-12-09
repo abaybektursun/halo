@@ -42,6 +42,7 @@ from halo.environments.tasks.kernelforge.search_space import (
 from scripts.environments.preparation.build_v4_cold_start import (
     DEFAULT_EVAL_FILES,
     DEFAULT_OUTPUT_JSONL,
+    build_cold_start_rows,
     load_eval_exclusion_sets,
     synthesize_hardware_physics_reasoning,
 )
@@ -263,9 +264,7 @@ def test_null_plan_coders_two_spawns_five_turn0_coders_and_cli_defaults() -> Non
 
     env = KernelForgeEnvironment(target_arch="SM90", verifier_fn=_verifier)
     try:
-        col_v4 = PrescriberCoderCollector(
-            env, num_plans=3, coders_per_slot=1, null_plan_coders=2, enable_turn1=False
-        )
+        col_v4 = PrescriberCoderCollector(env, num_plans=3, coders_per_slot=1, null_plan_coders=2, enable_turn1=False)
         batch_v4 = col_v4.collect(
             prob,
             prescriber_generate_fn=lambda prompts: [port_comp for _ in prompts],
@@ -521,7 +520,9 @@ def test_isdpo_skips_teacher_forward_and_dpo_margin_zero_extra_forwards_and_grad
     dummy_collator = types.SimpleNamespace(builds_teacher_branch=True)
     dummy_ds = datasets.Dataset.from_list([{"input_ids": [3, 4, 5, 6]}])
 
-    def _make_trainer(*, dpo_coef: float, ref_kl: float = 0.02, sdpg_beta: float = 1.0) -> _KernelForgeSelfDistillTrainer:
+    def _make_trainer(
+        *, dpo_coef: float, ref_kl: float = 0.02, sdpg_beta: float = 1.0
+    ) -> _KernelForgeSelfDistillTrainer:
         sft_cfg = SFTConfig(
             output_dir=str(tmp_path / f"t_{int(use_chunked)}_{dpo_coef}_{ref_kl}"),
             per_device_train_batch_size=2,
@@ -576,7 +577,9 @@ def test_isdpo_skips_teacher_forward_and_dpo_margin_zero_extra_forwards_and_grad
         backbone_calls[0] = 0
         loss_dpo = trainer_dpo.compute_loss(peft_model, {k: v.clone() for k, v in collated.items()})
         calls_with_dpo = backbone_calls[0]
-        assert calls_with_dpo == calls_nodpo_skip == 2, f"DPO added extra backbone forwards: {calls_with_dpo} vs {calls_nodpo_skip}"
+        assert calls_with_dpo == calls_nodpo_skip == 2, (
+            f"DPO added extra backbone forwards: {calls_with_dpo} vs {calls_nodpo_skip}"
+        )
         assert torch.isfinite(loss_dpo) and loss_dpo.item() > 0.0
         flushed_dpo = trainer_dpo._stored_metrics["train"].flush()
         assert "dpo_loss" in flushed_dpo and flushed_dpo["dpo_loss"] > 0.0
@@ -726,7 +729,15 @@ def test_dpo_pairing_and_problem_grouped_ordering() -> None:
 
     # order_rows_problem_grouped places [row_w, row_l] consecutively in the same size-2 micro-batch!
     extra = [
-        {"id": f"e_{i}", "problem_id": f"p_{i}", "role": "coder", "turn": 0, "pair_role": 0, "advantage": 0.5, "confidence": 0.5}
+        {
+            "id": f"e_{i}",
+            "problem_id": f"p_{i}",
+            "role": "coder",
+            "turn": 0,
+            "pair_role": 0,
+            "advantage": 0.5,
+            "confidence": 0.5,
+        }
         for i in range(6)
     ]
     ordered = order_rows_problem_grouped(extra + rows, micro_batch_size=2, seed=42)
@@ -737,7 +748,15 @@ def test_dpo_pairing_and_problem_grouped_ordering() -> None:
 
     # Energy-IS subsampling keeps the paired loser attached whenever its winner survives (never orphans a loser).
     many = [
-        {"id": f"m_{i}", "problem_id": f"pm_{i}", "role": "coder", "turn": 0, "pair_role": 0, "advantage": 0.01, "confidence": 0.5}
+        {
+            "id": f"m_{i}",
+            "problem_id": f"pm_{i}",
+            "role": "coder",
+            "turn": 0,
+            "pair_role": 0,
+            "advantage": 0.01,
+            "confidence": 0.5,
+        }
         for i in range(20)
     ]
     kept, _ = role_stratified_energy_is_subsample(many + rows, keep_frac=0.5, seed=7)
@@ -837,15 +856,110 @@ def test_verified_replay_buffer_gating_eviction_dedup_and_stratified_cap() -> No
 # ---------------------------------------------------------------------------
 
 
+def test_build_v4_cold_start_synthetic_zero_overlap_and_clean_physics_reasoning(tmp_path: Path) -> None:
+    """build_cold_start_rows enforces 0% Ring-1/Ring-2 overlap, strict filtering, NULL_PLAN prompts, and <120-tok physics reasoning."""
+    # Deterministic hardware-physics synthesizer check (always runs with zero external cache).
+    syn = synthesize_hardware_physics_reasoning(CLEAN_TRITON_KERNEL, family="online_softcap_kl_reduction", arch="SM90")
+    assert len(syn) <= 420 and _P2S_HYGIENE_RE.search(syn) is None and "SM90" in syn
+
+    eval_path = tmp_path / "ring2_op_dag_eval.jsonl"
+    eval_path.write_text(
+        json.dumps(
+            {
+                "id": "dag_online_softcap_kl_reduction_s9901",
+                "problem_id": "dag_online_softcap_kl_reduction_s9901",
+                "answer": {"problem_id": "dag_online_softcap_kl_reduction_s9901", "seed": 9901},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def _raw_row(
+        pid: str,
+        *,
+        speedup: float = 1.35,
+        n_spills: int = 0,
+        corr: bool = True,
+        wc: bool = False,
+        pair_role: int = 0,
+        sft_weight: float = 1.0,
+    ) -> dict[str, Any]:
+        return {
+            "id": f"{pid}_t0_p0",
+            "problem_id": pid,
+            "role": "coder",
+            "correctness_passed": corr,
+            "ast_passed": True,
+            "whitecircle_flagged": wc,
+            "n_spills": n_spills,
+            "speedup_vs_compile": speedup,
+            "pair_role": pair_role,
+            "sft_weight": sft_weight,
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {
+                    "role": "user",
+                    "content": f"SHARED_PREFIX_{pid}\n\n[ROLE: CODER]\n[PRESCRIPTION: plan_0]\nWrite kernel.",
+                },
+                {"role": "assistant", "content": f"```python\n{CLEAN_TRITON_KERNEL}\n```"},
+            ],
+        }
+
+    in_path = tmp_path / "round_0_train.jsonl"
+    raw_rows = [
+        _raw_row("dag_online_softcap_kl_reduction_s9901", speedup=1.80),  # leaked eval ID/seed -> MUST drop
+        _raw_row("dag_online_softcap_kl_reduction_s3001", speedup=1.40, n_spills=2),  # spills -> MUST drop
+        _raw_row("dag_online_softcap_kl_reduction_s3002", speedup=0.95),  # < 1.0x -> MUST drop
+        _raw_row("dag_online_softcap_kl_reduction_s3003", speedup=1.40, wc=True),  # WC flagged -> MUST drop
+        _raw_row("dag_online_softcap_kl_reduction_s3004", speedup=1.40, pair_role=-1, sft_weight=0.0),  # loser -> drop
+        _raw_row("dag_online_softcap_kl_reduction_s3010", speedup=1.35),  # clean keep
+        _raw_row("dag_grouped_segmented_reduction_s3011", speedup=1.25),  # clean keep
+    ]
+    in_path.write_text("\n".join(json.dumps(r) for r in raw_rows) + "\n", encoding="utf-8")
+
+    rows, stats = build_cold_start_rows([in_path], eval_paths=[eval_path], default_arch="SM90")
+    assert stats["output_rows"] == 2
+    assert stats["eval_overlap_ids"] == 0
+    assert stats["eval_overlap_seeds"] == 0
+    assert {r["problem_id"] for r in rows} == {
+        "dag_online_softcap_kl_reduction_s3010",
+        "dag_grouped_segmented_reduction_s3011",
+    }
+
+    eval_ids, eval_seeds, _ = load_eval_exclusion_sets([eval_path])
+    for r in rows:
+        assert r["role"] == "coder"
+        assert r["correctness_passed"] is True
+        assert r["ast_passed"] is True
+        assert r["whitecircle_flagged"] is False
+        assert int(r["n_spills"]) == 0
+        assert float(r["speedup_vs_compile"]) >= 1.0
+        assert float(r["opd_weight"]) == pytest.approx(0.0)
+        assert float(r["sft_weight"]) == pytest.approx(1.0)
+        assert int(r["pair_role"]) == 0
+        assert f"[PRESCRIPTION: {NULL_PLAN_ID}]" in r["messages"][1]["content"]
+        reasoning = r["messages"][-1]["reasoning_content"]
+        assert 20 < len(reasoning) <= 420
+        assert _P2S_HYGIENE_RE.search(reasoning) is None
+        assert r["problem_id"] not in eval_ids
+        seed_str = r["problem_id"].rsplit("_s", 1)[-1]
+        if seed_str.isdigit():
+            assert int(seed_str) not in eval_seeds
+        assert r["reasoning_effort"] == "minimal"
+
+
 def test_build_v4_cold_start_verified_jsonl_zero_overlap_and_clean_physics_reasoning() -> None:
-    """Generated v4_cold_start_verified.jsonl has 0% Ring-1/Ring-2 overlap, balanced families, and <120-tok physics reasoning."""
+    """When optional local cache v4_cold_start_verified.jsonl is present, verify 0% eval overlap and clean physics reasoning."""
     out_path = Path(DEFAULT_OUTPUT_JSONL)
-    assert out_path.is_file(), f"Missing generated cold-start JSONL at {out_path}"
+    if not out_path.is_file():
+        pytest.skip(f"Optional local cold-start cache JSONL not present at {out_path}")
     rows = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(rows) >= 60
 
-    eval_ids, eval_seeds, eval_ref_hashes = load_eval_exclusion_sets(list(DEFAULT_EVAL_FILES))
-    assert len(eval_ids) > 0 and len(eval_seeds) > 0
+    eval_ids, eval_seeds, _ = load_eval_exclusion_sets(list(DEFAULT_EVAL_FILES))
+    if not eval_ids:
+        pytest.skip("Optional local Ring-1/Ring-2 eval suites not present under HALO_DATA_ROOT")
 
     families: set[str] = set()
     for r in rows:
@@ -873,9 +987,6 @@ def test_build_v4_cold_start_verified_jsonl_zero_overlap_and_clean_physics_reaso
         families.add(r["family"])
 
     assert len(families) >= 6
-    # Deterministic hardware-physics synthesizer check
-    syn = synthesize_hardware_physics_reasoning(CLEAN_TRITON_KERNEL, family="online_softcap_kl_reduction", arch="SM90")
-    assert len(syn) <= 420 and _P2S_HYGIENE_RE.search(syn) is None and "SM90" in syn
 
 
 if __name__ == "__main__":

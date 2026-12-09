@@ -1033,10 +1033,15 @@ def test_session_prefix_cache_real_gpt2_exact_continuation() -> None:
             del tools, tokenize, add_generation_prompt, reasoning_effort
             return " ".join(str(m["content"]) for m in messages)
 
-        def __call__(self, prompt: str, *, return_tensors: str = "pt", add_special_tokens: bool = False) -> dict[str, Any]:
+        def __call__(
+            self, prompt: str, *, return_tensors: str = "pt", add_special_tokens: bool = False
+        ) -> dict[str, Any]:
             del return_tensors, add_special_tokens
             ids = [int(tok) for tok in prompt.split()]
-            return {"input_ids": torch.tensor([ids], dtype=torch.long), "attention_mask": torch.ones((1, len(ids)), dtype=torch.long)}
+            return {
+                "input_ids": torch.tensor([ids], dtype=torch.long),
+                "attention_mask": torch.ones((1, len(ids)), dtype=torch.long),
+            }
 
         def decode(self, token_ids: list[int], *, skip_special_tokens: bool = False) -> str:
             del skip_special_tokens
@@ -1243,7 +1248,9 @@ def test_http_switch_adapter_stats_and_session_id_endpoints() -> None:
 
     def _prompt_cache_gen(**kwargs: Any) -> Any:
         res = orig_gen(**kwargs)
-        return SimpleNamespace(sequences=res.sequences, past_key_values=_FakeInklingCache(int(kwargs["input_ids"].shape[1])))
+        return SimpleNamespace(
+            sequences=res.sequences, past_key_values=_FakeInklingCache(int(kwargs["input_ids"].shape[1]))
+        )
 
     model.generate = _prompt_cache_gen  # type: ignore[method-assign]
     backend = InProcessInkling2ToolBackend(

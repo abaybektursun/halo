@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from halo.entrypoints.eval_contract import load_training_contract, resolve_trajectory_path, rollout_config_from_args
+from halo.env import env_str
 from halo.environments.episodes.episode_keys import ANSWER_KEY, SOLVE_RATE_KEY
 from halo.environments.rollout_config import RolloutConfig
 from halo.environments.rollouts.eval_runner import collect_results, report, write_trajectories_jsonl
@@ -1835,9 +1836,9 @@ def main() -> None:
         )
     arch = resolve_hardware_spec(args.target_arch).arch_key
     dataset_rows = _load_jsonl(Path(args.dataset), limit=args.num_examples)
-    eff_baseline_cache = getattr(args, "baseline_cache_path", None) or os.environ.get("HALO_BASELINE_CACHE_PATH")
+    eff_baseline_cache = getattr(args, "baseline_cache_path", None) or env_str("HALO_BASELINE_CACHE_PATH")
     if not eff_baseline_cache:
-        _sku = os.environ.get("HALO_GPU_SKU", "").strip()
+        _sku = env_str("HALO_GPU_SKU", "").strip()
         _shared_bc_root = Path("/mnt/shared/baseline_caches")
         if _sku and _shared_bc_root.is_dir():
             _sku_dir = _shared_bc_root / _sku

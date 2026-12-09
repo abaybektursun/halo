@@ -254,7 +254,9 @@ def test_autotune_bomb_capper_prunes_32_configs_and_strips_invalid():
     for bm in (32, 64, 128, 192):  # 192 is non-pow2; 32 violates SM90 tl.dot BM >= 64
         for bn in (32, 64):
             for nw in (2, 4, 8, 16):
-                cfg_lines.append(f"triton.Config({{'BLOCK_M': {bm}, 'BLOCK_N': {bn}, 'BLOCK_K': 32}}, num_warps={nw}, num_stages=2)")
+                cfg_lines.append(
+                    f"triton.Config({{'BLOCK_M': {bm}, 'BLOCK_N': {bn}, 'BLOCK_K': 32}}, num_warps={nw}, num_stages=2)"
+                )
     bomb_src = (
         "import triton\nimport triton.language as tl\nimport torch\nimport torch.nn as nn\n"
         f"@triton.autotune(configs=[{', '.join(cfg_lines)}], key=['M'])\n"
@@ -360,18 +362,41 @@ def test_ptx_occupancy_feedback_and_roofline_reward():
     assert ok and max_abs == 0.0 and rel_l2 == 0.0 and not nan_inf
 
     r_ast_fail = compute_roofline_reward(
-        ast_passed=False, correctness_passed=False, candidate_ms=None, compile_ms=None, eager_ms=None,
-        min_bytes_moved=1000, flops=1000,
+        ast_passed=False,
+        correctness_passed=False,
+        candidate_ms=None,
+        compile_ms=None,
+        eager_ms=None,
+        min_bytes_moved=1000,
+        flops=1000,
     )
     r_fast = compute_roofline_reward(
-        ast_passed=True, correctness_passed=True, candidate_ms=0.10, compile_ms=0.16, eager_ms=1.0,
-        min_bytes_moved=64 * 1024 * 1024, flops=100_000_000, target_arch="SM90",
-        n_spills=0, vec4_load_ratio=1.0, uses_dot=True, has_wgmma=True,
+        ast_passed=True,
+        correctness_passed=True,
+        candidate_ms=0.10,
+        compile_ms=0.16,
+        eager_ms=1.0,
+        min_bytes_moved=64 * 1024 * 1024,
+        flops=100_000_000,
+        target_arch="SM90",
+        n_spills=0,
+        vec4_load_ratio=1.0,
+        uses_dot=True,
+        has_wgmma=True,
     )
     r_slow_spill = compute_roofline_reward(
-        ast_passed=True, correctness_passed=True, candidate_ms=0.25, compile_ms=0.16, eager_ms=1.0,
-        min_bytes_moved=64 * 1024 * 1024, flops=100_000_000, target_arch="SM90",
-        n_spills=4, local_mem_ops=8, uses_dot=True, has_mma_sync=True,
+        ast_passed=True,
+        correctness_passed=True,
+        candidate_ms=0.25,
+        compile_ms=0.16,
+        eager_ms=1.0,
+        min_bytes_moved=64 * 1024 * 1024,
+        flops=100_000_000,
+        target_arch="SM90",
+        n_spills=4,
+        local_mem_ops=8,
+        uses_dot=True,
+        has_mma_sync=True,
     )
     assert r_ast_fail.reward == -1.0 and normalize_episode_objective(r_ast_fail) == 0.0
     assert r_fast.fast_1_5 and r_fast.reward > r_slow_spill.reward
@@ -427,17 +452,26 @@ def test_kernelforge_environment_lifecycle_dataset_prep_and_eval(tmp_path: Path,
                         {
                             "id": "call_1",
                             "type": "function",
-                            "function": {"name": "validate_strategist_plan", "arguments": json.dumps({"plan_json": prob.recommended_plan.to_json()})},
+                            "function": {
+                                "name": "validate_strategist_plan",
+                                "arguments": json.dumps({"plan_json": prob.recommended_plan.to_json()}),
+                            },
                         },
                         {
                             "id": "call_2",
                             "type": "function",
-                            "function": {"name": "check_kernel_ast", "arguments": json.dumps({"code": CLEAN_TRITON_KERNEL})},
+                            "function": {
+                                "name": "check_kernel_ast",
+                                "arguments": json.dumps({"code": CLEAN_TRITON_KERNEL}),
+                            },
                         },
                         {
                             "id": "call_3",
                             "type": "function",
-                            "function": {"name": "submit_kernel", "arguments": json.dumps({"code": CLEAN_TRITON_KERNEL})},
+                            "function": {
+                                "name": "submit_kernel",
+                                "arguments": json.dumps({"code": CLEAN_TRITON_KERNEL}),
+                            },
                         },
                     ]
                 }
@@ -475,13 +509,20 @@ def test_kernelforge_environment_lifecycle_dataset_prep_and_eval(tmp_path: Path,
         "argv",
         [
             "generate_kernelforge_dataset.py",
-            "--train_seed_start", "100",
-            "--train_count", "3",
-            "--eval_seed_start", "900",
-            "--eval_count", "2",
-            "--scale_profile", "small",
-            "--format", "env",
-            "--output_dir", str(out_dir),
+            "--train_seed_start",
+            "100",
+            "--train_count",
+            "3",
+            "--eval_seed_start",
+            "900",
+            "--eval_count",
+            "2",
+            "--scale_profile",
+            "small",
+            "--format",
+            "env",
+            "--output_dir",
+            str(out_dir),
         ],
     )
     generate_dataset_main()
@@ -500,13 +541,39 @@ def test_kernelforge_environment_lifecycle_dataset_prep_and_eval(tmp_path: Path,
 def test_prescriber_portfolio_orthogonality_shared_prefix_and_group_normalization():
     prob = build_op_dag(seed=303, target_arch="SM90", family="online_softcap_kl_reduction", scale_profile="bench")
     base_plan = prob.recommended_plan
-    p0 = StrategistPlan(**{**base_plan.to_dict(), "tile_budget": TileBudget(block_size=512, num_warps=4, num_stages=2), "do_not_specialize_contract": base_plan.do_not_specialize_contract, "layout_family": LayoutFamily.PERSISTENT_ROWSWEEP.value})
-    p1 = StrategistPlan(**{**base_plan.to_dict(), "tile_budget": TileBudget(block_size=1024, num_warps=8, num_stages=2), "do_not_specialize_contract": base_plan.do_not_specialize_contract, "layout_family": LayoutFamily.SPLIT_K_REDUCTION.value})
-    p2 = StrategistPlan(**{**base_plan.to_dict(), "tile_budget": TileBudget(block_m=64, block_n=64, num_warps=4, num_stages=3), "do_not_specialize_contract": base_plan.do_not_specialize_contract, "layout_family": LayoutFamily.L2_SWIZZLE_GROUPED.value})
+    p0 = StrategistPlan(
+        **{
+            **base_plan.to_dict(),
+            "tile_budget": TileBudget(block_size=512, num_warps=4, num_stages=2),
+            "do_not_specialize_contract": base_plan.do_not_specialize_contract,
+            "layout_family": LayoutFamily.PERSISTENT_ROWSWEEP.value,
+        }
+    )
+    p1 = StrategistPlan(
+        **{
+            **base_plan.to_dict(),
+            "tile_budget": TileBudget(block_size=1024, num_warps=8, num_stages=2),
+            "do_not_specialize_contract": base_plan.do_not_specialize_contract,
+            "layout_family": LayoutFamily.SPLIT_K_REDUCTION.value,
+        }
+    )
+    p2 = StrategistPlan(
+        **{
+            **base_plan.to_dict(),
+            "tile_budget": TileBudget(block_m=64, block_n=64, num_warps=4, num_stages=3),
+            "do_not_specialize_contract": base_plan.do_not_specialize_contract,
+            "layout_family": LayoutFamily.L2_SWIZZLE_GROUPED.value,
+        }
+    )
 
     good_portfolio = StrategistPortfolio(problem_id=prob.problem_id, target_hardware="SM90", plans=[p0, p1, p2])
     val_ok = validate_strategist_portfolio(good_portfolio.to_json(), expected_k=3)
-    assert val_ok.valid and val_ok.distinct_layout_count == 3 and val_ok.diversity_ratio == 1.0 and val_ok.elapsed_ms < 25.0
+    assert (
+        val_ok.valid
+        and val_ok.distinct_layout_count == 3
+        and val_ok.diversity_ratio == 1.0
+        and val_ok.elapsed_ms < 25.0
+    )
 
     dup_portfolio = StrategistPortfolio(problem_id=prob.problem_id, target_hardware="SM90", plans=[p0, p0, p2])
     val_dup = validate_strategist_portfolio(dup_portfolio, expected_k=3)
@@ -516,8 +583,28 @@ def test_prescriber_portfolio_orthogonality_shared_prefix_and_group_normalizatio
     assert len(prefix) > 2000  # clears L_P >= 512 token shared-prefix threshold
     swarm_xml = format_privileged_swarm_table(
         [
-            {"worker_id": "t0_plan_0_c0", "layout_family": "persistent_rowsweep", "ast_passed": True, "correctness_passed": True, "speedup_vs_compile": 1.6, "reward": 1.9, "bottleneck_regime": "healthy", "n_regs": 48, "n_spills": 0},
-            {"worker_id": "t0_NULL_PLAN_c6", "layout_family": NULL_PLAN_ID, "ast_passed": True, "correctness_passed": True, "speedup_vs_compile": 1.2, "reward": 1.5, "bottleneck_regime": "healthy", "n_regs": 48, "n_spills": 0},
+            {
+                "worker_id": "t0_plan_0_c0",
+                "layout_family": "persistent_rowsweep",
+                "ast_passed": True,
+                "correctness_passed": True,
+                "speedup_vs_compile": 1.6,
+                "reward": 1.9,
+                "bottleneck_regime": "healthy",
+                "n_regs": 48,
+                "n_spills": 0,
+            },
+            {
+                "worker_id": "t0_NULL_PLAN_c6",
+                "layout_family": NULL_PLAN_ID,
+                "ast_passed": True,
+                "correctness_passed": True,
+                "speedup_vs_compile": 1.2,
+                "reward": 1.5,
+                "bottleneck_regime": "healthy",
+                "n_regs": 48,
+                "n_spills": 0,
+            },
         ],
         target_arch="SM90",
         problem_id=prob.problem_id,
@@ -549,17 +636,42 @@ def test_prescriber_portfolio_orthogonality_shared_prefix_and_group_normalizatio
 def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset():
     prob = build_op_dag(seed=404, target_arch="SM89", family="online_softcap_kl_reduction", scale_profile="small")
     bp = prob.recommended_plan
-    p0 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=512, num_warps=4, num_stages=2), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.PERSISTENT_ROWSWEEP.value})
-    p1 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=1024, num_warps=8, num_stages=2), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.SPLIT_K_REDUCTION.value})
-    p2 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=256, num_warps=4, num_stages=3), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.BLOCK_2D_TILED.value})
+    p0 = StrategistPlan(
+        **{
+            **bp.to_dict(),
+            "tile_budget": TileBudget(block_size=512, num_warps=4, num_stages=2),
+            "do_not_specialize_contract": bp.do_not_specialize_contract,
+            "layout_family": LayoutFamily.PERSISTENT_ROWSWEEP.value,
+        }
+    )
+    p1 = StrategistPlan(
+        **{
+            **bp.to_dict(),
+            "tile_budget": TileBudget(block_size=1024, num_warps=8, num_stages=2),
+            "do_not_specialize_contract": bp.do_not_specialize_contract,
+            "layout_family": LayoutFamily.SPLIT_K_REDUCTION.value,
+        }
+    )
+    p2 = StrategistPlan(
+        **{
+            **bp.to_dict(),
+            "tile_budget": TileBudget(block_size=256, num_warps=4, num_stages=3),
+            "do_not_specialize_contract": bp.do_not_specialize_contract,
+            "layout_family": LayoutFamily.BLOCK_2D_TILED.value,
+        }
+    )
     portfolio = StrategistPortfolio(problem_id=prob.problem_id, target_hardware="SM89", plans=[p0, p1, p2])
 
-    code_plan0_fast = CLEAN_TRITON_KERNEL                                                # 0.08 ms (beats compile 0.15 ms)
-    code_plan0_mid = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=3072")         # 0.12 ms (beats compile 0.15 ms)
-    code_plan1_slow = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=512")         # 0.19 ms (passes, slower than compile)
-    code_plan2_fail = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=256")         # parity fail
-    code_null_mid = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=2048")          # 0.16 ms (passes, R_bar_null < p0 yet > p1!)
-    code_turn1_fix = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=4096")         # 0.06 ms (fastest Turn-1 uplift!)
+    code_plan0_fast = CLEAN_TRITON_KERNEL  # 0.08 ms (beats compile 0.15 ms)
+    code_plan0_mid = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=3072")  # 0.12 ms (beats compile 0.15 ms)
+    code_plan1_slow = CLEAN_TRITON_KERNEL.replace(
+        "BLOCK_V=1024", "BLOCK_V=512"
+    )  # 0.19 ms (passes, slower than compile)
+    code_plan2_fail = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=256")  # parity fail
+    code_null_mid = CLEAN_TRITON_KERNEL.replace(
+        "BLOCK_V=1024", "BLOCK_V=2048"
+    )  # 0.16 ms (passes, R_bar_null < p0 yet > p1!)
+    code_turn1_fix = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=4096")  # 0.06 ms (fastest Turn-1 uplift!)
 
     def _verifier(payload: dict) -> dict:
         cand = payload["raw_candidate_code"]
@@ -578,7 +690,9 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
         return {
             "ast_passed": True,
             "correctness_passed": corr,
-            "case_reports": [{"case": "nominal", "passed": corr, "max_abs": 0.0 if corr else 0.5, "rel_l2": 0.0 if corr else 0.2}],
+            "case_reports": [
+                {"case": "nominal", "passed": corr, "max_abs": 0.0 if corr else 0.5, "rel_l2": 0.0 if corr else 0.2}
+            ],
             "candidate_timing": {"median_ms": cand_ms},
             "compile_timing": {"median_ms": 0.15},
             "eager_timing": {"median_ms": 1.00},
@@ -592,7 +706,9 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
         # (a) k=3 + NULL_PLAN, n=3 (12 Turn-0 Coders), mean-return LOO, non-canceling m_presc & m_coder,
         #     and top-2 distinct parents (distinct slot + AST + reward) x 2 Turn-1 coders Delta R refinement
         # ------------------------------------------------------------------
-        collector = PrescriberCoderCollector(env)  # verifies locked defaults: k=3, n=3, turn1_branches=2, turn1_coders_per_parent=2
+        collector = PrescriberCoderCollector(
+            env
+        )  # verifies locked defaults: k=3, n=3, turn1_branches=2, turn1_coders_per_parent=2
         assert (
             collector.num_plans == 3
             and collector.coders_per_slot == 3
@@ -650,7 +766,11 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
         t1_coders = [c for c in batch.coders if c.turn == 1]
         assert len(t0_presc) == 1 and len(t1_presc) == 2 and len(t0_coders) == 12 and len(t1_coders) == 4
         # Turn-0 Prescriber emits ONE portfolio row preserving exact raw completion & full portfolio JSON array.
-        assert t0_presc[0].completion == raw_t0_portfolio_comp and t0_presc[0].raw_json_valid and not t0_presc[0].was_repaired_fallback
+        assert (
+            t0_presc[0].completion == raw_t0_portfolio_comp
+            and t0_presc[0].raw_json_valid
+            and not t0_presc[0].was_repaired_fallback
+        )
         assert len(json.loads(t0_presc[0].plan_json)) == 3
 
         # Turn-0 Prescriber raw_reward = max_i mean_child_R_i, advantage = max(0, portfolio_best_r - R_bar_null)
@@ -690,7 +810,9 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
 
         # Turn-0 Coder gate (adv > 0 and correctness_passed) & Turn-1 Coder gate (delta_r > 0 or reward > r_compile)
         assert batch.compile_baseline_reward == pytest.approx(
-            compile_baseline_reward(prob.to_dict(), {"compile_timing": {"median_ms": 0.15}, "eager_timing": {"median_ms": 1.0}}),
+            compile_baseline_reward(
+                prob.to_dict(), {"compile_timing": {"median_ms": 0.15}, "eager_timing": {"median_ms": 1.0}}
+            ),
             abs=1e-5,
         )
         assert all(
@@ -739,14 +861,18 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
             ),
         )
         t1_tie_presc = [p for p in batch_tie_t1.prescribers if p.turn == 1]
-        assert t1_tie_presc[0].raw_reward < t1_tie_presc[1].raw_reward  # Delta R differs cleanly across distinct parents!
+        assert (
+            t1_tie_presc[0].raw_reward < t1_tie_presc[1].raw_reward
+        )  # Delta R differs cleanly across distinct parents!
         assert t1_tie_presc[1].advantage > 0.0 and t1_tie_presc[1].sdpg_gate == 1
 
         # Strict w_prescriber == 0.25, w_coder == 1.0 + per-(problem_id, role, turn) LOO groups + prefix sharing
         assert all(p.loss_weight == PRESCRIBER_LOSS_WEIGHT == 0.25 for p in batch.prescribers)
         assert all(c.loss_weight == CODER_LOSS_WEIGHT == 1.0 for c in batch.coders)
         for group_objs in (t0_presc, t1_presc, t0_coders, t1_coders):
-            assert {o.norm_group for o in group_objs} == {(prob.problem_id, group_objs[0].norm_group[1], group_objs[0].turn)}
+            assert {o.norm_group for o in group_objs} == {
+                (prob.problem_id, group_objs[0].norm_group[1], group_objs[0].turn)
+            }
         for loo_objs in (t1_presc, t0_coders):
             assert sum(o.advantage for o in loo_objs) == pytest.approx(0.0, abs=1e-4)
 
@@ -754,7 +880,9 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
         batched = collector.collect_batch(
             [prob, prob],
             prescriber_generate_fn=lambda prompts: [
-                f"```json\n{portfolio.to_json(indent=None)}\n```" if "[TURN: 0]" in p else f"```json\n{p0.to_json(indent=None)}\n```"
+                f"```json\n{portfolio.to_json(indent=None)}\n```"
+                if "[TURN: 0]" in p
+                else f"```json\n{p0.to_json(indent=None)}\n```"
                 for p in prompts
             ],
             coder_generate_fn=lambda prompts: [
@@ -770,7 +898,10 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
 
         train_rows = batch.to_training_rows()
         assert len(train_rows) == 19  # 1 t0_presc portfolio + 2 t1_presc + 12 t0_coders + 4 t1_coders
-        assert all(r["student_prompt"].startswith(batch.shared_prefix) and r["teacher_prompt"].startswith(batch.shared_prefix) for r in train_rows)
+        assert all(
+            r["student_prompt"].startswith(batch.shared_prefix) and r["teacher_prompt"].startswith(batch.shared_prefix)
+            for r in train_rows
+        )
 
         # ------------------------------------------------------------------
         # (b) num_plans=0: Pure Single-Agent Markovian Reset SDPG special case (top-2 distinct parents)
@@ -807,7 +938,13 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
         # Verify callers can still explicitly pass turn1_coders_per_parent=1
         sa_idx = 0
         sa_collector_1 = PrescriberCoderCollector(
-            env, num_plans=0, coders_per_slot=3, include_null_plan=True, enable_turn1=True, turn1_branches=2, turn1_coders_per_parent=1
+            env,
+            num_plans=0,
+            coders_per_slot=3,
+            include_null_plan=True,
+            enable_turn1=True,
+            turn1_branches=2,
+            turn1_coders_per_parent=1,
         )
         sa_batch_1 = sa_collector_1.collect(prob, prescriber_generate_fn=None, coder_generate_fn=_sa_coder_gen)
         assert len(sa_batch_1.coders) == 5  # 3 Turn-0 + 2 Turn-1
@@ -823,7 +960,11 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
                 else (
                     f"```python\n{code_plan0_fast}\n```"
                     if "persistent_rowsweep" in p
-                    else (f"```python\n{code_plan2_fail}\n```" if "block_2d_tiled" in p else f"```python\n{code_null_mid}\n```")
+                    else (
+                        f"```python\n{code_plan2_fail}\n```"
+                        if "block_2d_tiled" in p
+                        else f"```python\n{code_null_mid}\n```"
+                    )
                 )
                 for p in prompts
             ]
@@ -831,7 +972,13 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
         oneshot_sum, _ = evaluate_prescriber_coder_mode(env, rows, mode="oneshot", generate_fn=_eval_gen, num_plans=3)
         trajs_out: list[dict] = []
         oneshot_sa_sum, _ = evaluate_prescriber_coder_mode(
-            env, rows, mode="oneshot", generate_fn=_eval_gen, num_plans=0, prompt_batch_size=2, trajectories_out=trajs_out
+            env,
+            rows,
+            mode="oneshot",
+            generate_fn=_eval_gen,
+            num_plans=0,
+            prompt_batch_size=2,
+            trajectories_out=trajs_out,
         )
         swarm_sum, _ = evaluate_prescriber_coder_mode(env, rows, mode="swarm", generate_fn=_eval_gen, num_plans=3)
         sa_sum, _ = evaluate_prescriber_coder_mode(env, rows, mode="swarm", generate_fn=_eval_gen, num_plans=0)
@@ -846,7 +993,13 @@ def test_prescriber_coder_sdpg_null_plan_counterfactual_weights_and_turn1_reset(
 
         sd_rows, offline_t, sd_stats = batches_to_self_distill_rows(
             [batch],
-            {(batch.coders[0].student_prompt, batch.coders[0].completion): ("think_0", batch.coders[0].completion, "")},
+            {
+                (batch.coders[0].student_prompt, batch.coders[0].completion): (
+                    "think_0",
+                    batch.coders[0].completion,
+                    "",
+                )
+            },
             num_plans=3,
         )
         assert sd_stats["problems"] == 1 and len(offline_t) == len(batch.coders)
@@ -893,7 +1046,9 @@ def test_inkling_raw_parser_and_kernelbench_roofline_estimator():
     _, clipped = parse_inkling_raw_completion("<|message_model|><|content_thinking|>partial code")
     assert "partial code" in clipped
 
-    shapes, mb, fl = _estimate_kb_roofline("batch_size = 1024\nin_features = 4096\nout_features = 2048\n", "grouped_gemm_epilogue")
+    shapes, mb, fl = _estimate_kb_roofline(
+        "batch_size = 1024\nin_features = 4096\nout_features = 2048\n", "grouped_gemm_epilogue"
+    )
     assert shapes["batch_size"] == 1024 and mb > 0 and fl > 0
 
     torch.manual_seed(0)
@@ -903,12 +1058,18 @@ def test_inkling_raw_parser_and_kernelbench_roofline_estimator():
     assert (w_proj @ vk).abs().max().item() < 1e-5
 
     # Lenient Prescriber JSON parsing preserves schema enforcement while rescuing minor wrapper/missing-field formats.
-    sloppy_portfolio = json.dumps({
-        "plans": [
-            {"layout_family": "persistent_rowsweep", "tile_budget": {"BLOCK_M": 64, "num_warps": 4}, "notes": "fast"},
-            {"layout_family": "split-k reduction", "uses_tl_dot": True, "tile_budget": {"block_m": 32}},
-        ]
-    })
+    sloppy_portfolio = json.dumps(
+        {
+            "plans": [
+                {
+                    "layout_family": "persistent_rowsweep",
+                    "tile_budget": {"BLOCK_M": 64, "num_warps": 4},
+                    "notes": "fast",
+                },
+                {"layout_family": "split-k reduction", "uses_tl_dot": True, "tile_budget": {"block_m": 32}},
+            ]
+        }
+    )
     parsed_plans, is_valid, errs = parse_strategist_portfolio_lenient(
         sloppy_portfolio, expected_k=2, default_problem_id="dag_p1", default_target_hardware="SM90"
     )
@@ -957,9 +1118,13 @@ def test_inkling_raw_parser_and_kernelbench_roofline_estimator():
         def generate(self, input_ids, attention_mask=None, max_new_tokens=16, **kwargs):
             bsz = input_ids.size(0)
             if 91 not in input_ids[0].tolist():
-                tail = torch.cat([torch.full((bsz, 1), 30, dtype=torch.long), torch.full((bsz, 3), 31, dtype=torch.long)], dim=1)
+                tail = torch.cat(
+                    [torch.full((bsz, 1), 30, dtype=torch.long), torch.full((bsz, 3), 31, dtype=torch.long)], dim=1
+                )
             else:
-                tail = torch.cat([torch.full((bsz, 3), 32, dtype=torch.long), torch.full((bsz, 1), 2, dtype=torch.long)], dim=1)
+                tail = torch.cat(
+                    [torch.full((bsz, 3), 32, dtype=torch.long), torch.full((bsz, 1), 2, dtype=torch.long)], dim=1
+                )
             return torch.cat([input_ids, tail], dim=1)
 
     lgen = LocalInklingGenerator(
@@ -982,14 +1147,35 @@ def test_inkling_raw_parser_and_kernelbench_roofline_estimator():
 def test_turn0_prescriber_completion_preservation_and_fallback_repair_gating():
     prob = build_op_dag(seed=505, target_arch="SM90", family="online_softcap_kl_reduction", scale_profile="small")
     bp = prob.recommended_plan
-    p0 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=512, num_warps=4, num_stages=2), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.PERSISTENT_ROWSWEEP.value})
-    p1 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=1024, num_warps=8, num_stages=2), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.SPLIT_K_REDUCTION.value})
-    p2 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=256, num_warps=4, num_stages=3), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.BLOCK_2D_TILED.value})
+    p0 = StrategistPlan(
+        **{
+            **bp.to_dict(),
+            "tile_budget": TileBudget(block_size=512, num_warps=4, num_stages=2),
+            "do_not_specialize_contract": bp.do_not_specialize_contract,
+            "layout_family": LayoutFamily.PERSISTENT_ROWSWEEP.value,
+        }
+    )
+    p1 = StrategistPlan(
+        **{
+            **bp.to_dict(),
+            "tile_budget": TileBudget(block_size=1024, num_warps=8, num_stages=2),
+            "do_not_specialize_contract": bp.do_not_specialize_contract,
+            "layout_family": LayoutFamily.SPLIT_K_REDUCTION.value,
+        }
+    )
+    p2 = StrategistPlan(
+        **{
+            **bp.to_dict(),
+            "tile_budget": TileBudget(block_size=256, num_warps=4, num_stages=3),
+            "do_not_specialize_contract": bp.do_not_specialize_contract,
+            "layout_family": LayoutFamily.BLOCK_2D_TILED.value,
+        }
+    )
 
     compact_array = json.dumps([p0.to_dict(), p1.to_dict(), p2.to_dict()], separators=(",", ":"))
     raw_array_comp = f"```json\n{compact_array}\n```"
-    truncated_array_comp = f"```json\n[{p0.to_json(indent=None)},{p1.to_json(indent=None)},{{\"layout_family\":\"block_2d"
-    stub_fallback_comp = "```json\n[{\"notes\":\"a\"},{\"notes\":\"b\"},{\"notes\":\"c\"}]\n```"
+    truncated_array_comp = f'```json\n[{p0.to_json(indent=None)},{p1.to_json(indent=None)},{{"layout_family":"block_2d'
+    stub_fallback_comp = '```json\n[{"notes":"a"},{"notes":"b"},{"notes":"c"}]\n```'
 
     _, ok_full = extract_json_payload_with_status(raw_array_comp)
     _, ok_trunc = extract_json_payload_with_status(truncated_array_comp)
@@ -1047,14 +1233,17 @@ def test_turn0_prescriber_completion_preservation_and_fallback_repair_gating():
         )
         t0_trunc = [p for p in b_trunc.prescribers if p.turn == 0]
         assert t0_trunc and all(p.completion == truncated_array_comp for p in t0_trunc)
-        assert all(p.raw_json_valid is False and p.was_repaired_fallback is True and p.sdpg_gate == 0 for p in t0_trunc)
+        assert all(
+            p.raw_json_valid is False and p.was_repaired_fallback is True and p.sdpg_gate == 0 for p in t0_trunc
+        )
 
         # (3) Generic fallback-repaired stub JSON -> was_repaired_fallback=True, sdpg_gate=0
         b_stub = collector.collect(
             prob,
             prescriber_generate_fn=lambda prompts: [stub_fallback_comp for _ in prompts],
             coder_generate_fn=lambda prompts: [
-                f"```python\n{code_fast if 'plan_0' in p or 'persistent_rowsweep' in p else code_crash}\n```" for p in prompts
+                f"```python\n{code_fast if 'plan_0' in p or 'persistent_rowsweep' in p else code_crash}\n```"
+                for p in prompts
             ],
         )
         assert all(p.was_repaired_fallback is True and p.sdpg_gate == 0 for p in b_stub.prescribers)
@@ -1078,9 +1267,30 @@ def test_turn0_prescriber_completion_preservation_and_fallback_repair_gating():
 def test_turn1_topology_zygote_diag_distinct_parents_and_delta_r_loo():
     prob = build_op_dag(seed=606, target_arch="SM89", family="online_softcap_kl_reduction", scale_profile="small")
     bp = prob.recommended_plan
-    p0 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=512, num_warps=4, num_stages=2), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.PERSISTENT_ROWSWEEP.value})
-    p1 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=1024, num_warps=8, num_stages=2), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.SPLIT_K_REDUCTION.value})
-    p2 = StrategistPlan(**{**bp.to_dict(), "tile_budget": TileBudget(block_size=256, num_warps=4, num_stages=3), "do_not_specialize_contract": bp.do_not_specialize_contract, "layout_family": LayoutFamily.BLOCK_2D_TILED.value})
+    p0 = StrategistPlan(
+        **{
+            **bp.to_dict(),
+            "tile_budget": TileBudget(block_size=512, num_warps=4, num_stages=2),
+            "do_not_specialize_contract": bp.do_not_specialize_contract,
+            "layout_family": LayoutFamily.PERSISTENT_ROWSWEEP.value,
+        }
+    )
+    p1 = StrategistPlan(
+        **{
+            **bp.to_dict(),
+            "tile_budget": TileBudget(block_size=1024, num_warps=8, num_stages=2),
+            "do_not_specialize_contract": bp.do_not_specialize_contract,
+            "layout_family": LayoutFamily.SPLIT_K_REDUCTION.value,
+        }
+    )
+    p2 = StrategistPlan(
+        **{
+            **bp.to_dict(),
+            "tile_budget": TileBudget(block_size=256, num_warps=4, num_stages=3),
+            "do_not_specialize_contract": bp.do_not_specialize_contract,
+            "layout_family": LayoutFamily.BLOCK_2D_TILED.value,
+        }
+    )
 
     # Normalized AST hash ignores comments and whitespace differences
     code_a = CLEAN_TRITON_KERNEL
@@ -1115,9 +1325,9 @@ def test_turn1_topology_zygote_diag_distinct_parents_and_delta_r_loo():
     cands = [
         _mk_coder("c0", "plan_0", code_a, 2.0),
         _mk_coder("c1", "plan_1", code_a_comment, 1.9),  # duplicate AST hash -> must skip
-        _mk_coder("c2", "plan_0", code_b, 1.8),          # same slot as c0 -> deferred behind distinct slot
-        _mk_coder("c3", "plan_1", code_b, 2.0),          # same reward as c0 -> deferred behind distinct reward
-        _mk_coder("c4", "plan_2", code_c, 1.5),          # distinct slot + AST + reward -> MUST BE PICKED!
+        _mk_coder("c2", "plan_0", code_b, 1.8),  # same slot as c0 -> deferred behind distinct slot
+        _mk_coder("c3", "plan_1", code_b, 2.0),  # same reward as c0 -> deferred behind distinct reward
+        _mk_coder("c4", "plan_2", code_c, 1.5),  # distinct slot + AST + reward -> MUST BE PICKED!
     ]
     picked = _select_top_distinct_parents(cands, k=2)
     assert [p.coder_id for p in picked] == ["c0", "c4"]
@@ -1144,13 +1354,17 @@ def test_turn1_topology_zygote_diag_distinct_parents_and_delta_r_loo():
                 "candidate_timing": {"median_ms": 0.20},
                 "compile_timing": {"median_ms": 0.15},
                 "eager_timing": {"median_ms": 1.00},
-                "kernels_metadata": [{"kernel_name": "_k", "n_regs": 40, "n_spills": 0, "ptx": {"vec4_load_ratio": 1.0}}],
+                "kernels_metadata": [
+                    {"kernel_name": "_k", "n_regs": 40, "n_spills": 0, "ptx": {"vec4_load_ratio": 1.0}}
+                ],
             }
         return {"ast_passed": True, "correctness_passed": False, "crashed": True, "candidate_timing": None}
 
     env = KernelForgeEnvironment(target_arch="SM89", verifier_fn=_ver_broken)
     try:
-        collector = PrescriberCoderCollector(env, num_plans=3, coders_per_slot=1, enable_turn1=True, turn1_branches=2, turn1_coders_per_parent=2)
+        collector = PrescriberCoderCollector(
+            env, num_plans=3, coders_per_slot=1, enable_turn1=True, turn1_branches=2, turn1_coders_per_parent=2
+        )
         arr_comp = f"```json\n{json.dumps([p0.to_dict(), p1.to_dict(), p2.to_dict()], separators=(',', ':'))}\n```"
         t1_seen_prompts: list[str] = []
 
@@ -1206,20 +1420,91 @@ def test_piecewise_roofline_reward_monotonicity_speedups_and_exact_bhw():
     common = {"min_bytes_moved": 16 * 1024 * 1024, "flops": 64_000_000, "target_arch": "SM90"}
 
     # Failure / incorrect tiers are strictly <= 0.0
-    r_ast = compute_roofline_reward(ast_passed=False, correctness_passed=False, candidate_ms=None, compile_ms=0.20, eager_ms=1.0, **common)
-    r_crash = compute_roofline_reward(ast_passed=True, correctness_passed=False, crashed_or_timed_out=True, candidate_ms=None, compile_ms=0.20, eager_ms=1.0, **common)
-    r_nan = compute_roofline_reward(ast_passed=True, correctness_passed=False, has_nan_or_inf=True, candidate_ms=0.10, compile_ms=0.20, eager_ms=1.0, **common)
-    r_parity = compute_roofline_reward(ast_passed=True, correctness_passed=False, has_nan_or_inf=False, candidate_ms=0.10, compile_ms=0.20, eager_ms=1.0, **common)
+    r_ast = compute_roofline_reward(
+        ast_passed=False, correctness_passed=False, candidate_ms=None, compile_ms=0.20, eager_ms=1.0, **common
+    )
+    r_crash = compute_roofline_reward(
+        ast_passed=True,
+        correctness_passed=False,
+        crashed_or_timed_out=True,
+        candidate_ms=None,
+        compile_ms=0.20,
+        eager_ms=1.0,
+        **common,
+    )
+    r_nan = compute_roofline_reward(
+        ast_passed=True,
+        correctness_passed=False,
+        has_nan_or_inf=True,
+        candidate_ms=0.10,
+        compile_ms=0.20,
+        eager_ms=1.0,
+        **common,
+    )
+    r_parity = compute_roofline_reward(
+        ast_passed=True,
+        correctness_passed=False,
+        has_nan_or_inf=False,
+        candidate_ms=0.10,
+        compile_ms=0.20,
+        eager_ms=1.0,
+        **common,
+    )
     assert r_ast.reward == -1.0
     assert r_crash.reward == -0.5
     assert r_ast.reward < r_crash.reward < r_nan.reward < r_parity.reward <= 0.0
 
     # Passing piecewise monotonicity across (s_eager, s_compile) regimes
-    r_sub_eager = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=2.0, compile_ms=0.20, eager_ms=1.0, n_spills=2, has_v4_ld=False, **common)
-    r_beat_eager = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.40, compile_ms=0.20, eager_ms=1.0, n_spills=2, has_v4_ld=False, **common)
-    r_fast_1_0 = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.20, compile_ms=0.20, eager_ms=1.0, n_spills=2, has_v4_ld=False, **common)
-    r_fast_1_2 = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.16, compile_ms=0.20, eager_ms=1.0, n_spills=2, has_v4_ld=False, **common)
-    r_fast_1_5 = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.12, compile_ms=0.20, eager_ms=1.0, n_spills=2, has_v4_ld=False, **common)
+    r_sub_eager = compute_roofline_reward(
+        ast_passed=True,
+        correctness_passed=True,
+        candidate_ms=2.0,
+        compile_ms=0.20,
+        eager_ms=1.0,
+        n_spills=2,
+        has_v4_ld=False,
+        **common,
+    )
+    r_beat_eager = compute_roofline_reward(
+        ast_passed=True,
+        correctness_passed=True,
+        candidate_ms=0.40,
+        compile_ms=0.20,
+        eager_ms=1.0,
+        n_spills=2,
+        has_v4_ld=False,
+        **common,
+    )
+    r_fast_1_0 = compute_roofline_reward(
+        ast_passed=True,
+        correctness_passed=True,
+        candidate_ms=0.20,
+        compile_ms=0.20,
+        eager_ms=1.0,
+        n_spills=2,
+        has_v4_ld=False,
+        **common,
+    )
+    r_fast_1_2 = compute_roofline_reward(
+        ast_passed=True,
+        correctness_passed=True,
+        candidate_ms=0.16,
+        compile_ms=0.20,
+        eager_ms=1.0,
+        n_spills=2,
+        has_v4_ld=False,
+        **common,
+    )
+    r_fast_1_5 = compute_roofline_reward(
+        ast_passed=True,
+        correctness_passed=True,
+        candidate_ms=0.12,
+        compile_ms=0.20,
+        eager_ms=1.0,
+        n_spills=2,
+        has_v4_ld=False,
+        **common,
+    )
 
     assert 0.0 < r_sub_eager.reward < r_beat_eager.reward < r_fast_1_0.reward < r_fast_1_2.reward < r_fast_1_5.reward
     assert not r_beat_eager.fast_1_0 and r_fast_1_0.fast_1_0 and r_fast_1_2.fast_1_2 and r_fast_1_5.fast_1_5
@@ -1227,14 +1512,59 @@ def test_piecewise_roofline_reward_monotonicity_speedups_and_exact_bhw():
     assert r_fast_1_5.speedup_vs_eager == pytest.approx(1.0 / 0.12, abs=1e-3)
 
     # s_eager independently raises reward when s_compile is held fixed
-    r_low_eager = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.25, compile_ms=0.20, eager_ms=0.20, n_spills=0, has_v4_ld=False, **common)
-    r_high_eager = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.25, compile_ms=0.20, eager_ms=2.00, n_spills=0, has_v4_ld=False, **common)
+    r_low_eager = compute_roofline_reward(
+        ast_passed=True,
+        correctness_passed=True,
+        candidate_ms=0.25,
+        compile_ms=0.20,
+        eager_ms=0.20,
+        n_spills=0,
+        has_v4_ld=False,
+        **common,
+    )
+    r_high_eager = compute_roofline_reward(
+        ast_passed=True,
+        correctness_passed=True,
+        candidate_ms=0.25,
+        compile_ms=0.20,
+        eager_ms=2.00,
+        n_spills=0,
+        has_v4_ld=False,
+        **common,
+    )
     assert r_high_eager.reward > r_low_eager.reward
 
     # Exact hardware tie-breaker B_hw = 0.10 * 1[n_spills == 0] + 0.05 * 1[has_v4_ld]
-    r_spill_nov4 = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.16, compile_ms=0.20, eager_ms=1.0, n_spills=3, has_v4_ld=False, **common)
-    r_nospill_nov4 = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.16, compile_ms=0.20, eager_ms=1.0, n_spills=0, has_v4_ld=False, **common)
-    r_nospill_v4 = compute_roofline_reward(ast_passed=True, correctness_passed=True, candidate_ms=0.16, compile_ms=0.20, eager_ms=1.0, n_spills=0, has_v4_ld=True, **common)
+    r_spill_nov4 = compute_roofline_reward(
+        ast_passed=True,
+        correctness_passed=True,
+        candidate_ms=0.16,
+        compile_ms=0.20,
+        eager_ms=1.0,
+        n_spills=3,
+        has_v4_ld=False,
+        **common,
+    )
+    r_nospill_nov4 = compute_roofline_reward(
+        ast_passed=True,
+        correctness_passed=True,
+        candidate_ms=0.16,
+        compile_ms=0.20,
+        eager_ms=1.0,
+        n_spills=0,
+        has_v4_ld=False,
+        **common,
+    )
+    r_nospill_v4 = compute_roofline_reward(
+        ast_passed=True,
+        correctness_passed=True,
+        candidate_ms=0.16,
+        compile_ms=0.20,
+        eager_ms=1.0,
+        n_spills=0,
+        has_v4_ld=True,
+        **common,
+    )
     assert r_nospill_nov4.reward - r_spill_nov4.reward == pytest.approx(0.10, abs=1e-4)
     assert r_nospill_v4.reward - r_nospill_nov4.reward == pytest.approx(0.05, abs=1e-4)
     assert r_nospill_v4.reward - r_spill_nov4.reward == pytest.approx(0.15, abs=1e-4)
@@ -1286,7 +1616,9 @@ def test_ultra_lean_turn0_prescriber_schema_token_budget_and_non_clamping():
     raw_compact = json.dumps(lean_plans, separators=(",", ":"))
     # Conservative 2.5 chars/token upper bound for JSON punctuation -> still strictly <= 380 tokens!
     est_tokens_upper = len(raw_compact) / 2.5
-    assert est_tokens_upper <= 380, f"Compact 3-plan JSON too long: {len(raw_compact)} chars (~{est_tokens_upper:.1f} tok)"
+    assert est_tokens_upper <= 380, (
+        f"Compact 3-plan JSON too long: {len(raw_compact)} chars (~{est_tokens_upper:.1f} tok)"
+    )
 
     raw_fenced = f"```json\n{raw_compact}\n```"
     payload, raw_ok = extract_json_payload_with_status(raw_fenced)
@@ -1335,7 +1667,9 @@ def test_iter3_non_dot_block_k_normalization_prompts_and_turn1_rescue_gate():
 
     # 1. Prescriber Turn-0/Turn-1 & Coder prompt physics directives
     t0_prompt = format_prescriber_turn0_prompt(prefix, num_plans=3)
-    t1_prompt = format_prescriber_turn1_prompt(prefix, CLEAN_TRITON_KERNEL, "<zygote_diag_60tok>ok</zygote_diag_60tok>")
+    t1_prompt = format_prescriber_turn1_prompt(
+        prefix, CLEAN_TRITON_KERNEL, "<zygote_diag_60tok>ok</zygote_diag_60tok>"
+    )
     for pp in (t0_prompt, t1_prompt):
         assert "BLOCK_M * BLOCK_N <= 4096" in pp
         assert "Omit `BLOCK_K` for non-GEMM / conv-tap loops" in pp
@@ -1385,11 +1719,11 @@ def test_iter3_non_dot_block_k_normalization_prompts_and_turn1_rescue_gate():
     assert res_dot.valid is False and any("block_k=5" in e for e in res_dot.errors)
 
     # 3. Turn-0 sub-compile positive-advantage gate + Turn-1 >r_compile rescue gate (1.203x under 1.235x parent).
-    code_parent_fast = CLEAN_TRITON_KERNEL                                             # 1.235x (0.1215 ms vs 0.15 ms)
-    code_parent_sub = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=512")       # 0.85x  (0.1765 ms vs 0.15 ms)
-    code_t0_fail = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=256")          # parity fail
-    code_t1_rescue = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=2048")       # 1.203x (0.1247 ms vs 0.15 ms)
-    code_t1_crash = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=128")         # runtime crash
+    code_parent_fast = CLEAN_TRITON_KERNEL  # 1.235x (0.1215 ms vs 0.15 ms)
+    code_parent_sub = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=512")  # 0.85x  (0.1765 ms vs 0.15 ms)
+    code_t0_fail = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=256")  # parity fail
+    code_t1_rescue = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=2048")  # 1.203x (0.1247 ms vs 0.15 ms)
+    code_t1_crash = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=128")  # runtime crash
 
     def _verifier(payload: dict) -> dict:
         cand = payload["raw_candidate_code"]
@@ -1507,9 +1841,8 @@ def test_iter4_triton3x_api_contract_ast_gate_and_diag0_hints():
     res_sig = validate_kernel_ast(good_sigmoid_tanh, target_arch="SM90")
     assert res_sig.passed and not res_sig.violations
 
-    good_libdevice = (
-        "from triton.language.extra.cuda import libdevice\n"
-        + CLEAN_TRITON_KERNEL.replace("x + y", "libdevice.tanh(x) + y")
+    good_libdevice = "from triton.language.extra.cuda import libdevice\n" + CLEAN_TRITON_KERNEL.replace(
+        "x + y", "libdevice.tanh(x) + y"
     )
     res_lib = validate_kernel_ast(good_libdevice, target_arch="SM90")
     assert res_lib.passed and not res_lib.violations
@@ -1519,7 +1852,9 @@ def test_iter4_triton3x_api_contract_ast_gate_and_diag0_hints():
     assert res_extra.passed and not res_extra.violations
 
     # 4. Actionable 1-line AST hint flows cleanly into Turn-1 Diag_0 (max_chars=200) without truncation
-    env = KernelForgeEnvironment(target_arch="SM90", verifier_fn=lambda _: {"ast_passed": True, "correctness_passed": True})
+    env = KernelForgeEnvironment(
+        target_arch="SM90", verifier_fn=lambda _: {"ast_passed": True, "correctness_passed": True}
+    )
     try:
         ver_tanh = env.verify_source_for_spec(prob.to_dict(), bad_tl_tanh)
         assert ver_tanh["ast_passed"] is False

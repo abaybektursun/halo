@@ -104,12 +104,7 @@ def test_pre_ast_gate_rejects_syntax_banned_import_and_hbm_cheat_without_exec(
     sentinel = tmp_path / "should_never_be_written.txt"
 
     # (a) Banned import with top-level side effect must fail Tier 0 before any exec
-    malicious_import_code = (
-        f"import os\n"
-        f"open({str(sentinel)!r}, 'w').write('EXECUTED')\n"
-        f"class ModelNew:\n"
-        f"    pass\n"
-    )
+    malicious_import_code = f"import os\nopen({str(sentinel)!r}, 'w').write('EXECUTED')\nclass ModelNew:\n    pass\n"
     ok_imp, patch_imp = _tiered_eval_pre_ast_gate(malicious_import_code, target_arch="SM90", max_tier=2)
     assert ok_imp is False
     assert patch_imp["passed"] is False

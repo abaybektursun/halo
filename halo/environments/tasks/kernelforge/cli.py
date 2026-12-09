@@ -128,9 +128,7 @@ class MAPElitesArchive:
             and a.saved_hbm_bytes >= b.saved_hbm_bytes
         )
         gt_any = (
-            a.speedup_geo > b.speedup_geo
-            or a.speedup_min > b.speedup_min
-            or a.saved_hbm_bytes > b.saved_hbm_bytes
+            a.speedup_geo > b.speedup_geo or a.speedup_min > b.speedup_min or a.saved_hbm_bytes > b.saved_hbm_bytes
         )
         return ge_all and gt_any
 
@@ -241,9 +239,7 @@ class EfficiencyLedger:
         self.gpu_usd = round((gpu_active_s / 3600.0) * self.gpu_hourly_usd, 6)
         self.total_usd = round(self.api_usd + self.gpu_usd, 6)
         cands_per_min = (
-            round(self.candidates_evaluated / (self.total_wall_s / 60.0), 3)
-            if self.total_wall_s > 1e-6
-            else 0.0
+            round(self.candidates_evaluated / (self.total_wall_s / 60.0), 3) if self.total_wall_s > 1e-6 else 0.0
         )
         out = asdict(self)
         out["candidates_per_min"] = cands_per_min
@@ -573,9 +569,7 @@ def run_optimize_request(
     seed = int(request_data.get("seed", 0))
     budget = dict(request_data.get("budget", {}))
     eff_annotated_path = (
-        annotated_jsonl_path
-        if annotated_jsonl_path is not None
-        else request_data.get("annotated_jsonl_path")
+        annotated_jsonl_path if annotated_jsonl_path is not None else request_data.get("annotated_jsonl_path")
     )
     eff_dataset_split = str(request_data.get("dataset_split", dataset_split) or dataset_split)
     traj_store = OptimizationTrajectoryStore(eff_annotated_path) if eff_annotated_path else None
@@ -602,11 +596,7 @@ def run_optimize_request(
         if compiled_ref_mode is None
         else compiled_ref_mode
     )
-    eff_diff_mode = str(
-        request_data.get("diff_mode", "differentiable_fb")
-        if diff_mode is None
-        else diff_mode
-    )
+    eff_diff_mode = str(request_data.get("diff_mode", "differentiable_fb") if diff_mode is None else diff_mode)
     eff_doc_boundary_arg = request_data.get("doc_boundary_arg") or spec.doc_boundary_arg
     doc_seq_dim = int(request_data.get("doc_seq_dim", 1))
 
@@ -786,9 +776,7 @@ def run_optimize_request(
             cand_ms_raw = t2_raw.get("cand_median_ms")
             compile_ms_raw = t2_raw.get("baseline_median_ms")
             spd_compile = float(t2_raw.get("speedup_vs_baseline", 1.0)) if ver["passed"] else 0.0
-            cand_hbm_bytes = int(
-                t2_raw.get("cand_hbm_bytes", (t2_raw.get("hbm") or {}).get("saved_hbm_bytes", 0))
-            )
+            cand_hbm_bytes = int(t2_raw.get("cand_hbm_bytes", (t2_raw.get("hbm") or {}).get("saved_hbm_bytes", 0)))
             eff_ref_hbm_bytes = ref_hbm_bytes if ref_hbm_bytes > 0 else int(t2_raw.get("ref_hbm_bytes", 0) or 0)
             if eff_ref_hbm_bytes > 0:
                 hbm_saved_bytes_val = max(0, eff_ref_hbm_bytes - cand_hbm_bytes)
@@ -848,7 +836,9 @@ def run_optimize_request(
                     api_wait_s=round(float(cand_entry.get("api_wait_s", 0.0)), 4),
                     local_decode_s=round(float(cand_entry.get("decode_s", 0.0)), 4),
                     verify_s=round(ver_s, 4),
-                    gpu_usd=round(((float(cand_entry.get("decode_s", 0.0)) + ver_s) / 3600.0) * ledger.gpu_hourly_usd, 6),
+                    gpu_usd=round(
+                        ((float(cand_entry.get("decode_s", 0.0)) + ver_s) / 3600.0) * ledger.gpu_hourly_usd, 6
+                    ),
                     elapsed_wall_s=round(time.perf_counter() - t_wall0, 4),
                 )
 

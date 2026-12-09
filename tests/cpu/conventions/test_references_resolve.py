@@ -55,6 +55,32 @@ _NOT_REFERENCES = {
     },
     # A page the release check plants in its scratch copy of the docs.
     "tests/cpu/config/test_release_version_in_sync.py": {"human-docs/planted.md"},
+    # Synthetic scratch-repo test paths materialized inside isolated eval sandboxes.
+    "scripts/environments/evaluation/agentic_eval_suite.py": {
+        "tests/test_cache.py",
+        "tests/test_config.py",
+        "tests/test_intervals.py",
+        "tests/test_layout.py",
+        "tests/test_limiter.py",
+        "tests/test_math_ops.py",
+        "tests/test_planner.py",
+        "tests/test_ringbuf.py",
+        "tests/test_scheduler.py",
+        "tests/test_stats_agg.py",
+        "tests/test_triton_lint.py",
+        "tests/test_wal.py",
+    },
+    "scripts/environments/evaluation/gpu_repo_eval_suite.py": {
+        "tests/benchmarks",
+        "tests/test_dev_conv.py",
+        "tests/test_dev_glu.py",
+        "tests/test_dev_hc.py",
+        "tests/test_dev_moe.py",
+        "tests/test_dev_router.py",
+    },
+    "tests/cpu/environments/test_gpu_repo_eval_suite.py": {"tests/test_dev_glu.py"},
+    # JSONL output schema tag, not a Python module path.
+    "scripts/environments/evaluation/run_agentic_eval.py": {"halo.agentic_eval.v1"},
 }
 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)

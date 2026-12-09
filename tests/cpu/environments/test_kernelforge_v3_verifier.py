@@ -76,6 +76,7 @@ def _exact_fp64_parity_metrics(c: torch.Tensor, r: torch.Tensor) -> tuple[float,
 
 def test_chunked_check_tensor_parity_exactness_and_zero_fp64_alloc(monkeypatch):
     """Verify check_tensor_parity avoids full-tensor fp64 allocations and matches exact norms across chunking."""
+
     # Forbid any call to Tensor.double() during check_tensor_parity.
     def _forbid_double(self, *args, **kwargs):
         raise AssertionError("check_tensor_parity must NEVER allocate fp64 tensor copies via .double()")
@@ -139,6 +140,7 @@ def test_chunked_check_tensor_parity_exactness_and_zero_fp64_alloc(monkeypatch):
 
 def test_iter_five_verified_cases_streams_lazily_on_cpu():
     """Verify 5-case generator streams cases one at a time and handles both dynamic and fixed-batch models."""
+
     class _DynamicMod(torch.nn.Module):
         def forward(self, x):
             return x * 2.0
@@ -304,8 +306,7 @@ def test_fp32_tl_dot_ieee_contract_in_shared_prefix():
     prefix = build_prescriber_coder_prefix(prob)
     assert "[SECTION-3 TRITON INVARIANT CONTRACT]" in prefix
     assert (
-        "For fp32 tl.dot(a, b), ALWAYS pass input_precision='ieee' "
-        "(default TF32 drifts beyond fp32 parity tolerance)."
+        "For fp32 tl.dot(a, b), ALWAYS pass input_precision='ieee' (default TF32 drifts beyond fp32 parity tolerance)."
     ) in prefix
 
 
@@ -331,7 +332,11 @@ def test_op_dag_seed_diversity_fp32_mix_and_zero_train_eval_overlap():
         return (p.family, params_no_split, p.dtype)
 
     def _shape_only_key(p):
-        dim_keys = {k: v for k, v in p.shape_params.items() if k in ("B", "V", "S", "D", "K", "M", "H", "N_tok", "n_segs", "H_q", "N")}
+        dim_keys = {
+            k: v
+            for k, v in p.shape_params.items()
+            if k in ("B", "V", "S", "D", "K", "M", "H", "N_tok", "n_segs", "H_q", "N")
+        }
         return (p.family, tuple(sorted(dim_keys.items())))
 
     train_problems = [build_op_dag(seed=s, target_arch="SM90", scale_profile="bench") for s in range(1000, 1600)]
@@ -351,8 +356,12 @@ def test_op_dag_seed_diversity_fp32_mix_and_zero_train_eval_overlap():
 
     # 3. Explicit split="train" vs split="eval" on identical seed is structurally disjoint & runs cleanly on CPU
     for fam in DAG_FAMILIES:
-        p_tr = build_op_dag(seed=42, target_arch="SM89", family=fam, dtype="float32", scale_profile="small", split="train")
-        p_ev = build_op_dag(seed=42, target_arch="SM89", family=fam, dtype="float32", scale_profile="small", split="eval")
+        p_tr = build_op_dag(
+            seed=42, target_arch="SM89", family=fam, dtype="float32", scale_profile="small", split="train"
+        )
+        p_ev = build_op_dag(
+            seed=42, target_arch="SM89", family=fam, dtype="float32", scale_profile="small", split="eval"
+        )
         assert _shape_only_key(p_tr) != _shape_only_key(p_ev)
         assert validate_strategist_plan(p_tr.recommended_plan).valid
         assert validate_strategist_plan(p_ev.recommended_plan).valid

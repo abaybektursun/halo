@@ -72,7 +72,9 @@ def test_1a_inkling2_loop_skips_prefix_cache_and_runs_teacher_before_student(
     monkeypatch: pytest.MonkeyPatch, chunked: bool
 ) -> None:
     apply_inkling2_patches()
-    monkeypatch.setattr(DistributedOnlineGRPOTrainer, "_compute_loss", lambda *a, **k: torch.tensor(0.0), raising=False)
+    monkeypatch.setattr(
+        DistributedOnlineGRPOTrainer, "_compute_loss", lambda *a, **k: torch.tensor(0.0), raising=False
+    )
 
     torch.manual_seed(7)
     model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).train()
@@ -122,14 +124,20 @@ def test_1a_inkling2_loop_skips_prefix_cache_and_runs_teacher_before_student(
     vocab = model.config.get_text_config().vocab_size
     shared = [3, 4, 5, 6, 7, 8]
     s_rows = [shared + [10 % vocab, 11 % vocab, 2], shared + [12 % vocab, 13 % vocab, 14 % vocab, 2]]
-    t_rows = [shared + [15 % vocab, 10 % vocab, 11 % vocab, 2], shared + [16 % vocab, 17 % vocab, 12 % vocab, 13 % vocab, 14 % vocab, 2]]
+    t_rows = [
+        shared + [15 % vocab, 10 % vocab, 11 % vocab, 2],
+        shared + [16 % vocab, 17 % vocab, 12 % vocab, 13 % vocab, 14 % vocab, 2],
+    ]
     w_s = max(len(r) for r in s_rows)
     w_t = max(len(r) for r in t_rows)
     batch = {
         "input_ids": torch.tensor([r + [0] * (w_s - len(r)) for r in s_rows]),
         "attention_mask": torch.tensor([[1] * len(r) + [0] * (w_s - len(r)) for r in s_rows]),
         "labels": torch.tensor(
-            [[LABEL_IGNORE_INDEX] * len(shared) + r[len(shared) :] + [LABEL_IGNORE_INDEX] * (w_s - len(r)) for r in s_rows]
+            [
+                [LABEL_IGNORE_INDEX] * len(shared) + r[len(shared) :] + [LABEL_IGNORE_INDEX] * (w_s - len(r))
+                for r in s_rows
+            ]
         ),
         "teacher_input_ids": torch.tensor([r + [0] * (w_t - len(r)) for r in t_rows]),
         "teacher_attention_mask": torch.tensor([[1] * len(r) + [0] * (w_t - len(r)) for r in t_rows]),
@@ -245,7 +253,12 @@ def test_1b_compaction_triggers_on_static_compile_overflow_and_periodic_stop_par
 
         def decode(self, ids, skip_special_tokens=False) -> str:
             toks = ids.tolist() if hasattr(ids, "tolist") else list(ids)
-            specials = {ct_id: "<|content_text|>", end_msg_id: "<|end_message|>", msg_model_id: "<|message_model|>", eos_id: "<|eos|>"}
+            specials = {
+                ct_id: "<|content_text|>",
+                end_msg_id: "<|end_message|>",
+                msg_model_id: "<|message_model|>",
+                eos_id: "<|eos|>",
+            }
             return " ".join(specials.get(int(t), f"t{int(t)}") for t in toks)
 
     model = _ScriptedCausalModel()
@@ -310,9 +323,7 @@ def test_1b_merged_lora_for_rollout_bit_exact_restore_zero_bf16_drift() -> None:
                 p.normal_(mean=0.0, std=2.5)
 
     orig_weights = {
-        name: p.detach().clone()
-        for name, p in peft_model.named_parameters()
-        if "base_layer.weight" in name
+        name: p.detach().clone() for name, p in peft_model.named_parameters() if "base_layer.weight" in name
     }
     assert orig_weights
 
@@ -569,7 +580,9 @@ def test_1c_ref_rows_cross_epoch_cache_and_zero_redundant_chunked_ref_ce(tmp_pat
 
     peft_model.train()
     loss_ep1 = t_chunked.compute_loss(peft_model, {k: v.clone() for k, v in batch_ep1.items()})
-    assert ref_ce_calls[0] == 0, "Fused ProjectedTarget(returns_cross_entropy=True) must skip redundant _chunked_ref_ce"
+    assert ref_ce_calls[0] == 0, (
+        "Fused ProjectedTarget(returns_cross_entropy=True) must skip redundant _chunked_ref_ce"
+    )
     assert t_chunked._ref_forwards_executed == 1
     assert t_chunked._ref_forwards_cached == 0
 
@@ -595,11 +608,21 @@ def test_1d_persistent_baseline_cache_hit_miss_and_key_isolation(tmp_path: Path)
     ref_a = "class Model:\n    pass\n"
     ref_b = "class Model:\n    x = 1\n"
 
-    k_a_sm90_bf16 = make_persistent_baseline_key(reference_code=ref_a, target_arch="SM90", dtype="bf16", allow_tf32=True)
-    k_a_sm90_fp32 = make_persistent_baseline_key(reference_code=ref_a, target_arch="SM90", dtype="fp32", allow_tf32=True)
-    k_a_sm90_notf32 = make_persistent_baseline_key(reference_code=ref_a, target_arch="SM90", dtype="bf16", allow_tf32=False)
-    k_a_sm100_bf16 = make_persistent_baseline_key(reference_code=ref_a, target_arch="SM100", dtype="bf16", allow_tf32=True)
-    k_b_sm90_bf16 = make_persistent_baseline_key(reference_code=ref_b, target_arch="SM90", dtype="bf16", allow_tf32=True)
+    k_a_sm90_bf16 = make_persistent_baseline_key(
+        reference_code=ref_a, target_arch="SM90", dtype="bf16", allow_tf32=True
+    )
+    k_a_sm90_fp32 = make_persistent_baseline_key(
+        reference_code=ref_a, target_arch="SM90", dtype="fp32", allow_tf32=True
+    )
+    k_a_sm90_notf32 = make_persistent_baseline_key(
+        reference_code=ref_a, target_arch="SM90", dtype="bf16", allow_tf32=False
+    )
+    k_a_sm100_bf16 = make_persistent_baseline_key(
+        reference_code=ref_a, target_arch="SM100", dtype="bf16", allow_tf32=True
+    )
+    k_b_sm90_bf16 = make_persistent_baseline_key(
+        reference_code=ref_b, target_arch="SM90", dtype="bf16", allow_tf32=True
+    )
     assert len({k_a_sm90_bf16, k_a_sm90_fp32, k_a_sm90_notf32, k_a_sm100_bf16, k_b_sm90_bf16}) == 5
 
     assert cache.get(k_a_sm90_bf16) is None

@@ -399,9 +399,7 @@ def _compute_group_factorial(
                 c_rl.get("geomean_speedup_vs_halo_default_passing"),
                 5,
             ),
-            "beat_halo_default_rate": _diff(
-                p_rl.get("beat_halo_default_rate"), c_rl.get("beat_halo_default_rate"), 4
-            ),
+            "beat_halo_default_rate": _diff(p_rl.get("beat_halo_default_rate"), c_rl.get("beat_halo_default_rate"), 4),
             "geomean_refinement_gain_vs_r0": _diff(
                 p_rl.get("geomean_refinement_gain_vs_r0"), c_rl.get("geomean_refinement_gain_vs_r0"), 5
             ),
@@ -1066,7 +1064,10 @@ def format_factorial_2x3_markdown(factorial_summary: Mapping[str, Any]) -> str:
         cells = cohort.get("cells") if isinstance(cohort.get("cells"), Mapping) else {}
         for cell_key, _ in arm_slots:
             cell = cells.get(cell_key)
-            if isinstance(cell, Mapping) and _get_float(cell, "effective_geomean_speedup_vs_halo_best_all") is not None:
+            if (
+                isinstance(cell, Mapping)
+                and _get_float(cell, "effective_geomean_speedup_vs_halo_best_all") is not None
+            ):
                 has_halo_best = True
                 break
         if has_halo_best:

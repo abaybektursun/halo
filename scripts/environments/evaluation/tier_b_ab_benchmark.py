@@ -981,13 +981,12 @@ def _real_sdpo_worker(payload_path: Path) -> int:
 
     from halo.model_loading.finalization import finalize_loaded_model  # noqa: PLC0415
     from halo.model_loading.model_preparation import (  # noqa: PLC0415
-        apply_family_patches,
+        resolve_and_patch_attn_implementation,
         resolve_auto_model_class,
         resolve_build_config,
     )
     from halo.models.attention.backend_setup import ensure_cudnn_sdpa_off_on_affected_hopper  # noqa: PLC0415
     from halo.models.attention.gpt_oss_sinks import SinksPolicy  # noqa: PLC0415
-    from halo.models.attention.selection import resolve_attn_implementation  # noqa: PLC0415
     from halo.trainers.distillation.divergences import (  # noqa: PLC0415
         token_divergence,
         unnormalized_kl_loss,
@@ -1000,8 +999,7 @@ def _real_sdpo_worker(payload_path: Path) -> int:
 
     ensure_cudnn_sdpa_off_on_affected_hopper()
     build_cfg = resolve_build_config(cfg["model_id"], revision=cfg.get("model_revision"), trust_remote_code=False)
-    resolved_attn = resolve_attn_implementation(build_cfg, None, torch.bfloat16, sinks_policy=SinksPolicy.LIVE)
-    build_attn = apply_family_patches(build_cfg, resolved_attn)
+    build_attn = resolve_and_patch_attn_implementation(build_cfg, None, torch.bfloat16, sinks_policy=SinksPolicy.LIVE)
     model_cls = resolve_auto_model_class(build_cfg)
 
     load_kwargs: dict[str, Any] = {

@@ -296,3 +296,7 @@ def test_svd_gauge_rotation_and_rebalance_fp32_exact() -> None:
     b_bal, a_bal, tel_bal = rebalance_svd_gauge(b, a, cast_bf16=False)
     assert b_bal.dtype == torch.float32 and a_bal.dtype == torch.float32
     assert tel_bal["fp32_delta_max_abs_rel"] < 1e-5
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

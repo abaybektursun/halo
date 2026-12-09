@@ -7,11 +7,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 import torch
 import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
+from torch.nn.attention.flex_attention import flex_attention
 from transformers import CompileConfig, Inkling2LoopForCausalLM, Inkling2LoopTextConfig, LogitsProcessorList
 
 from halo.kernels.block_attn_residual import (
@@ -21,6 +23,7 @@ from halo.kernels.block_attn_residual import (
 )
 from halo.kernels.fused_glu import SoftcappedSwiGLUCombine
 from halo.kernels.message_gate import fused_dual_rmsnorm_cat, fused_tanh_gate_mix
+from halo.models.attention import inkling2_relative_flex as relative_flex_kernel
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, register_inkling2_relative_flex
 from halo.models.families.inkling2 import (
     _CONCAT_GATE_CACHE_ATTR,
@@ -234,7 +237,10 @@ def test_inkling2_relative_flex_decode_fullgraph_zero_graph_breaks() -> None:
     compile_cfg = CompileConfig(backend="eager", fullgraph=True)
     compile_cfg._compile_all_devices = True
 
-    with torch.inference_mode():
+    # Rectangular StaticCache prefill (1 < Q <= KV) dispatches to inkling2_relative_flex, whose
+    # AuxRequest(lse=True) is rejected by Inductor on CPU; route _compiled_flex through aot_eager off CUDA.
+    cpu_flex = torch.compile(flex_attention, dynamic=True, backend="aot_eager")
+    with mock.patch.object(relative_flex_kernel, "_compiled_flex", cpu_flex), torch.inference_mode():
         out_flex_compiled = model.generate(
             input_ids=inp,
             attention_mask=mask,

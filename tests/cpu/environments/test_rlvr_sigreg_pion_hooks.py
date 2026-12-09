@@ -421,3 +421,7 @@ def test_install_bakeoff_hooks_and_real_bakeoff_targets(tmp_path: Path) -> None:
     handle.uninstall()
     assert mock_mod.build_bakeoff_optimizer is orig_opt_fn
     assert _MockTrainer.compute_loss is orig_cl_fn
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

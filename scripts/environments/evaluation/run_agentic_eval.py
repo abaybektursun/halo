@@ -324,9 +324,7 @@ def _classify_kf_tool_result(tool_name: str, content: str) -> tuple[bool | None,
         if text.startswith("{"):
             try:
                 payload = json.loads(text)
-                if isinstance(payload, Mapping) and (
-                    "correctness_passed" in payload or "ast_passed" in payload
-                ):
+                if isinstance(payload, Mapping) and ("correctness_passed" in payload or "ast_passed" in payload):
                     ok = _is_ver_passed(payload)
                     return ok, _extract_ver_speedup(payload) if ok else 0.0
             except Exception:
@@ -435,9 +433,7 @@ def extract_episode_telemetry(
             result_text = (tmsg.content or "") if tmsg is not None else ""
 
             is_unknown_or_refused = (
-                (call_id in refused_ids)
-                or result_text.startswith("Error: Unknown tool")
-                or (not syntax_ok)
+                (call_id in refused_ids) or result_text.startswith("Error: Unknown tool") or (not syntax_ok)
             )
             if is_unknown_or_refused:
                 malformed_tool_calls += 1
@@ -670,9 +666,7 @@ def _make_inprocess_request_turn_for_tools(
     accepts_tools = "tools" in sig.parameters or has_var_kw
     accepts_session = "session_id" in sig.parameters or has_var_kw
 
-    async def _request(
-        messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort
-    ) -> TurnGeneration:
+    async def _request(messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort) -> TurnGeneration:
         kwargs: dict[str, Any] = {}
         if accepts_tools:
             kwargs["tools"] = tools
@@ -702,9 +696,7 @@ def _make_openai_request_turn_for_tools(
     *,
     session_id: str | None = None,
 ) -> Callable[[list[dict[str, Any]], RolloutConfig, EpisodeEffort], Awaitable[TurnGeneration]]:
-    async def _request(
-        messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort
-    ) -> TurnGeneration:
+    async def _request(messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort) -> TurnGeneration:
         extra_body = dict(generation_control_fields(config, effort.level))
         if session_id:
             extra_body["session_id"] = session_id
@@ -795,9 +787,7 @@ def _make_swe_dry_run_request_turn(
     primary_file = next(iter(gold_files.keys()), next(iter(starter_files.keys()), ""))
     turn_counter = {"n": 0}
 
-    async def _request(
-        messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort
-    ) -> TurnGeneration:
+    async def _request(messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort) -> TurnGeneration:
         t = turn_counter["n"]
         turn_counter["n"] += 1
 
@@ -1007,15 +997,13 @@ def make_kf_dry_run_verifier() -> Callable[[dict[str, Any]], dict[str, Any]]:
     return _verify
 
 
-def _make_kf_dry_run_request_turn() -> (
-    Callable[[list[dict[str, Any]], RolloutConfig, EpisodeEffort], Awaitable[TurnGeneration]]
-):
+def _make_kf_dry_run_request_turn() -> Callable[
+    [list[dict[str, Any]], RolloutConfig, EpisodeEffort], Awaitable[TurnGeneration]
+]:
     """Deterministic 4-turn KernelForge agent: check_kernel_ast(fail) -> profile(fail) -> profile(pass) -> submit."""
     turn_counter = {"n": 0}
 
-    async def _request(
-        messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort
-    ) -> TurnGeneration:
+    async def _request(messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort) -> TurnGeneration:
         t = turn_counter["n"]
         turn_counter["n"] += 1
 
@@ -1207,9 +1195,7 @@ def _make_kf_lh_dry_run_request_turn(
     v2_code = _build_dry_lh_kernel_code(version="v2", island_idx=island_idx)
     turn_counter = {"n": 0}
 
-    async def _request(
-        messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort
-    ) -> TurnGeneration:
+    async def _request(messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort) -> TurnGeneration:
         t = turn_counter["n"]
         turn_counter["n"] += 1
 
@@ -1358,9 +1344,7 @@ def _make_gpu_repo_dry_run_request_turn(
     verify_cmd = f"{sys.executable} -m unittest discover -s tests -v"
     turn_counter = {"n": 0}
 
-    async def _request(
-        messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort
-    ) -> TurnGeneration:
+    async def _request(messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort) -> TurnGeneration:
         t = turn_counter["n"]
         turn_counter["n"] += 1
 
@@ -1446,7 +1430,9 @@ def _make_gpu_repo_dry_run_request_turn(
                     "function": {
                         "name": "finish_task",
                         "arguments": json.dumps(
-                            {"summary": "Implemented fused Triton kernels, preserved CPU fallback, and verified tests."}
+                            {
+                                "summary": "Implemented fused Triton kernels, preserved CPU fallback, and verified tests."
+                            }
                         ),
                     },
                 }
@@ -1532,7 +1518,9 @@ async def _run_swe_track(
                     "task": task,
                     "task_id": task_id,
                     "bucket": bucket,
-                    "initial_files": _extract_swe_task_attr(task, "initial_files", "starter_files", "files", default={}),
+                    "initial_files": _extract_swe_task_attr(
+                        task, "initial_files", "starter_files", "files", default={}
+                    ),
                     "hidden_test_script": _extract_swe_task_attr(
                         task, "hidden_test_script", "hidden_tests", "test_code", default=""
                     ),
@@ -2065,7 +2053,9 @@ async def _run_kernelforge_lh_track(
                 _prompt_tokens_sideband: list[int] = prompt_tokens_sideband,
                 _session_ids_used: list[str] = session_ids_used,
             ) -> Any:
-                sess_id = f"kernelforge_lh:{_task_id}:{island_id}" if getattr(args, "enable_prefix_cache", False) else None
+                sess_id = (
+                    f"kernelforge_lh:{_task_id}:{island_id}" if getattr(args, "enable_prefix_cache", False) else None
+                )
                 if sess_id:
                     _session_ids_used.append(sess_id)
                 if args.backend == "dry-run":
@@ -2139,8 +2129,10 @@ async def _run_kernelforge_lh_track(
                 )
             elapsed_s = time.perf_counter() - t0
 
-            if inprocess_backend is not None and session_ids_used and callable(
-                getattr(inprocess_backend, "clear_session_cache", None)
+            if (
+                inprocess_backend is not None
+                and session_ids_used
+                and callable(getattr(inprocess_backend, "clear_session_cache", None))
             ):
                 for sid in session_ids_used:
                     with contextlib.suppress(Exception):
@@ -2158,8 +2150,7 @@ async def _run_kernelforge_lh_track(
             passed = bool(ep_res.passed)
             eff_spd = float(ep_res.speedup_vs_compile or 0.0)
             self_repaired = bool(
-                (r0_gain > 1e-6)
-                or (passed and any(not bool(ev.get("passed", False)) for ev in ep_res.anytime_events))
+                (r0_gain > 1e-6) or (passed and any(not bool(ev.get("passed", False)) for ev in ep_res.anytime_events))
             )
 
             record: dict[str, Any] = {
@@ -2306,8 +2297,10 @@ async def _run_gpu_repo_track(
                 keep_lost=lambda _exc: True,
             )
             elapsed_s = time.perf_counter() - t0
-            if inprocess_backend is not None and session_id and callable(
-                getattr(inprocess_backend, "clear_session_cache", None)
+            if (
+                inprocess_backend is not None
+                and session_id
+                and callable(getattr(inprocess_backend, "clear_session_cache", None))
             ):
                 with contextlib.suppress(Exception):
                     inprocess_backend.clear_session_cache(session_id)
@@ -2481,9 +2474,7 @@ def _summarize_slice(
     passed_count = sum(1 for r in records if bool(r.get("passed", False)))
     completed_count = sum(1 for r in records if bool(r.get("completed", False)))
     invalid_count = sum(1 for r in records if bool(r.get("invalid", False)))
-    cutoff_count = sum(
-        1 for r in records if bool(r.get("truncated", False)) or (not bool(r.get("completed", False)))
-    )
+    cutoff_count = sum(1 for r in records if bool(r.get("truncated", False)) or (not bool(r.get("completed", False))))
     mean_reward = statistics.mean(float(r.get("reward", 0.0) or 0.0) for r in records)
     mean_turns = statistics.mean(float(r.get("num_turns", 0) or 0) for r in records)
     mean_elapsed_s = statistics.mean(float(r.get("elapsed_s", 0.0) or 0.0) for r in records)
@@ -2948,14 +2939,10 @@ def _compare_paired_slice(
         "delta_mean_turns": round(champ_s["mean_turns"] - base_s["mean_turns"], 4),
         "base_read_before_write_rate": base_s["read_before_write_rate"],
         "champion_read_before_write_rate": champ_s["read_before_write_rate"],
-        "delta_read_before_write_rate": round(
-            champ_s["read_before_write_rate"] - base_s["read_before_write_rate"], 6
-        ),
+        "delta_read_before_write_rate": round(champ_s["read_before_write_rate"] - base_s["read_before_write_rate"], 6),
         "base_ran_verification_rate": base_s["ran_verification_rate"],
         "champion_ran_verification_rate": champ_s["ran_verification_rate"],
-        "delta_ran_verification_rate": round(
-            champ_s["ran_verification_rate"] - base_s["ran_verification_rate"], 6
-        ),
+        "delta_ran_verification_rate": round(champ_s["ran_verification_rate"] - base_s["ran_verification_rate"], 6),
         "base_cutoff_rate": base_s["cutoff_rate"],
         "champion_cutoff_rate": champ_s["cutoff_rate"],
         "delta_cutoff_rate": round(champ_s["cutoff_rate"] - base_s["cutoff_rate"], 6),
@@ -3378,7 +3365,9 @@ def _run_compare_mode(args: argparse.Namespace) -> dict[str, Any]:
     base_path = args.compare_base_json or (args.compare[0] if args.compare else None)
     champ_path = args.compare_champion_json or (args.compare[1] if args.compare else None)
     if not base_path or not champ_path:
-        raise ValueError("Both --compare-base-json and --compare-champion-json (or --compare BASE CHAMP) are required.")
+        raise ValueError(
+            "Both --compare-base-json and --compare-champion-json (or --compare BASE CHAMP) are required."
+        )
     base_report = json.loads(Path(base_path).read_text(encoding="utf-8"))
     champ_report = json.loads(Path(champ_path).read_text(encoding="utf-8"))
     comparison = compare_agentic_reports(base_report, champ_report)

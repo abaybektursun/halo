@@ -25,7 +25,7 @@ from typing import Any
 import pytest
 
 from halo.env import data_path
-from halo.environments.tasks.kernelforge.environment import validate_kernel_ast
+from halo.environments.tasks.kernelforge.search_space import validate_kernel_ast
 from halo.environments.tasks.kernelforge.standalone_guards import repair_standalone_triton3_and_shmem
 from halo.environments.tasks.kernelforge.triton_lowering import (
     apply_function_patch,
@@ -42,12 +42,12 @@ from scripts.environments.evaluation.benchmark_frontier_vs_kernelforge import (
     _eval_passed_tier0_ast,
     _extract_target_def_signatures,
     _list_surgical_patch_targets,
-    build_halo_unfused_targets,
     build_halobench_prompts,
     compute_effective_surgical_max_tokens,
     parse_args,
     run_halobench_3arm,
 )
+from scripts.environments.evaluation.halobench_targets import build_halo_unfused_targets
 
 # ---------------------------------------------------------------------------
 # Part 1: Tandem v3.1 Tests

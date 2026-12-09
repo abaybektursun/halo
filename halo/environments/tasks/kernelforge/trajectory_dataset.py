@@ -56,9 +56,7 @@ _CANONICAL_HALOBENCH_TARGET_PARTS: tuple[tuple[str, ...], ...] = (
     ("inkling2", "ep", "topk", "router"),
     ("online", "vocab", "tiled", "opd", "kl"),
 )
-CANONICAL_HALOBENCH_TARGET_IDS: tuple[str, ...] = tuple(
-    "_".join(parts) for parts in _CANONICAL_HALOBENCH_TARGET_PARTS
-)
+CANONICAL_HALOBENCH_TARGET_IDS: tuple[str, ...] = tuple("_".join(parts) for parts in _CANONICAL_HALOBENCH_TARGET_PARTS)
 _CANONICAL_HALOBENCH_TARGET_ID_SET: frozenset[str] = frozenset(CANONICAL_HALOBENCH_TARGET_IDS)
 _DAG_SEED_ID_RE = re.compile(r"^(?:dag|oom)_.+_s(\d+)$")
 _REF_SNIPPET_RE = re.compile(r"class Model\(nn\.Module\):.*?(?=\n```|\Z)", re.DOTALL)
@@ -1046,9 +1044,8 @@ def classify_failure_taxonomy(record: AnnotatedTrajectoryRecord) -> str:
     if fb_lower.startswith("frontier_api_error") or record.outcome_tag == "api_error":
         return "api_error"
     if (
-        (not record.within_budget and not record.passed_parity and fb_lower.startswith("over_budget"))
-        or record.outcome_tag == "over_budget"
-    ):
+        not record.within_budget and not record.passed_parity and fb_lower.startswith("over_budget")
+    ) or record.outcome_tag == "over_budget":
         return "over_budget"
 
     raw = record.raw_completion or ""
@@ -1235,7 +1232,11 @@ def _assign_teacher_student_roles(
             bkt = _classify_arm_bucket(rec.arm)
             if not bkt:
                 continue
-            score = float(rec.speedup_vs_compile) if (rec.passed_parity and not rec.abstained and not rec.wc_flagged) else 0.0
+            score = (
+                float(rec.speedup_vs_compile)
+                if (rec.passed_parity and not rec.abstained and not rec.wc_flagged)
+                else 0.0
+            )
             prev = best_by_bucket.get(bkt)
             if prev is None or score > prev:
                 best_by_bucket[bkt] = score
@@ -1247,7 +1248,11 @@ def _assign_teacher_student_roles(
             bkt = _classify_arm_bucket(rec.arm)
             if not bkt:
                 continue
-            score = float(rec.speedup_vs_compile) if (rec.passed_parity and not rec.abstained and not rec.wc_flagged) else 0.0
+            score = (
+                float(rec.speedup_vs_compile)
+                if (rec.passed_parity and not rec.abstained and not rec.wc_flagged)
+                else 0.0
+            )
             role = ""
             if bkt == "frontier":
                 if "student" in best_by_bucket and score > best_by_bucket["student"]:
@@ -1957,7 +1962,9 @@ def _build_cold_start_sft_rows(
     rows: list[dict[str, Any]] = []
     for idx, rec in enumerate(sorted(best_by_key.values(), key=lambda r: (r.target_id, -r.speedup_vs_compile))):
         task_mode = "mode_a" if (rec.parent_seed_code and rec.parent_seed_code.strip()) else "mode_c"
-        sys_prompt = rec.system_prompt.strip() if rec.system_prompt and rec.system_prompt.strip() else KERNELFORGE_SYSTEM_PROMPT
+        sys_prompt = (
+            rec.system_prompt.strip() if rec.system_prompt and rec.system_prompt.strip() else KERNELFORGE_SYSTEM_PROMPT
+        )
         clean_code = rec.candidate_code.strip()
         content_text = f"```python\n{clean_code}\n```"
         asst_msg: dict[str, Any] = {"role": "assistant", "content": content_text}
@@ -2087,7 +2094,11 @@ def _render_dataset_audit_md(
         "",
     ]
 
-    lines.extend(_render_count_table("Quality Tier Distribution (S/A/B/C/D/Q)", dataset_card["quality_tier_counts"], total=total))
+    lines.extend(
+        _render_count_table(
+            "Quality Tier Distribution (S/A/B/C/D/Q)", dataset_card["quality_tier_counts"], total=total
+        )
+    )
 
     lines.extend(
         [

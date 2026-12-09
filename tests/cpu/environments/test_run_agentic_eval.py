@@ -89,7 +89,9 @@ def _sample_episode(
         "valid_tool_calls": valid_tool_calls,
         "malformed_tool_calls": malformed_tool_calls,
         "tool_error_count": malformed_tool_calls,
-        "tool_calls_by_name": {"read_file": valid_tool_calls} if track == "swe" else {"profile_kernel": valid_tool_calls},
+        "tool_calls_by_name": {"read_file": valid_tool_calls}
+        if track == "swe"
+        else {"profile_kernel": valid_tool_calls},
         "read_before_write": read_before_write if track == "swe" else False,
         "ran_verification_tool": ran_verification_tool,
         "self_repaired": self_repaired,
@@ -399,7 +401,10 @@ def test_malformed_tool_call_and_length_cutoff_telemetry() -> None:
                 {
                     "id": "call_0",
                     "type": "function",
-                    "function": {"name": "write_file", "arguments": json.dumps({"path": "app.py", "content": "x = 1\n"})},
+                    "function": {
+                        "name": "write_file",
+                        "arguments": json.dumps({"path": "app.py", "content": "x = 1\n"}),
+                    },
                 },
                 {
                     "id": "call_1",
@@ -448,7 +453,7 @@ def test_malformed_tool_call_and_length_cutoff_telemetry() -> None:
     traj.add_message(Message.tool("Error: Unknown tool 'nonexistent_tool'", "call_2", "nonexistent_tool"))
 
     # Turn 3: raw unparsed tool-call tag in plain text.
-    traj.add_message(Message.assistant("<|call|>run_bash_command{\"command\": \"pytest\"}"))
+    traj.add_message(Message.assistant('<|call|>run_bash_command{"command": "pytest"}'))
 
     turns_meta = [
         {"finish_reason": "tool_calls", "prompt_tokens": 100, "completion_tokens": 40, "elapsed_s": 0.12},
@@ -490,10 +495,7 @@ def test_malformed_tool_call_and_length_cutoff_telemetry() -> None:
 def test_kernelforge_cutoff_separates_best_profiled_from_submitted() -> None:
     """When KernelForge runs out of turns after profiling a passing kernel, best_profiled_passed stays True."""
     ref_code = (
-        "import torch\nimport torch.nn as nn\n"
-        "class Model(nn.Module):\n"
-        "    def forward(self, x):\n"
-        "        return x\n"
+        "import torch\nimport torch.nn as nn\nclass Model(nn.Module):\n    def forward(self, x):\n        return x\n"
     )
     env = _TrackingKernelForgeEnvironment(
         target_arch="SM90",
@@ -849,7 +851,11 @@ def test_runner_halo_conventions() -> None:
     for node in ast.walk(tree):
         if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body:
             first = node.body[0]
-            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
                 docstrings.add(id(first.value))
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
@@ -1016,7 +1022,9 @@ def test_cli_dry_run_kernelforge_lh_single_islands_and_compare_arms(tmp_path: Pa
         annotated = AnnotatedTrajectoryRecord.from_dict(ep)
         assert is_record_eval_holdout(annotated) is True
 
-    single_traj_rows = [json.loads(line) for line in single_traj.read_text(encoding="utf-8").splitlines() if line.strip()]
+    single_traj_rows = [
+        json.loads(line) for line in single_traj.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
     assert len(single_traj_rows) == 2
     assert all(r["is_eval_holdout"] is True and r["dataset_split"] == "eval_holdout" for r in single_traj_rows)
     assert "## Long-Horizon KernelForge Performance" in single_md.read_text(encoding="utf-8")
@@ -1093,8 +1101,9 @@ def test_cli_dry_run_kernelforge_lh_single_islands_and_compare_arms(tmp_path: Pa
     assert set(cmp_data["arms"].keys()) == {"M2_single_ft", "M5_multi_frontier_ft"}
     assert "M5_multi_frontier_ft" in cmp_data["pairwise_vs_baseline"]
     assert cmp_data["pairwise_vs_baseline"]["M5_multi_frontier_ft"]["matched_tasks"] == 2
-    assert cmp_data["arms"]["M5_multi_frontier_ft"]["effective_geomean_speedup_all"] > (
-        cmp_data["arms"]["M2_single_ft"]["effective_geomean_speedup_all"]
+    assert (
+        cmp_data["arms"]["M5_multi_frontier_ft"]["effective_geomean_speedup_all"]
+        > (cmp_data["arms"]["M2_single_ft"]["effective_geomean_speedup_all"])
     )
     cmp_md_text = cmp_arms_md.read_text(encoding="utf-8")
     assert "# Multi-Agent Arm Comparison" in cmp_md_text

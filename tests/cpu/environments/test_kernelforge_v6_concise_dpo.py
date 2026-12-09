@@ -581,9 +581,21 @@ def test_concise_dpo_atomic_preservation_through_energy_is_and_problem_grouped_o
         student_prompt="PREFIX_P2\n[ROLE: CODER]\n[TURN: 0]\nslot=NULL_PLAN",
     )
     raw_hist = {
-        (c_w1.student_prompt, c_w1.completion): ("W" * 200, c_w1.completion, EOS_RAW_TMPL.format(r="W" * 200, c=c_w1.completion)),
-        (c_w2.student_prompt, c_w2.completion): ("W" * 250, c_w2.completion, EOS_RAW_TMPL.format(r="W" * 250, c=c_w2.completion)),
-        (c_l2.student_prompt, c_l2.completion): ("V" * 1300, c_l2.completion, EOS_RAW_TMPL.format(r="V" * 1300, c=c_l2.completion)),
+        (c_w1.student_prompt, c_w1.completion): (
+            "W" * 200,
+            c_w1.completion,
+            EOS_RAW_TMPL.format(r="W" * 200, c=c_w1.completion),
+        ),
+        (c_w2.student_prompt, c_w2.completion): (
+            "W" * 250,
+            c_w2.completion,
+            EOS_RAW_TMPL.format(r="W" * 250, c=c_w2.completion),
+        ),
+        (c_l2.student_prompt, c_l2.completion): (
+            "V" * 1300,
+            c_l2.completion,
+            EOS_RAW_TMPL.format(r="V" * 1300, c=c_l2.completion),
+        ),
     }
     rows, _, stats = batches_to_self_distill_rows(
         [
@@ -599,7 +611,15 @@ def test_concise_dpo_atomic_preservation_through_energy_is_and_problem_grouped_o
 
     # Energy-IS subsampling with 20 low-advantage filler rows: high-advantage concise DPO winners keep their losers!
     fillers = [
-        {"id": f"f_{i}", "problem_id": f"pf_{i}", "role": "coder", "turn": 0, "pair_role": 0, "advantage": 0.01, "confidence": 0.4}
+        {
+            "id": f"f_{i}",
+            "problem_id": f"pf_{i}",
+            "role": "coder",
+            "turn": 0,
+            "pair_role": 0,
+            "advantage": 0.01,
+            "confidence": 0.4,
+        }
         for i in range(20)
     ]
     kept, ei_stats = role_stratified_energy_is_subsample(fillers + rows, keep_frac=0.5, seed=13)
@@ -760,7 +780,9 @@ def test_concise_dpo_zero_extra_forward_and_gradient_direction(tmp_path: Path, u
             peft_grad, collated["input_ids"][1:2], collated["attention_mask"][1:2], collated["labels"][1:2]
         )
         assert lp_w_after > lp_w_before, f"Expected concise winner log-prob to rise: {lp_w_before} -> {lp_w_after}"
-        assert lp_l_after < lp_l_before, f"Expected truncated/verbose loser log-prob to drop: {lp_l_before} -> {lp_l_after}"
+        assert lp_l_after < lp_l_before, (
+            f"Expected truncated/verbose loser log-prob to drop: {lp_l_before} -> {lp_l_after}"
+        )
     finally:
         hook.remove()
 
@@ -779,17 +801,25 @@ def test_conciseness_confidence_multiplier_bonus_and_penalty() -> None:
     # Direct unit boundary verification
     assert _coder_conciseness_multiplier("a" * 680, raw_eos, n_spills=0, forced_think_cap=False) == pytest.approx(1.20)
     assert _coder_conciseness_multiplier("a" * 681, raw_eos, n_spills=0, forced_think_cap=False) == pytest.approx(1.00)
-    assert _coder_conciseness_multiplier("a" * 1200, raw_eos, n_spills=0, forced_think_cap=False) == pytest.approx(1.00)
-    assert _coder_conciseness_multiplier("a" * 1201, raw_eos, n_spills=0, forced_think_cap=False) == pytest.approx(0.75)
+    assert _coder_conciseness_multiplier("a" * 1200, raw_eos, n_spills=0, forced_think_cap=False) == pytest.approx(
+        1.00
+    )
+    assert _coder_conciseness_multiplier("a" * 1201, raw_eos, n_spills=0, forced_think_cap=False) == pytest.approx(
+        0.75
+    )
     assert _coder_conciseness_multiplier("a" * 200, raw_eos, n_spills=1, forced_think_cap=False) == pytest.approx(1.00)
     assert _coder_conciseness_multiplier("a" * 200, raw_eos, n_spills=0, forced_think_cap=True) == pytest.approx(1.00)
-    assert _coder_conciseness_multiplier("a" * 200, raw_no_eos, n_spills=0, forced_think_cap=False) == pytest.approx(1.00)
+    assert _coder_conciseness_multiplier("a" * 200, raw_no_eos, n_spills=0, forced_think_cap=False) == pytest.approx(
+        1.00
+    )
 
     # End-to-end check inside batches_to_self_distill_rows at max 1.60x speed tier (no ceiling clipping!).
     c_concise = _make_coder(coder_id="c_concise", slot_id="plan_0", advantage=0.8, speedup_vs_compile=1.60, n_spills=0)
     c_neutral = _make_coder(coder_id="c_neutral", slot_id="plan_1", advantage=0.8, speedup_vs_compile=1.60, n_spills=0)
     c_verbose = _make_coder(coder_id="c_verbose", slot_id="plan_2", advantage=0.8, speedup_vs_compile=1.60, n_spills=0)
-    c_capped = _make_coder(coder_id="c_capped", slot_id="NULL_PLAN", advantage=0.8, speedup_vs_compile=1.60, n_spills=0)
+    c_capped = _make_coder(
+        coder_id="c_capped", slot_id="NULL_PLAN", advantage=0.8, speedup_vs_compile=1.60, n_spills=0
+    )
 
     raw_hist = {
         (c_concise.student_prompt, c_concise.completion): (
@@ -1003,7 +1033,13 @@ def test_dpo_losers_stripped_from_selected_and_rejected_by_replay_buffer() -> No
     assert buf.add_many(rows_sp) == 1  # only winner admitted, loser rejected!
     loser_fake_pos = {**rows_sp[1], "sft_weight": 1.0, "speedup_vs_compile": 1.50, "pair_role": -2}
     assert buf.add(loser_fake_pos) is False
-    zero_sft_row = {**rows_sp[0], "id": "zero_sft", "problem_id": "dag_fused_rope_qk_norm_scale_s109", "pair_role": 0, "sft_weight": 0.0}
+    zero_sft_row = {
+        **rows_sp[0],
+        "id": "zero_sft",
+        "problem_id": "dag_fused_rope_qk_norm_scale_s109",
+        "pair_role": 0,
+        "sft_weight": 0.0,
+    }
     assert buf.add(zero_sft_row) is False
 
 
@@ -1045,7 +1081,11 @@ def test_dpo_exact_same_prompt_pairing_and_cross_prompt_rejection() -> None:
         completion="```python\nimport triton\n# truncated",
     )
     hist_cross = {
-        (c_w_p0.student_prompt, c_w_p0.completion): ("W" * 200, c_w_p0.completion, EOS_RAW_TMPL.format(r="W" * 200, c=c_w_p0.completion)),
+        (c_w_p0.student_prompt, c_w_p0.completion): (
+            "W" * 200,
+            c_w_p0.completion,
+            EOS_RAW_TMPL.format(r="W" * 200, c=c_w_p0.completion),
+        ),
     }
     _, _, stats_cross_c = batches_to_self_distill_rows(
         [_make_batch("dag_fused_rope_qk_norm_scale_s111", [c_w_p0, c_trunc_null])],
@@ -1378,16 +1418,12 @@ def test_replay_strict_30pct_cap_after_energy_is_and_adaptive_resume_used_ids(tm
     resume_file.write_text("\n".join(json.dumps(r) for r in resume_rows) + "\n", encoding="utf-8")
 
     buf_a = VerifiedReplayBuffer(max_reasoning_chars=850)
-    admitted_a, used_a = seed_resume_replay_and_used_ids(
-        buf_a, str(resume_file), adaptive_family_sampling=True
-    )
+    admitted_a, used_a = seed_resume_replay_and_used_ids(buf_a, str(resume_file), adaptive_family_sampling=True)
     assert admitted_a == 1  # only non-loser >=1.0x admitted to replay buffer
     assert used_a == {"dag_fused_rope_qk_norm_scale_s901", "dag_dynamic_shortconv_gated_fuse_s902"}
 
     buf_b = VerifiedReplayBuffer(max_reasoning_chars=850)
-    admitted_b, used_b = seed_resume_replay_and_used_ids(
-        buf_b, str(resume_file), adaptive_family_sampling=False
-    )
+    admitted_b, used_b = seed_resume_replay_and_used_ids(buf_b, str(resume_file), adaptive_family_sampling=False)
     assert admitted_b == 1
     assert used_b == set()
 
@@ -1406,7 +1442,9 @@ def test_replay_strict_30pct_cap_after_energy_is_and_adaptive_resume_used_ids(tm
         ]
     )
     _, eff_c_max = _resolve_effective_role_max_tokens(args_jitter)
-    assert eff_c_max is not None and eff_c_max >= int(args_jitter.coder_think_cap * 1.25) + args_jitter.coder_code_cap + 8
+    assert (
+        eff_c_max is not None and eff_c_max >= int(args_jitter.coder_think_cap * 1.25) + args_jitter.coder_code_cap + 8
+    )
 
 
 def test_build_v4_cold_start_rejects_dpo_losers_and_zero_sft(tmp_path: Path) -> None:

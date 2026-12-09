@@ -327,7 +327,9 @@ def test_v5_sharpened_speed_tiers_and_exact_4_to_1_base_ratio(confidence_power: 
 
     # Exact linear 4:1 Coder:Prescriber base ratio at tier_multiplier=1.0
     c_conf = _compute_role_confidence(CODER_LOSS_WEIGHT, 0.6, confidence_power=confidence_power, tier_multiplier=1.0)
-    p_conf = _compute_role_confidence(PRESCRIBER_LOSS_WEIGHT, 0.6, confidence_power=confidence_power, tier_multiplier=1.0)
+    p_conf = _compute_role_confidence(
+        PRESCRIBER_LOSS_WEIGHT, 0.6, confidence_power=confidence_power, tier_multiplier=1.0
+    )
     assert ((c_conf**confidence_power) / (p_conf**confidence_power)) == pytest.approx(4.0, rel=1e-4)
 
     # Max tier * EOS bonus stays strictly within (0, 1] without clipping distortion.
@@ -345,7 +347,15 @@ def test_v5_dpo_crossing_pair_rules() -> None:
     b_cross = _make_batch(
         "dag_fused_rope_qk_norm_scale_s10",
         [
-            _make_coder(coder_id="w", slot_id="NULL_PLAN", reward=1.9, advantage=0.8, sdpg_gate=1, speedup_vs_compile=1.08, n_spills=0),
+            _make_coder(
+                coder_id="w",
+                slot_id="NULL_PLAN",
+                reward=1.9,
+                advantage=0.8,
+                sdpg_gate=1,
+                speedup_vs_compile=1.08,
+                n_spills=0,
+            ),
             _make_coder(
                 coder_id="l_sub",
                 slot_id="NULL_PLAN",
@@ -371,7 +381,15 @@ def test_v5_dpo_crossing_pair_rules() -> None:
     b_edge = _make_batch(
         "dag_fused_rope_qk_norm_scale_s11",
         [
-            _make_coder(coder_id="w", slot_id="NULL_PLAN", reward=1.8, advantage=0.6, sdpg_gate=1, speedup_vs_compile=1.06, n_spills=0),
+            _make_coder(
+                coder_id="w",
+                slot_id="NULL_PLAN",
+                reward=1.8,
+                advantage=0.6,
+                sdpg_gate=1,
+                speedup_vs_compile=1.06,
+                n_spills=0,
+            ),
             _make_coder(
                 coder_id="l_edge",
                 slot_id="NULL_PLAN",
@@ -391,7 +409,15 @@ def test_v5_dpo_crossing_pair_rules() -> None:
     b_narrow = _make_batch(
         "dag_fused_rope_qk_norm_scale_s12",
         [
-            _make_coder(coder_id="w", slot_id="NULL_PLAN", reward=1.8, advantage=0.6, sdpg_gate=1, speedup_vs_compile=1.05, n_spills=0),
+            _make_coder(
+                coder_id="w",
+                slot_id="NULL_PLAN",
+                reward=1.8,
+                advantage=0.6,
+                sdpg_gate=1,
+                speedup_vs_compile=1.05,
+                n_spills=0,
+            ),
             _make_coder(
                 coder_id="l_close",
                 slot_id="NULL_PLAN",
@@ -411,7 +437,15 @@ def test_v5_dpo_crossing_pair_rules() -> None:
     b_low_w = _make_batch(
         "dag_fused_rope_qk_norm_scale_s13",
         [
-            _make_coder(coder_id="w", slot_id="NULL_PLAN", reward=1.6, advantage=0.5, sdpg_gate=1, speedup_vs_compile=1.03, n_spills=0),
+            _make_coder(
+                coder_id="w",
+                slot_id="NULL_PLAN",
+                reward=1.6,
+                advantage=0.5,
+                sdpg_gate=1,
+                speedup_vs_compile=1.03,
+                n_spills=0,
+            ),
             _make_coder(
                 coder_id="l_88",
                 slot_id="NULL_PLAN",
@@ -431,7 +465,15 @@ def test_v5_dpo_crossing_pair_rules() -> None:
     b_fast_l = _make_batch(
         "dag_fused_rope_qk_norm_scale_s14",
         [
-            _make_coder(coder_id="w", slot_id="NULL_PLAN", reward=2.1, advantage=0.9, sdpg_gate=1, speedup_vs_compile=1.30, n_spills=0),
+            _make_coder(
+                coder_id="w",
+                slot_id="NULL_PLAN",
+                reward=2.1,
+                advantage=0.9,
+                sdpg_gate=1,
+                speedup_vs_compile=1.30,
+                n_spills=0,
+            ),
             _make_coder(
                 coder_id="l_96",
                 slot_id="NULL_PLAN",
@@ -451,7 +493,15 @@ def test_v5_dpo_crossing_pair_rules() -> None:
     b_spill_w = _make_batch(
         "dag_fused_rope_qk_norm_scale_s15",
         [
-            _make_coder(coder_id="w", slot_id="NULL_PLAN", reward=1.9, advantage=0.8, sdpg_gate=1, speedup_vs_compile=1.25, n_spills=1),
+            _make_coder(
+                coder_id="w",
+                slot_id="NULL_PLAN",
+                reward=1.9,
+                advantage=0.8,
+                sdpg_gate=1,
+                speedup_vs_compile=1.25,
+                n_spills=1,
+            ),
             _make_coder(
                 coder_id="l_88",
                 slot_id="NULL_PLAN",
@@ -471,7 +521,15 @@ def test_v5_dpo_crossing_pair_rules() -> None:
     b_legacy = _make_batch(
         "dag_fused_rope_qk_norm_scale_s16",
         [
-            _make_coder(coder_id="w", slot_id="NULL_PLAN", reward=1.5, advantage=0.6, sdpg_gate=1, speedup_vs_compile=1.01, n_spills=0),
+            _make_coder(
+                coder_id="w",
+                slot_id="NULL_PLAN",
+                reward=1.5,
+                advantage=0.6,
+                sdpg_gate=1,
+                speedup_vs_compile=1.01,
+                n_spills=0,
+            ),
             _make_coder(
                 coder_id="l_75",
                 slot_id="NULL_PLAN",

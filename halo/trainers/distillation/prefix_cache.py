@@ -108,7 +108,9 @@ def consensus_can_share_prefix(local_ok: bool) -> bool:
     """Collective agreement when ``torch.distributed`` is active so every rank takes the same forward pass count."""
     if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
         return bool(local_ok)
-    flag = torch.tensor(1 if local_ok else 0, dtype=torch.int64, device="cuda" if torch.cuda.is_initialized() else "cpu")
+    flag = torch.tensor(
+        1 if local_ok else 0, dtype=torch.int64, device="cuda" if torch.cuda.is_initialized() else "cpu"
+    )
     dist.all_reduce(flag, op=dist.ReduceOp.MIN)
     return bool(flag.item() == 1)
 
@@ -553,7 +555,9 @@ def gqa_causal_attention_ref(
         m_safe = torch.where(has_key[..., None], m, torch.zeros_like(m))
         e_k = torch.where(mask[None, None, :, :], torch.exp(scores - m_safe), torch.zeros_like(scores))
         denom = e_k.sum(dim=-1, keepdim=True)
-        probs = torch.where(has_key[..., None] & (denom > 0), e_k / torch.clamp(denom, min=_EPS), torch.zeros_like(e_k))
+        probs = torch.where(
+            has_key[..., None] & (denom > 0), e_k / torch.clamp(denom, min=_EPS), torch.zeros_like(e_k)
+        )
         lse = torch.where(
             has_key,
             m_safe.squeeze(-1) + torch.log(torch.clamp(denom.squeeze(-1), min=_EPS)),

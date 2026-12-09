@@ -361,8 +361,7 @@ def _parse_reference_ast(reference_code: str) -> ast.Module | None:
             continue
         has_model = any(isinstance(n, ast.ClassDef) and n.name == "Model" for n in cand_tree.body)
         has_forward = any(
-            isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "forward"
-            for n in ast.walk(cand_tree)
+            isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "forward" for n in ast.walk(cand_tree)
         )
         parsed_blocks.append((has_model, has_forward, cand_tree))
 
@@ -540,9 +539,7 @@ def compute_v7_refine_reward(
     eff_s_min_y = max(0.0, float(s_min_cand)) if s_min_cand is not None else s_base_y
     eff_s_min_seed = max(0.0, float(s_min_seed)) if s_min_seed is not None else s_base_seed
 
-    worst_shape_regressed = (
-        eff_s_min_seed > 0.0 and eff_s_min_y < eff_s_min_seed * (2.0 ** (-delta_noise))
-    )
+    worst_shape_regressed = eff_s_min_seed > 0.0 and eff_s_min_y < eff_s_min_seed * (2.0 ** (-delta_noise))
     rho_reg = 0.5 if worst_shape_regressed else 1.0
 
     # Strictly incremental, baseline-weighted speed gain.
@@ -553,7 +550,7 @@ def compute_v7_refine_reward(
     # Continuous worst-shape floor bonus (zero cliff at s_min >= 1.0).
     if eff_s_min_y > 0.0 and eff_s_min_seed > 0.0:
         shape_gain = min(1.0, max(0.0, math.log2(eff_s_min_y / eff_s_min_seed) - delta_noise))
-        crossed_one = (eff_s_min_y >= (2.0 ** delta_noise)) and (eff_s_min_seed < 1.0)
+        crossed_one = (eff_s_min_y >= (2.0**delta_noise)) and (eff_s_min_seed < 1.0)
         b_shape = 0.25 * shape_gain + (0.15 if crossed_one else 0.0)
     else:
         b_shape = 0.0

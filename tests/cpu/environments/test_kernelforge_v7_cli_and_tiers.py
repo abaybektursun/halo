@@ -279,7 +279,12 @@ def test_paired_interleaved_math_and_thermal_drift_cancellation(monkeypatch):
     # Verify benchmark_paired_interleaved interleaves (seed_i, cand_i) with L2 flush & device sync before end_ev
     trace: list[str] = []
     ev_n = {"i": 0}
-    durations = [2.0, 1.0, 1.0, 2.0]  # 2 counterbalanced pairs: (seed=2.0, cand=1.0), (cand=1.0, seed=2.0) -> 2.0x speedup
+    durations = [
+        2.0,
+        1.0,
+        1.0,
+        2.0,
+    ]  # 2 counterbalanced pairs: (seed=2.0, cand=1.0), (cand=1.0, seed=2.0) -> 2.0x speedup
 
     class _FakeEvent:
         def __init__(self, enable_timing: bool = True) -> None:
@@ -586,10 +591,23 @@ class ModelNew(nn.Module):
 def test_map_elites_archive_and_stateless_cli_subcommands(tmp_path):
     # MAP-Elites archive dominance, AST deduplication, and top-M layout diversity
     archive = MAPElitesArchive()
-    c1 = ArchiveCandidate("c1", "x = 1", "persistent_rowsweep", speedup_geo=1.5, speedup_min=1.2, saved_hbm_bytes=10_000_000)
-    c1_dup = ArchiveCandidate("c1_dup", "# comment\nx = 1", "persistent_rowsweep", speedup_geo=1.5, speedup_min=1.2, saved_hbm_bytes=10_000_000)
-    c2 = ArchiveCandidate("c2", "x = 2", "block_2d_tiled", speedup_geo=1.3, speedup_min=1.1, saved_hbm_bytes=128_000_000)
-    c3 = ArchiveCandidate("c3", "x = 3", "l2_swizzle_grouped", speedup_geo=1.1, speedup_min=1.05, saved_hbm_bytes=5_000_000)
+    c1 = ArchiveCandidate(
+        "c1", "x = 1", "persistent_rowsweep", speedup_geo=1.5, speedup_min=1.2, saved_hbm_bytes=10_000_000
+    )
+    c1_dup = ArchiveCandidate(
+        "c1_dup",
+        "# comment\nx = 1",
+        "persistent_rowsweep",
+        speedup_geo=1.5,
+        speedup_min=1.2,
+        saved_hbm_bytes=10_000_000,
+    )
+    c2 = ArchiveCandidate(
+        "c2", "x = 2", "block_2d_tiled", speedup_geo=1.3, speedup_min=1.1, saved_hbm_bytes=128_000_000
+    )
+    c3 = ArchiveCandidate(
+        "c3", "x = 3", "l2_swizzle_grouped", speedup_geo=1.1, speedup_min=1.05, saved_hbm_bytes=5_000_000
+    )
 
     assert archive.add(c1) is True
     assert archive.add(c1_dup) is False  # AST-identical duplicate rejected
@@ -662,13 +680,22 @@ class ModelNew(nn.Module):
     kern_path.write_text(cand_code, encoding="utf-8")
     wrap_out = tmp_path / "wrapped.py"
     wrap_rcpt = tmp_path / "wrap_receipt.json"
-    assert cli_main([
-        "wrap-custom-op",
-        "--spec", str(req_path),
-        "--kernel", str(kern_path),
-        "--out", str(wrap_out),
-        "--receipt", str(wrap_rcpt),
-    ]) == 0
+    assert (
+        cli_main(
+            [
+                "wrap-custom-op",
+                "--spec",
+                str(req_path),
+                "--kernel",
+                str(kern_path),
+                "--out",
+                str(wrap_out),
+                "--receipt",
+                str(wrap_rcpt),
+            ]
+        )
+        == 0
+    )
     assert wrap_out.is_file()
     ast.parse(wrap_out.read_text(encoding="utf-8"))
     assert json.loads(wrap_rcpt.read_text(encoding="utf-8"))["status"] == "wrapped"
@@ -676,14 +703,24 @@ class ModelNew(nn.Module):
     # Stateless CLI: optimize (end-to-end CPU Tier 0->3 + auto-wrap + receipt)
     opt_out = tmp_path / "opt_res.json"
     opt_wrap = tmp_path / "opt_wrapped.py"
-    assert cli_main([
-        "optimize",
-        "--request", str(req_path),
-        "--out", str(opt_out),
-        "--wrapped-out", str(opt_wrap),
-        "--device", "cpu",
-        "--max-tier", "3",
-    ]) == 0
+    assert (
+        cli_main(
+            [
+                "optimize",
+                "--request",
+                str(req_path),
+                "--out",
+                str(opt_out),
+                "--wrapped-out",
+                str(opt_wrap),
+                "--device",
+                "cpu",
+                "--max-tier",
+                "3",
+            ]
+        )
+        == 0
+    )
     receipt = json.loads(opt_out.read_text(encoding="utf-8"))
     assert receipt["status"] == "verified"
     assert receipt["winner"]["candidate_id"] == "cand_0"
@@ -858,10 +895,12 @@ def test_three_arm_matched_budget_efficiency_and_pareto_ledger():
     assert p_b[0]["cumulative_usd"] < p_b[1]["cumulative_usd"]
 
     # Full trace summarizer roundtrip
-    full = summarize_benchmark_traces({
-        "budget": budget.to_dict(),
-        "events": [e.__dict__ for e in events],
-    })
+    full = summarize_benchmark_traces(
+        {
+            "budget": budget.to_dict(),
+            "events": [e.__dict__ for e in events],
+        }
+    )
     assert full["schema_version"] == "kernelforge.3arm_ledger.v1"
     assert "muse_spark_residual_gate" in full["targets"]
 

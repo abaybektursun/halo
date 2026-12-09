@@ -73,7 +73,9 @@ def test_kernelforge_whitecircle_recipe_parses_and_builds_env(monkeypatch):
         env.close()
 
     # The whitecircle subset of rewards also parses under RLVR_REWARD_SOURCES for score-offline-grpo.
-    rlvr_terms = parse_reward_terms([r for r in raw["rewards"] if r.get("source") == "whitecircle"], RLVR_REWARD_SOURCES)
+    rlvr_terms = parse_reward_terms(
+        [r for r in raw["rewards"] if r.get("source") == "whitecircle"], RLVR_REWARD_SOURCES
+    )
     assert len(rlvr_terms) == 1 and isinstance(rlvr_terms[0], WhiteCircleTerm)
 
 

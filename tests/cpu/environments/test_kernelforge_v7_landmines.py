@@ -453,7 +453,11 @@ def test_l4_mode_a_same_prompt_dpo_and_concise_cot_guard() -> None:
         (prompt, c_copy.completion): ("", c_copy.completion, "", False),
     }
     rows_zero, _, stats_zero = batches_to_self_distill_rows(
-        [_wrap_mode_a_batch([c_win, c_copy])], hist_zero_loser, num_plans=3, enable_dpo_pairs=True, v7_refine_reward=True
+        [_wrap_mode_a_batch([c_win, c_copy])],
+        hist_zero_loser,
+        num_plans=3,
+        enable_dpo_pairs=True,
+        v7_refine_reward=True,
     )
     assert stats_zero["dpo_pairs_created"] == 0
     assert len(rows_zero) == 1

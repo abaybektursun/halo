@@ -802,7 +802,15 @@ def test_combine_two_frontier_annotated_files_remap_merge_and_collision_guards(t
     ]
 
     p_path.write_text(
-        "\n".join([json.dumps(primary_rows[0]), "", "{corrupt json", json.dumps(primary_rows[1]), json.dumps(primary_rows[2])])
+        "\n".join(
+            [
+                json.dumps(primary_rows[0]),
+                "",
+                "{corrupt json",
+                json.dumps(primary_rows[1]),
+                json.dumps(primary_rows[2]),
+            ]
+        )
         + "\n",
         encoding="utf-8",
     )
@@ -878,7 +886,9 @@ def test_factorial_2x3_multi_baseline_legacy_dual_and_triple_markdown() -> None:
     assert legacy_mei["backbone_averaged_rl_lift"]["effective_geomean_speedup_vs_halo_best_all"] is None
 
     md_legacy = format_factorial_2x3_markdown(legacy_fac)
-    assert "| Frontier | Local Arm | Eff-Geo (vs Compiled) | vs Halo Default | Beat Default | R0→Best Gain |" in md_legacy
+    assert (
+        "| Frontier | Local Arm | Eff-Geo (vs Compiled) | vs Halo Default | Beat Default | R0→Best Gain |" in md_legacy
+    )
     assert "vs Halo Best" not in md_legacy
     assert "Beat Halo Best" not in md_legacy
     assert "| Gemini-4-Neon | +KernelForge FT | 1.500x | — | — | — |" in md_legacy
@@ -915,20 +925,28 @@ def test_factorial_2x3_multi_baseline_legacy_dual_and_triple_markdown() -> None:
         "effective_geomean_speedup_vs_halo_default_all"
     ] == pytest.approx(0.80)
     assert dual_core["cohorts"]["primary"]["rl_lift_ft_vs_base"]["beat_halo_default_rate"] == pytest.approx(0.20)
-    assert dual_core["cohorts"]["primary"]["rl_lift_ft_vs_base"]["geomean_refinement_gain_vs_r0"] == pytest.approx(0.40)
+    assert dual_core["cohorts"]["primary"]["rl_lift_ft_vs_base"]["geomean_refinement_gain_vs_r0"] == pytest.approx(
+        0.40
+    )
     # Compare RL lift: E - F -> hd_eff: 2.30 - 1.70 = 0.60, beat_def: 0.20, r0_gain: 0.30
     assert dual_core["cohorts"]["compare"]["rl_lift_ft_vs_base"][
         "effective_geomean_speedup_vs_halo_default_all"
     ] == pytest.approx(0.60)
-    assert dual_core["cohorts"]["compare"]["rl_lift_ft_vs_base"]["geomean_refinement_gain_vs_r0"] == pytest.approx(0.30)
+    assert dual_core["cohorts"]["compare"]["rl_lift_ft_vs_base"]["geomean_refinement_gain_vs_r0"] == pytest.approx(
+        0.30
+    )
 
     dual_mei = dual_core["main_effects_and_interaction"]
-    assert dual_mei["backbone_averaged_rl_lift"]["effective_geomean_speedup_vs_halo_default_all"] == pytest.approx(0.70)
+    assert dual_mei["backbone_averaged_rl_lift"]["effective_geomean_speedup_vs_halo_default_all"] == pytest.approx(
+        0.70
+    )
     assert dual_mei["backbone_averaged_rl_lift"]["geomean_refinement_gain_vs_r0"] == pytest.approx(0.35)
     assert dual_mei["backbone_averaged_tandem_ft_vs_alone"][
         "effective_geomean_speedup_vs_halo_default_all"
     ] == pytest.approx(0.50)
-    assert dual_mei["frontier_x_rl_interaction"]["effective_geomean_speedup_vs_halo_default_all"] == pytest.approx(0.20)
+    assert dual_mei["frontier_x_rl_interaction"]["effective_geomean_speedup_vs_halo_default_all"] == pytest.approx(
+        0.20
+    )
     assert dual_mei["frontier_x_rl_interaction"]["geomean_refinement_gain_vs_r0"] == pytest.approx(0.10)
 
     md_dual = format_factorial_2x3_markdown(dual_fac)

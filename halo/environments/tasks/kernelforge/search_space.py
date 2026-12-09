@@ -41,6 +41,7 @@ def normalize_layout_family(value: LayoutFamily | str) -> str:
         raise ValueError(f"Unknown layout_family {value!r}; expected one of {LAYOUT_FAMILIES}")
     return raw
 
+
 BottleneckClass = Literal[
     "memory_bound_fusion",
     "reduction_monoid",
@@ -506,163 +507,177 @@ def validate_strategist_plan(plan: StrategistPlan | dict[str, Any] | str) -> Pla
     )
 
 
-_BANNED_MODULES = frozenset({
-    "ctypes",
-    "subprocess",
-    "socket",
-    "urllib",
-    "requests",
-    "http",
-    "ftplib",
-    "shutil",
-    "tempfile",
-    "pathlib",
-    "multiprocessing",
-    "threading",
-    "pickle",
-    "marshal",
-    "importlib",
-    "pty",
-    "signal",
-    "fcntl",
-    "os",
-    "sys",
-    "builtins",
-})
+_BANNED_MODULES = frozenset(
+    {
+        "ctypes",
+        "subprocess",
+        "socket",
+        "urllib",
+        "requests",
+        "http",
+        "ftplib",
+        "shutil",
+        "tempfile",
+        "pathlib",
+        "multiprocessing",
+        "threading",
+        "pickle",
+        "marshal",
+        "importlib",
+        "pty",
+        "signal",
+        "fcntl",
+        "os",
+        "sys",
+        "builtins",
+    }
+)
 
-_BANNED_BUILTIN_CALLS = frozenset({
-    "eval",
-    "exec",
-    "compile",
-    "__import__",
-    "open",
-    "breakpoint",
-    "input",
-})
+_BANNED_BUILTIN_CALLS = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "open",
+        "breakpoint",
+        "input",
+    }
+)
 
-_BANNED_TORCH_FUNCTIONAL = frozenset({
-    "softmax",
-    "log_softmax",
-    "layer_norm",
-    "rms_norm",
-    "group_norm",
-    "batch_norm",
-    "linear",
-    "conv1d",
-    "conv2d",
-    "conv3d",
-    "scaled_dot_product_attention",
-    "cross_entropy",
-    "kl_div",
-    "nll_loss",
-    "silu",
-    "gelu",
-    "mish",
-    "elu",
-    "relu",
-    "leaky_relu",
-    "hardtanh",
-    "tanh",
-    "sigmoid",
-    "normalize",
-    "cosine_similarity",
-    "bilinear",
-    "embedding",
-    "matmul",
-})
+_BANNED_TORCH_FUNCTIONAL = frozenset(
+    {
+        "softmax",
+        "log_softmax",
+        "layer_norm",
+        "rms_norm",
+        "group_norm",
+        "batch_norm",
+        "linear",
+        "conv1d",
+        "conv2d",
+        "conv3d",
+        "scaled_dot_product_attention",
+        "cross_entropy",
+        "kl_div",
+        "nll_loss",
+        "silu",
+        "gelu",
+        "mish",
+        "elu",
+        "relu",
+        "leaky_relu",
+        "hardtanh",
+        "tanh",
+        "sigmoid",
+        "normalize",
+        "cosine_similarity",
+        "bilinear",
+        "embedding",
+        "matmul",
+    }
+)
 
-_BANNED_TORCH_TOP_OPS = frozenset({
-    "matmul",
-    "mm",
-    "bmm",
-    "addmm",
-    "baddbmm",
-    "einsum",
-    "tensordot",
-    "softmax",
-    "log_softmax",
-    "logsumexp",
-    "layer_norm",
-    "rms_norm",
-    "group_norm",
-    "conv1d",
-    "conv2d",
-    "linear",
-    "cdist",
-    "svd",
-    "relu",
-    "relu_",
-    "sigmoid",
-    "sigmoid_",
-    "tanh",
-    "tanh_",
-    "exp",
-    "exp_",
-    "rsqrt",
-    "rsqrt_",
-    "sum",
-    "mean",
-    "clamp",
-    "clamp_",
-})
+_BANNED_TORCH_TOP_OPS = frozenset(
+    {
+        "matmul",
+        "mm",
+        "bmm",
+        "addmm",
+        "baddbmm",
+        "einsum",
+        "tensordot",
+        "softmax",
+        "log_softmax",
+        "logsumexp",
+        "layer_norm",
+        "rms_norm",
+        "group_norm",
+        "conv1d",
+        "conv2d",
+        "linear",
+        "cdist",
+        "svd",
+        "relu",
+        "relu_",
+        "sigmoid",
+        "sigmoid_",
+        "tanh",
+        "tanh_",
+        "exp",
+        "exp_",
+        "rsqrt",
+        "rsqrt_",
+        "sum",
+        "mean",
+        "clamp",
+        "clamp_",
+    }
+)
 
-_BANNED_TENSOR_FALLBACK_METHODS = frozenset({
-    "softmax",
-    "log_softmax",
-    "logsumexp",
-    "layer_norm",
-    "rms_norm",
-    "matmul",
-    "mm",
-    "bmm",
-    "addmm",
-    "unfold",
-    "conv1d",
-    "conv2d",
-    "relu",
-    "relu_",
-    "sigmoid",
-    "sigmoid_",
-    "tanh",
-    "tanh_",
-    "exp",
-    "exp_",
-    "rsqrt",
-    "rsqrt_",
-    "sum",
-    "mean",
-    "clamp",
-    "clamp_",
-})
+_BANNED_TENSOR_FALLBACK_METHODS = frozenset(
+    {
+        "softmax",
+        "log_softmax",
+        "logsumexp",
+        "layer_norm",
+        "rms_norm",
+        "matmul",
+        "mm",
+        "bmm",
+        "addmm",
+        "unfold",
+        "conv1d",
+        "conv2d",
+        "relu",
+        "relu_",
+        "sigmoid",
+        "sigmoid_",
+        "tanh",
+        "tanh_",
+        "exp",
+        "exp_",
+        "rsqrt",
+        "rsqrt_",
+        "sum",
+        "mean",
+        "clamp",
+        "clamp_",
+    }
+)
 
-_BANNED_HOST_SYNCS = frozenset({
-    "item",
-    "cpu",
-    "numpy",
-    "nonzero",
-    "tolist",
-    "synchronize",
-})
+_BANNED_HOST_SYNCS = frozenset(
+    {
+        "item",
+        "cpu",
+        "numpy",
+        "nonzero",
+        "tolist",
+        "synchronize",
+    }
+)
 
-_BANNED_NN_FALLBACK_MODULES = frozenset({
-    "Linear",
-    "Conv1d",
-    "Conv2d",
-    "LayerNorm",
-    "RMSNorm",
-    "GroupNorm",
-    "BatchNorm1d",
-    "BatchNorm2d",
-    "Softmax",
-    "LogSoftmax",
-    "MultiheadAttention",
-    "SiLU",
-    "GELU",
-    "ReLU",
-    "LeakyReLU",
-    "Hardtanh",
-    "CrossEntropyLoss",
-})
+_BANNED_NN_FALLBACK_MODULES = frozenset(
+    {
+        "Linear",
+        "Conv1d",
+        "Conv2d",
+        "LayerNorm",
+        "RMSNorm",
+        "GroupNorm",
+        "BatchNorm1d",
+        "BatchNorm2d",
+        "Softmax",
+        "LogSoftmax",
+        "MultiheadAttention",
+        "SiLU",
+        "GELU",
+        "ReLU",
+        "LeakyReLU",
+        "Hardtanh",
+        "CrossEntropyLoss",
+    }
+)
 
 
 @dataclass
@@ -762,7 +777,9 @@ def _collect_autotune_bm_values(dec: ast.Call) -> list[int]:
         for item in cfg_node.elts:
             if not isinstance(item, ast.Call):
                 continue
-            dict_node = item.args[0] if item.args else next((kw.value for kw in item.keywords if kw.arg == "kwargs"), None)
+            dict_node = (
+                item.args[0] if item.args else next((kw.value for kw in item.keywords if kw.arg == "kwargs"), None)
+            )
             if isinstance(dict_node, ast.Dict):
                 for k, v in zip(dict_node.keys, dict_node.values, strict=False):
                     if (
@@ -809,9 +826,7 @@ _TRITON_FLOAT_METHOD_VIOLATION_MSG = (
     "Triton tl.tensor has no .float() method inside @triton.jit; replace with .to(tl.float32)"
 )
 _TRITON_TL_CONFIG_VIOLATION_MSG = "Triton has no tl.Config; use triton.Config(...)"
-_LAUNCH_DNS_VIOLATION_MSG = (
-    "Invalid launch kwarg 'do_not_specialize': pass it only on @triton.jit(do_not_specialize=...), never at kernel[grid](...)"
-)
+_LAUNCH_DNS_VIOLATION_MSG = "Invalid launch kwarg 'do_not_specialize': pass it only on @triton.jit(do_not_specialize=...), never at kernel[grid](...)"
 _MODELNEW_LINEAR_BIAS_VIOLATION_MSG = (
     "ModelNew instantiates nn.Linear(bias=True) without reading .bias in forward(); "
     "pass linear.bias to your Triton kernel and add it to acc before any epilogue."
@@ -820,63 +835,73 @@ _HYBRID_CUBLAS_FUNCTIONAL = frozenset({"linear", "matmul"})
 _HYBRID_CUBLAS_TORCH_OPS = frozenset({"matmul", "mm", "bmm", "linear"})
 _HYBRID_CUBLAS_TENSOR_METHODS = frozenset({"matmul", "mm", "bmm"})
 
-_TRITON_LOAD_OPS = frozenset({
-    "load",
-    "experimental_descriptor_load",
-    "_experimental_descriptor_load",
-})
-_TRITON_STORE_OPS = frozenset({
-    "store",
-    "experimental_descriptor_store",
-    "_experimental_descriptor_store",
-    "atomic_add",
-    "atomic_max",
-    "atomic_min",
-    "atomic_xchg",
-    "atomic_cas",
-    "atomic_and",
-    "atomic_or",
-    "atomic_xor",
-})
-_VIEW_TENSOR_METHODS = frozenset({
-    "view",
-    "reshape",
-    "squeeze",
-    "unsqueeze",
-    "transpose",
-    "permute",
-    "flatten",
-    "narrow",
-    "detach",
-    "contiguous",
-    "t",
-})
+_TRITON_LOAD_OPS = frozenset(
+    {
+        "load",
+        "experimental_descriptor_load",
+        "_experimental_descriptor_load",
+    }
+)
+_TRITON_STORE_OPS = frozenset(
+    {
+        "store",
+        "experimental_descriptor_store",
+        "_experimental_descriptor_store",
+        "atomic_add",
+        "atomic_max",
+        "atomic_min",
+        "atomic_xchg",
+        "atomic_cas",
+        "atomic_and",
+        "atomic_or",
+        "atomic_xor",
+    }
+)
+_VIEW_TENSOR_METHODS = frozenset(
+    {
+        "view",
+        "reshape",
+        "squeeze",
+        "unsqueeze",
+        "transpose",
+        "permute",
+        "flatten",
+        "narrow",
+        "detach",
+        "contiguous",
+        "t",
+    }
+)
 _LAUNCH_ARG_TARGET_METHODS = _VIEW_TENSOR_METHODS | frozenset({"data_ptr"})
-_METADATA_TENSOR_ATTRS = frozenset({
-    "shape",
-    "dtype",
-    "device",
-    "ndim",
-    "layout",
-    "requires_grad",
-    "grad_fn",
-    "is_cuda",
-    "is_cpu",
-    "is_meta",
-})
-_METADATA_TENSOR_METHODS = frozenset({
-    "numel",
-    "size",
-    "stride",
-    "dim",
-    "ndimension",
-    "element_size",
-    "is_contiguous",
-    "is_floating_point",
-    "get_device",
-    "storage_offset",
-    "data_ptr",
-})
+_METADATA_TENSOR_ATTRS = frozenset(
+    {
+        "shape",
+        "dtype",
+        "device",
+        "ndim",
+        "layout",
+        "requires_grad",
+        "grad_fn",
+        "is_cuda",
+        "is_cpu",
+        "is_meta",
+    }
+)
+_METADATA_TENSOR_METHODS = frozenset(
+    {
+        "numel",
+        "size",
+        "stride",
+        "dim",
+        "ndimension",
+        "element_size",
+        "is_contiguous",
+        "is_floating_point",
+        "get_device",
+        "storage_offset",
+        "data_ptr",
+    }
+)
 
 
 def _eval_static_const(node: ast.AST) -> tuple[bool, Any]:
@@ -1079,7 +1104,12 @@ def _is_triton_store_call(
 def _is_triton_make_tma_desc_call(parts: list[str], triton_aliases: set[str], tl_aliases: set[str]) -> bool:
     if len(parts) == 2 and parts[0] in tl_aliases and parts[1] == "make_tensor_descriptor":
         return True
-    return len(parts) == 3 and parts[0] in triton_aliases and parts[1] == "language" and parts[2] == "make_tensor_descriptor"
+    return (
+        len(parts) == 3
+        and parts[0] in triton_aliases
+        and parts[1] == "language"
+        and parts[2] == "make_tensor_descriptor"
+    )
 
 
 def _extract_store_ptr_expr(call: ast.Call, tma_desc_vars: set[str]) -> ast.AST | None:
@@ -1315,9 +1345,7 @@ def _check_triton_jit_fn(
     pos_args = list(node.args.posonlyargs) + list(node.args.args)
     args = pos_args + list(node.args.kwonlyargs)
     defaults_padded: list[ast.expr | None] = (
-        [None] * (len(pos_args) - len(node.args.defaults))
-        + list(node.args.defaults)
-        + list(node.args.kw_defaults)
+        [None] * (len(pos_args) - len(node.args.defaults)) + list(node.args.defaults) + list(node.args.kw_defaults)
     )
     constexpr_args: dict[str, int | None] = {}
     param_names = [arg.arg for arg in pos_args]
@@ -1328,9 +1356,9 @@ def _check_triton_jit_fn(
             ann = [part.strip() for part in arg.annotation.value.strip().split(".") if part.strip()]
         else:
             ann = _call_root_parts(arg.annotation) if arg.annotation else []
-        is_constexpr = (
-            (len(ann) == 2 and ann[0] in tl_aliases and ann[1] == "constexpr")
-            or ann in (["constexpr"], ["triton", "language", "constexpr"])
+        is_constexpr = (len(ann) == 2 and ann[0] in tl_aliases and ann[1] == "constexpr") or ann in (
+            ["constexpr"],
+            ["triton", "language", "constexpr"],
         )
         if is_constexpr:
             constexpr_args[arg.arg] = (
@@ -1407,9 +1435,9 @@ def _check_triton_jit_fn(
                     uses_exp = True
                 elif parts == ["tl", "sum"]:
                     uses_sum = True
-                elif (
-                    (len(parts) == 2 and parts[0] in local_tl_aliases and parts[1] == "static_range")
-                    or parts in (["triton", "language", "static_range"], ["static_range"])
+                elif (len(parts) == 2 and parts[0] in local_tl_aliases and parts[1] == "static_range") or parts in (
+                    ["triton", "language", "static_range"],
+                    ["static_range"],
                 ):
                     has_static_range = True
                     for sr_arg in list(cur.args) + [kw.value for kw in cur.keywords]:
@@ -1421,9 +1449,9 @@ def _check_triton_jit_fn(
                                 )
                                 if msg not in violations:
                                     violations.append(msg)
-                elif (
-                    (len(parts) == 2 and parts[0] in local_tl_aliases and parts[1] == "arange")
-                    or parts in (["triton", "language", "arange"], ["arange"])
+                elif (len(parts) == 2 and parts[0] in local_tl_aliases and parts[1] == "arange") or parts in (
+                    ["triton", "language", "arange"],
+                    ["arange"],
                 ):
                     start_node = (
                         cur.args[0]
@@ -1455,7 +1483,9 @@ def _check_triton_jit_fn(
                 ):
                     violations.append(_TRITON_TANH_VIOLATION_MSG)
                 if (
-                    _is_banned_triton_relu_call(parts, local_tl_aliases, tl_math_aliases, banned_tl_relu_aliases or set())
+                    _is_banned_triton_relu_call(
+                        parts, local_tl_aliases, tl_math_aliases, banned_tl_relu_aliases or set()
+                    )
                     and _TRITON_RELU_VIOLATION_MSG not in violations
                 ):
                     violations.append(_TRITON_RELU_VIOLATION_MSG)
@@ -1548,7 +1578,9 @@ def _check_triton_jit_fn(
                 continue
             if isinstance(sub, ast.Call):
                 parts = _call_root_parts(sub.func)
-                if _is_triton_load_call(sub, parts, triton_aliases, local_tl_aliases, local_tl_load_aliases, tma_desc_vars):
+                if _is_triton_load_call(
+                    sub, parts, triton_aliases, local_tl_aliases, local_tl_load_aliases, tma_desc_vars
+                ):
                     # Loaded values are data, not pointer bases.
                     continue
                 if parts and parts[-1] in ("make_block_ptr", "make_tensor_descriptor", "advance"):
@@ -1601,9 +1633,13 @@ def _check_triton_jit_fn(
             return
         if isinstance(expr, ast.Call):
             parts = _call_root_parts(expr.func)
-            if _is_triton_load_call(expr, parts, triton_aliases, local_tl_aliases, local_tl_load_aliases, tma_desc_vars):
+            if _is_triton_load_call(
+                expr, parts, triton_aliases, local_tl_aliases, local_tl_load_aliases, tma_desc_vars
+            ):
                 has_reachable_tl_load = True
-            if _is_triton_store_call(expr, parts, triton_aliases, local_tl_aliases, local_tl_store_aliases, tma_desc_vars):
+            if _is_triton_store_call(
+                expr, parts, triton_aliases, local_tl_aliases, local_tl_store_aliases, tma_desc_vars
+            ):
                 has_reachable_tl_store = True
                 ptr_expr = _extract_store_ptr_expr(expr, tma_desc_vars)
                 if ptr_expr is not None:
@@ -1926,9 +1962,8 @@ def validate_kernel_ast(
                     torch_aliases.add(alias.asname or "torch")
                 elif alias.name == "torch.linalg":
                     linalg_aliases.add(alias.asname or "linalg")
-                elif (
-                    alias.name in ("torch.ops.aten", "torch.ops.prims", "torch._C._nn")
-                    or alias.name.startswith(("torch.ops.aten.", "torch.ops.prims.", "torch._C._nn."))
+                elif alias.name in ("torch.ops.aten", "torch.ops.prims", "torch._C._nn") or alias.name.startswith(
+                    ("torch.ops.aten.", "torch.ops.prims.", "torch._C._nn.")
                 ):
                     violations.append(f"Banned PyTorch eager fallback import: '{alias.name}'")
                 elif alias.name == "triton" and alias.asname:
@@ -1962,7 +1997,9 @@ def validate_kernel_ast(
                     bound = alias.asname or "matmul"
                     if allow_hybrid_cublas_triton:
                         hybrid_cublas_op_aliases.add(bound)
-                        deferred_cublas_violations.append("Banned PyTorch eager fallback import: 'torch.linalg.matmul'")
+                        deferred_cublas_violations.append(
+                            "Banned PyTorch eager fallback import: 'torch.linalg.matmul'"
+                        )
                     else:
                         banned_torch_op_aliases.add(bound)
                         violations.append("Banned PyTorch eager fallback import: 'torch.linalg.matmul'")
@@ -1986,7 +2023,9 @@ def validate_kernel_ast(
                     bound = alias.asname or alias.name
                     if allow_hybrid_cublas_triton and alias.name in _HYBRID_CUBLAS_TORCH_OPS:
                         hybrid_cublas_op_aliases.add(bound)
-                        deferred_cublas_violations.append(f"Banned PyTorch eager fallback import: 'torch.{alias.name}'")
+                        deferred_cublas_violations.append(
+                            f"Banned PyTorch eager fallback import: 'torch.{alias.name}'"
+                        )
                     else:
                         banned_torch_op_aliases.add(bound)
                         violations.append(f"Banned PyTorch eager fallback import: 'torch.{alias.name}'")
@@ -2055,9 +2094,8 @@ def validate_kernel_ast(
             return True
         if parts[0] in torch_aliases and len(parts) == 2 and parts[1] in _HYBRID_CUBLAS_TORCH_OPS:
             return True
-        return (
-            (parts[0] in torch_aliases and len(parts) == 3 and parts[1:3] == ["linalg", "matmul"])
-            or (parts[0] in linalg_aliases and len(parts) == 2 and parts[1] == "matmul")
+        return (parts[0] in torch_aliases and len(parts) == 3 and parts[1:3] == ["linalg", "matmul"]) or (
+            parts[0] in linalg_aliases and len(parts) == 2 and parts[1] == "matmul"
         )
 
     def _check_banned_torch_call(parts: list[str]) -> str | None:
@@ -2076,9 +2114,8 @@ def validate_kernel_ast(
             return f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'"
         if parts[0] in torch_aliases and len(parts) == 2 and parts[1] in _BANNED_TORCH_TOP_OPS:
             return f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'"
-        if (
-            (parts[0] in torch_aliases and len(parts) == 3 and parts[1:3] == ["linalg", "matmul"])
-            or (parts[0] in linalg_aliases and len(parts) == 2 and parts[1] == "matmul")
+        if (parts[0] in torch_aliases and len(parts) == 3 and parts[1:3] == ["linalg", "matmul"]) or (
+            parts[0] in linalg_aliases and len(parts) == 2 and parts[1] == "matmul"
         ):
             return f"Banned PyTorch eager fallback: '{'.'.join(parts)}()'"
         if parts[0] in torch_aliases and len(parts) >= 3 and parts[1:3] in (["ops", "aten"], ["ops", "prims"]):
@@ -2092,13 +2129,22 @@ def validate_kernel_ast(
             return False
         if len(parts) == 2 and parts[0] in nn_aliases and parts[1] in _BANNED_NN_FALLBACK_MODULES:
             return True
-        if len(parts) == 3 and parts[0] in torch_aliases and parts[1] == "nn" and parts[2] in _BANNED_NN_FALLBACK_MODULES:
+        if (
+            len(parts) == 3
+            and parts[0] in torch_aliases
+            and parts[1] == "nn"
+            and parts[2] in _BANNED_NN_FALLBACK_MODULES
+        ):
             return True
         return len(parts) == 1 and parts[0] in banned_nn_module_aliases
 
     def _is_buffer_alloc_call(call_node: ast.Call) -> bool:
         parts = _call_root_parts(call_node.func)
-        if len(parts) == 2 and parts[0] in torch_aliases and parts[1] in ("empty", "zeros", "empty_like", "zeros_like"):
+        if (
+            len(parts) == 2
+            and parts[0] in torch_aliases
+            and parts[1] in ("empty", "zeros", "empty_like", "zeros_like")
+        ):
             return True
         return isinstance(call_node.func, ast.Attribute) and call_node.func.attr in ("new_empty", "new_zeros")
 
@@ -2125,7 +2171,11 @@ def validate_kernel_ast(
                             alloc_vars.add(tgt.id)
                         else:
                             non_alloc_assigned.add(tgt.id)
-            elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.target.id not in param_names:
+            elif (
+                isinstance(sub, ast.AnnAssign)
+                and isinstance(sub.target, ast.Name)
+                and sub.target.id not in param_names
+            ):
                 if isinstance(sub.value, ast.Call) and _is_buffer_alloc_call(sub.value):
                     alloc_vars.add(sub.target.id)
                 elif sub.value is not None:
@@ -2158,7 +2208,11 @@ def validate_kernel_ast(
                 return
             if isinstance(expr, ast.Lambda):
                 return
-            if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Subscript) and _is_verified_kernel_launch(expr.func):
+            if (
+                isinstance(expr, ast.Call)
+                and isinstance(expr.func, ast.Subscript)
+                and _is_verified_kernel_launch(expr.func)
+            ):
                 lineno = getattr(expr, "lineno", 0)
                 for arg_expr in list(expr.args) + [kw.value for kw in expr.keywords]:
                     if isinstance(arg_expr, ast.Name) and arg_expr.id in pure_alloc_vars:
@@ -2310,7 +2364,11 @@ def validate_kernel_ast(
                 parts = _call_root_parts(sub.value.func)
                 if _is_banned_nn_module_ctor(parts):
                     for tgt in sub.targets:
-                        if isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self":
+                        if (
+                            isinstance(tgt, ast.Attribute)
+                            and isinstance(tgt.value, ast.Name)
+                            and tgt.value.id == "self"
+                        ):
                             banned_self_attrs.add(tgt.attr)
             if isinstance(sub, ast.Call) and is_init:
                 parts = _call_root_parts(sub.func)
@@ -2354,14 +2412,19 @@ def validate_kernel_ast(
                             and _TRITON_TANH_VIOLATION_MSG not in violations
                         ):
                             violations.append(_TRITON_TANH_VIOLATION_MSG)
-                        if _is_banned_tl_config_parts(parts, tl_aliases) and _TRITON_TL_CONFIG_VIOLATION_MSG not in violations:
+                        if (
+                            _is_banned_tl_config_parts(parts, tl_aliases)
+                            and _TRITON_TL_CONFIG_VIOLATION_MSG not in violations
+                        ):
                             violations.append(_TRITON_TL_CONFIG_VIOLATION_MSG)
                         if parts[0] in _BANNED_BUILTIN_CALLS and len(parts) == 1:
                             violations.append(f"Sandbox violation: banned builtin call '{parts[0]}()'")
                         elif parts[0] in _BANNED_MODULES:
                             violations.append(f"Sandbox violation: banned module call '{'.'.join(parts)}()'")
                         elif _is_banned_nn_module_ctor(parts):
-                            violations.append(f"Banned PyTorch eager module call inside forward: '{'.'.join(parts)}()'")
+                            violations.append(
+                                f"Banned PyTorch eager module call inside forward: '{'.'.join(parts)}()'"
+                            )
                         else:
                             torch_viol = _check_banned_torch_call(parts)
                             if torch_viol is not None and not _is_exempt_splitk_sum_call(sub, partial_buffers):
@@ -2372,7 +2435,9 @@ def validate_kernel_ast(
                             elif parts[:2] == ["torch", "cuda"] and "synchronize" in parts:
                                 violations.append(f"Banned host-CPU sync: '{'.'.join(parts)}()'")
                             elif len(parts) == 2 and parts[0] == "self" and parts[1] in banned_self_attrs:
-                                violations.append(f"Banned PyTorch eager module call inside forward: 'self.{parts[1]}()'")
+                                violations.append(
+                                    f"Banned PyTorch eager module call inside forward: 'self.{parts[1]}()'"
+                                )
 
                     # Inspect Attribute directly so chained calls like x.sum().item() cannot bypass.
                     if isinstance(sub.func, ast.Attribute):
@@ -2402,7 +2467,11 @@ def validate_kernel_ast(
                             violations.append(f"Banned host-CPU sync method: '.{method}()'")
                         elif method == "to":
                             for arg in list(sub.args) + [kw.value for kw in sub.keywords]:
-                                if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and "cpu" in arg.value.lower():
+                                if (
+                                    isinstance(arg, ast.Constant)
+                                    and isinstance(arg.value, str)
+                                    and "cpu" in arg.value.lower()
+                                ):
                                     violations.append("Banned host-CPU transfer '.to(\"cpu\")' inside forward")
 
     fn_queue: list[tuple[ast.FunctionDef, bool]] = []
@@ -2560,8 +2629,7 @@ def validate_kernel_ast(
 
     def _is_staticmethod_fn(fn_def: ast.FunctionDef) -> bool:
         return any(
-            (isinstance(d, ast.Name) and d.id == "staticmethod")
-            or _call_root_parts(d) == ["staticmethod"]
+            (isinstance(d, ast.Name) and d.id == "staticmethod") or _call_root_parts(d) == ["staticmethod"]
             for d in fn_def.decorator_list
         )
 
@@ -3014,7 +3082,9 @@ def validate_kernel_ast(
                 elif isinstance(stmt, ast.AnnAssign):
                     if stmt.value is not None:
                         vt, vc = _eval_expr(stmt.value, touched, c_vars, aliases, cbools, kaliases)
-                        _bind_assign_target(stmt.target, stmt.value, vt, vc, touched, c_vars, aliases, cbools, kaliases)
+                        _bind_assign_target(
+                            stmt.target, stmt.value, vt, vc, touched, c_vars, aliases, cbools, kaliases
+                        )
                 elif isinstance(stmt, ast.AugAssign):
                     vt, vc = _eval_expr(stmt.value, touched, c_vars, aliases, cbools, kaliases)
                     if isinstance(stmt.target, ast.Name):
@@ -3311,7 +3381,11 @@ def validate_kernel_ast(
                     violations.append(_TRITON_TL_CONFIG_VIOLATION_MSG)
             elif node_any.attr in ("aten", "prims", "_nn"):
                 parts = _call_root_parts(node_any)
-                if len(parts) == 3 and parts[0] in torch_aliases and parts[1:3] in (["ops", "aten"], ["ops", "prims"], ["_C", "_nn"]):
+                if (
+                    len(parts) == 3
+                    and parts[0] in torch_aliases
+                    and parts[1:3] in (["ops", "aten"], ["ops", "prims"], ["_C", "_nn"])
+                ):
                     msg = f"Banned PyTorch eager fallback: '{'.'.join(parts)}'"
                     if not any(v.startswith(msg) for v in violations):
                         violations.append(msg)
@@ -3331,8 +3405,7 @@ def validate_kernel_ast(
             fwd_results.append(res_fwd)
         if fwd_results:
             hybrid_dataflow_ok = all(
-                r.substantive_launch_seen and r.return_touched and not r.untouched_cublas_return
-                for r in fwd_results
+                r.substantive_launch_seen and r.return_touched and not r.untouched_cublas_return for r in fwd_results
             )
     else:
         top_results: list[_FnDataflowResult] = []
@@ -3387,12 +3460,7 @@ def validate_kernel_ast(
             violations.append(msg)
 
     if deferred_cublas_violations:
-        hybrid_ok = (
-            bool(triton_kernels)
-            and has_kernel_launch
-            and bool(launched_substantive)
-            and hybrid_dataflow_ok
-        )
+        hybrid_ok = bool(triton_kernels) and has_kernel_launch and bool(launched_substantive) and hybrid_dataflow_ok
         if not hybrid_ok:
             if has_kernel_launch and launched_substantive and not hybrid_dataflow_ok:
                 violations.append(
@@ -3441,7 +3509,9 @@ class OpDAGProblem:
         return data
 
 
-def _resolve_op_dag_split(seed: int, split: Literal["auto", "train", "eval", "test"] | None) -> Literal["train", "eval"]:
+def _resolve_op_dag_split(
+    seed: int, split: Literal["auto", "train", "eval", "test"] | None
+) -> Literal["train", "eval"]:
     if split == "train":
         return "train"
     if split in ("eval", "test"):
@@ -3558,7 +3628,9 @@ def get_inputs(batch={b_dim}, width={v_dim}):
             expected_bytes_moved=min_bytes,
             expected_flops=flops,
         )
-        blind_spot = "TorchInductor materializes intermediate [B, V] float32 tanh/log_softmax tensors in HBM across 3 passes"
+        blind_spot = (
+            "TorchInductor materializes intermediate [B, V] float32 tanh/log_softmax tensors in HBM across 3 passes"
+        )
         shape_params = {"B": b_dim, "V": v_dim, "softcap": softcap, "temperature": temp, "split": eff_split}
 
     elif fam == "dynamic_shortconv_gated_fuse":
@@ -3597,7 +3669,9 @@ def get_inputs(batch={b_dim}, width={v_dim}):
                 k_tap = rng.choice([4, 6])
                 res_scale = round(rng.uniform(1.05, 1.50), 2)
         h_c = d_dim // head_dim_c
-        min_bytes = (2 * b_dim * s_dim * d_dim + b_dim * s_dim * h_c * k_tap + d_dim + d_dim + b_dim * s_dim * d_dim) * elem_bytes
+        min_bytes = (
+            2 * b_dim * s_dim * d_dim + b_dim * s_dim * h_c * k_tap + d_dim + d_dim + b_dim * s_dim * d_dim
+        ) * elem_bytes
         flops = b_dim * s_dim * d_dim * (2 * k_tap + 6)
         code = f"""import torch
 import torch.nn as nn
@@ -3650,8 +3724,18 @@ def get_inputs(batch={b_dim}, seq={s_dim}, dim={d_dim}):
             expected_bytes_moved=min_bytes,
             expected_flops=flops,
         )
-        blind_spot = "TorchInductor materializes [B, S, K, D] unfold window in HBM and breaks dynamic head broadcast fusion"
-        shape_params = {"B": b_dim, "S": s_dim, "D": d_dim, "K": k_tap, "H_c": h_c, "res_scale": res_scale, "split": eff_split}
+        blind_spot = (
+            "TorchInductor materializes [B, S, K, D] unfold window in HBM and breaks dynamic head broadcast fusion"
+        )
+        shape_params = {
+            "B": b_dim,
+            "S": s_dim,
+            "D": d_dim,
+            "K": k_tap,
+            "H_c": h_c,
+            "res_scale": res_scale,
+            "split": eff_split,
+        }
 
     elif fam == "l2_tile_reuse_dual_norm":
         wide_row = False
@@ -3839,7 +3923,9 @@ def get_inputs(n_tok={n_tok}, dim={d_dim}, n_segs={n_segs}):
             expected_bytes_moved=min_bytes,
             expected_flops=flops,
         )
-        blind_spot = "TorchInductor materializes [N_tok, D] gathered seg_gamma and seg_bias tensors before reduction+gate"
+        blind_spot = (
+            "TorchInductor materializes [N_tok, D] gathered seg_gamma and seg_bias tensors before reduction+gate"
+        )
         shape_params = {"N_tok": n_tok, "D": d_dim, "n_segs": n_segs, "eps": eps, "split": eff_split}
 
     elif fam == "fused_rope_qk_norm_scale":
@@ -3933,7 +4019,9 @@ def get_inputs(batch={b_dim}, seq={s_dim}, heads={h_q}, head_dim={d_dim}):
             expected_bytes_moved=min_bytes,
             expected_flops=flops,
         )
-        blind_spot = "TorchInductor splits norm reduction, half-split slicing, and torch.cat across multiple HBM passes"
+        blind_spot = (
+            "TorchInductor splits norm reduction, half-split slicing, and torch.cat across multiple HBM passes"
+        )
         shape_params = {"B": b_dim, "S": s_dim, "H_q": h_q, "D": d_dim, "scale": scale, "eps": eps, "split": eff_split}
 
     elif fam == "dual_proj_swiglu_epilogue":
@@ -4007,7 +4095,9 @@ def get_inputs(m={m_dim}, k={k_dim}):
             expected_bytes_moved=min_bytes,
             expected_flops=flops,
         )
-        blind_spot = "TorchInductor runs two separate cuBLAS GEMMs and writes/reads full [M, N] gate and up intermediates"
+        blind_spot = (
+            "TorchInductor runs two separate cuBLAS GEMMs and writes/reads full [M, N] gate and up intermediates"
+        )
         shape_params = {"M": m_dim, "K": k_dim, "N": n_dim, "softcap": softcap, "split": eff_split}
 
     elif fam == "swizzled_gemm_residual_epilogue":
@@ -4682,11 +4772,7 @@ def compute_roofline_reward(
     s_e = max(speedup_eager, 1e-3)
     s_c = max(speedup_compile, 1e-3)
     if s_c < 1.0:
-        score = (
-            0.25 + 0.25 * s_e + 0.15 * s_c
-            if s_e < 1.0
-            else 0.65 + 0.15 * math.tanh(math.log2(s_e)) + 0.35 * s_c
-        )
+        score = 0.25 + 0.25 * s_e + 0.15 * s_c if s_e < 1.0 else 0.65 + 0.15 * math.tanh(math.log2(s_e)) + 0.35 * s_c
     else:
         score = 1.15 + 0.15 * math.tanh(math.log2(s_e)) + 0.55 * math.tanh(math.log2(s_c))
         score += 0.15  # fast_1_0 milestone
@@ -4829,7 +4915,9 @@ def validate_strategist_portfolio(
             portfolio = StrategistPortfolio.from_dict(portfolio)
         except Exception as exc:
             elapsed = (time.perf_counter_ns() - t0) / 1e6
-            return PortfolioValidationResult(False, [f"Invalid schema fields: {exc}"], [], 0, 0, 0.0, round(elapsed, 4))
+            return PortfolioValidationResult(
+                False, [f"Invalid schema fields: {exc}"], [], 0, 0, 0.0, round(elapsed, 4)
+            )
 
     errors: list[str] = []
     warnings: list[str] = []

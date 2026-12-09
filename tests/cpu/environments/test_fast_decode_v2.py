@@ -359,9 +359,7 @@ def test_smart_batching_tail_absorption_and_compile_buckets() -> None:
     assert [len(c) for c in chunks_89] == [45, 44]
 
     # Opt-out preserves strict batch_size ceiling.
-    chunks_strict = plan_generation_chunks(
-        list(range(49)), batch_size=40, tail_absorb_ratio=1.0, balance_chunks=False
-    )
+    chunks_strict = plan_generation_chunks(list(range(49)), batch_size=40, tail_absorb_ratio=1.0, balance_chunks=False)
     assert [len(c) for c in chunks_strict] == [40, 9]
 
 
@@ -736,7 +734,18 @@ def test_raw_history_4tuple_forced_think_cap_across_compacting_and_fallback_path
                     plan = [THINK_ID, END_MSG_ID, MSG_MODEL_ID, CT_ID, CODE_TOK, EOS_ID]
                 else:
                     # Forced prompt keeps emitting THINK_TOK past think_cap=4, then CODE_TOK + EOS.
-                    plan = [THINK_ID, THINK_TOK, THINK_TOK, THINK_TOK, THINK_TOK, THINK_TOK, THINK_TOK, CODE_TOK, CODE_TOK, EOS_ID]
+                    plan = [
+                        THINK_ID,
+                        THINK_TOK,
+                        THINK_TOK,
+                        THINK_TOK,
+                        THINK_TOK,
+                        THINK_TOK,
+                        THINK_TOK,
+                        CODE_TOK,
+                        CODE_TOK,
+                        EOS_ID,
+                    ]
                 tok_id = plan[s] if s < len(plan) else EOS_ID
                 logits[r, 0, tok_id] = 5.0
             return types.SimpleNamespace(logits=logits, past_key_values=cache)

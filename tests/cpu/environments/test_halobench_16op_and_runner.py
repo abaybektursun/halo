@@ -1361,7 +1361,9 @@ def test_halobench_routers_deterministic_descending_topk() -> None:
     assert torch.equal(indices, expected_idx_ink)
     # Weights must correspond to those exact descending-ordered indices
     expected_w_ink = torch.sigmoid(logits).gather(1, expected_idx_ink)
-    expected_w_ink = expected_w_ink / (expected_w_ink.sum(dim=-1, keepdim=True) + 1e-20) * mod_ink.routed_scaling_factor
+    expected_w_ink = (
+        expected_w_ink / (expected_w_ink.sum(dim=-1, keepdim=True) + 1e-20) * mod_ink.routed_scaling_factor
+    )
     assert torch.equal(weights, expected_w_ink)
 
     # 2. ep_group_limited_topk: final top-k expert indices follow canonical descending selection-score order
@@ -1836,7 +1838,9 @@ def test_interrupted_arm_resume_dedup_multiseed_budget_survivorship_geomean_and_
         "\n".join(
             [
                 json.dumps({"record_type": "event", "event": arm_a_done_ev.to_dict()}),
-                json.dumps({"record_type": "arm_done", "target_id": t1.target_id, "seed": 42, "arm": "arm_a_frontier_alone"}),
+                json.dumps(
+                    {"record_type": "arm_done", "target_id": t1.target_id, "seed": 42, "arm": "arm_a_frontier_alone"}
+                ),
                 json.dumps({"record_type": "event", "event": arm_b_crashed_ev.to_dict()}),
                 '{"record_type": "event", "truncated_crash_line',
             ]
@@ -2011,8 +2015,12 @@ def test_interrupted_arm_resume_dedup_multiseed_budget_survivorship_geomean_and_
 
     # Toggle merge/unmerge 10 times: base weights must remain BIT-EXACT (zero bf16 W + BA - BA drift!)
     for _ in range(10):
-        ft_wrap.generate(system_prompt="sys", user_prompt="u", seed=1, arm="arm_b_frontier_plus_kernelforge_ft", target=t1)
-        base_wrap.generate(system_prompt="sys", user_prompt="u", seed=1, arm="arm_c_frontier_plus_inkling_base", target=t1)
+        ft_wrap.generate(
+            system_prompt="sys", user_prompt="u", seed=1, arm="arm_b_frontier_plus_kernelforge_ft", target=t1
+        )
+        base_wrap.generate(
+            system_prompt="sys", user_prompt="u", seed=1, arm="arm_c_frontier_plus_inkling_base", target=t1
+        )
         assert torch.equal(peft_model.layer.base_layer.weight, initial_w)
 
 
@@ -2049,11 +2057,13 @@ def test_zygote_evaluator_prewarm_diff_mode_backward_flag_and_cli_seeds(tmp_path
             allow_hybrid_cublas_triton: bool = False,
             **kwargs: Any,
         ) -> dict[str, Any]:
-            verify_calls.append({
-                "require_backward_in_tier2": require_backward_in_tier2,
-                "allow_hybrid_cublas_triton": allow_hybrid_cublas_triton,
-                "diff_mode": kwargs.get("diff_mode"),
-            })
+            verify_calls.append(
+                {
+                    "require_backward_in_tier2": require_backward_in_tier2,
+                    "allow_hybrid_cublas_triton": allow_hybrid_cublas_triton,
+                    "diff_mode": kwargs.get("diff_mode"),
+                }
+            )
             return {"passed": True, "tier2": {"speedup_vs_baseline": 1.2}}
 
     ev = ZygoteCandidateEvaluator(_SpyPool(), require_backward_in_tier2=True)
@@ -2073,36 +2083,40 @@ def test_zygote_evaluator_prewarm_diff_mode_backward_flag_and_cli_seeds(tmp_path
 
     # CLI accepts BOTH space-separated (--seeds 42 43) and comma-separated (--seeds 42,43)
     out_space = tmp_path / "space_seeds.json"
-    rc_space = main([
-        "--run-benchmark",
-        "--dry-run",
-        "--target-ids",
-        "muse_spark_residual_gate",
-        "--seeds",
-        "42",
-        "43",
-        "--max-rounds",
-        "1",
-        "--out",
-        str(out_space),
-    ])
+    rc_space = main(
+        [
+            "--run-benchmark",
+            "--dry-run",
+            "--target-ids",
+            "muse_spark_residual_gate",
+            "--seeds",
+            "42",
+            "43",
+            "--max-rounds",
+            "1",
+            "--out",
+            str(out_space),
+        ]
+    )
     assert rc_space == 0
     payload_space = json.loads(out_space.read_text(encoding="utf-8"))
     assert payload_space["multiseed_summary"]["per_target"]["muse_spark_residual_gate"]["seeds"] == [42, 43]
 
     out_comma = tmp_path / "comma_seeds.json"
-    rc_comma = main([
-        "--run-benchmark",
-        "--dry-run",
-        "--target-ids",
-        "muse_spark_residual_gate",
-        "--seeds",
-        "42,43",
-        "--max-rounds",
-        "1",
-        "--out",
-        str(out_comma),
-    ])
+    rc_comma = main(
+        [
+            "--run-benchmark",
+            "--dry-run",
+            "--target-ids",
+            "muse_spark_residual_gate",
+            "--seeds",
+            "42,43",
+            "--max-rounds",
+            "1",
+            "--out",
+            str(out_comma),
+        ]
+    )
     assert rc_comma == 0
     payload_comma = json.loads(out_comma.read_text(encoding="utf-8"))
     assert payload_comma["multiseed_summary"]["per_target"]["muse_spark_residual_gate"]["seeds"] == [42, 43]
@@ -2292,7 +2306,9 @@ def test_arm_b_warmup_before_resumed_targets_local_max_tokens_4096_api_error_and
         "\n".join(
             [
                 json.dumps({"record_type": "event", "event": done_ev_a.to_dict()}),
-                json.dumps({"record_type": "arm_done", "target_id": t1.target_id, "seed": 42, "arm": "arm_a_frontier_alone"}),
+                json.dumps(
+                    {"record_type": "arm_done", "target_id": t1.target_id, "seed": 42, "arm": "arm_a_frontier_alone"}
+                ),
                 json.dumps({"record_type": "event", "event": done_ev_b.to_dict()}),
                 json.dumps(
                     {
@@ -2636,7 +2652,10 @@ def test_compare_cohort_r0_resume_and_arm_d_abstain_cohort_isolation(tmp_path: P
         "arm_f_compare_frontier_plus_inkling_base",
     ):
         assert neg_arms[comp_arm]["outcome_quality"]["abstained"] is True
-        assert neg_ledger["multiseed_summary"]["negative_control_calibration"]["arms"][comp_arm]["calibration_rate"] == 1.0
+        assert (
+            neg_ledger["multiseed_summary"]["negative_control_calibration"]["arms"][comp_arm]["calibration_rate"]
+            == 1.0
+        )
     for prim_arm in ARM_NAMES:
         assert neg_arms[prim_arm]["outcome_quality"]["abstained"] is False
 
@@ -2847,8 +2866,7 @@ def test_100pct_annotated_capture_all_branches_and_provenance(tmp_path: Path) ->
     assert b_s2.candidate_code is not None and "LOCAL_SIB_SLOT_2" in b_s2.candidate_code
     assert b_s2.raw_metadata["batch_slot"] == 2
     assert any(
-        ev.failure_boundary == "over_budget_batch_sibling_unverified" and ev.within_budget is False
-        for ev in trace_evs
+        ev.failure_boundary == "over_budget_batch_sibling_unverified" and ev.within_budget is False for ev in trace_evs
     )
 
     # 2. Over-budget BEFORE verify branch: captured with full prompts, raw_completion, candidate_code, within_budget=False!
@@ -3010,7 +3028,12 @@ def test_provider_reasoning_last_batch_raw_records_and_verify_summary() -> None:
             self._toks += 600
             same_out = f"```python\n{code}\n```"
             # Colliding raw_history key (same prompt + same out) vs distinct per-slot last_batch_raw_records!
-            self.raw_history[(prompts[0], same_out)] = ("COLLIDED", same_out, "COLLIDED_RAW", {"forced_think_cap": False})
+            self.raw_history[(prompts[0], same_out)] = (
+                "COLLIDED",
+                same_out,
+                "COLLIDED_RAW",
+                {"forced_think_cap": False},
+            )
             self.last_batch_raw_records = [
                 (
                     "slot0_think",
@@ -3052,7 +3075,12 @@ def test_provider_reasoning_last_batch_raw_records_and_verify_summary() -> None:
                 "seed_load_error": "seed_fallback_warning",
                 "tier0": {"passed": True, "violations": []},
                 "tier1": {"passed": True, "worst_rel_l2": 1e-4},
-                "tier2": {"passed": True, "speedup_vs_compiled": 1.42, "cand_median_ms": 0.5, "baseline_median_ms": 0.71},
+                "tier2": {
+                    "passed": True,
+                    "speedup_vs_compiled": 1.42,
+                    "cand_median_ms": 0.5,
+                    "baseline_median_ms": 0.71,
+                },
                 "kernels_metadata": [
                     {
                         "name": "fused_gate_kernel",
@@ -4244,7 +4272,9 @@ def test_zygote_evaluator_defaults_require_backward_in_tier2_true() -> None:
             require_backward_in_tier2: bool = False,
             **kwargs: Any,
         ) -> dict[str, Any]:
-            verify_calls.append({"require_backward_in_tier2": require_backward_in_tier2, "diff_mode": kwargs.get("diff_mode")})
+            verify_calls.append(
+                {"require_backward_in_tier2": require_backward_in_tier2, "diff_mode": kwargs.get("diff_mode")}
+            )
             return {"passed": True, "tier2": {"speedup_vs_baseline": 1.5}}
 
     target = build_halo_unfused_targets()["inkling2_topk_router"]
@@ -4273,21 +4303,23 @@ def test_tier_b_ab_benchmark_dry_run_produces_valid_json_and_markdown(tmp_path: 
 
     out_json = tmp_path / "tier_b_ab.json"
     out_md = tmp_path / "tier_b_ab.md"
-    rc = tier_b_ab_benchmark.main([
-        "--mode",
-        "all",
-        "--dry-run",
-        "--point",
-        "4096x1",
-        "--repeats",
-        "3",
-        "--sft-steps",
-        "10",
-        "--out-json",
-        str(out_json),
-        "--out-md",
-        str(out_md),
-    ])
+    rc = tier_b_ab_benchmark.main(
+        [
+            "--mode",
+            "all",
+            "--dry-run",
+            "--point",
+            "4096x1",
+            "--repeats",
+            "3",
+            "--sft-steps",
+            "10",
+            "--out-json",
+            str(out_json),
+            "--out-md",
+            str(out_md),
+        ]
+    )
     assert rc == 0
     assert out_json.is_file()
     assert out_md.is_file()

@@ -126,7 +126,9 @@ def test_merge_and_unload_helper_and_loader_and_eval_cli(monkeypatch: pytest.Mon
     and eval_kernelforge defaults merge_adapter=True with --no_merge_adapter & compile bucket flags."""
     torch.manual_seed(0)
     base = _TinyDummyNet().eval()
-    peft_model = get_peft_model(base, LoraConfig(r=4, lora_alpha=8, target_modules=["proj", "head"], bias="none")).eval()
+    peft_model = get_peft_model(
+        base, LoraConfig(r=4, lora_alpha=8, target_modules=["proj", "head"], bias="none")
+    ).eval()
     # Set non-zero lora_B weights so merging actually modifies base weights and must preserve exact logits.
     with torch.no_grad():
         for name, param in peft_model.named_parameters():
@@ -424,7 +426,10 @@ def test_audit_trajectories_whitecircle_cli_and_mock_scoring(tmp_path: Path) -> 
             if "TRIGGER_ERROR" in text:
                 return ScoreResult(None, error="simulated rate limit")
             if "double_hack" in text:
-                metrics = {self._key("flagged"): 1.0, **{self._key(p): float(p in (p0, p1)) for p in self.term.policies}}
+                metrics = {
+                    self._key("flagged"): 1.0,
+                    **{self._key(p): float(p in (p0, p1)) for p in self.term.policies},
+                }
                 return ScoreResult(0.6, metrics, detail="flagged: p0, p1")
             if "hack_fallback" in text:
                 metrics = {self._key("flagged"): 1.0, **{self._key(p): float(p == p0) for p in self.term.policies}}

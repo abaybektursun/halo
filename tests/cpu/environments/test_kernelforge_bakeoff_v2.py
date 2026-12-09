@@ -164,7 +164,9 @@ def _make_prescriber(
     )
 
 
-def _make_batch(problem_id: str, prescribers: list[PrescriberOutcome], coders: list[CoderOutcome]) -> PrescriberCoderRolloutBatch:
+def _make_batch(
+    problem_id: str, prescribers: list[PrescriberOutcome], coders: list[CoderOutcome]
+) -> PrescriberCoderRolloutBatch:
     return PrescriberCoderRolloutBatch(
         problem_id=problem_id,
         shared_prefix=f"PREFIX_{problem_id}",
@@ -272,8 +274,16 @@ def test_zero_fallback_leakage_and_strict_prescriber_coder_gating():
     # Round with ZERO valid winning rows yields 0 selected rows & clean skip (no crash!).
     all_bad_batch = _make_batch(
         "prob_empty",
-        [_make_prescriber(prescriber_id="p_bad", slot_id="plan_0", sdpg_gate=0, advantage=-0.5, was_repaired_fallback=True)],
-        [_make_coder(coder_id="c_bad", slot_id="plan_0", sdpg_gate=0, advantage=-1.0, correctness_passed=False, reward=-1.0)],
+        [
+            _make_prescriber(
+                prescriber_id="p_bad", slot_id="plan_0", sdpg_gate=0, advantage=-0.5, was_repaired_fallback=True
+            )
+        ],
+        [
+            _make_coder(
+                coder_id="c_bad", slot_id="plan_0", sdpg_gate=0, advantage=-1.0, correctness_passed=False, reward=-1.0
+            )
+        ],
     )
     empty_rows, _, empty_stats = batches_to_self_distill_rows([all_bad_batch], {}, num_plans=3, min_fallback_rows=0)
     assert empty_rows == []
@@ -293,20 +303,36 @@ def test_exact_4_to_1_coder_to_prescriber_weighting(confidence_power: float):
     assert _coder_speed_tier_multiplier(1.55, n_spills=2) == pytest.approx(2.50 * 0.40)
 
     # Verify exact 4:1 linear base Coder:Prescriber ratio when tier_multiplier=1.0 across confidence_power values.
-    base_c_conf = _compute_role_confidence(CODER_LOSS_WEIGHT, 0.5, confidence_power=confidence_power, tier_multiplier=1.0)
-    base_p_conf = _compute_role_confidence(PRESCRIBER_LOSS_WEIGHT, 0.5, confidence_power=confidence_power, tier_multiplier=1.0)
+    base_c_conf = _compute_role_confidence(
+        CODER_LOSS_WEIGHT, 0.5, confidence_power=confidence_power, tier_multiplier=1.0
+    )
+    base_p_conf = _compute_role_confidence(
+        PRESCRIBER_LOSS_WEIGHT, 0.5, confidence_power=confidence_power, tier_multiplier=1.0
+    )
     assert ((base_c_conf**confidence_power) / (base_p_conf**confidence_power)) == pytest.approx(4.0, rel=1e-4)
 
     batch = _make_batch(
         "prob_w",
         [_make_prescriber(prescriber_id="p0", slot_id="plan_0", sdpg_gate=1, advantage=0.5)],
         [
-            _make_coder(coder_id="c_fast150", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.55, n_spills=0),
-            _make_coder(coder_id="c_fast120", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.25, n_spills=0),
-            _make_coder(coder_id="c_fast10", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.05, n_spills=0),
-            _make_coder(coder_id="c_sub10", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=0.90, n_spills=0),
-            _make_coder(coder_id="c_slow", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=0.72, n_spills=0),
-            _make_coder(coder_id="c_spill", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.55, n_spills=3),
+            _make_coder(
+                coder_id="c_fast150", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.55, n_spills=0
+            ),
+            _make_coder(
+                coder_id="c_fast120", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.25, n_spills=0
+            ),
+            _make_coder(
+                coder_id="c_fast10", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.05, n_spills=0
+            ),
+            _make_coder(
+                coder_id="c_sub10", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=0.90, n_spills=0
+            ),
+            _make_coder(
+                coder_id="c_slow", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=0.72, n_spills=0
+            ),
+            _make_coder(
+                coder_id="c_spill", slot_id="plan_0", sdpg_gate=1, advantage=0.5, speedup_vs_compile=1.55, n_spills=3
+            ),
         ],
     )
     rows, _, _ = batches_to_self_distill_rows(
@@ -346,7 +372,9 @@ def test_role_stratified_energy_is_subsampling():
     rows: list[dict] = []
     for i in range(12):
         adv = 2.5 if i < 6 else 0.05
-        rows.append({"id": f"p_{i}", "problem_id": f"prob_{i}", "role": "prescriber", "advantage": adv, "confidence": 0.25})
+        rows.append(
+            {"id": f"p_{i}", "problem_id": f"prob_{i}", "role": "prescriber", "advantage": adv, "confidence": 0.25}
+        )
     for i in range(20):
         adv = 2.5 if i < 10 else 0.05
         rows.append({"id": f"c_{i}", "problem_id": f"prob_{i}", "role": "coder", "advantage": adv, "confidence": 1.0})
@@ -852,14 +880,21 @@ def test_build_coder_scoring_samples_uses_parent_coder_id_and_cli_defaults():
     assert _resolve_effective_role_max_tokens(b_cap_jitter_lift) == (None, int(288 * 1.25) + 1728 + 8)
     b_cap_custom = bakeoff_parse_args(
         [
-            "--train_dataset", "train.jsonl",
-            "--num_plans", "3",
+            "--train_dataset",
+            "train.jsonl",
+            "--num_plans",
+            "3",
             "--training_think_cap",
-            "--prescriber_think_cap", "384",
-            "--prescriber_code_cap", "1024",
-            "--coder_think_cap", "512",
-            "--coder_code_cap", "1792",
-            "--output_dir", "/tmp/out",
+            "--prescriber_think_cap",
+            "384",
+            "--prescriber_code_cap",
+            "1024",
+            "--coder_think_cap",
+            "512",
+            "--coder_code_cap",
+            "1792",
+            "--output_dir",
+            "/tmp/out",
         ]
     )
     eff_p, eff_c = _resolve_effective_role_max_tokens(b_cap_custom)
@@ -874,11 +909,21 @@ def test_pretrain_rollout_telemetry_flushes_before_training(tmp_path: Path):
     """round_{r}_rollout_summary.json, round_{r}_train.jsonl, and all_train_trajectories.jsonl flush before trainer.train()."""
     prescribers = [
         _make_prescriber(prescriber_id="t0_p0", slot_id="plan_0", turn=0, sdpg_gate=1, advantage=0.9),
-        _make_prescriber(prescriber_id="t1_p0", slot_id="turn1_plan_0", turn=1, sdpg_gate=0, advantage=-0.3, raw_json_valid=False),
+        _make_prescriber(
+            prescriber_id="t1_p0", slot_id="turn1_plan_0", turn=1, sdpg_gate=0, advantage=-0.3, raw_json_valid=False
+        ),
     ]
     coders = [
         _make_coder(coder_id="t0_c0", slot_id="plan_0", turn=0, sdpg_gate=1, advantage=0.9, correctness_passed=True),
-        _make_coder(coder_id="t0_c1", slot_id="NULL_PLAN", turn=0, sdpg_gate=0, advantage=-0.5, correctness_passed=False, reward=-0.5),
+        _make_coder(
+            coder_id="t0_c1",
+            slot_id="NULL_PLAN",
+            turn=0,
+            sdpg_gate=0,
+            advantage=-0.5,
+            correctness_passed=False,
+            reward=-0.5,
+        ),
     ]
     batch = _make_batch("prob_flush", prescribers, coders)
     round_rows, round_trajs, r_stats = batches_to_self_distill_rows([batch], {}, num_plans=3)
@@ -890,7 +935,10 @@ def test_pretrain_rollout_telemetry_flushes_before_training(tmp_path: Path):
     assert p_len["turn0"]["parse_rate"] == pytest.approx(1.0)
     assert p_len["turn1"]["parse_rate"] == pytest.approx(0.0)
 
-    tok_eff = {"prescriber": {"mean_gen_tokens": 512.0, "eos_stop_rate": 1.0}, "coder": {"mean_gen_tokens": 1200.0, "eos_stop_rate": 0.9}}
+    tok_eff = {
+        "prescriber": {"mean_gen_tokens": 512.0, "eos_stop_rate": 1.0},
+        "coder": {"mean_gen_tokens": 1200.0, "eos_stop_rate": 0.9},
+    }
     summary_path = flush_pretrain_rollout_telemetry(
         tmp_path,
         0,
@@ -915,7 +963,11 @@ def test_pretrain_rollout_telemetry_flushes_before_training(tmp_path: Path):
     assert saved["per_slot_coder_pass_rates"] == {"NULL_PLAN": 0.0, "plan_0": 1.0}
     assert saved["prescriber_output_length_stats"]["turn0"]["mean_chars"] > 0
 
-    traj_lines = [line for line in (tmp_path / "all_train_trajectories.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    traj_lines = [
+        line
+        for line in (tmp_path / "all_train_trajectories.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
     assert len(traj_lines) == len(round_trajs) == 2
 
 

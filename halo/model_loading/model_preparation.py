@@ -38,6 +38,7 @@ from halo.models.attention.selection import (
     fa4_varlen_refusal,
     has_head_dim_beyond_flash,
     is_flash_attn_implementation,
+    resolve_attn_implementation,
     verify_live_sinks_carried,
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
@@ -222,6 +223,18 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
         if fa4_varlen_refusal(model_config):
             install_fa4_varlen_softcap_refusal()
     return resolve_flex_sliding_attn_implementation(model_config, attn_implementation)
+
+
+def resolve_and_patch_attn_implementation(
+    model_config,
+    requested_attn: str | None,
+    dtype,
+    *,
+    sinks_policy: SinksPolicy = SinksPolicy.LIVE,
+) -> str | None:
+    """Resolve the attention backend for ``model_config`` under ``sinks_policy`` and apply all family patches."""
+    resolved = resolve_attn_implementation(model_config, requested_attn, dtype, sinks_policy=sinks_policy)
+    return apply_family_patches(model_config, resolved)
 
 
 def sanitize_generation_config(model: PreTrainedModel) -> None:

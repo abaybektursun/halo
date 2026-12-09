@@ -156,12 +156,16 @@ class GradientClippingMixin:
 
     def _is_local_single_rank_clip(self) -> bool:
         """True when all gradients live locally on one device with no cross-rank norm all-reduce."""
-        ep_cfg = self._ep_config
+        ep_cfg = getattr(self, "_ep_config", None)
         has_ep_reduce = ep_cfg is not None and (
-            (ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None) or ep_cfg.dispatch_ep_group is not None
+            (getattr(ep_cfg, "expert_tp_size", 1) > 1 and getattr(ep_cfg, "expert_tp_group", None) is not None)
+            or getattr(ep_cfg, "dispatch_ep_group", None) is not None
         )
         return (
-            self._device_mesh is None and not self._fsdp_wrapped and not has_ep_reduce and self._pp_chain_group is None
+            getattr(self, "_device_mesh", None) is None
+            and not getattr(self, "_fsdp_wrapped", False)
+            and not has_ep_reduce
+            and getattr(self, "_pp_chain_group", None) is None
         )
 
     def _grad_scale_deferring_optimizer(self, params: list):

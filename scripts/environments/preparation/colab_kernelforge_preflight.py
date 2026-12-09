@@ -401,9 +401,7 @@ def run_decode_microbenchmark(
         if use_cuda:
             torch.cuda.synchronize()
         wall_s = time.perf_counter() - t0
-        prefill_s = (
-            max(0.0, min(wall_s, timer.t_first_token - t0)) if timer.t_first_token is not None else 0.0
-        )
+        prefill_s = max(0.0, min(wall_s, timer.t_first_token - t0)) if timer.t_first_token is not None else 0.0
         decode_s = max(1e-9, wall_s - prefill_s)
         steps = max(1, int(seq.size(1)) - prompt_len)
         total_gen_tokens = int(num_prompts) * steps
@@ -456,9 +454,7 @@ def run_decode_microbenchmark(
         }
 
     speedup: float | None = (
-        round(eager_res["ms_per_step"] / max(1e-6, compiled_res["ms_per_step"]), 2)
-        if compiled_error is None
-        else None
+        round(eager_res["ms_per_step"] / max(1e-6, compiled_res["ms_per_step"]), 2) if compiled_error is None else None
     )
     return {
         "ok": bool(eager_res["think_cap_pass"] and compiled_error is None and compiled_res["think_cap_pass"]),
@@ -528,7 +524,9 @@ def _print_human_report(env_rep: dict[str, Any], bench_rep: dict[str, Any] | Non
             warm_note = f" (compile warmup={warm_s:.2f}s)" if warm_s is not None else ""
             print(f"  StaticCache+compile speedup: {bench_rep['decode_speedup_x']:.2f}x{warm_note}")
         else:
-            print(f"  StaticCache+compile speedup: N/A ({bench_rep.get('compiled_error') or 'compiled variant failed'})")
+            print(
+                f"  StaticCache+compile speedup: N/A ({bench_rep.get('compiled_error') or 'compiled variant failed'})"
+            )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -540,12 +538,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--min_disk_gb", type=float, default=None, help="Minimum required free disk space in GB.")
     p.add_argument("--require_hf_token", action="store_true", help="Fail if HF token and local cache are both absent.")
     p.add_argument("--require_grouped_mm", action="store_true", help="Fail if F.grouped_mm CUDA bf16 probe fails.")
-    p.add_argument("--bench_decode", action="store_true", help="Run 8-prompt x 128-token eager vs StaticCache+compile benchmark.")
+    p.add_argument(
+        "--bench_decode", action="store_true", help="Run 8-prompt x 128-token eager vs StaticCache+compile benchmark."
+    )
     p.add_argument("--bench_prompts", type=int, default=8, help="Number of prompts in --bench_decode.")
     p.add_argument("--bench_max_new_tokens", type=int, default=128, help="Decode steps in --bench_decode.")
     p.add_argument("--bench_think_cap", type=int, default=48, help="Think-cap step in --bench_decode.")
     p.add_argument("--bench_compile_mode", type=str, default="default", help="torch.compile mode in --bench_decode.")
-    p.add_argument("--synthetic_model", action="store_true", help="Use tiny synthetic Inkling2Loop model in --bench_decode.")
+    p.add_argument(
+        "--synthetic_model", action="store_true", help="Use tiny synthetic Inkling2Loop model in --bench_decode."
+    )
     p.add_argument("--json", action="store_true", help="Print JSON report to stdout.")
     p.add_argument("--json_out", type=str, default=None, help="Optional file path to write JSON report.")
     return p.parse_args(argv)

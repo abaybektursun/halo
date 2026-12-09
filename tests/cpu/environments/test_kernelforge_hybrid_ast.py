@@ -261,7 +261,9 @@ class ModelNew(nn.Module):
             return y
         return out
 """
-    assert not validate_kernel_ast(branch_fallthrough_cheat, target_arch="SM90", allow_hybrid_cublas_triton=True).passed
+    assert not validate_kernel_ast(
+        branch_fallthrough_cheat, target_arch="SM90", allow_hybrid_cublas_triton=True
+    ).passed
 
     # 3g: Helper launches kernel on throwaway buffer and returns untouched arg
     helper_cheat = f"""{_HEADER}

@@ -324,16 +324,47 @@ def test_seed_harvester_filters_fp32_gemms_and_enforces_zero_eval_overlap(tmp_pa
 
     eval_path = tmp_path / "ring2_eval.jsonl"
     eval_path.write_text(
-        json.dumps({"id": "dag_fused_rope_qk_norm_scale_s999", "seed": 999, "answer": {"problem_id": "dag_fused_rope_qk_norm_scale_s999", "seed": 999, "reference_code": "class Model(nn.Module):\n    def forward(self, x):\n        return x + 99\n"}})
+        json.dumps(
+            {
+                "id": "dag_fused_rope_qk_norm_scale_s999",
+                "seed": 999,
+                "answer": {
+                    "problem_id": "dag_fused_rope_qk_norm_scale_s999",
+                    "seed": 999,
+                    "reference_code": "class Model(nn.Module):\n    def forward(self, x):\n        return x + 99\n",
+                },
+            }
+        )
         + "\n",
         encoding="utf-8",
     )
 
     spec_path = tmp_path / "train_specs.jsonl"
     spec_rows = [
-        {"id": "dag_fused_rope_qk_norm_scale_s101", "family": "fused_rope_qk_norm_scale", "bottleneck_class": "memory_bound_fusion", "dtype": "float32", "seed": 101, "reference_code": REF_PYTORCH_CODE},
-        {"id": "dag_swizzled_gemm_residual_epilogue_s102", "family": "swizzled_gemm_residual_epilogue", "bottleneck_class": "grouped_gemm_epilogue", "dtype": "float32", "seed": 102, "reference_code": REF_PYTORCH_CODE},
-        {"id": "dag_swizzled_gemm_residual_epilogue_s103", "family": "swizzled_gemm_residual_epilogue", "bottleneck_class": "grouped_gemm_epilogue", "dtype": "bfloat16", "seed": 103, "reference_code": REF_PYTORCH_CODE},
+        {
+            "id": "dag_fused_rope_qk_norm_scale_s101",
+            "family": "fused_rope_qk_norm_scale",
+            "bottleneck_class": "memory_bound_fusion",
+            "dtype": "float32",
+            "seed": 101,
+            "reference_code": REF_PYTORCH_CODE,
+        },
+        {
+            "id": "dag_swizzled_gemm_residual_epilogue_s102",
+            "family": "swizzled_gemm_residual_epilogue",
+            "bottleneck_class": "grouped_gemm_epilogue",
+            "dtype": "float32",
+            "seed": 102,
+            "reference_code": REF_PYTORCH_CODE,
+        },
+        {
+            "id": "dag_swizzled_gemm_residual_epilogue_s103",
+            "family": "swizzled_gemm_residual_epilogue",
+            "bottleneck_class": "grouped_gemm_epilogue",
+            "dtype": "bfloat16",
+            "seed": 103,
+            "reference_code": REF_PYTORCH_CODE,
+        },
     ]
     spec_path.write_text("\n".join(json.dumps(r) for r in spec_rows) + "\n", encoding="utf-8")
 
@@ -402,11 +433,38 @@ def test_per_mode_confidence_normalization_prevents_mode_starvation() -> None:
 def test_mode_role_stratified_energy_is_subsampling() -> None:
     rows: list[dict[str, Any]] = []
     for i in range(10):
-        rows.append({"id": f"ma_c_{i}", "task_mode": "mode_a", "role": "coder", "advantage": 0.1 + 0.1 * i, "confidence": 1.0, "pair_role": 0})
+        rows.append(
+            {
+                "id": f"ma_c_{i}",
+                "task_mode": "mode_a",
+                "role": "coder",
+                "advantage": 0.1 + 0.1 * i,
+                "confidence": 1.0,
+                "pair_role": 0,
+            }
+        )
     for i in range(10):
-        rows.append({"id": f"mc_c_{i}", "task_mode": "mode_c", "role": "coder", "advantage": 0.1 + 0.1 * i, "confidence": 1.0, "pair_role": 0})
+        rows.append(
+            {
+                "id": f"mc_c_{i}",
+                "task_mode": "mode_c",
+                "role": "coder",
+                "advantage": 0.1 + 0.1 * i,
+                "confidence": 1.0,
+                "pair_role": 0,
+            }
+        )
     for i in range(6):
-        rows.append({"id": f"mc_p_{i}", "task_mode": "mode_c", "role": "prescriber", "advantage": 0.1 + 0.1 * i, "confidence": 1.0, "pair_role": 0})
+        rows.append(
+            {
+                "id": f"mc_p_{i}",
+                "task_mode": "mode_c",
+                "role": "prescriber",
+                "advantage": 0.1 + 0.1 * i,
+                "confidence": 1.0,
+                "pair_role": 0,
+            }
+        )
 
     kept, stats = role_stratified_energy_is_subsample(rows, keep_frac=0.5, min_rows_per_role=2, seed=42)
     assert not stats["bypassed"]
@@ -480,7 +538,16 @@ def test_v7_batches_to_self_distill_rows_enforces_strict_gate_and_tier_multiplie
 
     # CLI flag parse_args forces concise_dpo=False and concise_rc_bonus=1.0 when --v7_refine_reward is set.
     args = bakeoff_parse_args(
-        ["--train_dataset", "dummy.jsonl", "--num_plans", "3", "--output_dir", "/tmp/out", "--v7_refine_reward", "--print_step0_debug"]
+        [
+            "--train_dataset",
+            "dummy.jsonl",
+            "--num_plans",
+            "3",
+            "--output_dir",
+            "/tmp/out",
+            "--v7_refine_reward",
+            "--print_step0_debug",
+        ]
     )
     assert args.v7_refine_reward is True
     assert args.concise_dpo is False
@@ -526,7 +593,9 @@ def test_collect_mode_a_batches_end_to_end_copy_vs_improved() -> None:
         "n_ops": 5,
     }
     replies = [f"```python\n{SEED_KERNEL_COSMETIC_COPY}\n```", f"```python\n{IMPROVED_KERNEL}\n```"]
-    batches = collect_mode_a_batches(_FakeEnv(), [seed_rec], lambda prompts: replies[: len(prompts)], coders_per_seed=2, use_v7_reward=True)
+    batches = collect_mode_a_batches(
+        _FakeEnv(), [seed_rec], lambda prompts: replies[: len(prompts)], coders_per_seed=2, use_v7_reward=True
+    )
     assert len(batches) == 1
     b = batches[0]
     assert b.mode == "mode_a"
@@ -573,7 +642,9 @@ def test_sst_subspaces_anchored_to_base_via_disable_adapter() -> None:
             if "lora_" in name:
                 p.fill_(15.0)
 
-    subs_resumed = compute_thm_b3_sst_subspaces(peft_model, _Tok(), rows, rank_k=4, batch_size=4, project_weights=False)
+    subs_resumed = compute_thm_b3_sst_subspaces(
+        peft_model, _Tok(), rows, rank_k=4, batch_size=4, project_weights=False
+    )
     assert len(subs_resumed) == 4
     for (_, (u_fresh, v_fresh)), (_, (u_res, v_res)) in zip(subs_fresh.items(), subs_resumed.items(), strict=True):
         if v_fresh.shape[1] > 0:
@@ -616,8 +687,28 @@ def test_static_cache_teardown_and_step0_debug_report() -> None:
     assert cache_ref.was_reset is True
     assert not hasattr(dm, "_cache")
 
-    ds = [{"input_ids": [2, 3, 4, 5], "labels": [-100, -100, 4, 5], "confidence": 1.0, "opd_weight": 1.0, "sft_weight": 1.0, "pair_role": 0}]
-    raw = [{"id": "r0", "task_mode": "mode_a", "role": "coder", "turn": 0, "advantage": 0.75, "sdpg_gate": 1, "confidence": 1.0, "loss_weight": 1.0}]
+    ds = [
+        {
+            "input_ids": [2, 3, 4, 5],
+            "labels": [-100, -100, 4, 5],
+            "confidence": 1.0,
+            "opd_weight": 1.0,
+            "sft_weight": 1.0,
+            "pair_role": 0,
+        }
+    ]
+    raw = [
+        {
+            "id": "r0",
+            "task_mode": "mode_a",
+            "role": "coder",
+            "turn": 0,
+            "advantage": 0.75,
+            "sdpg_gate": 1,
+            "confidence": 1.0,
+            "loss_weight": 1.0,
+        }
+    ]
     rep = format_step0_debug_report(ds, raw, _DummyTok())
     assert "STEP-0 TRAINING BATCH DEBUG INSPECTION" in rep
     assert "(mode_a, coder)" in rep
@@ -639,16 +730,22 @@ def test_speed_triggered_turn1_flags_and_strict_monotonicity() -> None:
         "kernels_metadata": [{"n_spills": 0, "n_regs": 32, "ptx": {"vec4_load_ratio": 1.0}}],
     }
     # Backward compat default threshold=0.0 does NOT trigger repair on 0.90x healthy pass.
-    need_default, _ = _worker_telemetry_flags(healthy_slow_ver, "SM90", speed_repair_threshold=0.0, speedup_vs_compile=0.90)
+    need_default, _ = _worker_telemetry_flags(
+        healthy_slow_ver, "SM90", speed_repair_threshold=0.0, speedup_vs_compile=0.90
+    )
     assert need_default is False
 
     # Opt-in threshold=1.15 triggers on 0.90x, does NOT trigger on 1.25x.
-    need_slow, flags_slow = _worker_telemetry_flags(healthy_slow_ver, "SM90", speed_repair_threshold=1.15, speedup_vs_compile=0.90)
+    need_slow, flags_slow = _worker_telemetry_flags(
+        healthy_slow_ver, "SM90", speed_repair_threshold=1.15, speedup_vs_compile=0.90
+    )
     assert need_slow is True
     assert flags_slow["below_speed_threshold"] is True
     assert flags_slow["bottleneck_regime"] == "slow_vs_compile"
 
-    need_fast, _ = _worker_telemetry_flags(healthy_slow_ver, "SM90", speed_repair_threshold=1.15, speedup_vs_compile=1.25)
+    need_fast, _ = _worker_telemetry_flags(
+        healthy_slow_ver, "SM90", speed_repair_threshold=1.15, speedup_vs_compile=1.25
+    )
     assert need_fast is False
 
     # End-to-end Swarm monotonicity test across 3 problems:
@@ -669,16 +766,46 @@ def test_speed_triggered_turn1_flags_and_strict_monotonicity() -> None:
                 "correctness_passed": True,
                 "crashed": False,
                 "kernels_metadata": [{"n_spills": 0, "n_regs": 32, "ptx": {"vec4_load_ratio": 1.0}}],
-                "reward_breakdown": {"reward": sp, "speedup_vs_compile": sp, "fast_1_0": sp >= 1.0, "fast_1_2": sp >= 1.2, "fast_1_5": False},
+                "reward_breakdown": {
+                    "reward": sp,
+                    "speedup_vs_compile": sp,
+                    "fast_1_0": sp >= 1.0,
+                    "fast_1_2": sp >= 1.2,
+                    "fast_1_5": False,
+                },
             }
 
         def _compute_breakdown_from_result(self, ctx: dict[str, Any], ver: dict[str, Any]) -> dict[str, Any]:
-            return ver.get("reward_breakdown") or {"reward": -0.25, "speedup_vs_compile": 0.0, "fast_1_0": False, "fast_1_2": False, "fast_1_5": False}
+            return ver.get("reward_breakdown") or {
+                "reward": -0.25,
+                "speedup_vs_compile": 0.0,
+                "fast_1_0": False,
+                "fast_1_2": False,
+                "fast_1_5": False,
+            }
 
     rows = [
-        {"id": "p_fail", "family": "fused_rope_qk_norm_scale", "bottleneck_class": "memory_bound_fusion", "dtype": "float32", "reference_code": REF_PYTORCH_CODE},
-        {"id": "p_slower", "family": "fused_rope_qk_norm_scale", "bottleneck_class": "memory_bound_fusion", "dtype": "float32", "reference_code": REF_PYTORCH_CODE},
-        {"id": "p_faster", "family": "fused_rope_qk_norm_scale", "bottleneck_class": "memory_bound_fusion", "dtype": "float32", "reference_code": REF_PYTORCH_CODE},
+        {
+            "id": "p_fail",
+            "family": "fused_rope_qk_norm_scale",
+            "bottleneck_class": "memory_bound_fusion",
+            "dtype": "float32",
+            "reference_code": REF_PYTORCH_CODE,
+        },
+        {
+            "id": "p_slower",
+            "family": "fused_rope_qk_norm_scale",
+            "bottleneck_class": "memory_bound_fusion",
+            "dtype": "float32",
+            "reference_code": REF_PYTORCH_CODE,
+        },
+        {
+            "id": "p_faster",
+            "family": "fused_rope_qk_norm_scale",
+            "bottleneck_class": "memory_bound_fusion",
+            "dtype": "float32",
+            "reference_code": REF_PYTORCH_CODE,
+        },
     ]
 
     def _gen(prompts: list[str]) -> list[str]:
@@ -715,9 +842,51 @@ def test_speed_triggered_turn1_flags_and_strict_monotonicity() -> None:
 
 def test_dual_ring1_summary_and_gate4_explicit_reporting() -> None:
     records = [
-        {"id": "kb_level_1_1_Square_matrix_multiplication_", "family": "kernelbench_level_1", "bottleneck_class": "grouped_gemm_epilogue", "dtype": "float32", "ast_passed": True, "correctness_passed": True, "n_spills": 0, "fast_1_0": False, "fast_1_2": False, "fast_1_5": False, "solve_rate": 0.0, "speedup_vs_compile": 0.44, "reward": 0.4},
-        {"id": "kb_level_1_19_ReLU", "family": "kernelbench_level_1", "bottleneck_class": "memory_bound_fusion", "dtype": "float32", "ast_passed": True, "correctness_passed": True, "n_spills": 0, "fast_1_0": True, "fast_1_2": True, "fast_1_5": False, "solve_rate": 1.0, "speedup_vs_compile": 1.30, "reward": 1.8},
-        {"id": "kb_level_1_23_Softmax", "family": "kernelbench_level_1", "bottleneck_class": "reduction_monoid", "dtype": "float32", "ast_passed": True, "correctness_passed": True, "n_spills": 0, "fast_1_0": True, "fast_1_2": False, "fast_1_5": False, "solve_rate": 1.0, "speedup_vs_compile": 1.10, "reward": 1.5},
+        {
+            "id": "kb_level_1_1_Square_matrix_multiplication_",
+            "family": "kernelbench_level_1",
+            "bottleneck_class": "grouped_gemm_epilogue",
+            "dtype": "float32",
+            "ast_passed": True,
+            "correctness_passed": True,
+            "n_spills": 0,
+            "fast_1_0": False,
+            "fast_1_2": False,
+            "fast_1_5": False,
+            "solve_rate": 0.0,
+            "speedup_vs_compile": 0.44,
+            "reward": 0.4,
+        },
+        {
+            "id": "kb_level_1_19_ReLU",
+            "family": "kernelbench_level_1",
+            "bottleneck_class": "memory_bound_fusion",
+            "dtype": "float32",
+            "ast_passed": True,
+            "correctness_passed": True,
+            "n_spills": 0,
+            "fast_1_0": True,
+            "fast_1_2": True,
+            "fast_1_5": False,
+            "solve_rate": 1.0,
+            "speedup_vs_compile": 1.30,
+            "reward": 1.8,
+        },
+        {
+            "id": "kb_level_1_23_Softmax",
+            "family": "kernelbench_level_1",
+            "bottleneck_class": "reduction_monoid",
+            "dtype": "float32",
+            "ast_passed": True,
+            "correctness_passed": True,
+            "n_spills": 0,
+            "fast_1_0": True,
+            "fast_1_2": False,
+            "fast_1_5": False,
+            "solve_rate": 1.0,
+            "speedup_vs_compile": 1.10,
+            "reward": 1.5,
+        },
     ]
     dual = summarize_dual_ring1(records)
     assert dual["full"]["count"] == 3

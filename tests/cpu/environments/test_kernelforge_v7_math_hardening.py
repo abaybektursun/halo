@@ -214,9 +214,15 @@ def test_kill_e1_cli_resolve_constant_token_scale_and_trainer_wiring() -> None:
     )
     assert args_disabled.constant_token_norm is False
     assert args_disabled.constant_token_scale == 0.0
-    assert resolve_constant_token_scale(
-        args_disabled.constant_token_norm, args_disabled.constant_token_scale, args_disabled.train_micro_batch_size, 2048
-    ) is None
+    assert (
+        resolve_constant_token_scale(
+            args_disabled.constant_token_norm,
+            args_disabled.constant_token_scale,
+            args_disabled.train_micro_batch_size,
+            2048,
+        )
+        is None
+    )
 
     # _reduce_token_loss MUST always divide by constant_token_scale when set (even when sample_weights is None!).
     stub = object.__new__(_KernelForgeSelfDistillTrainer)
@@ -358,7 +364,9 @@ def test_thm_b3_double_sided_nulling_cpu_fp64_eigh_and_grad_hooks(monkeypatch: p
     subs = compute_thm_b3_sst_subspaces(model, _Tok(), rows, rank_k=4, batch_size=4, project_weights=True)
     assert len(subs) == 2  # 1 LoRA-A + 1 LoRA-B
     assert len(eigh_calls) == 2
-    assert all(dt == torch.float64 and dev == "cpu" for dt, dev in eigh_calls), f"Expected CPU fp64 eigh, got {eigh_calls}"
+    assert all(dt == torch.float64 and dev == "cpu" for dt, dev in eigh_calls), (
+        f"Expected CPU fp64 eigh, got {eigh_calls}"
+    )
 
     # Verify BOTH A V_k == 0 (right-nulling on lora_A) AND U_k^T B == 0 (left-nulling on lora_B)!
     checked_a = False
@@ -711,7 +719,14 @@ def test_thm_e9_eff_beta_strictly_sample_independent_and_length_scale() -> None:
 
     # With globally normalized lengths in [0, 1], even beta=10.0 preserves binary reward sign strictly.
     advs_sign, _ = compute_thm_e9_length_advantages(
-        [1.0, 0.0], [1000.0, 1000.0], [True, False], beta=10.0, l0=0.0, l1=1.0, length_scale=1000.0, max_norm_length=1.0
+        [1.0, 0.0],
+        [1000.0, 1000.0],
+        [True, False],
+        beta=10.0,
+        l0=0.0,
+        l1=1.0,
+        length_scale=1000.0,
+        max_norm_length=1.0,
     )
     assert advs_sign[0] == pytest.approx(0.01, abs=1e-12)
     assert advs_sign[1] == pytest.approx(-0.01, abs=1e-12)

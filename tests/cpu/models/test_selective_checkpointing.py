@@ -134,9 +134,7 @@ def test_live_loop_selective_checkpointing_reduces_recomputes_with_exact_grad_pa
 
     # Pre-loop layers recompute once each (2 calls); looped layers skip pass 2 recompute (2*3 - 1 = 5 calls);
     # post-loop layer 6 recomputes once (2 calls), post-loop layer 7 never recomputes (1 call).
-    expected_calls = tuple(
-        5 if START <= i < END else (1 if i == DEPTH - 1 else 2) for i in range(DEPTH)
-    )
+    expected_calls = tuple(5 if START <= i < END else (1 if i == DEPTH - 1 else 2) for i in range(DEPTH))
     assert tuple(sel_calls.values()) == expected_calls
 
     torch.testing.assert_close(sel_loss.detach(), ref_loss.detach(), atol=1e-6, rtol=1e-6)

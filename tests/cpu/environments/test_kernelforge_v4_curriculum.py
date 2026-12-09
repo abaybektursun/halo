@@ -80,7 +80,9 @@ def test_v4_ten_families_cpu_execution_fp32_bf16_and_five_cases():
             assert prob.min_bytes_moved > 0 and prob.flops > 0
             assert validate_strategist_plan(prob.recommended_plan).valid
             assert validate_strategist_plan(
-                build_op_dag(seed=1007, target_arch="SM89", family=fam, dtype=dtype, scale_profile="small").recommended_plan
+                build_op_dag(
+                    seed=1007, target_arch="SM89", family=fam, dtype=dtype, scale_profile="small"
+                ).recommended_plan
             ).valid
 
             model, inputs, out = _exec_op_dag_on_cpu(prob)
@@ -127,6 +129,7 @@ def test_swizzled_gemm_cycles_all_epilogues_and_shape_modes():
 
 def test_v4_fifty_fifty_dtype_and_zero_train_eval_overlap():
     """Verify ~50/50 fp32/bf16 mix across train & eval and 0% spec/shape overlap across all 10 families."""
+
     def _spec_key(p):
         params_no_split = tuple(sorted((k, v) for k, v in p.shape_params.items() if k != "split"))
         return (p.family, params_no_split, p.dtype)
@@ -208,7 +211,9 @@ def test_v4_ast_traps_triton_config_duplicate_params_and_do_not_specialize():
     prefix = build_prescriber_coder_prefix(prob)
     assert "NEVER put 1D elementwise `n`/`numel`, inner dimension `N`/`K`/`D`, `H`" in prefix
     assert "preserves Triton `% 16 == 0` proofs for `ld.global.v4`" in prefix
-    assert "ALWAYS add `bias` to the matmul accumulator BEFORE applying nonlinear activations/clamps/residuals" in prefix
+    assert (
+        "ALWAYS add `bias` to the matmul accumulator BEFORE applying nonlinear activations/clamps/residuals" in prefix
+    )
 
 
 def test_v4_smem_capper_prunes_fp32_oversized_configs():

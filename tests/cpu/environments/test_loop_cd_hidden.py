@@ -94,9 +94,7 @@ def test_loop_cd_hidden_exact_math_and_disable_restore() -> None:
     # Pass 0 and Pass 1 exits must be bit-identical; only Pass 2 exit is extrapolated.
     assert torch.equal(cd_exits[0], base_exits[0])
     assert torch.equal(cd_exits[1], base_exits[1])
-    expected_exit2 = (
-        base_exits[2].float() + alpha * (base_exits[2].float() - base_exits[0].float())
-    ).to(x.dtype)
+    expected_exit2 = (base_exits[2].float() + alpha * (base_exits[2].float() - base_exits[0].float())).to(x.dtype)
     assert torch.equal(cd_exits[2], expected_exit2)
 
     # Post-loop layers run on expected_exit2.

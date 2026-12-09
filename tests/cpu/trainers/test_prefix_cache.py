@@ -108,7 +108,10 @@ def test_merge_lse_and_shared_prefix_causal_attention_fp64_grad_parity(window_si
 
     # Edge case: MergeLSE must remain finite when both branches are completely masked out (-inf).
     out_inf, lse_inf = MergeLSE.apply(
-        torch.zeros(1, 2, 1, 4), torch.full((1, 1, 2), -float("inf")), torch.zeros(1, 2, 1, 4), torch.full((1, 1, 2), -float("inf"))
+        torch.zeros(1, 2, 1, 4),
+        torch.full((1, 1, 2), -float("inf")),
+        torch.zeros(1, 2, 1, 4),
+        torch.full((1, 1, 2), -float("inf")),
     )
     assert torch.isfinite(out_inf).all() and (lse_inf == -float("inf")).all()
 
@@ -158,7 +161,9 @@ def test_sdpg_trainer_grouped_prefix_cache_reduces_prefix_tokens_with_parity(fam
     shapes: list[tuple[int, int]] = []
     backbone = model.base_model.model if family == "qwen3_lora" else model
     target = backbone.model if hasattr(backbone, "model") else backbone
-    hook = target.register_forward_pre_hook(lambda _m, _a, kw: shapes.append(tuple(kw["input_ids"].shape)), with_kwargs=True)
+    hook = target.register_forward_pre_hook(
+        lambda _m, _a, kw: shapes.append(tuple(kw["input_ids"].shape)), with_kwargs=True
+    )
 
     with torch.no_grad():
         ref_logits = t_nocache._completion_logits(model, prefix_ids, prefix_mask, comp_ids, comp_mask)
@@ -182,7 +187,9 @@ def test_sdpg_trainer_grouped_prefix_cache_reduces_prefix_tokens_with_parity(fam
 
 
 def test_self_distillation_trainer_common_prefix_cache_matches_logits_and_grads(monkeypatch):
-    monkeypatch.setattr(DistributedOnlineGRPOTrainer, "_compute_loss", lambda *a, **k: torch.tensor(0.0), raising=False)
+    monkeypatch.setattr(
+        DistributedOnlineGRPOTrainer, "_compute_loss", lambda *a, **k: torch.tensor(0.0), raising=False
+    )
 
     def _run_step(chunked: bool, use_cache: bool):
         torch.manual_seed(5)
@@ -219,7 +226,9 @@ def test_self_distillation_trainer_common_prefix_cache_matches_logits_and_grads(
         width_t = max(len(r) for r in t_rows)
         ids = torch.tensor([r + [0] * (width_s - len(r)) for r in s_rows])
         mask = torch.tensor([[1] * len(r) + [0] * (width_s - len(r)) for r in s_rows])
-        labels = torch.tensor([[-100] * (len(shared)) + r[len(shared) :] + [-100] * (width_s - len(r)) for r in s_rows])
+        labels = torch.tensor(
+            [[-100] * (len(shared)) + r[len(shared) :] + [-100] * (width_s - len(r)) for r in s_rows]
+        )
         t_ids = torch.tensor([r + [0] * (width_t - len(r)) for r in t_rows])
         t_mask = torch.tensor([[1] * len(r) + [0] * (width_t - len(r)) for r in t_rows])
         t_labels = torch.tensor(

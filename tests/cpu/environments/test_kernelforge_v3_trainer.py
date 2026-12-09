@@ -186,12 +186,8 @@ def test_sst_padding_mask_gives_identical_subspace_as_unpadded() -> None:
     ]
     tok = _VarLenPadTok()
     # batch_size=1 (zero padding) vs batch_size=2 (heavy right-padding with pad_id=0 embed=50.0).
-    sub_unpadded = compute_thm_b3_sst_subspaces(
-        peft_model, tok, rows, rank_k=4, batch_size=1, project_weights=False
-    )
-    sub_padded = compute_thm_b3_sst_subspaces(
-        peft_model, tok, rows, rank_k=4, batch_size=2, project_weights=False
-    )
+    sub_unpadded = compute_thm_b3_sst_subspaces(peft_model, tok, rows, rank_k=4, batch_size=1, project_weights=False)
+    sub_padded = compute_thm_b3_sst_subspaces(peft_model, tok, rows, rank_k=4, batch_size=2, project_weights=False)
     assert len(sub_unpadded) == len(sub_padded) == 4
     for (_, (u_unpad, v_unpad)), (_, (u_pad, v_pad)) in zip(sub_unpadded.items(), sub_padded.items(), strict=True):
         # Compare invariant subspace projectors P = U_k U_k^T / V_k V_k^T (sign-flip invariant).
@@ -200,7 +196,9 @@ def test_sst_padding_mask_gives_identical_subspace_as_unpadded() -> None:
             assert proj_diff < 1e-5, f"Padded tokens leaked into SST V_k Gram matrix! projector diff={proj_diff:.3e}"
         if u_unpad.shape[1] > 0:
             proj_diff_u = (u_unpad @ u_unpad.T - u_pad @ u_pad.T).abs().max().item()
-            assert proj_diff_u < 1e-5, f"Padded tokens leaked into SST U_k Gram matrix! projector diff={proj_diff_u:.3e}"
+            assert proj_diff_u < 1e-5, (
+                f"Padded tokens leaked into SST U_k Gram matrix! projector diff={proj_diff_u:.3e}"
+            )
 
 
 def test_kill_b3_k7_muon_spectral_polar_wires_nulled_subspaces_with_tiny_leak() -> None:
@@ -416,11 +414,11 @@ def test_turn1_coder_within_parent_loo_prevents_delta_r_inversion() -> None:
     """Improving a strong parent (+2.50 -> +2.65, dR=+0.15) gets adv > 0 (gate=1) even when weak parent jumps -1.0 -> -0.5."""
     prob = build_op_dag(seed=1002, target_arch="SM90", family="online_softcap_kl_reduction", scale_profile="small")
 
-    code_parent_strong = CLEAN_TRITON_KERNEL                                             # +2.50
+    code_parent_strong = CLEAN_TRITON_KERNEL  # +2.50
     code_child_strong_win = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=2048")  # +2.65 (dR = +0.15)
     code_child_strong_lose = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=512")  # +2.40 (dR = -0.10)
-    code_parent_weak_ast = "def broken(:"                                                # -1.00
-    code_child_weak_crash = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=256")   # -0.50 (dR = +0.50)
+    code_parent_weak_ast = "def broken(:"  # -1.00
+    code_child_weak_crash = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=256")  # -0.50 (dR = +0.50)
     code_child_weak_crash2 = CLEAN_TRITON_KERNEL.replace("BLOCK_V=1024", "BLOCK_V=128")  # -0.50 (dR = +0.50)
 
     def _verifier(payload: dict) -> dict:

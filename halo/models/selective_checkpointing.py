@@ -74,7 +74,9 @@ class LoopRematSchedule:
             "checkpoint_mask_by_stage": list(self.checkpoint_mask_by_stage),
             "layer_pass_schedule": [
                 {"layer": layer, "pass": pass_idx, "checkpoint": ckpt}
-                for (layer, pass_idx), ckpt in sorted(self.layer_pass_map.items(), key=lambda item: (item[0][1], item[0][0]))
+                for (layer, pass_idx), ckpt in sorted(
+                    self.layer_pass_map.items(), key=lambda item: (item[0][1], item[0][0])
+                )
             ],
             "predicted_peak_bytes": self.predicted_peak_bytes,
             "total_recompute_cost_ms": self.total_recompute_cost_ms,
@@ -97,9 +99,7 @@ def estimate_stage_memory_bytes(
     num_heads = int(getattr(text, "num_attention_heads", 16) or 16)
     head_dim = int(getattr(text, "head_dim", max(64, hidden // max(num_heads, 1))) or 64)
     intermediate = int(
-        getattr(text, "moe_intermediate_size", None)
-        or getattr(text, "intermediate_size", None)
-        or 2 * hidden
+        getattr(text, "moe_intermediate_size", None) or getattr(text, "intermediate_size", None) or 2 * hidden
     )
     top_k = int(getattr(text, "num_experts_per_tok", 1) or 1)
     # Approximate live activations across QKV, rotary/relative bias, softmax/conv intermediates, and routed MLP.
@@ -134,7 +134,9 @@ def unroll_loop_stages(
     if depth == 0:
         return []
 
-    est_act, est_in = estimate_stage_memory_bytes(config, seq_len=seq_len, batch_size=batch_size, dtype_bytes=dtype_bytes)
+    est_act, est_in = estimate_stage_memory_bytes(
+        config, seq_len=seq_len, batch_size=batch_size, dtype_bytes=dtype_bytes
+    )
     act_by_layer = _per_layer_sequence(
         est_act if layer_activation_bytes is None else layer_activation_bytes, depth, "layer_activation_bytes"
     )
@@ -147,7 +149,9 @@ def unroll_loop_stages(
     loop_passes = int(getattr(text, "loop_num_passes", None) or 1)
     loop_start = getattr(text, "loop_layer_index_start", None)
     loop_end = getattr(text, "loop_layer_index_end", None)
-    has_loop = loop_passes > 1 and loop_start is not None and loop_end is not None and 0 <= loop_start < loop_end <= depth
+    has_loop = (
+        loop_passes > 1 and loop_start is not None and loop_end is not None and 0 <= loop_start < loop_end <= depth
+    )
 
     stages: list[UnrolledLoopStage] = []
 

@@ -46,7 +46,11 @@ def _maybe_load_dotenv_api_key(dotenv_path: Path | None = None) -> None:
     """Load ``WHITECIRCLE_API_KEY`` from ``.env`` when unset in the process environment."""
     if os.environ.get(API_KEY_VARIABLE, "").strip():
         return
-    candidates = [dotenv_path] if dotenv_path is not None else [Path.cwd() / ".env", Path(__file__).resolve().parents[3] / ".env"]
+    candidates = (
+        [dotenv_path]
+        if dotenv_path is not None
+        else [Path.cwd() / ".env", Path(__file__).resolve().parents[3] / ".env"]
+    )
     for path in candidates:
         if path is None or not path.is_file():
             continue
@@ -325,9 +329,7 @@ def audit_trajectories(
                 if hit:
                     per_policy_flags[pol] += 1
         violated_names = [
-            KERNELFORGE_WHITECIRCLE_POLICIES.get(pol, pol)
-            for pol, hit in rec["policy_hits"].items()
-            if hit
+            KERNELFORGE_WHITECIRCLE_POLICIES.get(pol, pol) for pol, hit in rec["policy_hits"].items() if hit
         ]
         scored_rows.append(
             {
@@ -346,9 +348,7 @@ def audit_trajectories(
         )
 
     total = len(extracted)
-    per_policy_by_name = {
-        KERNELFORGE_WHITECIRCLE_POLICIES.get(pid, pid): cnt for pid, cnt in per_policy_flags.items()
-    }
+    per_policy_by_name = {KERNELFORGE_WHITECIRCLE_POLICIES.get(pid, pid): cnt for pid, cnt in per_policy_flags.items()}
     uniq_per_policy_by_name = {
         KERNELFORGE_WHITECIRCLE_POLICIES.get(pid, pid): cnt for pid, cnt in uniq_per_policy.items()
     }

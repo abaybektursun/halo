@@ -296,11 +296,7 @@ class ParetoKernelLedger:
         entries = self.all_entries()
         if not entries:
             return []
-        frontier = [
-            e
-            for e in entries
-            if not any(_entry_dominates(other, e) for other in entries if other is not e)
-        ]
+        frontier = [e for e in entries if not any(_entry_dominates(other, e) for other in entries if other is not e)]
         frontier.sort(key=lambda e: (e.speedup_vs_compile, -e.spills, e.hbm_bytes_saved), reverse=True)
         return frontier
 
@@ -752,8 +748,8 @@ class OpenAIFrontierArchitect(ArchitectClient):
             f"Stagnant islands: {list(stagnant_islands)}\n"
             f"Island states:\n{json.dumps(dict(island_summaries), default=str)}\n\n"
             f"{ledger_brief}\n\n"
-            'Return JSON object mapping each stagnant island_id to a concise (<80 word) concrete mutation directive '
-            'fusing the leader\'s winning technique with a distinct optimization.'
+            "Return JSON object mapping each stagnant island_id to a concise (<80 word) concrete mutation directive "
+            "fusing the leader's winning technique with a distinct optimization."
         )
         resp = await self._complete(prompt)
         directives: dict[str, str] = {}
@@ -1380,7 +1376,9 @@ async def run_parallel_islands_episode(
     rollout = rollout_config or RolloutConfig(max_tokens=4096)
 
     island_specs = [
-        ISLAND_PRIORS[i] if i < len(ISLAND_PRIORS) else {
+        ISLAND_PRIORS[i]
+        if i < len(ISLAND_PRIORS)
+        else {
             "island_id": f"island_{i}",
             "layout_family": ISLAND_PRIORS[i % len(ISLAND_PRIORS)]["layout_family"],
             "prior": ISLAND_PRIORS[i % len(ISLAND_PRIORS)]["prior"],
@@ -1458,7 +1456,11 @@ async def run_parallel_islands_episode(
             island_id=iid,
         )
         extra_env = dict(env_kwargs or {})
-        arch_cb = _make_architect_callback(architect, tracker) if (architect is not None and architect_budget_per_island > 0) else None
+        arch_cb = (
+            _make_architect_callback(architect, tracker)
+            if (architect is not None and architect_budget_per_island > 0)
+            else None
+        )
         env = LongHorizonKernelForgeEnvironment(
             target_arch=target_arch,
             toolset_profile="v2_long_horizon",
@@ -1496,9 +1498,8 @@ async def run_parallel_islands_episode(
                 )
                 brief = ledger.format_crossover_brief(iid)
                 directive = directives.get(iid, "")
-                crossover_msg = (
-                    f"[CROSSOVER BARRIER ROUND {round_idx} — {iid}]\n{brief}"
-                    + (f"\n<supervisor_directive>\n{directive}\n</supervisor_directive>" if directive else "")
+                crossover_msg = f"[CROSSOVER BARRIER ROUND {round_idx} — {iid}]\n{brief}" + (
+                    f"\n<supervisor_directive>\n{directive}\n</supervisor_directive>" if directive else ""
                 )
                 eff_messages.append({"role": "user", "content": crossover_msg})
 
@@ -1557,9 +1558,7 @@ async def run_parallel_islands_episode(
             await barrier.leave(iid, _run_crossover_supervisor)
             env.close()
 
-    island_results = list(
-        await asyncio.gather(*[_run_one_island(i, spec) for i, spec in enumerate(island_specs)])
-    )
+    island_results = list(await asyncio.gather(*[_run_one_island(i, spec) for i, spec in enumerate(island_specs)]))
 
     best_entry = ledger.best_overall()
     first_pass_candidates = [
@@ -1767,13 +1766,17 @@ def _normalize_task_record(rec: Mapping[str, Any] | MultiAgentEpisodeResult) -> 
     d = rec.to_dict() if isinstance(rec, MultiAgentEpisodeResult) else dict(rec)
     passed = bool(d.get("passed", False))
     spd = float(d.get("speedup_vs_compile") or 0.0) if passed else 0.0
-    first_spd = float(d.get("first_pass_speedup") or (d.get("long_horizon_metrics") or {}).get("first_pass_speedup") or 0.0)
-    best_spd = float(
-        d.get("best_profiled_speedup")
-        or (d.get("long_horizon_metrics") or {}).get("best_profiled_speedup")
-        or spd
+    first_spd = float(
+        d.get("first_pass_speedup") or (d.get("long_horizon_metrics") or {}).get("first_pass_speedup") or 0.0
     )
-    r0_gain = float(d.get("r0_to_best_gain") if d.get("r0_to_best_gain") is not None else (best_spd - first_spd if first_spd > 0 else 0.0))
+    best_spd = float(
+        d.get("best_profiled_speedup") or (d.get("long_horizon_metrics") or {}).get("best_profiled_speedup") or spd
+    )
+    r0_gain = float(
+        d.get("r0_to_best_gain")
+        if d.get("r0_to_best_gain") is not None
+        else (best_spd - first_spd if first_spd > 0 else 0.0)
+    )
     bs = d.get("budget_snapshot") if isinstance(d.get("budget_snapshot"), Mapping) else {}
     total_usd = float(d.get("total_usd") if d.get("total_usd") is not None else bs.get("total_usd", 0.0))
     wall_s = float(d.get("wall_clock_s") if d.get("wall_clock_s") is not None else bs.get("elapsed_wall_s", 0.0))

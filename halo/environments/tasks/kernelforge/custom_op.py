@@ -337,9 +337,7 @@ def assert_batch_orthogonal_dispatch(
         for b in batch_sizes
     ]
     ref = (configs[0]["split_k"], configs[0]["block_d"], configs[0]["num_warps"], configs[0]["reduction_tree"])
-    return all(
-        (c["split_k"], c["block_d"], c["num_warps"], c["reduction_tree"]) == ref for c in configs[1:]
-    )
+    return all((c["split_k"], c["block_d"], c["num_warps"], c["reduction_tree"]) == ref for c in configs[1:])
 
 
 @dataclass(frozen=True)
@@ -463,11 +461,13 @@ def _build_autograd_block(spec: OperatorSpec) -> list[str]:
         unpack_lhs = ", ".join(all_arg_names) + ("," if len(all_arg_names) == 1 else "")
         saved_t = list(spec.setup_context_saved_tensors) or [t.name for t in spec.tensor_args if not t.optional]
         saved_s = list(spec.saved_scalar_names) or [s.name for s in spec.scalar_args]
-        lines.extend([
-            "def _kf_setup_context(ctx, inputs, output):",
-            f"    {unpack_lhs} = inputs",
-            f"    ctx.save_for_backward({', '.join(saved_t)})",
-        ])
+        lines.extend(
+            [
+                "def _kf_setup_context(ctx, inputs, output):",
+                f"    {unpack_lhs} = inputs",
+                f"    ctx.save_for_backward({', '.join(saved_t)})",
+            ]
+        )
         for sname in saved_s:
             lines.append(f"    ctx.{sname} = {sname}")
 
@@ -557,34 +557,40 @@ def _build_warmup_block(spec: OperatorSpec) -> list[str]:
 
     for t in spec.tensor_args:
         if t.optional:
-            lines.extend([
-                f"            if {t.name!r} in shapes and shapes[{t.name!r}] is not None:",
-                f"                _dt = dtype if (dtype is not None and _default_dtypes[{t.name!r}].is_floating_point) else _default_dtypes[{t.name!r}]",
-                f"                args.append(_make_warmup_tensor({t.name!r}, tuple(shapes[{t.name!r}]), dev, _dt, shapes))",
-                "            else:",
-                "                args.append(None)",
-            ])
+            lines.extend(
+                [
+                    f"            if {t.name!r} in shapes and shapes[{t.name!r}] is not None:",
+                    f"                _dt = dtype if (dtype is not None and _default_dtypes[{t.name!r}].is_floating_point) else _default_dtypes[{t.name!r}]",
+                    f"                args.append(_make_warmup_tensor({t.name!r}, tuple(shapes[{t.name!r}]), dev, _dt, shapes))",
+                    "            else:",
+                    "                args.append(None)",
+                ]
+            )
         else:
-            lines.extend([
-                f"            _dt = dtype if (dtype is not None and _default_dtypes[{t.name!r}].is_floating_point) else _default_dtypes[{t.name!r}]",
-                f"            args.append(_make_warmup_tensor({t.name!r}, tuple(shapes[{t.name!r}]), dev, _dt, shapes))",
-            ])
+            lines.extend(
+                [
+                    f"            _dt = dtype if (dtype is not None and _default_dtypes[{t.name!r}].is_floating_point) else _default_dtypes[{t.name!r}]",
+                    f"            args.append(_make_warmup_tensor({t.name!r}, tuple(shapes[{t.name!r}]), dev, _dt, shapes))",
+                ]
+            )
 
     for s in spec.scalar_args:
         lines.append(f"            args.append(scalar_kw.get({s.name!r}, {s.default!r}))")
 
-    lines.extend([
-        f"            _ = {spec.op_name}(*args)",
-        "            if dev.type == 'cuda' and torch.cuda.is_available():",
-        "                torch.cuda.synchronize(dev)",
-        "            warmed.append({",
-        "                'bucket_index': idx,",
-        "                'label': bucket.get('label', f'bucket_{idx}'),",
-        "                'shapes': shapes,",
-        "                'elapsed_ms': round((time.perf_counter() - t0) * 1000.0, 3),",
-        "            })",
-        "    return warmed",
-    ])
+    lines.extend(
+        [
+            f"            _ = {spec.op_name}(*args)",
+            "            if dev.type == 'cuda' and torch.cuda.is_available():",
+            "                torch.cuda.synchronize(dev)",
+            "            warmed.append({",
+            "                'bucket_index': idx,",
+            "                'label': bucket.get('label', f'bucket_{idx}'),",
+            "                'shapes': shapes,",
+            "                'elapsed_ms': round((time.perf_counter() - t0) * 1000.0, 3),",
+            "            })",
+            "    return warmed",
+        ]
+    )
     return lines
 
 
@@ -684,9 +690,7 @@ def generate_custom_op_module(
             )
 
     model_forward_call_args = ", ".join(tensor_arg_names + forward_scalar_names)
-    init_override_str = (
-        ", " + ", ".join(f"{name}={name}" for name in init_scalar_names) if init_scalar_names else ""
-    )
+    init_override_str = ", " + ", ".join(f"{name}={name}" for name in init_scalar_names) if init_scalar_names else ""
 
     fake_body = _build_fake_body(spec)
     autograd_block = _build_autograd_block(spec) if use_autograd else []
@@ -891,9 +895,7 @@ def verify_custom_op_module_cpu(
         meta_ok = True
         meta_shapes: list[list[int]] = []
         if check_meta:
-            meta_inputs = tuple(
-                t.detach().to("meta") if isinstance(t, torch.Tensor) else t for t in sample_inputs
-            )
+            meta_inputs = tuple(t.detach().to("meta") if isinstance(t, torch.Tensor) else t for t in sample_inputs)
             meta_out = getattr(mod, op)(*meta_inputs)
             e_list = list(eager_out) if isinstance(eager_out, tuple) else [eager_out]
             m_list = list(meta_out) if isinstance(meta_out, tuple) else [meta_out]

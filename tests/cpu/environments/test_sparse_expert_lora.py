@@ -368,3 +368,7 @@ def test_train_sparse_expert_lora_cli_and_loss_helpers(tmp_path: Path) -> None:
     assert raw_m == pytest.approx(0.15)
     assert dpo_loss > 0.0
     assert g_coeff < 0.0
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

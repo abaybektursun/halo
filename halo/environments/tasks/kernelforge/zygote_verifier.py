@@ -343,7 +343,9 @@ def _infer_elem_bytes(
         if fp_sizes:
             return max(fp_sizes)
     if ref_mod is not None and hasattr(ref_mod, "parameters"):
-        p_sizes = [p.element_size() for p in ref_mod.parameters() if isinstance(p, torch.Tensor) and p.is_floating_point()]
+        p_sizes = [
+            p.element_size() for p in ref_mod.parameters() if isinstance(p, torch.Tensor) and p.is_floating_point()
+        ]
         if p_sizes:
             return max(p_sizes)
     if req_dtype:
@@ -406,7 +408,10 @@ def cap_autotune_configs(
             continue
         uses_dot = any(
             isinstance(n, ast.Call)
-            and ((isinstance(n.func, ast.Attribute) and n.func.attr == "dot") or (isinstance(n.func, ast.Name) and n.func.id == "dot"))
+            and (
+                (isinstance(n.func, ast.Attribute) and n.func.attr == "dot")
+                or (isinstance(n.func, ast.Name) and n.func.id == "dot")
+            )
             for n in ast.walk(fn_node)
         )
         for dec in fn_node.decorator_list:
@@ -478,7 +483,9 @@ def cap_autotune_configs(
                         kept_cfgs = [fallback]
                     kept_total += len(kept_cfgs)
                     new_list_node = ast.List(
-                        elts=[c.ast_node if c.ast_node is not None else _build_triton_config_ast(c) for c in kept_cfgs],
+                        elts=[
+                            c.ast_node if c.ast_node is not None else _build_triton_config_ast(c) for c in kept_cfgs
+                        ],
                         ctx=ast.Load(),
                     )
                     if cfg_kw_idx is not None:
@@ -569,12 +576,7 @@ class PTXDiagnostics:
 
     @property
     def ld_global_count(self) -> int:
-        return (
-            self.ld_global_v4_count
-            + self.ld_global_v2_count
-            + self.ld_global_scalar_count
-            + self.cp_async_count
-        )
+        return self.ld_global_v4_count + self.ld_global_v2_count + self.ld_global_scalar_count + self.cp_async_count
 
     @property
     def st_global_count(self) -> int:
@@ -934,7 +936,8 @@ def _build_tiered_privileged_feedback(
             notes.append(f"tier2_backward: FAILED detail={bwd_chk.get('error', '')}")
     if isinstance(t3, dict) and t3 and not t3.get("passed", True):
         failed_sub = [
-            k for k in ("adamw_5step", "autocast_checkpoint", "batch_invariance", "opcheck", "overflow_32k")
+            k
+            for k in ("adamw_5step", "autocast_checkpoint", "batch_invariance", "opcheck", "overflow_32k")
             if isinstance(t3.get(k), dict) and not t3[k].get("passed", True)
         ]
         notes.append(f"tier3_promotion: FAILED subchecks={failed_sub}")
@@ -1258,7 +1261,12 @@ def iter_five_verified_cases(ref_mod: Any, base_inputs: list[Any], seed: int):
     yield ("heavy_tail_outliers", [_perturb_tensor_for_case(t, 2, seed) for t in base_inputs])
     yield ("non_contiguous_strided", [_perturb_tensor_for_case(t, 3, seed) for t in base_inputs])
 
-    if base_inputs and isinstance(base_inputs[0], torch.Tensor) and base_inputs[0].ndim >= 1 and base_inputs[0].shape[0] >= 8:
+    if (
+        base_inputs
+        and isinstance(base_inputs[0], torch.Tensor)
+        and base_inputs[0].ndim >= 1
+        and base_inputs[0].shape[0] >= 8
+    ):
         b0 = base_inputs[0].shape[0]
         small_odd = max(3, (b0 // 4) | 1)
         cand_neg = [
@@ -1396,7 +1404,13 @@ def check_tensor_parity(cand_out: Any, ref_out: Any) -> tuple[bool, float, float
                 f"{'None' if r is None else type(r).__name__}",
             )
         if tuple(c.shape) != tuple(r.shape):
-            return False, float("inf"), float("inf"), False, f"Shape mismatch out[{idx}]: {tuple(c.shape)} vs {tuple(r.shape)}"
+            return (
+                False,
+                float("inf"),
+                float("inf"),
+                False,
+                f"Shape mismatch out[{idx}]: {tuple(c.shape)} vs {tuple(r.shape)}",
+            )
         if not c.is_floating_point() or not r.is_floating_point():
             ok_exact, exact_abs, exact_rate, exact_err = _check_non_float_exact_parity(c, r, idx)
             if not ok_exact:
@@ -1454,31 +1468,35 @@ def enforce_compiled_kernel_execution(
     Returns ``(executed, no_triton_kernel_executed)``.
     """
     if not compiled_kernels:
-        case_reports.append({
-            "case": "runtime_kernel_execution",
-            "shapes": [],
-            "non_contiguous_any": False,
-            "passed": False,
-            "max_abs": "n/a",
-            "rel_l2": "n/a",
-            "error": "No Triton kernel executed at runtime (compiled_kernels == [])",
-        })
-        return False, True
-    if kernels_meta:
-        has_ptx = any(km.ptx.ptx_bytes > 0 for km in kernels_meta)
-        if has_ptx and not any(km.ptx.has_memory_ops for km in kernels_meta):
-            case_reports.append({
+        case_reports.append(
+            {
                 "case": "runtime_kernel_execution",
                 "shapes": [],
                 "non_contiguous_any": False,
                 "passed": False,
                 "max_abs": "n/a",
                 "rel_l2": "n/a",
-                "error": (
-                    "Runtime no-op Triton kernel detected: compiled kernels executed with "
-                    "zero global memory ops (ld_global_count == 0 and st_global_count == 0)"
-                ),
-            })
+                "error": "No Triton kernel executed at runtime (compiled_kernels == [])",
+            }
+        )
+        return False, True
+    if kernels_meta:
+        has_ptx = any(km.ptx.ptx_bytes > 0 for km in kernels_meta)
+        if has_ptx and not any(km.ptx.has_memory_ops for km in kernels_meta):
+            case_reports.append(
+                {
+                    "case": "runtime_kernel_execution",
+                    "shapes": [],
+                    "non_contiguous_any": False,
+                    "passed": False,
+                    "max_abs": "n/a",
+                    "rel_l2": "n/a",
+                    "error": (
+                        "Runtime no-op Triton kernel detected: compiled kernels executed with "
+                        "zero global memory ops (ld_global_count == 0 and st_global_count == 0)"
+                    ),
+                }
+            )
             return False, True
     return True, False
 
@@ -1592,9 +1610,9 @@ def check_hbm_anticheat_ast(source: str) -> list[str]:
                                 violations.append(f"Banned CPU offload call: .to({arg.value!r})")
                         elif isinstance(arg, ast.Call):
                             fn = arg.func
-                            is_torch_device = (
-                                isinstance(fn, ast.Attribute) and fn.attr == "device"
-                            ) or (isinstance(fn, ast.Name) and fn.id == "device")
+                            is_torch_device = (isinstance(fn, ast.Attribute) and fn.attr == "device") or (
+                                isinstance(fn, ast.Name) and fn.id == "device"
+                            )
                             if is_torch_device and arg.args:
                                 dev0 = arg.args[0]
                                 if (
@@ -1635,11 +1653,7 @@ def check_do_not_specialize_violations(source: str) -> list[str]:
                     for elt in kw.value.elts:
                         if isinstance(elt, ast.Constant):
                             val = elt.value
-                            name = (
-                                arg_names[val]
-                                if isinstance(val, int) and 0 <= val < len(arg_names)
-                                else str(val)
-                            )
+                            name = arg_names[val] if isinstance(val, int) and 0 <= val < len(arg_names) else str(val)
                             if _DNS_ALIGNMENT_ARG_RE.match(name):
                                 violations.append(
                                     f"Alignment-critical arg {name!r} in do_not_specialize breaks vec4 loads "
@@ -1722,8 +1736,7 @@ def benchmark_paired_interleaved(
     has_cuda_input = any(isinstance(t, torch.Tensor) and t.is_cuda for t in inputs)
     if use_cuda_events is None:
         use_cuda_events = bool(
-            (l2_flush_buf is not None and l2_flush_buf.is_cuda)
-            or (has_cuda_input and torch.cuda.is_available())
+            (l2_flush_buf is not None and l2_flush_buf.is_cuda) or (has_cuda_input and torch.cuda.is_available())
         )
 
     seed_times: list[float] = []
@@ -2150,15 +2163,9 @@ def run_tier1_doc_bleed_check(
     batch_size = int(x0.shape[0]) if eff_seq_dim >= 1 else 1
     device = x0.device
     existing_dtype = (
-        existing_doc_arg.dtype
-        if (existing_doc_arg is not None and not existing_doc_arg.is_floating_point())
-        else None
+        existing_doc_arg.dtype if (existing_doc_arg is not None and not existing_doc_arg.is_floating_point()) else None
     )
-    want_2d = (
-        existing_doc_arg.ndim >= 2
-        if existing_doc_arg is not None
-        else eff_seq_dim >= 1
-    )
+    want_2d = existing_doc_arg.ndim >= 2 if existing_doc_arg is not None else eff_seq_dim >= 1
 
     if doc_boundary_arg == "cu_seqlens":
         doc_dtype = existing_dtype or torch.int32
@@ -2275,7 +2282,12 @@ def _rescale_perturbation_inputs(
 ) -> list[Any]:
     out: list[Any] = []
     for b, p in zip(base_inputs, pert_inputs, strict=True):
-        if isinstance(b, torch.Tensor) and isinstance(p, torch.Tensor) and b.is_floating_point() and b.shape == p.shape:
+        if (
+            isinstance(b, torch.Tensor)
+            and isinstance(p, torch.Tensor)
+            and b.is_floating_point()
+            and b.shape == p.shape
+        ):
             neginf = torch.isneginf(b) | torch.isneginf(p)
             has_ni = bool(neginf.any().item())
             b_safe = torch.where(neginf, torch.zeros_like(b), b).float() if has_ni else b.float()
@@ -2304,7 +2316,9 @@ def run_tier1_micro_fp64_parity(
     """Tier 1 (micro N<=512): 4-distribution fp64 baseline-relative parity + signed bias <= 2e-3 (+ doc bleed)."""
     t0 = time.perf_counter()
     used_explicit_micro = micro_inputs is not None
-    micro_base = list(micro_inputs) if micro_inputs is not None else _slice_micro_inputs(base_inputs, max_micro_n=max_micro_n)
+    micro_base = (
+        list(micro_inputs) if micro_inputs is not None else _slice_micro_inputs(base_inputs, max_micro_n=max_micro_n)
+    )
     four_cases: list[tuple[str, list[Any]]] = [
         ("canonical_normal", micro_base),
         ("heavy_tail_outliers", [_perturb_tensor_for_case(t, 2, seed) for t in micro_base]),
@@ -2319,8 +2333,7 @@ def run_tier1_micro_fp64_parity(
 
     def _run_ref_fp64(inp_list: list[Any]) -> Any:
         fp64_inputs = [
-            t.to(torch.float64) if (isinstance(t, torch.Tensor) and t.is_floating_point()) else t
-            for t in inp_list
+            t.to(torch.float64) if (isinstance(t, torch.Tensor) and t.is_floating_point()) else t for t in inp_list
         ]
         try:
             return (ref_fp64_mod or ref_fn)(*fp64_inputs)
@@ -2346,8 +2359,10 @@ def run_tier1_micro_fp64_parity(
                     raise
                 ref_failed_synthetic = True
 
-            if cname != "canonical_normal" and canonical_ref_finite and (
-                ref_failed_synthetic or not _outputs_all_finite(ref_out_fp64, canonical_out_dtypes)
+            if (
+                cname != "canonical_normal"
+                and canonical_ref_finite
+                and (ref_failed_synthetic or not _outputs_all_finite(ref_out_fp64, canonical_out_dtypes))
             ):
                 rescued = False
                 for alpha in (0.25, 0.05):
@@ -2362,17 +2377,19 @@ def run_tier1_micro_fp64_parity(
                     except Exception:
                         continue
                 if not rescued:
-                    case_reports.append({
-                        "case": cname,
-                        "passed": True,
-                        "skipped": True,
-                        "max_abs": 0.0,
-                        "rel_l2": 0.0,
-                        "signed_bias": 0.0,
-                        "has_nan_inf": False,
-                        "error": "",
-                        "reason": "ref_non_finite_on_synthetic_perturbation",
-                    })
+                    case_reports.append(
+                        {
+                            "case": cname,
+                            "passed": True,
+                            "skipped": True,
+                            "max_abs": 0.0,
+                            "rel_l2": 0.0,
+                            "signed_bias": 0.0,
+                            "has_nan_inf": False,
+                            "error": "",
+                            "reason": "ref_non_finite_on_synthetic_perturbation",
+                        }
+                    )
                     continue
 
             cand_out = cand_fn(*eff_inputs)
@@ -2539,7 +2556,9 @@ def run_tier2_paired_timing_and_hbm(
             use_cuda_events=has_cuda and torch.cuda.is_available(),
         )
         cand_median_ms = float(paired_stats["cand_median_ms"])
-        base_median_ms = float(cached_baseline_ms) if cached_baseline_ms is not None else float(paired_stats["seed_median_ms"])
+        base_median_ms = (
+            float(cached_baseline_ms) if cached_baseline_ms is not None else float(paired_stats["seed_median_ms"])
+        )
     else:
         single = benchmark_paired_interleaved(
             cand_fn,
@@ -2558,9 +2577,7 @@ def run_tier2_paired_timing_and_hbm(
 
     need_grad = diff_mode not in ("forward_only", "bwd_kernel")
     hbm_inputs = [
-        t.detach().clone().requires_grad_(need_grad)
-        if (isinstance(t, torch.Tensor) and t.is_floating_point())
-        else t
+        t.detach().clone().requires_grad_(need_grad) if (isinstance(t, torch.Tensor) and t.is_floating_point()) else t
         for t in inputs
     ]
     hbm_report = measure_saved_hbm_bytes(
@@ -2614,9 +2631,7 @@ def run_tier2_paired_timing_and_hbm(
     backward_check: dict[str, Any] | None = None
     if diff_mode == "differentiable_fb":
         bwd_inputs = [
-            t.detach().clone().requires_grad_(True)
-            if (isinstance(t, torch.Tensor) and t.is_floating_point())
-            else t
+            t.detach().clone().requires_grad_(True) if (isinstance(t, torch.Tensor) and t.is_floating_point()) else t
             for t in inputs
         ]
         grad_inputs = [t for t in bwd_inputs if isinstance(t, torch.Tensor) and t.requires_grad]
@@ -2743,7 +2758,13 @@ def run_5step_adamw_drift_check(
         ]
         cand_in_params = [torch.nn.Parameter(p.detach().clone()) for p in ref_in_params]
         if not ref_in_params:
-            return {"passed": True, "skipped": True, "max_rel_drift": 0.0, "step_losses_ref": [], "step_losses_cand": []}
+            return {
+                "passed": True,
+                "skipped": True,
+                "max_rel_drift": 0.0,
+                "step_losses_ref": [],
+                "step_losses_cand": [],
+            }
         opt_ref = torch.optim.AdamW(ref_in_params, lr=lr)
         opt_cand = torch.optim.AdamW(cand_in_params, lr=lr)
 
@@ -2867,8 +2888,7 @@ def run_batch_invariance_probe(
         eval_fn: Callable[..., Any] = cand_fn
         if eff_dtype is not None and isinstance(cand_fn, torch.nn.Module):
             has_other_float = any(
-                t.is_floating_point() and t.dtype != eff_dtype
-                for t in (*cand_fn.parameters(), *cand_fn.buffers())
+                t.is_floating_point() and t.dtype != eff_dtype for t in (*cand_fn.parameters(), *cand_fn.buffers())
             )
             if has_other_float:
                 eval_fn = copy.deepcopy(cand_fn).to(dtype=eff_dtype)
@@ -2877,8 +2897,7 @@ def run_batch_invariance_probe(
             if eff_dtype is None:
                 return args
             return [
-                t.to(dtype=eff_dtype) if (isinstance(t, torch.Tensor) and t.is_floating_point()) else t
-                for t in args
+                t.to(dtype=eff_dtype) if (isinstance(t, torch.Tensor) and t.is_floating_point()) else t for t in args
             ]
 
         row0_outputs: dict[int, dict[int, torch.Tensor]] = {}
@@ -3048,17 +3067,10 @@ def run_tier3_promotion_checks(
     # autocast(bf16) + checkpoint compatibility
     autocast_ckpt_report: dict[str, Any] = {"passed": True, "skipped": not check_autocast_checkpoint}
     if check_autocast_checkpoint and first_inputs is not None:
-        dev_type = (
-            "cuda"
-            if any(isinstance(t, torch.Tensor) and t.is_cuda for t in first_inputs)
-            else "cpu"
-        )
+        dev_type = "cuda" if any(isinstance(t, torch.Tensor) and t.is_cuda for t in first_inputs) else "cpu"
         try:
             if diff_mode in ("forward_only", "bwd_kernel"):
-                fwd_inputs = [
-                    t.detach().clone() if isinstance(t, torch.Tensor) else t
-                    for t in first_inputs
-                ]
+                fwd_inputs = [t.detach().clone() if isinstance(t, torch.Tensor) else t for t in first_inputs]
                 with torch.no_grad(), torch.amp.autocast(device_type=dev_type, dtype=torch.bfloat16):
                     _ = _select_ckpt_output(cand_mod(*fwd_inputs))
                 autocast_ckpt_report = {
@@ -3318,9 +3330,7 @@ def verify_tiered(
             _km_dicts = [km.to_dict() for km in _kms]
             _n_spills = sum(km.n_spills for km in _kms)
             _vec4_ratio = min((km.ptx.vec4_load_ratio for km in _kms), default=0.0)
-            _has_v4_ld = any(
-                km.ptx.ld_global_v4_count > 0 or km.ptx.vec4_load_ratio >= 0.25 for km in _kms
-            )
+            _has_v4_ld = any(km.ptx.ld_global_v4_count > 0 or km.ptx.vec4_load_ratio >= 0.25 for km in _kms)
             receipt["kernels_metadata"] = _km_dicts
             receipt["n_spills"] = int(_n_spills)
             receipt["vec4_load_ratio"] = float(_vec4_ratio)
@@ -3598,9 +3608,7 @@ def _eval_or_load_halo_best(
         hb_cls = getattr(hb_module, "ModelNew", None) or getattr(hb_module, "Model", None)
         if hb_cls is None:
             raise AttributeError("halo_best_code defines neither ModelNew nor Model")
-        hb_init_args = [
-            t.clone() if isinstance(t, torch.Tensor) else copy.deepcopy(t) for t in ref_init_args
-        ]
+        hb_init_args = [t.clone() if isinstance(t, torch.Tensor) else copy.deepcopy(t) for t in ref_init_args]
         torch.manual_seed(seed)
         hb_mod = hb_cls(*hb_init_args).to(device).eval()
         if cleanup_state is not None:
@@ -3612,9 +3620,7 @@ def _eval_or_load_halo_best(
                 if k in ref_sd and tuple(ref_sd[k].shape) == tuple(v.shape):
                     v.copy_(ref_sd[k].to(dtype=v.dtype, device=v.device))
         with _gpu_timing_lock(timing_lock_path), _tf32_context(allow_tf32):
-            hb_timing = eff_bench_fn(
-                hb_mod, list(base_inputs), l2_flush_buf, warmup=warmup, iters=iters
-            )
+            hb_timing = eff_bench_fn(hb_mod, list(base_inputs), l2_flush_buf, warmup=warmup, iters=iters)
         hb_dict = dict(hb_timing)
         local_halo_best_timings[hb_key] = hb_dict
         return hb_dict, None, False
@@ -3734,6 +3740,7 @@ def _worker_main_loop(
         cand_out = None
         must_exit = False
         try:
+
             def _load_mod(mod_name: str, file_path: str):
                 spec = importlib.util.spec_from_file_location(mod_name, file_path)
                 assert spec is not None and spec.loader is not None
@@ -3860,19 +3867,21 @@ def _worker_main_loop(
                 halo_best_mod = hb_cleanup_p.get("halo_best_mod")
                 halo_best_mod_name = hb_cleanup_p.get("halo_best_mod_name")
 
-                result.update({
-                    "baseline_ms": float(compile_timing_p["median_ms"]),
-                    "eager_ms": float(eager_timing_p["median_ms"]),
-                    "ref_hbm_bytes": int(ref_hbm_bytes_p),
-                    "compiled_ref_mode": effective_compiled_mode,
-                    "cached": was_cached,
-                    "baseline_cached": was_cached,
-                    "eager_timing": eager_timing_p,
-                    "compile_timing": compile_timing_p,
-                    "baseline_cache_key": ref_hash,
-                    "allow_tf32": allow_tf32,
-                    "eval_wall_ms": round((time.perf_counter() - t_eval0) * 1000.0, 3),
-                })
+                result.update(
+                    {
+                        "baseline_ms": float(compile_timing_p["median_ms"]),
+                        "eager_ms": float(eager_timing_p["median_ms"]),
+                        "ref_hbm_bytes": int(ref_hbm_bytes_p),
+                        "compiled_ref_mode": effective_compiled_mode,
+                        "cached": was_cached,
+                        "baseline_cached": was_cached,
+                        "eager_timing": eager_timing_p,
+                        "compile_timing": compile_timing_p,
+                        "baseline_cache_key": ref_hash,
+                        "allow_tf32": allow_tf32,
+                        "eval_wall_ms": round((time.perf_counter() - t_eval0) * 1000.0, 3),
+                    }
+                )
                 if hb_timing_p is not None:
                     result["halo_best_timing"] = hb_timing_p
                     result["halo_best_ms"] = float(hb_timing_p["median_ms"])
@@ -3952,7 +3961,9 @@ def _worker_main_loop(
             ref_mod_name = f"_kf_ref_{os.getpid()}_{seed}_{time.time_ns()}"
             cand_mod_name = f"_kf_cand_{os.getpid()}_{seed}_{time.time_ns()}"
             ref_module = _load_mod(ref_mod_name, ref_path)
-            ref_init_args = _to_device_inputs(ref_module.get_init_inputs()) if hasattr(ref_module, "get_init_inputs") else []
+            ref_init_args = (
+                _to_device_inputs(ref_module.get_init_inputs()) if hasattr(ref_module, "get_init_inputs") else []
+            )
             torch.manual_seed(seed)
             ref_mod = ref_module.Model(*ref_init_args).to(device).eval()
             torch.manual_seed(seed)
@@ -3982,9 +3993,7 @@ def _worker_main_loop(
 
             cand_module = _load_mod(cand_mod_name, cand_path)
             # Always initialize ModelNew with reference init args (never let candidate get_init_inputs() spoof args).
-            cand_init_args = [
-                t.clone() if isinstance(t, torch.Tensor) else copy.deepcopy(t) for t in ref_init_args
-            ]
+            cand_init_args = [t.clone() if isinstance(t, torch.Tensor) else copy.deepcopy(t) for t in ref_init_args]
             torch.manual_seed(seed)
             cand_mod = cand_module.ModelNew(*cand_init_args).to(device).eval()
 
@@ -4176,7 +4185,9 @@ def _worker_main_loop(
                     with torch.no_grad():
                         cap_out_t, compiled_kernels_t = capture_compiled_kernels_during(cand_mod, *base_inputs)
                         torch.cuda.synchronize()
-                        cap_bytes_t = _tensor_list_nbytes(_flatten_outputs(cap_out_t)) + _tensor_list_nbytes(base_inputs)
+                        cap_bytes_t = _tensor_list_nbytes(_flatten_outputs(cap_out_t)) + _tensor_list_nbytes(
+                            base_inputs
+                        )
                         del cap_out_t
                         _maybe_empty_cuda_cache(cap_bytes_t)
                     kernels_meta_t = [extract_kernel_metadata(ck, target_arch=arch_key) for ck in compiled_kernels_t]
@@ -4270,15 +4281,19 @@ def _worker_main_loop(
                         + _tensor_list_nbytes(_flatten_outputs(ref_out))
                         + _tensor_list_nbytes(_flatten_outputs(cand_out))
                     )
-                    case_reports.append({
-                        "case": case_name,
-                        "shapes": [list(t.shape) if isinstance(t, torch.Tensor) else str(t) for t in case_inputs],
-                        "non_contiguous_any": any(isinstance(t, torch.Tensor) and not t.is_contiguous() for t in case_inputs),
-                        "passed": ok,
-                        "max_abs": round(max_abs, 6) if math.isfinite(max_abs) else "inf",
-                        "rel_l2": round(rel_l2, 6) if math.isfinite(rel_l2) else "inf",
-                        "error": err_msg,
-                    })
+                    case_reports.append(
+                        {
+                            "case": case_name,
+                            "shapes": [list(t.shape) if isinstance(t, torch.Tensor) else str(t) for t in case_inputs],
+                            "non_contiguous_any": any(
+                                isinstance(t, torch.Tensor) and not t.is_contiguous() for t in case_inputs
+                            ),
+                            "passed": ok,
+                            "max_abs": round(max_abs, 6) if math.isfinite(max_abs) else "inf",
+                            "rel_l2": round(rel_l2, 6) if math.isfinite(rel_l2) else "inf",
+                            "error": err_msg,
+                        }
+                    )
                     ref_out = None
                     cand_out = None
                     if case_name != "canonical":
@@ -4518,6 +4533,7 @@ def _zygote_forkserver_socket_main(ctrl_sock_path: str, sock_path: str, l2_flush
     ctrl_conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     ctrl_conn.connect(ctrl_sock_path)
     try:
+
         def _poll(timeout_s: float) -> bool:
             rlist, _, _ = select.select([ctrl_conn], [], [], timeout_s)
             return bool(rlist)
@@ -5486,13 +5502,15 @@ class CUDAZygotePool:
         for slot in slots:
             _send_msg(slot.conn, {"op": "PING"})
             pong = _recv_msg(slot.conn, timeout=5.0)
-            statuses.append({
-                "worker_id": slot.worker_id,
-                "pid": pong["pid"],
-                "arch": slot.arch_key,
-                "eval_count": slot.eval_count,
-                "triton_cache_dir": slot.triton_cache_dir,
-            })
+            statuses.append(
+                {
+                    "worker_id": slot.worker_id,
+                    "pid": pong["pid"],
+                    "arch": slot.arch_key,
+                    "eval_count": slot.eval_count,
+                    "triton_cache_dir": slot.triton_cache_dir,
+                }
+            )
         return statuses
 
     def wait_standby_ready(self, timeout_s: float = 5.0) -> None:

@@ -59,7 +59,9 @@ def test_claude_code_completion_uses_lean_flags_and_parses_usage(monkeypatch: py
     assert "--no-session-persistence" in captured_cmd
     assert "--strict-mcp-config" in captured_cmd
     assert "--setting-sources" in captured_cmd and captured_cmd[captured_cmd.index("--setting-sources") + 1] == ""
-    assert "--system-prompt" in captured_cmd and captured_cmd[captured_cmd.index("--system-prompt") + 1] == "SYS_PROMPT"
+    assert (
+        "--system-prompt" in captured_cmd and captured_cmd[captured_cmd.index("--system-prompt") + 1] == "SYS_PROMPT"
+    )
     assert captured_cmd[-2:] == ["--", "USER_PROMPT"]
     assert res["canonical_model"] == "claude-fable-5-2"
     assert res["in_uncached"] == 600
@@ -120,7 +122,9 @@ def test_arm_d_compare_frontier_runs_independent_round0_and_reports_deltas() -> 
 
         def generate(self, **kwargs: Any) -> hb.GenerationResult:
             self._log.append(int(kwargs["seed"]))
-            code = f"import torch\n# {self.model}\nclass ModelNew(torch.nn.Module):\n    def forward(self, x): return x\n"
+            code = (
+                f"import torch\n# {self.model}\nclass ModelNew(torch.nn.Module):\n    def forward(self, x): return x\n"
+            )
             return hb.GenerationResult(
                 text=f"```python\n{code}```",
                 code=code,
@@ -167,7 +171,9 @@ def test_arm_d_compare_frontier_runs_independent_round0_and_reports_deltas() -> 
     t_led = ledger["targets"]["muse_spark_residual_gate"]
     assert "arm_d_compare_frontier_alone" in t_led["arms"]
     assert t_led["arms"]["arm_a_frontier_alone"]["outcome_quality"]["best_speedup"] == pytest.approx(1.10)
-    assert t_led["arms"]["arm_b_frontier_plus_kernelforge_ft"]["outcome_quality"]["best_speedup"] == pytest.approx(1.55)
+    assert t_led["arms"]["arm_b_frontier_plus_kernelforge_ft"]["outcome_quality"]["best_speedup"] == pytest.approx(
+        1.55
+    )
     assert t_led["arms"]["arm_d_compare_frontier_alone"]["outcome_quality"]["best_speedup"] == pytest.approx(1.40)
     assert t_led["comparative_metrics"]["arm_b_vs_arm_d_speedup_delta"] == pytest.approx(0.15)
     assert t_led["comparative_metrics"]["arm_a_vs_arm_d_speedup_delta"] == pytest.approx(-0.30)
@@ -363,15 +369,11 @@ def test_consistent_gemini_reasoning_effort_and_bridge_effort_forwarding() -> No
         assert g.reasoning_effort == "medium"
 
     # CLI builder forwards --claude-code-effort over loopback bridge without clobbering Neon's Gemini effort.
-    fable_bridge = hb._build_frontier_generator(
-        "claude-code:fable", "http://127.0.0.1:18765/v1", effort="high"
-    )
+    fable_bridge = hb._build_frontier_generator("claude-code:fable", "http://127.0.0.1:18765/v1", effort="high")
     assert isinstance(fable_bridge, hb.OpenAIFrontierGenerator)
     assert fable_bridge.reasoning_effort == "high"
 
-    neon_bridge = hb._build_frontier_generator(
-        "agy:gemini-4-neon-medium", "http://127.0.0.1:18765/v1", effort="high"
-    )
+    neon_bridge = hb._build_frontier_generator("agy:gemini-4-neon-medium", "http://127.0.0.1:18765/v1", effort="high")
     assert isinstance(neon_bridge, hb.OpenAIFrontierGenerator)
     assert neon_bridge.reasoning_effort == "medium"
 
@@ -560,7 +562,9 @@ def test_multiseed_partial_arm_d_no_keyerror_winner_verdict_and_compare_budget()
 
         def generate(self, **kwargs: Any) -> hb.GenerationResult:
             self.prompts.append(str(kwargs["user_prompt"]))
-            code = f"import torch\n# {self.model}\nclass ModelNew(torch.nn.Module):\n    def forward(self, x): return x\n"
+            code = (
+                f"import torch\n# {self.model}\nclass ModelNew(torch.nn.Module):\n    def forward(self, x): return x\n"
+            )
             return hb.GenerationResult(
                 text=f"```python\n{code}```",
                 code=code,
@@ -577,8 +581,12 @@ def test_multiseed_partial_arm_d_no_keyerror_winner_verdict_and_compare_budget()
 
     fable_gen = _TagFrontier("fable", lat=2.0)
     neon_gen = _TagFrontier("neon", lat=2.0)
-    arm_a_budget = hb.MatchedBudgetSpec(max_wall_clock_s=20.0, max_total_usd=1.0, allow_tf32=True, compiled_ref_mode="max-autotune-no-cudagraphs")
-    arm_d_budget = hb.MatchedBudgetSpec(max_wall_clock_s=3.0, max_total_usd=1.0, allow_tf32=False, compiled_ref_mode="default")
+    arm_a_budget = hb.MatchedBudgetSpec(
+        max_wall_clock_s=20.0, max_total_usd=1.0, allow_tf32=True, compiled_ref_mode="max-autotune-no-cudagraphs"
+    )
+    arm_d_budget = hb.MatchedBudgetSpec(
+        max_wall_clock_s=3.0, max_total_usd=1.0, allow_tf32=False, compiled_ref_mode="default"
+    )
     live = hb.run_halobench_3arm(
         targets={"muse_spark_residual_gate": hb.build_halo_unfused_targets()["muse_spark_residual_gate"]},
         budget=arm_a_budget,
@@ -596,7 +604,10 @@ def test_multiseed_partial_arm_d_no_keyerror_winner_verdict_and_compare_budget()
     assert "compiled_ref_mode=default" in neon_gen.prompts[0]
     # Arm A has 20s cap -> runs all 3 rounds; Arm D has 3s cap -> stops after 1 round (2.5s <= 3s, round 1 hits 4.5s > 3s)!
     assert live["targets"]["muse_spark_residual_gate"]["arms"]["arm_a_frontier_alone"]["within_budget_events"] == 3
-    assert live["targets"]["muse_spark_residual_gate"]["arms"]["arm_d_compare_frontier_alone"]["within_budget_events"] == 1
+    assert (
+        live["targets"]["muse_spark_residual_gate"]["arms"]["arm_d_compare_frontier_alone"]["within_budget_events"]
+        == 1
+    )
     assert live["compare_budget"] == arm_d_budget.to_dict()
 
 
@@ -798,7 +809,10 @@ def test_cli_factorial_presets_compare_budget_flags_and_combine_traces(tmp_path:
     assert hb.resolve_arm_selection("3arm", has_compare_frontier=False) == hb.ARM_NAMES
     assert hb.resolve_arm_selection("primary3", has_compare_frontier=False) == hb.ARM_NAMES
     assert hb.resolve_arm_selection("compare3", has_compare_frontier=True) == hb.COMPARE_ARM_NAMES
-    assert hb.resolve_arm_selection(None, has_compare_frontier=True, has_local_ft=True, has_local_base=True) == hb.ALL_ARM_NAMES
+    assert (
+        hb.resolve_arm_selection(None, has_compare_frontier=True, has_local_ft=True, has_local_base=True)
+        == hb.ALL_ARM_NAMES
+    )
     assert hb.resolve_arm_selection(None, has_compare_frontier=True, has_local_ft=False, has_local_base=False) == (
         "arm_a_frontier_alone",
         "arm_d_compare_frontier_alone",

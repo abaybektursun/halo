@@ -344,7 +344,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     np.random.seed(args.seed)
     random.seed(args.seed)
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
     from halo.environments.tasks.kernelforge.r3_sspo_switcher import R3RoutingController  # noqa: PLC0415
     from scripts.environments.inference.local_hf_generator import load_local_hf_model_and_tokenizer  # noqa: PLC0415

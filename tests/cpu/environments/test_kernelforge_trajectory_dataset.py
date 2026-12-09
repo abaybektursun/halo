@@ -496,9 +496,7 @@ def test_export_rl_datasets_holdout_guard_and_concise_cot_dpo(tmp_path: Path) ->
     # Check ZERO holdout leakage in all 4 trainable JSONL files
     for fname in ("sft_gold.jsonl", "mode_a_seeds.jsonl", "dpo_pairs.jsonl", "contrastive_hindsight.jsonl"):
         rows = [
-            json.loads(line)
-            for line in (export_dir / fname).read_text(encoding="utf-8").splitlines()
-            if line.strip()
+            json.loads(line) for line in (export_dir / fname).read_text(encoding="utf-8").splitlines() if line.strip()
         ]
         assert len(rows) >= 1, f"{fname} should have >=1 trainable row"
         for row in rows:
@@ -506,13 +504,19 @@ def test_export_rl_datasets_holdout_guard_and_concise_cot_dpo(tmp_path: Path) ->
             assert tid not in {"inkling2_topk_router", "secret_eval_target"}, f"Holdout leaked into {fname}: {row}"
 
     # Verify SFT gold includes Frontier Arm A winner and excludes WC-flagged
-    sft_rows = [json.loads(l) for l in (export_dir / "sft_gold.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    sft_rows = [
+        json.loads(l) for l in (export_dir / "sft_gold.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()
+    ]
     assert any(r["arm"] == "arm_a_frontier_alone" for r in sft_rows)
     assert all(r["speedup_vs_compile"] >= 1.0 for r in sft_rows)
     assert len(sft_rows) == 2  # prod_fast_zero_cot and prod_fast_with_cot
 
     # Verify Mode A seeds schema matches kernelforge_sdpg_bakeoff.py --mode_a_seed_bank
-    mode_a_rows = [json.loads(l) for l in (export_dir / "mode_a_seeds.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    mode_a_rows = [
+        json.loads(l)
+        for l in (export_dir / "mode_a_seeds.jsonl").read_text(encoding="utf-8").splitlines()
+        if l.strip()
+    ]
     assert len(mode_a_rows) == 1
     seed_row = mode_a_rows[0]
     for req_key in (
@@ -531,7 +535,9 @@ def test_export_rl_datasets_holdout_guard_and_concise_cot_dpo(tmp_path: Path) ->
     assert seed_row["arch"] == "SM90"
 
     # Verify same-arm DPO concise-CoT guard: never pair chosen(reasoning>0) with rejected(reasoning==0) within the same arm!
-    dpo_rows = [json.loads(l) for l in (export_dir / "dpo_pairs.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    dpo_rows = [
+        json.loads(l) for l in (export_dir / "dpo_pairs.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()
+    ]
     for pair in dpo_rows:
         if pair["chosen_arm"] == pair["rejected_arm"]:
             assert not (pair["chosen_reasoning_tokens"] > 0 and pair["rejected_reasoning_tokens"] == 0), (
@@ -1045,29 +1051,21 @@ def _good_gemm_kernel(a_ptr, b_ptr, c_ptr, M, N, K, BLOCK_M: tl.constexpr, BLOCK
     # Quality tier classification (S / A / B / C / D / Q)
     assert (
         classify_quality_tier(
-            AnnotatedTrajectoryRecord(
-                passed_parity=True, speedup_vs_compile=1.90, n_spills=0, wc_flagged=True
-            )
+            AnnotatedTrajectoryRecord(passed_parity=True, speedup_vs_compile=1.90, n_spills=0, wc_flagged=True)
         )
         == "Q"
     )
     assert (
-        classify_quality_tier(
-            AnnotatedTrajectoryRecord(passed_parity=True, speedup_vs_compile=1.25, n_spills=0)
-        )
+        classify_quality_tier(AnnotatedTrajectoryRecord(passed_parity=True, speedup_vs_compile=1.25, n_spills=0))
         == "S"
     )
     assert (
-        classify_quality_tier(
-            AnnotatedTrajectoryRecord(passed_parity=True, speedup_vs_compile=1.12, n_spills=0)
-        )
+        classify_quality_tier(AnnotatedTrajectoryRecord(passed_parity=True, speedup_vs_compile=1.12, n_spills=0))
         == "A"
     )
     # Fast speedup but with register spills drops from S/A to B
     assert (
-        classify_quality_tier(
-            AnnotatedTrajectoryRecord(passed_parity=True, speedup_vs_compile=1.40, n_spills=3)
-        )
+        classify_quality_tier(AnnotatedTrajectoryRecord(passed_parity=True, speedup_vs_compile=1.40, n_spills=3))
         == "B"
     )
     assert (
@@ -1654,9 +1652,7 @@ def test_fail_closed_eval_holdout_firewall_blocks_all_holdout_splits_and_stamps_
     )
     for fname in all_six_files:
         rows = [
-            json.loads(line)
-            for line in (export_dir / fname).read_text(encoding="utf-8").splitlines()
-            if line.strip()
+            json.loads(line) for line in (export_dir / fname).read_text(encoding="utf-8").splitlines() if line.strip()
         ]
         assert len(rows) >= 1, f"Expected >=1 trainable row in {fname}"
         for row in rows:
@@ -1996,7 +1992,11 @@ def test_v4_multi_baseline_telemetry_roundtrip_legacy_compat_and_export_gate(tmp
     card = export_rl_datasets(reloaded, export_dir)
     assert card["schema_version"] == "kernelforge.trajectory_dataset_card.v2"
 
-    sft_rows = [json.loads(line) for line in (export_dir / "sft_gold.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    sft_rows = [
+        json.loads(line)
+        for line in (export_dir / "sft_gold.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
     sft_by_tid = {r["target_id"]: r for r in sft_rows}
     assert "prod_slow_vs_compile" not in sft_by_tid
     assert sft_by_tid["prod_uncompiled_op"]["speedup_vs_eager"] == pytest.approx(5.0)

@@ -187,17 +187,13 @@ Notes:
                 session.write_file(str(rel_path), str(content))
         self._seeded_episodes.add(episode_id)
 
-    def _reset_single(
-        self, prompt: str | list[dict[str, str]], context: dict[str, Any] | None = None
-    ) -> Trajectory:
+    def _reset_single(self, prompt: str | list[dict[str, str]], context: dict[str, Any] | None = None) -> Trajectory:
         trajectory = super()._reset_single(prompt, context)
         if "episode_id" in trajectory.info:
             self._seed_workspace(trajectory, context)
         return trajectory
 
-    def _register_episode(
-        self, episode_id: int, trajectory: Trajectory, context: dict[str, Any] | None
-    ) -> EnvStep:
+    def _register_episode(self, episode_id: int, trajectory: Trajectory, context: dict[str, Any] | None) -> EnvStep:
         step = super()._register_episode(episode_id, trajectory, context)
         self._seed_workspace(trajectory, context)
         return step

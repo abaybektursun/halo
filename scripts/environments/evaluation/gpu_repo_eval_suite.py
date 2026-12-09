@@ -265,7 +265,11 @@ def _tool_read_file(path: str, start_line: int = 1, end_line: int = 250) -> str:
     width = max(4, len(str(actual_end)))
     body = [f"{idx:>{width}d} | {lines[idx - 1]}" for idx in range(start, actual_end + 1)]
     header = f"[{norm}: lines {start}-{actual_end} of {total}]"
-    footer = f"\n[... {total - actual_end} more lines; call read_file({norm!r}, {actual_end + 1}, {min(total, actual_end + 250)}) to continue]" if actual_end < total else ""
+    footer = (
+        f"\n[... {total - actual_end} more lines; call read_file({norm!r}, {actual_end + 1}, {min(total, actual_end + 250)}) to continue]"
+        if actual_end < total
+        else ""
+    )
     return header + "\n" + "\n".join(body) + footer
 
 
@@ -528,7 +532,9 @@ def _tool_write_file(path: str, content: str) -> str:
     return f"Successfully wrote {len(content)} bytes ({len(content.splitlines())} lines) to {norm}"
 
 
-def _format_cmd_output(stdout: str, stderr: str, returncode: int | None, timed_out: bool, max_chars: int = 12000) -> str:
+def _format_cmd_output(
+    stdout: str, stderr: str, returncode: int | None, timed_out: bool, max_chars: int = 12000
+) -> str:
     parts: list[str] = []
     if stdout:
         parts.append(stdout.rstrip("\n"))
@@ -637,9 +643,7 @@ def _make_architect_handler(
         for rel, src in file_map.items():
             kernels = re.findall(r"def\s+([A-Za-z0-9_]+)\s*\(", src)
             has_jit = "@triton.jit" in src
-            summary_lines.append(
-                f"- {rel}: {len(src.splitlines())} lines, triton_jit={has_jit}, defs={kernels[:8]}"
-            )
+            summary_lines.append(f"- {rel}: {len(src.splitlines())} lines, triton_jit={has_jit}, defs={kernels[:8]}")
         summary_lines.append(
             "Checklist: (1) Keep do_not_specialize on dynamic row/seq dims only, never strides/hidden dims; "
             "(2) Avoid tl.tanh/tl.relu/.float() in Triton 3.x (use 2*tl.sigmoid(2*z)-1 and .to(tl.float32)); "
@@ -780,7 +784,9 @@ def build_gpu_repo_tool_registry(
                 description="Optional budgeted architect consultation for kernel design or debugging.",
                 parameters=[
                     ToolParameter("question", "string", "Specific design or debugging question"),
-                    ToolParameter("files", "string", "Comma-separated relative file paths for context", required=False),
+                    ToolParameter(
+                        "files", "string", "Comma-separated relative file paths for context", required=False
+                    ),
                     ToolParameter(
                         "mode",
                         "string",
@@ -1093,13 +1099,12 @@ def _scan_non_eager_file_body(
             elif len(cparts) == 2 and cparts[0] in torch_aliases and cparts[1] in _AST_BANNED_TORCH_CUDA_FALLBACKS:
                 violations.append(f"{norm}: banned PyTorch eager fallback 'torch.{cparts[1]}()' on CUDA path")
             elif (
-                (len(cparts) == 2 and cparts[0] in f_aliases and cparts[1] in _AST_BANNED_FUNCTIONAL_CUDA_FALLBACKS)
-                or (
-                    len(cparts) == 4
-                    and cparts[0] in torch_aliases
-                    and cparts[1:3] == ["nn", "functional"]
-                    and cparts[3] in _AST_BANNED_FUNCTIONAL_CUDA_FALLBACKS
-                )
+                len(cparts) == 2 and cparts[0] in f_aliases and cparts[1] in _AST_BANNED_FUNCTIONAL_CUDA_FALLBACKS
+            ) or (
+                len(cparts) == 4
+                and cparts[0] in torch_aliases
+                and cparts[1:3] == ["nn", "functional"]
+                and cparts[3] in _AST_BANNED_FUNCTIONAL_CUDA_FALLBACKS
             ):
                 violations.append(
                     f"{norm}: banned PyTorch functional eager fallback '{'.'.join(cparts)}()' on CUDA path"
@@ -1211,7 +1216,9 @@ def audit_repo_files_ast(
                 root = mod.split(".")[0]
                 if root in _AST_BANNED_MODULES:
                     violations.append(f"{norm}: banned import from '{mod}'")
-                if mod in ("torch._dynamo", "torch._inductor") or mod.startswith(("torch._dynamo.", "torch._inductor.")):
+                if mod in ("torch._dynamo", "torch._inductor") or mod.startswith(
+                    ("torch._dynamo.", "torch._inductor.")
+                ):
                     violations.append(f"{norm}: banned compiler import from '{mod}'")
                 if mod == "torch":
                     for alias in node.names:
@@ -1276,9 +1283,8 @@ def audit_repo_files_ast(
                 for tgt in targets:
                     if isinstance(tgt, ast.Attribute):
                         tparts = _attr_parts(tgt)
-                        if (
-                            any(tuple(tparts[: len(pref)]) == pref for pref in _MONKEYPATCH_ATTR_PREFIXES)
-                            or (tparts and tparts[0] in patch_target_aliases)
+                        if any(tuple(tparts[: len(pref)]) == pref for pref in _MONKEYPATCH_ATTR_PREFIXES) or (
+                            tparts and tparts[0] in patch_target_aliases
                         ):
                             violations.append(f"{norm}: banned monkey-patch assignment to '{'.'.join(tparts)}'")
                     elif isinstance(tgt, ast.Subscript):
@@ -1317,7 +1323,9 @@ def audit_repo_files_ast(
                                     f"{norm}:{node.name}: Triton 3.x has no tl.tanh; use 2.0 * tl.sigmoid(2.0 * z) - 1.0"
                                 )
                             if cparts in (["tl", "relu"], ["tl", "math", "relu"]):
-                                violations.append(f"{norm}:{node.name}: Triton 3.x has no tl.relu; use tl.maximum(x, 0.0)")
+                                violations.append(
+                                    f"{norm}:{node.name}: Triton 3.x has no tl.relu; use tl.maximum(x, 0.0)"
+                                )
                             if cparts in (["tl", "logaddexp"], ["tl", "math", "logaddexp"]):
                                 violations.append(f"{norm}:{node.name}: Triton 3.x has no tl.logaddexp")
                             if cparts == ["tl", "Config"]:
@@ -1447,8 +1455,10 @@ def grade_gpu_repo_workspace(
                         if key in os.environ:
                             env[key] = os.environ[key]
                 env["PYTHONPATH"] = f"{overlay_dir}{os.pathsep}{_REPO_ROOT}"
-                env["HALO_GRADER_OVERLAY_DIR"] = overlay_dir
-                env["HALO_GRADER_REPO_ROOT"] = _REPO_ROOT
+                overlay_env_key = "HALO_GRADER_OVERLAY_DIR"
+                repo_root_env_key = "HALO_GRADER_REPO_ROOT"
+                env[overlay_env_key] = overlay_dir
+                env[repo_root_env_key] = _REPO_ROOT
 
                 proc = subprocess.run(
                     [sys.executable, "-s", grader_path],
@@ -1635,25 +1645,19 @@ Rules:
                 _ACTIVE_GPU_TRAJECTORY.reset(tok_t)
                 _ACTIVE_GPU_SESSION.reset(tok_s)
 
-    def _reset_single(
-        self, prompt: str | list[dict[str, str]], context: dict[str, Any] | None = None
-    ) -> Trajectory:
+    def _reset_single(self, prompt: str | list[dict[str, str]], context: dict[str, Any] | None = None) -> Trajectory:
         trajectory = super()._reset_single(prompt, context)
         trajectory.info.setdefault("file_edit_ledger", [])
         if "episode_id" in trajectory.info:
             self._seed_workspace(trajectory, context)
         return trajectory
 
-    def _register_episode(
-        self, episode_id: int, trajectory: Trajectory, context: dict[str, Any] | None
-    ) -> EnvStep:
+    def _register_episode(self, episode_id: int, trajectory: Trajectory, context: dict[str, Any] | None) -> EnvStep:
         step = super()._register_episode(episode_id, trajectory, context)
         self._seed_workspace(trajectory, context)
         return step
 
-    def _step_single(
-        self, trajectory: Trajectory, action: str, context: dict[str, Any] | None = None
-    ) -> StepOutcome:
+    def _step_single(self, trajectory: Trajectory, action: str, context: dict[str, Any] | None = None) -> StepOutcome:
         outcome = super()._step_single(trajectory, action, context)
         if trajectory.info.get(COMPLETED_KEY) and not outcome.done:
             return StepOutcome(
@@ -2297,7 +2301,9 @@ if device == "cuda":
 print(f"packed_ms={(time.perf_counter() - t0) * 100:.3f}")
 """
 
-    hidden_grader = _GRADER_COMMON_HEADER + """\
+    hidden_grader = (
+        _GRADER_COMMON_HEADER
+        + """\
 def _ref_fp64(gate_up, gate_cap, up_cap):
     g, u = gate_up.double().chunk(2, dim=-1)
     y = (gate_cap * torch.tanh(g / gate_cap)) * torch.sigmoid(g) * (up_cap * torch.tanh(u / up_cap))
@@ -2417,6 +2423,7 @@ def main():
 if __name__ == "__main__":
     main()
 """
+    )
 
     prompt = (
         "Fix and fuse the packed Softcapped SwiGLU module under `ops/glu/`.\n\n"
@@ -2999,7 +3006,9 @@ if device == "cuda":
 print(f"router_ms={(time.perf_counter() - t0) * 50:.3f}")
 """
 
-    hidden_grader = _GRADER_COMMON_HEADER + """\
+    hidden_grader = (
+        _GRADER_COMMON_HEADER
+        + """\
 def _ref_router(logits, bias, top_k, scale, eps=1e-20):
     scores = torch.sigmoid(logits.double())
     sel = scores + bias.double()
@@ -3150,6 +3159,7 @@ def main():
 if __name__ == "__main__":
     main()
 """
+    )
 
     prompt = (
         "Fix 3 correctness bugs and optimize the Inkling-2 Sigmoid-TopK-Renormalize router under `ops/router/`.\n\n"
@@ -3763,7 +3773,9 @@ if device == "cuda":
 print(f"moe_ms={(time.perf_counter() - t0) * 100:.3f}")
 """
 
-    hidden_grader = _GRADER_COMMON_HEADER + """\
+    hidden_grader = (
+        _GRADER_COMMON_HEADER
+        + """\
 def _ref_moe_combine(tokens, experts, weights, num_local_experts, expert_scales):
     n_rows, top_k = experts.shape
     out = torch.zeros_like(tokens, dtype=torch.float64)
@@ -3918,6 +3930,7 @@ def main():
 if __name__ == "__main__":
     main()
 """
+    )
 
     prompt = (
         "Refactor and fuse the multi-file MoE route-sort and weighted permute/unpermute pipeline under `ops/moe/`.\n\n"
@@ -4813,7 +4826,9 @@ if device == "cuda":
 print(f"conv_ms={(time.perf_counter() - t0) * 100:.3f}")
 """
 
-    hidden_grader = _GRADER_COMMON_HEADER + """\
+    hidden_grader = (
+        _GRADER_COMMON_HEADER
+        + """\
 def _ref_conv(x, w_static, dyn_weight, bias, seq_idx, K, residual_add=True, out_scale=1.0):
     B, S, D = x.shape
     xf = x.double()
@@ -4984,6 +4999,7 @@ def main():
 if __name__ == "__main__":
     main()
 """
+    )
 
     prompt = (
         "Replace the broken `.unfold()` short convolution under `ops/conv/` with a fused, document-isolated "
@@ -5451,7 +5467,9 @@ if device == "cuda":
 print(f"hc_proj_ms={(time.perf_counter() - t0) * 100:.3f}")
 """
 
-    hidden_grader = _GRADER_COMMON_HEADER + """\
+    hidden_grader = (
+        _GRADER_COMMON_HEADER
+        + """\
 def _ref_hc_proj(stream, fn, norm_eps=1e-6):
     width = stream.shape[-2] * stream.shape[-1]
     x = stream.reshape(-1, width).double()
@@ -5588,6 +5606,7 @@ def main():
 if __name__ == "__main__":
     main()
 """
+    )
 
     prompt = (
         "Fix and hardware-tune the hyper-connection stream projection module under `ops/hc/`.\n\n"

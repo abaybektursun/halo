@@ -490,7 +490,11 @@ def format_coder_mode_a_prompt(
         tel_lines.append(f"spills={int(seed_n_spills)}")
     if seed_telemetry and seed_telemetry.strip():
         tel_lines.append(seed_telemetry.strip())
-    tel_block = "\n".join(tel_lines) if tel_lines else "speedup=suboptimal (optimize HBM traffic, vectorization, and occupancy)"
+    tel_block = (
+        "\n".join(tel_lines)
+        if tel_lines
+        else "speedup=suboptimal (optimize HBM traffic, vectorization, and occupancy)"
+    )
     if plan is not None:
         plan_json = (
             plan.to_compact_json()
@@ -925,9 +929,7 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
         cand_median_ms = candidate_timing.get("median_ms") if candidate_timing is not None else None
         if cand_median_ms is None:
             cand_median_ms = (
-                paired.get("cand_median_ms")
-                if paired.get("cand_median_ms") is not None
-                else t2.get("cand_median_ms")
+                paired.get("cand_median_ms") if paired.get("cand_median_ms") is not None else t2.get("cand_median_ms")
             )
         if candidate_timing is None and cand_median_ms is not None:
             candidate_timing = {
@@ -1267,7 +1269,9 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
             + int((km.get("ptx") or {}).get("ld_local_count", 0) or 0)
             for km in kernels_meta
         )
-        vec_ratio = min((float((km.get("ptx") or {}).get("vec4_load_ratio", 0.0) or 0.0) for km in kernels_meta), default=0.0)
+        vec_ratio = min(
+            (float((km.get("ptx") or {}).get("vec4_load_ratio", 0.0) or 0.0) for km in kernels_meta), default=0.0
+        )
         has_v4_ld = any(
             int((km.get("ptx") or {}).get("ld_global_v4_count", 0) or 0) > 0
             or float((km.get("ptx") or {}).get("vec4_load_ratio", 0.0) or 0.0) > 0.0
@@ -1432,11 +1436,7 @@ class KernelForgeEnvironment(NativeToolUseEnvironment):
 
         rb = RewardBreakdown(**rb_dict)
         objective = normalize_episode_objective(rb)
-        solved = (
-            rb.ast_passed
-            and rb.correctness_passed
-            and rb.speedup_vs_compile >= self.solve_speedup_threshold
-        )
+        solved = rb.ast_passed and rb.correctness_passed and rb.speedup_vs_compile >= self.solve_speedup_threshold
         info[SOLVE_RATE_KEY] = 1.0 if solved else 0.0
 
         ast_shaping = 0.0 if rb.ast_passed else -0.25
@@ -1466,7 +1466,9 @@ def _worker_telemetry_flags(
     dropped_v4 = bool(kms) and min_v4 < 0.25 and not (has_wgmma or has_mma)
     if speedup_vs_compile is not None:
         eff_speedup = float(speedup_vs_compile)
-    elif isinstance(ver.get("reward_breakdown"), dict) and ver["reward_breakdown"].get("speedup_vs_compile") is not None:
+    elif (
+        isinstance(ver.get("reward_breakdown"), dict) and ver["reward_breakdown"].get("speedup_vs_compile") is not None
+    ):
         eff_speedup = float(ver["reward_breakdown"]["speedup_vs_compile"])
     else:
         cand_ms = (ver.get("candidate_timing") or {}).get("median_ms")
@@ -1615,10 +1617,10 @@ def _select_top_distinct_parents(coders_out: list[CoderOutcome], k: int = 2) -> 
     seen_rewards: set[float] = {round(float(ordered[0].reward), 6)}
 
     passes: tuple[tuple[bool, bool], ...] = (
-        (True, True),   # distinct slot + distinct AST + distinct reward
+        (True, True),  # distinct slot + distinct AST + distinct reward
         (False, True),  # distinct AST + distinct reward (handles single-slot k=0)
         (True, False),  # distinct slot + distinct AST (graceful fallback if rewards tie)
-        (False, False), # distinct AST only
+        (False, False),  # distinct AST only
     )
     for req_slot, req_reward in passes:
         if len(parents) >= k:
@@ -2103,7 +2105,9 @@ class PrescriberCoderCollector:
                 plans=st["t0_plan_refs"],
                 turn=0,
             )
-            st["t0_swarm_xml"] = format_privileged_swarm_table(t0_swarm_rows, target_arch=spec["target_arch"], problem_id=pid)
+            st["t0_swarm_xml"] = format_privileged_swarm_table(
+                t0_swarm_rows, target_arch=spec["target_arch"], problem_id=pid
+            )
             ref_compile_ver = next(
                 (e["ver"] for e in t0_entries if ((e["ver"].get("compile_timing") or {}).get("median_ms") or 0) > 0),
                 None,
@@ -2114,12 +2118,7 @@ class PrescriberCoderCollector:
 
             t0_coder_advs, _ = loo_group_advantages([e["reward"] for e in t0_entries])
             t0_coder_gates = [
-                1
-                if (
-                    adv > 0.0
-                    and bool(e["ver"].get("correctness_passed", False))
-                )
-                else 0
+                1 if (adv > 0.0 and bool(e["ver"].get("correctness_passed", False))) else 0
                 for e, adv in zip(t0_entries, t0_coder_advs, strict=True)
             ]
             coders_out: list[CoderOutcome] = [
@@ -2327,7 +2326,9 @@ class PrescriberCoderCollector:
                 all_t1_pr_prompts.extend(pr_list)
             all_t1_pr_comps = list(prescriber_generate_fn(all_t1_pr_prompts)) if all_t1_pr_prompts else []
             if len(all_t1_pr_comps) != len(all_t1_pr_prompts):
-                raise ValueError(f"Expected {len(all_t1_pr_prompts)} Turn-1 Prescriber outputs, got {len(all_t1_pr_comps)}")
+                raise ValueError(
+                    f"Expected {len(all_t1_pr_prompts)} Turn-1 Prescriber outputs, got {len(all_t1_pr_comps)}"
+                )
             for st in states:
                 lo, hi = st["t1_pr_slice"]
                 st["t1_pr_comps"] = all_t1_pr_comps[lo:hi]
@@ -2481,11 +2482,17 @@ class PrescriberCoderCollector:
                     diag_0_list=st["t1_parent_diags"],
                     wc_violations_list=st["t1_parent_wc_violations"],
                 )
-                t1_swarm_xml = format_privileged_swarm_table(t1_swarm_rows, target_arch=spec["target_arch"], problem_id=pid)
+                t1_swarm_xml = format_privileged_swarm_table(
+                    t1_swarm_rows, target_arch=spec["target_arch"], problem_id=pid
+                )
 
                 if ref_compile_ver is None:
                     ref_compile_ver = next(
-                        (e["ver"] for e in t1_entries if ((e["ver"].get("compile_timing") or {}).get("median_ms") or 0) > 0),
+                        (
+                            e["ver"]
+                            for e in t1_entries
+                            if ((e["ver"].get("compile_timing") or {}).get("median_ms") or 0) > 0
+                        ),
                         None,
                     )
                     r_compile = compile_baseline_reward(spec, ref_compile_ver)
@@ -2565,16 +2572,7 @@ class PrescriberCoderCollector:
                         )
                     t1_p_advs, _ = loo_group_advantages(delta_rs)
                     t1_p_gates = [
-                        1
-                        if (
-                            adv > 0.0
-                            and dr > 0.0
-                            and raw_ok_1
-                            and (not repaired_1)
-                            and ok_1
-                            and n_corr > 0
-                        )
-                        else 0
+                        1 if (adv > 0.0 and dr > 0.0 and raw_ok_1 and (not repaired_1) and ok_1 and n_corr > 0) else 0
                         for dr, adv, raw_ok_1, repaired_1, ok_1, n_corr in zip(
                             delta_rs,
                             t1_p_advs,
@@ -2669,7 +2667,8 @@ class PrescriberCoderCollector:
                     (float(c.reward_breakdown.get("speedup_vs_compile", 0.0)) for c in coders_out),
                     default=0.0,
                 ),
-                "coder_pass_rate": sum(1.0 for c in coders_out if c.verification.get("correctness_passed")) / max(1, n_c),
+                "coder_pass_rate": sum(1.0 for c in coders_out if c.verification.get("correctness_passed"))
+                / max(1, n_c),
                 "coder_positive_gate_rate": sum(float(c.sdpg_gate) for c in coders_out) / max(1, n_c),
                 "prescriber_positive_gate_rate": sum(float(p.sdpg_gate) for p in prescribers_out) / max(1, n_p),
             }

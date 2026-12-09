@@ -92,7 +92,9 @@ def test_none_safe_flatten_and_optional_tuple_parity() -> None:
         _flatten_outputs((dq, None), allow_none=False)
 
     # Matching None positions pass cleanly in both check_tensor_parity and fp64 parity
-    ok, max_abs, rel_l2, nan_inf, err = check_tensor_parity((dq, dk, None, dg), (dq.clone(), dk.clone(), None, dg.clone()))
+    ok, max_abs, rel_l2, nan_inf, err = check_tensor_parity(
+        (dq, dk, None, dg), (dq.clone(), dk.clone(), None, dg.clone())
+    )
     assert ok is True and max_abs == 0.0 and rel_l2 == 0.0 and nan_inf is False and err == ""
 
     fp64_ok = _check_fp64_parity_and_signed_bias(
@@ -299,7 +301,9 @@ def test_doc_bleed_all_four_conventions_positional_and_multi_output() -> None:
         def forward(self, x: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
             out = x.clone()
             not_start = position_ids[:, 1:] > 0
-            out[:, 1:] = out[:, 1:] + torch.where(not_start.unsqueeze(-1), 0.5 * x[:, :-1], torch.zeros_like(x[:, :-1]))
+            out[:, 1:] = out[:, 1:] + torch.where(
+                not_start.unsqueeze(-1), 0.5 * x[:, :-1], torch.zeros_like(x[:, :-1])
+            )
             return out
 
     class _PosIdsLeaky(nn.Module):
@@ -491,7 +495,9 @@ def test_tier3_diff_mode_tuple_outputs_and_batch_invariance_fallback() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_compiled_ref_tf32_pool_tiered_cache_and_cli_integration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_compiled_ref_tf32_pool_tiered_cache_and_cli_integration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # 1. _tf32_context sets and restores flags cleanly even on exception
     orig_mm = torch.backends.cuda.matmul.allow_tf32
     orig_cudnn = torch.backends.cudnn.allow_tf32
@@ -518,7 +524,9 @@ def test_compiled_ref_tf32_pool_tiered_cache_and_cli_integration(tmp_path: Path,
 
     monkeypatch.setattr(torch, "compile", _fake_compile_fail_first)
     ref_m = nn.Linear(4, 4)
-    _, eff_mode = compile_reference_module(ref_m, [torch.randn(2, 4)], mode="max-autotune-no-cudagraphs", allow_tf32=True)
+    _, eff_mode = compile_reference_module(
+        ref_m, [torch.randn(2, 4)], mode="max-autotune-no-cudagraphs", allow_tf32=True
+    )
     assert eff_mode == "default"
     assert tried_modes == [("max-autotune-no-cudagraphs", True), ("default", True)]
 
@@ -658,13 +666,19 @@ class ModelNew(nn.Module):
     # Verify CUDA path in cli.py invokes compile_reference_module when cached_baseline_ms is None
     compile_calls: list[tuple[str, bool]] = []
 
-    def _spy_compile_ref(mod: nn.Module, sample_inputs: Any, *, mode: str = "max-autotune-no-cudagraphs", allow_tf32: bool = True):
+    def _spy_compile_ref(
+        mod: nn.Module, sample_inputs: Any, *, mode: str = "max-autotune-no-cudagraphs", allow_tf32: bool = True
+    ):
         compile_calls.append((mode, allow_tf32))
         return mod, mode
 
     monkeypatch.setattr(kf_cli, "compile_reference_module", _spy_compile_ref)
-    monkeypatch.setattr(kf_cli, "_resolve_device", lambda _d: type("_FakeDev", (), {"type": "cuda", "__str__": lambda self: "cuda"})())
-    monkeypatch.setattr(kf_cli, "_move_inputs", lambda items, _dev: list(items) if isinstance(items, (list, tuple)) else [items])
+    monkeypatch.setattr(
+        kf_cli, "_resolve_device", lambda _d: type("_FakeDev", (), {"type": "cuda", "__str__": lambda self: "cuda"})()
+    )
+    monkeypatch.setattr(
+        kf_cli, "_move_inputs", lambda items, _dev: list(items) if isinstance(items, (list, tuple)) else [items]
+    )
     monkeypatch.setattr(nn.Module, "to", lambda self, *a, **kw: self)
 
     req_cuda = dict(req_payload)
@@ -687,21 +701,23 @@ class ModelNew(nn.Module):
     req_path = tmp_path / "hb_req.json"
     out_path = tmp_path / "hb_out.json"
     req_path.write_text(json.dumps(req_payload), encoding="utf-8")
-    rc = cli_main([
-        "optimize",
-        "--request",
-        str(req_path),
-        "--out",
-        str(out_path),
-        "--device",
-        "cpu",
-        "--no-allow-tf32",
-        "--diff-mode",
-        "bwd_kernel",
-        "--compiled-ref-mode",
-        "default",
-        "--dry-run",
-    ])
+    rc = cli_main(
+        [
+            "optimize",
+            "--request",
+            str(req_path),
+            "--out",
+            str(out_path),
+            "--device",
+            "cpu",
+            "--no-allow-tf32",
+            "--diff-mode",
+            "bwd_kernel",
+            "--compiled-ref-mode",
+            "default",
+            "--dry-run",
+        ]
+    )
     assert rc == 0
     dry_rcpt = json.loads(out_path.read_text(encoding="utf-8"))
     assert dry_rcpt["allow_tf32"] is False
@@ -944,16 +960,18 @@ def test_hybrid_cublas_triton_tier0_verify_tiered_pool_cli_and_evaluator(
     req_path = tmp_path / "hybrid_req.json"
     out_path = tmp_path / "hybrid_out.json"
     req_path.write_text(json.dumps(req_payload), encoding="utf-8")
-    rc = cli_main([
-        "optimize",
-        "--request",
-        str(req_path),
-        "--out",
-        str(out_path),
-        "--device",
-        "cpu",
-        "--allow-hybrid-cublas-triton",
-    ])
+    rc = cli_main(
+        [
+            "optimize",
+            "--request",
+            str(req_path),
+            "--out",
+            str(out_path),
+            "--device",
+            "cpu",
+            "--allow-hybrid-cublas-triton",
+        ]
+    )
     assert rc == 0
     rcpt_cli = json.loads(out_path.read_text(encoding="utf-8"))
     assert rcpt_cli["allow_hybrid_cublas_triton"] is True
@@ -965,7 +983,12 @@ def test_hybrid_cublas_triton_tier0_verify_tiered_pool_cli_and_evaluator(
     class _SpyPool:
         def verify_tiered(self, **kwargs: Any) -> dict[str, Any]:
             captured.update(kwargs)
-            return {"passed": True, "highest_tier_passed": 2, "failed_tier": None, "tier2": {"speedup_vs_baseline": 1.5}}
+            return {
+                "passed": True,
+                "highest_tier_passed": 2,
+                "failed_tier": None,
+                "tier2": {"speedup_vs_baseline": 1.5},
+            }
 
     target = next(iter(build_halo_unfused_targets().values()))
     ev = ZygoteCandidateEvaluator(_SpyPool())
@@ -1207,7 +1230,9 @@ def test_tool_call_suppression_in_local_hf_generator_and_halobench_wrapper() -> 
 
 
 def test_ptx_noop_kernel_rejection_and_privileged_feedback() -> None:
-    real_ptx = analyze_ptx("ld.global.v4.b32 {%r0,%r1,%r2,%r3}, [%rd0];\nst.global.v4.b32 [%rd1], {%r0,%r1,%r2,%r3};\n")
+    real_ptx = analyze_ptx(
+        "ld.global.v4.b32 {%r0,%r1,%r2,%r3}, [%rd0];\nst.global.v4.b32 [%rd1], {%r0,%r1,%r2,%r3};\n"
+    )
     assert real_ptx.ld_global_count == 1
     assert real_ptx.st_global_count == 1
     assert real_ptx.has_memory_ops is True
@@ -1867,7 +1892,9 @@ class ModelNew(nn.Module):
 
 def test_make_halo_best_timing_key_determinism_and_separation() -> None:
     ref_a = "import torch\nclass Model(torch.nn.Module):\n    def forward(self, x): return x * 2\n"
-    ref_a_ws = "import torch\n# comment\nclass Model(torch.nn.Module):\n    def forward(self, x):\n        return x * 2\n"
+    ref_a_ws = (
+        "import torch\n# comment\nclass Model(torch.nn.Module):\n    def forward(self, x):\n        return x * 2\n"
+    )
     hb_1 = "import torch\nclass ModelNew(torch.nn.Module):\n    def forward(self, x): return x + x\n"
     hb_2 = "import torch\nclass ModelNew(torch.nn.Module):\n    def forward(self, x): return x * 2.0\n"
 
@@ -2097,7 +2124,9 @@ class ModelNew(nn.Module):
 """
     bench_calls: list[float] = []
 
-    def _fake_bench(mod: nn.Module, inputs: list[torch.Tensor], _buf: Any, *, warmup: int, iters: int) -> dict[str, Any]:
+    def _fake_bench(
+        mod: nn.Module, inputs: list[torch.Tensor], _buf: Any, *, warmup: int, iters: int
+    ) -> dict[str, Any]:
         # Verify ref_mod state_dict was copied accurately into hb_mod
         assert torch.allclose(mod.state_dict()["linear.weight"], ref_mod.state_dict()["linear.weight"])
         with torch.no_grad():
@@ -2184,7 +2213,10 @@ class ModelNew(nn.Module):
     for bad_code, expected_exc in (
         ("def broken(:", "SyntaxError"),
         ("import torch\nclass SomethingElse: pass\n", "AttributeError"),
-        ("import torch\nclass ModelNew(torch.nn.Module):\n    def __init__(self, *a):\n        raise RuntimeError('hb_boom')\n", "RuntimeError"),
+        (
+            "import torch\nclass ModelNew(torch.nn.Module):\n    def __init__(self, *a):\n        raise RuntimeError('hb_boom')\n",
+            "RuntimeError",
+        ),
     ):
         bt, berr, bcached = zv._eval_or_load_halo_best(
             req={"halo_best_code": bad_code},

@@ -36,6 +36,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+from halo.env import env_str
 from halo.environments.tasks.kernelforge.environment import (
     KERNELFORGE_WHITECIRCLE_POLICIES,
     extract_python_source,
@@ -8356,9 +8357,9 @@ def main(argv: list[str] | None = None) -> int:
                 repo_root=Path(args.repo_root),
             )
 
-        eff_baseline_cache = args.baseline_cache_path or os.environ.get("HALO_BASELINE_CACHE_PATH")
+        eff_baseline_cache = args.baseline_cache_path or env_str("HALO_BASELINE_CACHE_PATH")
         if not eff_baseline_cache:
-            _sku = os.environ.get("HALO_GPU_SKU", "").strip()
+            _sku = env_str("HALO_GPU_SKU", "").strip()
             _shared_bc_root = Path("/mnt/shared/baseline_caches")
             if _sku and _shared_bc_root.is_dir():
                 _sku_dir = _shared_bc_root / _sku

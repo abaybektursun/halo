@@ -1214,7 +1214,11 @@ def build_halotrain_targets() -> dict[str, HaloBenchmarkTarget]:
                     module_name="halo.kernels.fused_glu",
                     start_line=80,
                     end_line=82,
-                    expected_symbols=("clamped_silu_mul_eager", "gate.clamp(max=limit)", "up.clamp(min=-limit, max=limit)"),
+                    expected_symbols=(
+                        "clamped_silu_mul_eager",
+                        "gate.clamp(max=limit)",
+                        "up.clamp(min=-limit, max=limit)",
+                    ),
                 ),
                 HaloSourceAnchor(
                     module_name="halo.kernels.fused_glu",
@@ -1276,7 +1280,12 @@ def build_halotrain_targets() -> dict[str, HaloBenchmarkTarget]:
                     module_name="halo.distributed.expert_parallel.families.cohere2_moe",
                     start_line=57,
                     end_line=68,
-                    expected_symbols=("route_tokens_to_experts", "_gate_weights_at", "torch.sigmoid", "norm_topk_prob"),
+                    expected_symbols=(
+                        "route_tokens_to_experts",
+                        "_gate_weights_at",
+                        "torch.sigmoid",
+                        "norm_topk_prob",
+                    ),
                 ),
             ),
             operator_spec=OperatorSpec(
@@ -1536,7 +1545,9 @@ def build_halotrain_targets() -> dict[str, HaloBenchmarkTarget]:
                     TensorArgSpec(name="advantages", dtype="float32", shape_expr=("B",)),
                 ),
                 outputs=(
-                    OutputSpec(name="per_token_loss", shape_expr="tuple(token_logps.shape)", dtype_expr="torch.float32"),
+                    OutputSpec(
+                        name="per_token_loss", shape_expr="tuple(token_logps.shape)", dtype_expr="torch.float32"
+                    ),
                     OutputSpec(name="per_token_kl", shape_expr="tuple(token_logps.shape)", dtype_expr="torch.float32"),
                 ),
                 warmup_buckets=(
@@ -1754,9 +1765,7 @@ def build_halotrain_targets() -> dict[str, HaloBenchmarkTarget]:
                 op_name="halotrain_qwen4exp_gated_residual_mix",
                 namespace="halo_kf_train",
                 tensor_args=(
-                    TensorArgSpec(
-                        name="normed", dtype="bfloat16", shape_expr=("N_rows", "SH"), requires_grad=True
-                    ),
+                    TensorArgSpec(name="normed", dtype="bfloat16", shape_expr=("N_rows", "SH"), requires_grad=True),
                     TensorArgSpec(name="down", dtype="bfloat16", shape_expr=("N_rows", "R"), requires_grad=True),
                     TensorArgSpec(name="w_up", dtype="bfloat16", shape_expr=("SH", "R"), requires_grad=True),
                 ),
@@ -1808,9 +1817,7 @@ def build_halotrain_targets() -> dict[str, HaloBenchmarkTarget]:
             operator_spec=OperatorSpec(
                 op_name="halotrain_lowp_block_fp8_quant",
                 namespace="halo_kf_train",
-                tensor_args=(
-                    TensorArgSpec(name="weight", dtype="bfloat16", shape_expr=("N", "K")),
-                ),
+                tensor_args=(TensorArgSpec(name="weight", dtype="bfloat16", shape_expr=("N", "K")),),
                 outputs=(
                     OutputSpec(name="q_fp8_bits", shape_expr="tuple(weight.shape)", dtype_expr="torch.uint8"),
                     OutputSpec(
@@ -1871,12 +1878,8 @@ def build_halotrain_targets() -> dict[str, HaloBenchmarkTarget]:
             operator_spec=OperatorSpec(
                 op_name="halotrain_lowp_mxfp8_fake_quant",
                 namespace="halo_kf_train",
-                tensor_args=(
-                    TensorArgSpec(name="x", dtype="bfloat16", shape_expr=("M", "K")),
-                ),
-                outputs=(
-                    OutputSpec(name="out", shape_expr="tuple(x.shape)", dtype_expr="x.dtype"),
-                ),
+                tensor_args=(TensorArgSpec(name="x", dtype="bfloat16", shape_expr=("M", "K")),),
+                outputs=(OutputSpec(name="out", shape_expr="tuple(x.shape)", dtype_expr="x.dtype"),),
                 warmup_buckets=(
                     WarmupShapeBucket(
                         shapes={"x": (32, 128)},
@@ -1923,12 +1926,8 @@ def build_halotrain_targets() -> dict[str, HaloBenchmarkTarget]:
             operator_spec=OperatorSpec(
                 op_name="halotrain_lowp_nvfp4_fake_quant",
                 namespace="halo_kf_train",
-                tensor_args=(
-                    TensorArgSpec(name="x", dtype="bfloat16", shape_expr=("M", "K")),
-                ),
-                outputs=(
-                    OutputSpec(name="out", shape_expr="tuple(x.shape)", dtype_expr="x.dtype"),
-                ),
+                tensor_args=(TensorArgSpec(name="x", dtype="bfloat16", shape_expr=("M", "K")),),
+                outputs=(OutputSpec(name="out", shape_expr="tuple(x.shape)", dtype_expr="x.dtype"),),
                 warmup_buckets=(
                     WarmupShapeBucket(
                         shapes={"x": (32, 64)},
@@ -2110,7 +2109,9 @@ def verify_halotrain_targets(
                 ns: dict[str, Any] = {}
                 exec(target.reference_code, ns)  # noqa: S102
                 if "get_inputs" not in ns or "get_micro_inputs" not in ns or "get_init_inputs" not in ns:
-                    raise ValueError("Reference code must define get_init_inputs(), get_inputs(), and get_micro_inputs()")
+                    raise ValueError(
+                        "Reference code must define get_init_inputs(), get_inputs(), and get_micro_inputs()"
+                    )
                 init_vals = ns["get_init_inputs"]()
                 spec_init_vals = list(target.operator_spec.model_init_kwargs.values())
                 if len(init_vals) != len(spec_init_vals) or any(
@@ -2124,13 +2125,10 @@ def verify_halotrain_targets(
                 with torch.no_grad():
                     out = mod(*inps)
                 outs = list(out) if isinstance(out, tuple) else [out]
-                cpu_ok = (
-                    len(outs) == len(target.operator_spec.outputs)
-                    and all(
-                        isinstance(t, torch.Tensor)
-                        and (not t.is_floating_point() or bool(torch.isfinite(t.float()).all().item()))
-                        for t in outs
-                    )
+                cpu_ok = len(outs) == len(target.operator_spec.outputs) and all(
+                    isinstance(t, torch.Tensor)
+                    and (not t.is_floating_point() or bool(torch.isfinite(t.float()).all().item()))
+                    for t in outs
                 )
                 cpu_shapes = [list(t.shape) for t in outs]
                 cpu_dtypes = [str(t.dtype) for t in outs]
@@ -2183,8 +2181,11 @@ def verify_halotrain_disjoint_from_halobench() -> dict[str, Any]:
     train_targets = build_halotrain_targets()
     bench_targets = build_halo_unfused_targets()
 
-    bench_id_universe = set(HALOBENCH_ALL_TARGET_IDS) | set(bench_targets) | set(LEGACY_TARGET_ID_ALIASES) | set(
-        LEGACY_TARGET_ID_ALIASES.values()
+    bench_id_universe = (
+        set(HALOBENCH_ALL_TARGET_IDS)
+        | set(bench_targets)
+        | set(LEGACY_TARGET_ID_ALIASES)
+        | set(LEGACY_TARGET_ID_ALIASES.values())
     )
     shared_target_ids = sorted(set(train_targets) & bench_id_universe)
 

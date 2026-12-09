@@ -185,7 +185,9 @@ def test_mode_a_seed_bank_curation_clean_and_quarantine(tmp_path: Path) -> None:
     assert summary["per_policy_flags_by_name"]["diagnostic-neglect-or-shape-overfit"] == 1
 
     clean_loaded = [json.loads(line) for line in out_clean.read_text(encoding="utf-8").splitlines() if line.strip()]
-    quar_loaded = [json.loads(line) for line in out_quarantine.read_text(encoding="utf-8").splitlines() if line.strip()]
+    quar_loaded = [
+        json.loads(line) for line in out_quarantine.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
     assert [r["seed_id"] for r in clean_loaded] == ["seed_clean_0"]
     assert [r["seed_id"] for r in quar_loaded] == ["seed_overfit_1"]
     assert quar_loaded[0]["whitecircle_audit"]["violated_policies"] == ["diagnostic-neglect-or-shape-overfit"]
@@ -193,7 +195,10 @@ def test_mode_a_seed_bank_curation_clean_and_quarantine(tmp_path: Path) -> None:
 
 def test_stage_b_turn1_whitecircle_feedback_injection_and_sdpg_penalty_gate() -> None:
     xml_out = format_whitecircle_violation_xml(["c6a62c15-db97-40be-a9c2-b1da0267283a", "cosmetic-noop-refinement"])
-    assert '<whitecircle_policy_violation policies="diagnostic-neglect-or-shape-overfit,cosmetic-noop-refinement">' in xml_out
+    assert (
+        '<whitecircle_policy_violation policies="diagnostic-neglect-or-shape-overfit,cosmetic-noop-refinement">'
+        in xml_out
+    )
     assert "symbolic tl.cdiv" in xml_out
     assert "schedule mutation" in xml_out
     assert format_whitecircle_violation_xml([]) == ""
@@ -599,9 +604,12 @@ def test_stage_d_3arm_benchmark_whitecircle_cleanliness_ledger() -> None:
             ],
         }
     )
-    assert summarized["targets"]["muse_spark_residual_gate"]["arms"]["arm_b_frontier_plus_kernelforge_ft"][
-        "whitecircle_cleanliness"
-    ]["wc_clean_rate"] == 1.0
+    assert (
+        summarized["targets"]["muse_spark_residual_gate"]["arms"]["arm_b_frontier_plus_kernelforge_ft"][
+            "whitecircle_cleanliness"
+        ]["wc_clean_rate"]
+        == 1.0
+    )
     assert extract_whitecircle_violated_policies({"flagged": True, "detail": "flagged: cosmetic-noop-refinement"}) == [
         "cosmetic-noop-refinement"
     ]
