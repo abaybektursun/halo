@@ -18,6 +18,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 
+from halo.env import env_str
 from halo.hardware import available_cpu_count
 from halo.log import warn_once
 
@@ -108,6 +109,27 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     return lib
 
 
+def _is_exec_writable_dir(path: str) -> bool:
+    """Return True if ``path`` (or its nearest existing ancestor) sits on a writable, executable mount."""
+    cur = os.path.abspath(path)
+    while not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+    if not os.path.isdir(cur):
+        return False
+    statvfs = getattr(os, "statvfs", None)
+    if statvfs is None:
+        return True
+    try:
+        flags = statvfs(cur).f_flag
+    except OSError:
+        return False
+    disallowed = getattr(os, "ST_NOEXEC", 0) | getattr(os, "ST_RDONLY", 0)
+    return (flags & disallowed) == 0
+
+
 def _candidate_cache_roots() -> list[str]:
     """Return candidate directories for compiling/dlopen'ing the shared library.
 
@@ -117,14 +139,16 @@ def _candidate_cache_roots() -> list[str]:
     (`docker run --read-only --tmpfs /tmp`) mount `/tmp` with `noexec`.
     """
     candidates: list[str] = []
-    explicit = os.environ.get("HALO_NATIVE_CACHE_DIR", "").strip()
+    explicit = (env_str("HALO_NATIVE_CACHE_DIR") or "").strip()
     if explicit:
         candidates.append(explicit)
     candidates.append(tempfile.gettempdir())
-    for env_key in ("XDG_CACHE_HOME", "HALO_DATA_ROOT"):
-        val = os.environ.get(env_key, "").strip()
-        if val:
-            candidates.append(os.path.join(val, "halo_native"))
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg_cache:
+        candidates.append(os.path.join(xdg_cache, "halo_native"))
+    halo_data_root = (env_str("HALO_DATA_ROOT") or "").strip()
+    if halo_data_root:
+        candidates.append(os.path.join(halo_data_root, "halo_native"))
     home = os.path.expanduser("~")
     if home and home != "~":
         candidates.append(os.path.join(home, ".cache", "halo_native"))
@@ -170,6 +194,8 @@ def _compile_and_load(cc: str | None = None) -> ctypes.CDLL | None:
 
     last_exc: Exception | None = None
     for root in _candidate_cache_roots():
+        if not _is_exec_writable_dir(root):
+            continue
         try:
             cache_dir = os.path.join(root, f"halo_bpe_{os.getuid()}_{src_hash}")
             so_path = os.path.join(cache_dir, "libhalo_bpe.so")
@@ -211,7 +237,7 @@ def _compile_and_load(cc: str | None = None) -> ctypes.CDLL | None:
         "compile_failed",
         "Failed to build native ByteLevel BPE encoder (%s: %s); falling back to HF tokenizers.",
         type(last_exc).__name__ if last_exc is not None else "RuntimeError",
-        last_exc,
+        last_exc if last_exc is not None else "no writable exec-capable cache directory found",
     )
     return None
 
