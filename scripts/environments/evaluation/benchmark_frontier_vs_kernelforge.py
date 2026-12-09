@@ -28,6 +28,7 @@ import logging
 import math
 import os
 import re
+import textwrap
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -2555,6 +2556,127 @@ def _list_surgical_patch_targets(code: str | None) -> list[str]:
     return targets
 
 
+_TIER0_AST_FAIL_MARKERS = (
+    "failed_tier=0",
+    "ast_gate",
+    "ast_eager_fallback",
+    "banned pytorch",
+    "no triton kernel",
+    "syntaxerror",
+    "no_python_code_extracted",
+    "surgical_patch_truncated",
+    "ast_signature_mismatch",
+)
+
+
+def _eval_passed_tier0_ast(eval_res: EvaluationResult | Mapping[str, Any] | None) -> bool:
+    """Return False when ``eval_res`` indicates a Tier-0 AST / syntax / eager-fallback failure."""
+    if eval_res is None:
+        return True
+    if isinstance(eval_res, Mapping):
+        if eval_res.get("passed_parity") or eval_res.get("passed"):
+            return True
+        raw_sum = eval_res.get("raw_verify_summary")
+        if isinstance(raw_sum, Mapping):
+            if raw_sum.get("ast_passed") is False:
+                return False
+            if raw_sum.get("failed_tier") == 0:
+                return False
+        if eval_res.get("ast_passed") is False or eval_res.get("failed_tier") == 0:
+            return False
+        fb = str(eval_res.get("failure_boundary") or "").lower()
+        diag = str(eval_res.get("diagnostic_xml") or "").lower()
+    else:
+        if eval_res.passed_parity:
+            return True
+        raw_sum = getattr(eval_res, "raw_verify_summary", None)
+        if isinstance(raw_sum, Mapping):
+            if raw_sum.get("ast_passed") is False:
+                return False
+            if raw_sum.get("failed_tier") == 0:
+                return False
+        fb = str(getattr(eval_res, "failure_boundary", "") or "").lower()
+        diag = str(getattr(eval_res, "diagnostic_xml", "") or "").lower()
+
+    if any(m in fb for m in _TIER0_AST_FAIL_MARKERS):
+        return False
+    return not any(
+        m in diag
+        for m in (
+            'failed_tier="0"',
+            "failed_tier=0",
+            "ast_gate",
+            "banned pytorch eager fallback",
+            "banned pytorch tensor fallback",
+        )
+    )
+
+
+def _extract_eval_cand_ms(eval_res: EvaluationResult | Mapping[str, Any] | None) -> float | None:
+    if eval_res is None:
+        return None
+    val = eval_res.get("cand_ms") if isinstance(eval_res, Mapping) else getattr(eval_res, "cand_ms", None)
+    return _opt_float(val)
+
+
+def _extract_eval_speedup(eval_res: EvaluationResult | Mapping[str, Any] | None) -> float | None:
+    if eval_res is None:
+        return None
+    val = (
+        eval_res.get("speedup", eval_res.get("speedup_vs_compile"))
+        if isinstance(eval_res, Mapping)
+        else getattr(eval_res, "speedup", None)
+    )
+    return _opt_float(val)
+
+
+def _extract_target_def_signatures(code: str | None, targets: Sequence[str]) -> list[tuple[str, str]]:
+    """Extract exact verbatim ``def name(...):`` headers for editable surgical targets."""
+    if not code or not code.strip() or not targets:
+        return []
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+    lines = code.splitlines()
+    node_map: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            node_map[stmt.name] = stmt
+        elif isinstance(stmt, ast.ClassDef):
+            for item in stmt.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    node_map[f"{stmt.name}.{item.name}"] = item
+                    node_map.setdefault(item.name, item)
+
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw_t in targets[:12]:
+        t = str(raw_t).strip()
+        if not t or t in seen or t not in node_map:
+            continue
+        seen.add(t)
+        fn = node_map[t]
+        start_ln = fn.lineno
+        first_body = fn.body[0] if fn.body else None
+        if first_body is not None and first_body.lineno > start_ln:
+            sig_lines = lines[start_ln - 1 : first_body.lineno - 1]
+            while sig_lines and (not sig_lines[-1].strip() or sig_lines[-1].lstrip().startswith("#")):
+                sig_lines.pop()
+            raw_sig = "\n".join(sig_lines)
+        elif first_body is not None and first_body.lineno == start_ln:
+            ln_txt = lines[start_ln - 1]
+            col = int(getattr(first_body, "col_offset", len(ln_txt)))
+            colon_idx = ln_txt.rfind(":", 0, col)
+            raw_sig = ln_txt[: colon_idx + 1] if colon_idx >= 0 else ln_txt
+        else:
+            raw_sig = lines[start_ln - 1]
+        sig_text = textwrap.dedent(raw_sig).strip()
+        if sig_text:
+            out.append((t, sig_text))
+    return out
+
+
 def build_frontier_architect_plan_prompt(
     target: HaloBenchmarkTarget,
     *,
@@ -2621,11 +2743,29 @@ def build_halobench_prompts(
     tandem_architect_r0: bool = False,
 ) -> tuple[str, str]:
     """Build identical, neutral prompts for Arm A, Arm B, and Arm C (zero negative-control prompt leak + isolation guard)."""
-    sys_prompt = (
-        _HALOBENCH_SURGICAL_SYSTEM_PROMPT
-        if (role != "outer_seed" and surgical_patch_targets)
-        else _build_halobench_system_prompt()
+    parent_ast_passed = _eval_passed_tier0_ast(previous_eval)
+    eff_surgical_targets: list[str] | None = (
+        [str(t) for t in surgical_patch_targets]
+        if (role != "outer_seed" and surgical_patch_targets and parent_ast_passed)
+        else None
     )
+    prev_cand_ms = _extract_eval_cand_ms(previous_eval)
+    prev_eval_spd = _extract_eval_speedup(previous_eval)
+    eff_speedup = float(best_speedup) if best_speedup > 0.0 else (prev_eval_spd if prev_eval_spd is not None else 0.0)
+    host_overhead_alert = (
+        role != "outer_seed"
+        and str(getattr(target, "diff_mode", "") or "") == "differentiable_fb"
+        and prev_cand_ms is not None
+        and 0.0 < prev_cand_ms < 0.25
+        and eff_speedup < 1.15
+    )
+    if host_overhead_alert and eff_surgical_targets is not None:
+        if "ModelNew.forward" in eff_surgical_targets:
+            eff_surgical_targets = ["ModelNew.forward"] + [t for t in eff_surgical_targets if t != "ModelNew.forward"]
+        else:
+            eff_surgical_targets = [*eff_surgical_targets, "ModelNew.forward"]
+
+    sys_prompt = _HALOBENCH_SURGICAL_SYSTEM_PROMPT if eff_surgical_targets else _build_halobench_system_prompt()
     lines = [
         f"[HALOBENCH TARGET: {target.target_id}]",
         f"Architecture: {budget.target_arch} | allow_tf32={budget.allow_tf32} | compiled_ref_mode={budget.compiled_ref_mode}",
@@ -2733,9 +2873,20 @@ def build_halobench_prompts(
             )
         if mutation_hint:
             lines.extend(["", mutation_hint.strip()])
-        if surgical_patch_targets:
-            tgt_list = ", ".join(str(t) for t in surgical_patch_targets[:12])
-            first_tgt = str(surgical_patch_targets[0])
+        if host_overhead_alert:
+            lines.extend(
+                [
+                    "",
+                    "Inference overhead alert (`cand_ms < 0.25 ms`): in `ModelNew.forward`, add a fast path "
+                    "`if not (torch.is_grad_enabled() and any_requires_grad):` that calls the Triton forward "
+                    "kernel directly with cached tiling (`_TILE_CACHE`) instead of `autograd.Function.apply`, "
+                    "and consider `MASKED: tl.constexpr=False` + 1D `BLOCK_D=2048, num_warps=8`.",
+                ]
+            )
+        if eff_surgical_targets:
+            tgt_list = ", ".join(str(t) for t in eff_surgical_targets[:12])
+            first_tgt = str(eff_surgical_targets[0])
+            frozen_sigs = _extract_target_def_signatures(previous_code, eff_surgical_targets)
             lines.extend(
                 [
                     "",
@@ -2748,6 +2899,18 @@ def build_halobench_prompts(
                     "<<<END_EDIT>>>",
                     "<<<DONE_EDIT>>>",
                     f"Available editable targets: {tgt_list}.",
+                ]
+            )
+            if frozen_sigs:
+                lines.append("Exact verbatim signatures of editable target(s):")
+                lines.append("```python")
+                for _tname, sig_src in frozen_sigs:
+                    lines.append(sig_src)
+                lines.append("```")
+            lines.extend(
+                [
+                    "Keep the exact parameter list and return-tuple arity unchanged when editing a single kernel "
+                    "(leave unused stride args in the signature — Triton DCEs them at zero cost).",
                     "Include `@triton.autotune`/`@triton.jit` decorators whenever changing or stripping "
                     "`do_not_specialize`; starting directly with `def` preserves existing decorators automatically "
                     "(and auto-strips `do_not_specialize` when introducing vectorization or `tl.constexpr`). "
@@ -3159,11 +3322,69 @@ def _normalize_compile_decode_mode(mode: str | None) -> str | None:
     return s
 
 
+_PREV_CAND_CODE_BLOCK_RE = re.compile(r"Previous candidate:\s*\n```python\s*\n(.*?)\n```", re.DOTALL)
+_AVAIL_EDIT_TARGETS_RE = re.compile(r"Available editable targets:\s*([^\n]+)")
+
+
 def _is_surgical_prompt_batch(system_prompt: str, user_prompts: Sequence[str]) -> bool:
     """Return True when a local decode batch is operating in Surgical Function-Edit Mode."""
     if system_prompt == _HALOBENCH_SURGICAL_SYSTEM_PROMPT or "<<<DONE_EDIT>>>" in (system_prompt or ""):
         return True
     return any(("SURGICAL FUNCTION-EDIT MODE" in p or "<<<EDIT_FUNC:" in p) for p in user_prompts)
+
+
+def _extract_max_editable_func_chars_from_prompts(user_prompts: Sequence[str]) -> int:
+    """Return max character length of editable function(s) embedded in surgical refinement prompt(s)."""
+    max_chars = 0
+    for prompt in user_prompts:
+        if not prompt:
+            continue
+        m_code = _PREV_CAND_CODE_BLOCK_RE.search(prompt)
+        if m_code is None:
+            continue
+        code = m_code.group(1)
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            continue
+        avail_targets: set[str] | None = None
+        m_tgts = _AVAIL_EDIT_TARGETS_RE.search(prompt)
+        if m_tgts is not None:
+            raw_list = m_tgts.group(1).rstrip(".")
+            parsed_tgts = {t.strip() for t in raw_list.split(",") if t.strip()}
+            if parsed_tgts:
+                avail_targets = parsed_tgts
+        lines = code.splitlines(keepends=True)
+
+        def _node_span_chars(fn_node: ast.FunctionDef | ast.AsyncFunctionDef, src_lines: list[str] = lines) -> int:
+            start_ln = min([fn_node.lineno] + [d.lineno for d in fn_node.decorator_list])
+            end_ln = fn_node.end_lineno or fn_node.lineno
+            return len("".join(src_lines[start_ln - 1 : end_ln]))
+
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if avail_targets is None or stmt.name in avail_targets:
+                    max_chars = max(max_chars, _node_span_chars(stmt))
+            elif isinstance(stmt, ast.ClassDef):
+                for item in stmt.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        qname = f"{stmt.name}.{item.name}"
+                        if avail_targets is None or qname in avail_targets or item.name in avail_targets:
+                            max_chars = max(max_chars, _node_span_chars(item))
+    return max_chars
+
+
+def compute_effective_surgical_max_tokens(
+    max_tokens: int,
+    surgical_max_tokens: int | None,
+    user_prompts: Sequence[str],
+) -> int:
+    """Compute target-size-aware surgical token budget so large backward kernels / 2-block edits never clip."""
+    if surgical_max_tokens is None:
+        return int(max_tokens)
+    max_editable_func_chars = _extract_max_editable_func_chars_from_prompts(user_prompts)
+    target_tok_est = int(max_editable_func_chars / 2.5) if max_editable_func_chars > 0 else 0
+    return min(int(max_tokens), max(int(surgical_max_tokens), int(1.5 * target_tok_est) + 768))
 
 
 def _encode_unique_token_patterns(tokenizer: Any, variants: Sequence[str]) -> tuple[tuple[int, ...], ...]:
@@ -3377,7 +3598,7 @@ class LocalInklingCandidateGenerator:
         temperature: float = 0.6,
         top_p: float = 0.95,
         max_tokens: int = 4096,
-        surgical_max_tokens: int | None = 1792,
+        surgical_max_tokens: int | None = 2816,
         max_cache_len: int = 7168,
         batch_size: int = 1,
         compile_decode_mode: str | None = None,
@@ -3656,7 +3877,7 @@ class LocalInklingCandidateGenerator:
         prev_tokens = self._read_total_gen_tokens(gen)
         is_surgical_batch = _is_surgical_prompt_batch(system_prompt, prompt_list)
         eff_max_tokens = (
-            min(self.max_tokens, self.surgical_max_tokens)
+            compute_effective_surgical_max_tokens(self.max_tokens, self.surgical_max_tokens, prompt_list)
             if (is_surgical_batch and self.surgical_max_tokens is not None)
             else self.max_tokens
         )
@@ -5360,7 +5581,7 @@ def run_halobench_3arm(
     share_outer_seed: bool | None = None,
     pregate_triton_repair: bool = False,
     surgical_patch_threshold_chars: int = 0,
-    surgical_max_tokens: int = 1792,
+    surgical_max_tokens: int = 2816,
     frontier_escalate_after_stalls: int = 0,
     frontier_escalate_max_calls: int = 1,
     frontier_escalate_mode: Literal["architect_plan", "full_code", "hybrid"] = "architect_plan",
@@ -5446,6 +5667,7 @@ def run_halobench_3arm(
     tandem_stats: dict[str, int] = {
         "pregate_repairs": 0,
         "surgical_patches_applied": 0,
+        "surgical_patch_truncations": 0,
         "ast_signature_pregate_catches": 0,
         "frontier_escalations": 0,
         "architect_plans_applied": 0,
@@ -5793,10 +6015,7 @@ def run_halobench_3arm(
 
                 for r_idx in range(max(1, int(max_rounds))):
                     rem_wall_s = active_budget.max_wall_clock_s - elapsed_wall_s
-                    if (
-                        rem_wall_s <= 0.0
-                        or running_usd >= active_budget.max_total_usd - 1e-9
-                    ):
+                    if rem_wall_s <= 0.0 or running_usd >= active_budget.max_total_usd - 1e-9:
                         break
 
                     role: Literal["outer_seed", "inner_refine"] = "outer_seed" if r_idx == 0 else "inner_refine"
@@ -6144,7 +6363,11 @@ def run_halobench_3arm(
                             if best_passing_code is not None:
                                 sp_targets = (
                                     _list_surgical_patch_targets(best_passing_code)
-                                    if (eff_surgical_thresh > 0 and len(best_passing_code) >= eff_surgical_thresh)
+                                    if (
+                                        eff_surgical_thresh > 0
+                                        and len(best_passing_code) >= eff_surgical_thresh
+                                        and _eval_passed_tier0_ast(best_eval)
+                                    )
                                     else None
                                 )
                                 sys_prompt, user_prompt = build_halobench_prompts(
@@ -6170,6 +6393,7 @@ def run_halobench_3arm(
                                         eff_surgical_thresh > 0
                                         and repair_code is not None
                                         and len(repair_code) >= eff_surgical_thresh
+                                        and _eval_passed_tier0_ast(last_eval)
                                     )
                                     else None
                                 )
@@ -6211,6 +6435,7 @@ def run_halobench_3arm(
                                     eff_surgical_thresh > 0
                                     and best_passing_code is not None
                                     and len(best_passing_code) >= eff_surgical_thresh
+                                    and _eval_passed_tier0_ast(best_eval)
                                 )
                                 else None
                             )
@@ -6220,6 +6445,7 @@ def run_halobench_3arm(
                                     eff_surgical_thresh > 0
                                     and repair_code is not None
                                     and len(repair_code) >= eff_surgical_thresh
+                                    and _eval_passed_tier0_ast(last_eval)
                                 )
                                 else None
                             )
@@ -6478,21 +6704,45 @@ def run_halobench_3arm(
                                 and not is_r0_replayed
                                 and not api_err_boundary
                                 and s_parent_code is not None
-                                and "<<<EDIT_FUNC" in (gen_res.text or "")
+                                and (
+                                    "<<<EDIT_FUNC" in (gen_res.text or "") or "<<<<<<< SEARCH" in (gen_res.text or "")
+                                )
                             ):
                                 from halo.environments.tasks.kernelforge.triton_lowering import (  # noqa: PLC0415
                                     apply_function_patch,
+                                    apply_search_replace_patch,
+                                    has_unclosed_edit_func_block,
                                 )
 
-                                _ob_patched, _ob_targets = apply_function_patch(
-                                    s_parent_code,
-                                    gen_res.text,
-                                    strict=False,
-                                )
-                                if _ob_targets:
-                                    over_cand_code = _ob_patched
-                                    gen_res.raw_metadata["surgical_patch_used"] = True
-                                    gen_res.raw_metadata["surgical_patch_targets"] = list(_ob_targets)
+                                if "<<<EDIT_FUNC" in (gen_res.text or ""):
+                                    _ob_patched, _ob_targets = apply_function_patch(
+                                        s_parent_code,
+                                        gen_res.text,
+                                        strict=False,
+                                        fail_on_unclosed_block=True,
+                                    )
+                                    if _ob_targets:
+                                        over_cand_code = _ob_patched
+                                        gen_res.raw_metadata["surgical_patch_used"] = True
+                                        gen_res.raw_metadata["surgical_patch_targets"] = list(_ob_targets)
+                                    else:
+                                        _ob_unclosed, _ob_unclosed_tgt = has_unclosed_edit_func_block(
+                                            gen_res.text, strict=False
+                                        )
+                                        if _ob_unclosed:
+                                            over_cand_code = None
+                                            gen_res.raw_metadata["surgical_patch_truncated"] = True
+                                            gen_res.raw_metadata["surgical_patch_truncated_target"] = _ob_unclosed_tgt
+                                else:
+                                    _ob_patched, _ob_targets = apply_search_replace_patch(
+                                        s_parent_code,
+                                        gen_res.text,
+                                        strict=False,
+                                    )
+                                    if _ob_targets:
+                                        over_cand_code = _ob_patched
+                                        gen_res.raw_metadata["surgical_patch_used"] = True
+                                        gen_res.raw_metadata["surgical_patch_targets"] = list(_ob_targets)
                             _emit_annotated_candidate(
                                 target_obj=target,
                                 arm_name=arm,
@@ -6672,22 +6922,46 @@ def run_halobench_3arm(
                             and not is_r0_replayed
                             and not api_err_boundary
                             and s_parent_code is not None
-                            and "<<<EDIT_FUNC" in (gen_res.text or "")
+                            and ("<<<EDIT_FUNC" in (gen_res.text or "") or "<<<<<<< SEARCH" in (gen_res.text or ""))
                         ):
                             from halo.environments.tasks.kernelforge.triton_lowering import (  # noqa: PLC0415
                                 apply_function_patch,
+                                apply_search_replace_patch,
+                                has_unclosed_edit_func_block,
                             )
 
-                            patched_code, applied_targets = apply_function_patch(
-                                s_parent_code,
-                                gen_res.text,
-                                strict=False,
-                            )
-                            if applied_targets:
-                                cand_code = patched_code
-                                gen_res.raw_metadata["surgical_patch_used"] = True
-                                gen_res.raw_metadata["surgical_patch_targets"] = list(applied_targets)
-                                tandem_stats["surgical_patches_applied"] += 1
+                            if "<<<EDIT_FUNC" in (gen_res.text or ""):
+                                patched_code, applied_targets = apply_function_patch(
+                                    s_parent_code,
+                                    gen_res.text,
+                                    strict=False,
+                                    fail_on_unclosed_block=True,
+                                )
+                                if applied_targets:
+                                    cand_code = patched_code
+                                    gen_res.raw_metadata["surgical_patch_used"] = True
+                                    gen_res.raw_metadata["surgical_patch_targets"] = list(applied_targets)
+                                    tandem_stats["surgical_patches_applied"] += 1
+                                else:
+                                    is_unclosed, unclosed_tgt = has_unclosed_edit_func_block(
+                                        gen_res.text, strict=False
+                                    )
+                                    if is_unclosed:
+                                        cand_code = None
+                                        gen_res.raw_metadata["surgical_patch_truncated"] = True
+                                        gen_res.raw_metadata["surgical_patch_truncated_target"] = unclosed_tgt
+                                        tandem_stats["surgical_patch_truncations"] += 1
+                            else:
+                                patched_code, applied_targets = apply_search_replace_patch(
+                                    s_parent_code,
+                                    gen_res.text,
+                                    strict=False,
+                                )
+                                if applied_targets:
+                                    cand_code = patched_code
+                                    gen_res.raw_metadata["surgical_patch_used"] = True
+                                    gen_res.raw_metadata["surgical_patch_targets"] = list(applied_targets)
+                                    tandem_stats["surgical_patches_applied"] += 1
 
                         if (
                             eff_pregate_repair
@@ -6734,6 +7008,21 @@ def run_halobench_3arm(
                                 verify_s=0.0,
                                 diagnostic_xml=f'<diagnostics status="api_error">{api_err_boundary[:400]}</diagnostics>',
                                 failure_boundary=api_err_boundary,
+                            )
+                        elif gen_res.raw_metadata.get("surgical_patch_truncated"):
+                            trunc_tgt = str(gen_res.raw_metadata.get("surgical_patch_truncated_target") or "unknown")
+                            eval_res = EvaluationResult(
+                                passed_parity=False,
+                                speedup=0.0,
+                                verify_s=0.0,
+                                diagnostic_xml=(
+                                    f'<diagnostics status="surgical_patch_truncated">'
+                                    f"Truncated multi-block surgical patch: unclosed &lt;&lt;&lt;EDIT_FUNC: "
+                                    f"{trunc_tgt}&gt;&gt;&gt; (missing &lt;&lt;&lt;END_EDIT&gt;&gt;&gt;); "
+                                    f"refused partial splice to prevent caller/callee mismatch."
+                                    f"</diagnostics>"
+                                ),
+                                failure_boundary="surgical_patch_truncated",
                             )
                         elif cand_code is None:
                             eval_res = EvaluationResult(
@@ -7522,10 +7811,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--surgical-max-tokens",
         type=int,
-        default=1792,
+        default=2816,
         help=(
             "Max generated tokens per local decode pass when Surgical Function-Edit Mode is active "
-            "(default: 1792; capped by --local-max-tokens; 0 inherits --local-max-tokens)."
+            "(default: 2816; dynamically scaled for large targets up to --local-max-tokens; 0 inherits --local-max-tokens)."
         ),
     )
     parser.add_argument(

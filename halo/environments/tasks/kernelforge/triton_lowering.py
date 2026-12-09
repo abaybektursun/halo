@@ -30,8 +30,10 @@ __all__ = [
     "NaNPlantedProbeSpec",
     "TensorProbeSpec",
     "apply_function_patch",
+    "apply_search_replace_patch",
     "build_nan_planted_probe_spec",
     "check_nan_planted_output",
+    "has_unclosed_edit_func_block",
     "lint_and_repair_triton3",
     "plant_nan_padding",
     "validate_module_call_signatures",
@@ -62,7 +64,15 @@ _EDIT_FUNC_BLOCK_RE = re.compile(
     r"<<<\s*EDIT_FUNC\s*:\s*([A-Za-z_][A-Za-z0-9_.]*)\s*>>>(.*?)<<<\s*END_EDIT\s*>>>",
     re.DOTALL,
 )
+_EDIT_FUNC_OPEN_RE = re.compile(r"<<<\s*EDIT_FUNC\s*:\s*([A-Za-z_][A-Za-z0-9_.]*)\s*>>>")
+_END_EDIT_RE = re.compile(r"<<<\s*END_EDIT\s*>>>")
 _DONE_EDIT_RE = re.compile(r"<<<\s*DONE_EDIT\s*>>>")
+_SEARCH_REPLACE_OPEN_RE = re.compile(r"<<<<<<<\s*SEARCH\b")
+_SEARCH_REPLACE_CLOSE_RE = re.compile(r">>>>>>>\s*REPLACE\b")
+_SEARCH_REPLACE_BLOCK_RE = re.compile(
+    r"<<<<<<<\s*SEARCH[ \t]*\r?\n(.*?)\r?\n=======[ \t]*\r?\n(.*?)(?:\r?\n)?>>>>>>>\s*REPLACE",
+    re.DOTALL,
+)
 _DNS_MENTION_RE = re.compile(r"do_not_specialize|vec4", re.IGNORECASE)
 _FENCE_START_RE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\s*\n")
 _FENCE_END_RE = re.compile(r"\n\s*```\s*$")
@@ -897,13 +907,26 @@ def _extract_final_patch_region(patch_text: str) -> str:
     if "<|content_text|>" in patch_text:
         segs = [m.group(1) for m in _CONTENT_TEXT_SEG_RE.finditer(patch_text)]
         joined = "\n".join(segs)
-        if _EDIT_FUNC_BLOCK_RE.search(joined):
+        if _EDIT_FUNC_BLOCK_RE.search(joined) or _EDIT_FUNC_OPEN_RE.search(joined):
             return _truncate_at_done_edit(joined)
     if "</think>" in patch_text:
         after_think = patch_text.rsplit("</think>", 1)[-1]
-        if _EDIT_FUNC_BLOCK_RE.search(after_think):
+        if _EDIT_FUNC_BLOCK_RE.search(after_think) or _EDIT_FUNC_OPEN_RE.search(after_think):
             return _truncate_at_done_edit(after_think)
     return _truncate_at_done_edit(patch_text)
+
+
+def has_unclosed_edit_func_block(patch_text: str, *, strict: bool = False) -> tuple[bool, str | None]:
+    """Return ``(True, target_name)`` if ``patch_text`` has an unclosed ``<<<EDIT_FUNC: name>>>`` block."""
+    eff = _extract_final_patch_region(patch_text or "") if not strict else _truncate_at_done_edit(patch_text or "")
+    opens = list(_EDIT_FUNC_OPEN_RE.finditer(eff))
+    if not opens:
+        return False, None
+    for idx, om in enumerate(opens):
+        seg_end = opens[idx + 1].start() if (idx + 1) < len(opens) else len(eff)
+        if _END_EDIT_RE.search(eff, om.end(), seg_end) is None:
+            return True, om.group(1).strip()
+    return False, None
 
 
 def _collect_triton_aliases(tree: ast.Module) -> tuple[set[str], set[str], set[str], str, str]:
@@ -1050,6 +1073,7 @@ def apply_function_patch(
     *,
     strict: bool = True,
     strip_do_not_specialize: bool | Sequence[str] = False,
+    fail_on_unclosed_block: bool = True,
 ) -> tuple[str, list[str]]:
     """Deterministic AST-based function-scoped splicer for ``<<<EDIT_FUNC: name>>> ... <<<END_EDIT>>>`` blocks.
 
@@ -1064,12 +1088,26 @@ def apply_function_patch(
     trapping ``do_not_specialize=[...]`` kwargs on ``@triton.jit(...)`` are auto-stripped when
     the replacement introduces vectorization/constexpr specialization or drops specialized args.
 
+    When ``fail_on_unclosed_block=True`` (default), refuses partial splicing if any
+    ``<<<EDIT_FUNC: name>>>`` block lacks a matching ``<<<END_EDIT>>>`` (preventing a
+    truncated multi-block response from splicing Block 1 against an unpatched Block 2 caller).
+
     When ``strict=False``, draft blocks inside ``<|content_thinking|>`` are ignored in favor
     of the final ``<|content_text|>`` segment, and repeated blocks targeting the same resolved
     function use last-write-wins deduplication.
 
     Returns ``(patched_code, applied_targets)``.
     """
+    if fail_on_unclosed_block:
+        is_unclosed, unclosed_name = has_unclosed_edit_func_block(patch_text or "", strict=strict)
+        if is_unclosed:
+            if strict:
+                raise ValueError(
+                    f"surgical_patch_truncated: unclosed <<<EDIT_FUNC: {unclosed_name}>>> block "
+                    "(missing <<<END_EDIT>>>)"
+                )
+            return parent_code, []
+
     eff_patch_text = (
         _extract_final_patch_region(patch_text or "") if not strict else _truncate_at_done_edit(patch_text or "")
     )
@@ -1219,6 +1257,137 @@ def apply_function_patch(
         return parent_code, []
 
     return patched_code, applied
+
+
+def _extract_final_search_replace_region(patch_text: str) -> str:
+    """Extract final non-thinking region containing ``<<<<<<< SEARCH`` micro-hunks when present."""
+    if not patch_text:
+        return ""
+    if "<|content_text|>" in patch_text:
+        segs = [m.group(1) for m in _CONTENT_TEXT_SEG_RE.finditer(patch_text)]
+        joined = "\n".join(segs)
+        if _SEARCH_REPLACE_OPEN_RE.search(joined):
+            return joined
+    if "</think>" in patch_text:
+        after_think = patch_text.rsplit("</think>", 1)[-1]
+        if _SEARCH_REPLACE_OPEN_RE.search(after_think):
+            return after_think
+    return patch_text
+
+
+def _find_enclosing_target_name(tree: ast.Module, lineno: int) -> str | None:
+    """Return top-level function or ``Class.method`` enclosing ``lineno`` (1-indexed), if any."""
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            start = min([stmt.lineno] + [d.lineno for d in stmt.decorator_list])
+            end = stmt.end_lineno or stmt.lineno
+            if start <= lineno <= end:
+                return stmt.name
+        elif isinstance(stmt, ast.ClassDef):
+            c_start = min([stmt.lineno] + [d.lineno for d in stmt.decorator_list])
+            c_end = stmt.end_lineno or stmt.lineno
+            if c_start <= lineno <= c_end:
+                for item in stmt.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        m_start = min([item.lineno] + [d.lineno for d in item.decorator_list])
+                        m_end = item.end_lineno or item.lineno
+                        if m_start <= lineno <= m_end:
+                            return f"{stmt.name}.{item.name}"
+                return stmt.name
+    return None
+
+
+def apply_search_replace_patch(
+    parent_code: str,
+    patch_text: str,
+    *,
+    strict: bool = False,
+) -> tuple[str, list[str]]:
+    """Apply localized ``<<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE`` micro-hunks with AST safety check.
+
+    Fails closed (returns ``(parent_code, [])`` or raises ``ValueError`` when ``strict=True``) if:
+      - any ``<<<<<<< SEARCH`` block is unclosed (truncated),
+      - any search hunk matches 0 or >1 locations (ambiguous),
+      - the resulting patched source fails ``ast.parse``.
+
+    Returns ``(patched_code, applied_hunk_labels)``.
+    """
+    eff_text = _extract_final_search_replace_region(patch_text or "")
+    opens = list(_SEARCH_REPLACE_OPEN_RE.finditer(eff_text))
+    if not opens:
+        return parent_code, []
+    for idx, om in enumerate(opens):
+        seg_end = opens[idx + 1].start() if (idx + 1) < len(opens) else len(eff_text)
+        if _SEARCH_REPLACE_CLOSE_RE.search(eff_text, om.end(), seg_end) is None:
+            if strict:
+                raise ValueError("surgical_patch_truncated: unclosed <<<<<<< SEARCH block (missing >>>>>>> REPLACE)")
+            return parent_code, []
+
+    hunks = list(_SEARCH_REPLACE_BLOCK_RE.finditer(eff_text))
+    if not hunks or len(hunks) != len(opens):
+        if strict:
+            raise ValueError("Malformed <<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE block")
+        return parent_code, []
+
+    try:
+        parent_tree = ast.parse(parent_code)
+    except SyntaxError as exc:
+        if strict:
+            raise ValueError(f"Parent code has SyntaxError: {exc}") from exc
+        return parent_code, []
+
+    cur_code = parent_code
+    applied_labels: list[str] = []
+
+    for idx, hm in enumerate(hunks):
+        search_str = hm.group(1)
+        replace_str = hm.group(2)
+        if not search_str.strip():
+            if strict:
+                raise ValueError(f"Empty SEARCH hunk at index {idx}")
+            return parent_code, []
+
+        match_count = cur_code.count(search_str)
+        if match_count == 1:
+            pos = cur_code.index(search_str)
+            lineno = cur_code[:pos].count("\n") + 1
+            cur_code = cur_code[:pos] + replace_str + cur_code[pos + len(search_str) :]
+        elif match_count == 0:
+            # Conservative fallback: trailing-whitespace-normalized line match (unique only).
+            code_lines = cur_code.splitlines(keepends=True)
+            search_lines = [ln.rstrip() for ln in search_str.splitlines()]
+            n_s = len(search_lines)
+            hit_starts = [
+                i
+                for i in range(len(code_lines) - n_s + 1)
+                if [ln.rstrip() for ln in code_lines[i : i + n_s]] == search_lines
+            ]
+            if len(hit_starts) != 1:
+                if strict:
+                    raise ValueError(f"SEARCH hunk {idx} did not match uniquely ({len(hit_starts)} matches)")
+                return parent_code, []
+            start_line_idx = hit_starts[0]
+            lineno = start_line_idx + 1
+            had_nl = code_lines[start_line_idx + n_s - 1].endswith("\n")
+            repl_block = replace_str + ("\n" if had_nl and replace_str and not replace_str.endswith("\n") else "")
+            code_lines[start_line_idx : start_line_idx + n_s] = [repl_block] if repl_block else []
+            cur_code = "".join(code_lines)
+        else:
+            if strict:
+                raise ValueError(f"SEARCH hunk {idx} is ambiguous ({match_count} matches)")
+            return parent_code, []
+
+        enclosing = _find_enclosing_target_name(parent_tree, lineno)
+        applied_labels.append(enclosing or f"hunk_{idx}")
+
+    try:
+        ast.parse(cur_code)
+    except SyntaxError as exc:
+        if strict:
+            raise ValueError(f"Search/replace patched code failed syntax validation: {exc}") from exc
+        return parent_code, []
+
+    return cur_code, applied_labels
 
 
 @dataclass(frozen=True)

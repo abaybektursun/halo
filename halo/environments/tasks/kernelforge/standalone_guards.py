@@ -36,9 +36,13 @@ SM120_HW_SHMEM_BYTES = 101_376
 # Keep a ~5 KB headroom margin below SM120's 101,376 B hardware cliff (<= 96 KB target).
 SM120_SAFE_SHMEM_BYTES = 96 * 1024 - 2048
 _LOW_SHMEM_ARCHS = frozenset({"SM120", "SM120A", "SM89", "L40S", "ADA"})
+_CONFIG_HOIST_KEYS = frozenset({"num_warps", "num_stages", "num_ctas", "maxnreg"})
 
 _SCALAR_REDUCTION_OPS = frozenset({"sum", "max", "min", "argmax", "argmin"})
 _TENSOR_CREATORS = frozenset({"arange", "zeros", "full", "load"})
+_HALF_PARAM_NAMES = frozenset({"HALF", "HALF_D", "HALF_DIM", "D_HALF", "HD_HALF", "HALF_HEAD_DIM"})
+_DIM_PARAM_NAMES = frozenset({"D", "HEAD_DIM", "HD", "DIM"})
+_BLOCK_PREFIXES = ("BLOCK", "BM", "BN", "BK", "TILE_")
 
 
 def _attr_chain(node: ast.AST | None) -> list[str]:
@@ -484,25 +488,81 @@ def _infer_expr_tensor_shape(
     return None
 
 
-def _repair_ssa_scalar_to_tensor_in_block(
+def _match_1d_tensor_init(
+    node: ast.AST,
+    tl_aliases: set[str],
+) -> tuple[bool, ast.expr | None]:
+    """Return ``(is_1d_init, fill_val_expr_or_none)`` for ``tl.zeros((BLOCK,), ...)`` / ``tl.full((BLOCK,), v, ...)``."""
+    if not isinstance(node, ast.Call):
+        return False, None
+    parts = _attr_chain(node.func)
+    if not (len(parts) == 2 and parts[0] in tl_aliases and parts[1] in ("zeros", "full")):
+        return False, None
+    if not node.args:
+        return False, None
+    shp = _shape_from_tuple_or_list(node.args[0])
+    if shp is None or len(shp) != 1:
+        return False, None
+    if parts[1] == "full" and len(node.args) >= 2:
+        return True, node.args[1]
+    return True, None
+
+
+def _extract_scalar_reduction_op(
+    node: ast.AST,
+    var_shapes: dict[str, tuple[ast.expr, ...]],
+    tl_aliases: set[str],
+) -> str | None:
+    """Return reduction op name (``max``/``min``/``sum``) if ``node`` reduces a 1D tensor to a scalar."""
+    if not isinstance(node, ast.Call):
+        return None
+    parts = _attr_chain(node.func)
+    if not (len(parts) == 2 and parts[0] in tl_aliases and parts[1] in ("max", "min", "sum")):
+        return None
+    if not node.args:
+        return None
+    arg_s = _infer_expr_tensor_shape(node.args[0], var_shapes, tl_aliases)
+    if arg_s is None or len(arg_s) <= 1:
+        return parts[1]
+    return None
+
+
+def _make_neg_inf_expr() -> ast.expr:
+    return ast.UnaryOp(
+        op=ast.USub(),
+        operand=ast.Call(func=ast.Name(id="float", ctx=ast.Load()), args=[ast.Constant(value="inf")], keywords=[]),
+    )
+
+
+def _make_pos_inf_expr() -> ast.expr:
+    return ast.Call(func=ast.Name(id="float", ctx=ast.Load()), args=[ast.Constant(value="inf")], keywords=[])
+
+
+def _repair_ssa_loop_in_block(
     stmts: list[ast.stmt],
     tl_aliases: set[str],
     primary_tl: str,
-) -> int:
-    """Repair scalar-initialized loop-carried vars reassigned to tensors inside ``for`` loops."""
-    fixes = 0
-    # Track most recent scalar literal assignment statement per variable in this statement list.
+) -> tuple[int, int]:
+    """Repair both scalar->tensor and tensor->scalar loop-carried SSA mismatches inside ``for`` loops."""
+    s2t_fixes = 0
+    t2s_fixes = 0
+    # Track most recent scalar literal assignment or 1D tensor init statement per variable in this statement list.
     scalar_inits: dict[str, tuple[int, bool, ast.expr]] = {}
+    tensor_inits: dict[str, tuple[int, ast.expr | None]] = {}
     outer_shapes: dict[str, tuple[ast.expr, ...]] = {}
 
     for idx, stmt in enumerate(stmts):
         # Recurse into nested compound blocks (`if row < M:`, `else:`, etc.)
         if isinstance(stmt, ast.If):
-            fixes += _repair_ssa_scalar_to_tensor_in_block(stmt.body, tl_aliases, primary_tl)
-            fixes += _repair_ssa_scalar_to_tensor_in_block(stmt.orelse, tl_aliases, primary_tl)
+            s1, t1 = _repair_ssa_loop_in_block(stmt.body, tl_aliases, primary_tl)
+            s2, t2 = _repair_ssa_loop_in_block(stmt.orelse, tl_aliases, primary_tl)
+            s2t_fixes += s1 + s2
+            t2s_fixes += t1 + t2
             continue
         if isinstance(stmt, (ast.With, ast.AsyncWith)):
-            fixes += _repair_ssa_scalar_to_tensor_in_block(stmt.body, tl_aliases, primary_tl)
+            s1, t1 = _repair_ssa_loop_in_block(stmt.body, tl_aliases, primary_tl)
+            s2t_fixes += s1
+            t2s_fixes += t1
             continue
 
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
@@ -510,22 +570,31 @@ def _repair_ssa_scalar_to_tensor_in_block(
             is_lit, is_zero = _is_scalar_numeric_literal(stmt.value)
             if is_lit:
                 scalar_inits[vname] = (idx, is_zero, stmt.value)
+                tensor_inits.pop(vname, None)
                 outer_shapes.pop(vname, None)
             else:
+                is_1d_init, fill_expr = _match_1d_tensor_init(stmt.value, tl_aliases)
                 shp = _infer_expr_tensor_shape(stmt.value, outer_shapes, tl_aliases)
                 if shp is not None:
                     outer_shapes[vname] = shp
                 else:
                     outer_shapes.pop(vname, None)
                 scalar_inits.pop(vname, None)
+                if is_1d_init:
+                    tensor_inits[vname] = (idx, fill_expr)
+                else:
+                    tensor_inits.pop(vname, None)
             continue
 
         if isinstance(stmt, ast.For):
             # Recurse into nested blocks inside loop body first
-            fixes += _repair_ssa_scalar_to_tensor_in_block(stmt.body, tl_aliases, primary_tl)
+            s1, t1 = _repair_ssa_loop_in_block(stmt.body, tl_aliases, primary_tl)
+            s2t_fixes += s1
+            t2s_fixes += t1
 
             loop_shapes = dict(outer_shapes)
-            promoted: dict[str, tuple[ast.expr, ...]] = {}
+            final_assigned_shape: dict[str, tuple[ast.expr, ...] | None] = {}
+            loop_scalar_red_op: dict[str, str] = {}
             for body_stmt in stmt.body:
                 if (
                     isinstance(body_stmt, ast.Assign)
@@ -533,20 +602,29 @@ def _repair_ssa_scalar_to_tensor_in_block(
                     and isinstance(body_stmt.targets[0], ast.Name)
                 ):
                     tname = body_stmt.targets[0].id
+                    red_op = _extract_scalar_reduction_op(body_stmt.value, loop_shapes, tl_aliases)
                     shp = _infer_expr_tensor_shape(body_stmt.value, loop_shapes, tl_aliases)
                     if shp is not None:
                         loop_shapes[tname] = shp
-                        if tname in scalar_inits:
-                            promoted[tname] = shp
+                        final_assigned_shape[tname] = shp
+                        loop_scalar_red_op.pop(tname, None)
+                    else:
+                        loop_shapes.pop(tname, None)
+                        final_assigned_shape[tname] = None
+                        if red_op is not None:
+                            loop_scalar_red_op[tname] = red_op
                 elif isinstance(body_stmt, ast.AugAssign) and isinstance(body_stmt.target, ast.Name):
                     tname = body_stmt.target.id
                     shp = _infer_expr_tensor_shape(body_stmt.value, loop_shapes, tl_aliases)
                     if shp is not None:
                         loop_shapes[tname] = shp
-                        if tname in scalar_inits:
-                            promoted[tname] = shp
+                        final_assigned_shape[tname] = shp
+                        loop_scalar_red_op.pop(tname, None)
 
-            for vname, shp in promoted.items():
+            # Case 1: Scalar init -> Tensor at loop backedge
+            for vname, shp in list(final_assigned_shape.items()):
+                if shp is None or vname not in scalar_inits:
+                    continue
                 init_idx, is_zero, orig_val = scalar_inits[vname]
                 init_stmt = stmts[init_idx]
                 if not isinstance(init_stmt, ast.Assign):
@@ -567,7 +645,765 @@ def _repair_ssa_scalar_to_tensor_in_block(
                     )
                 outer_shapes[vname] = shp
                 scalar_inits.pop(vname, None)
+                s2t_fixes += 1
+
+            # Case 2 (dual): 1D Tensor init -> Scalar reduction at loop backedge
+            for vname, shp in list(final_assigned_shape.items()):
+                if shp is not None or vname not in tensor_inits or vname not in loop_scalar_red_op:
+                    continue
+                init_idx, fill_expr = tensor_inits[vname]
+                init_stmt = stmts[init_idx]
+                if not isinstance(init_stmt, ast.Assign):
+                    continue
+                red_op = loop_scalar_red_op[vname]
+                if fill_expr is not None:
+                    init_stmt.value = copy.deepcopy(fill_expr)
+                elif red_op == "max":
+                    init_stmt.value = _make_neg_inf_expr()
+                elif red_op == "min":
+                    init_stmt.value = _make_pos_inf_expr()
+                else:
+                    init_stmt.value = ast.Constant(value=0.0)
+                outer_shapes.pop(vname, None)
+                tensor_inits.pop(vname, None)
+                t2s_fixes += 1
+
+    return s2t_fixes, t2s_fixes
+
+
+def _repair_ssa_scalar_to_tensor_in_block(
+    stmts: list[ast.stmt],
+    tl_aliases: set[str],
+    primary_tl: str,
+) -> int:
+    """Repair scalar-initialized loop-carried vars reassigned to tensors inside ``for`` loops."""
+    s2t, _t2s = _repair_ssa_loop_in_block(stmts, tl_aliases, primary_tl)
+    return s2t
+
+
+# ---------------------------------------------------------------------------
+# v2 Deterministic AST Repairs (Pointer Shadowing, Broadcast, Unused Ptr, OOB)
+# ---------------------------------------------------------------------------
+
+
+def _is_pointer_arith_rhs(rhs: ast.AST, var_name: str, tl_aliases: set[str]) -> bool:
+    """Return True if ``rhs`` is pointer arithmetic on ``var_name`` (e.g. ``p + stride`` or ``tl.advance(p, ...)``)."""
+    if isinstance(rhs, ast.BinOp) and isinstance(rhs.op, (ast.Add, ast.Sub)):
+        if isinstance(rhs.left, ast.Name) and rhs.left.id == var_name:
+            return True
+        if isinstance(rhs.right, ast.Name) and rhs.right.id == var_name and isinstance(rhs.op, ast.Add):
+            return True
+    if isinstance(rhs, ast.Call):
+        parts = _attr_chain(rhs.func)
+        if (
+            len(parts) == 2
+            and parts[0] in tl_aliases
+            and parts[1] == "advance"
+            and rhs.args
+            and isinstance(rhs.args[0], ast.Name)
+            and rhs.args[0].id == var_name
+        ):
+            return True
+    return False
+
+
+def _is_tl_ptr_call(node: ast.Call, tl_aliases: set[str]) -> bool:
+    parts = _attr_chain(node.func)
+    if len(parts) == 2 and parts[0] in tl_aliases:
+        return parts[1] in ("load", "store") or parts[1].startswith("atomic_")
+    return False
+
+
+def _node_uses_name_as_ptr_or_elemty(node: ast.AST, name: str, tl_aliases: set[str]) -> bool:
+    """Return True if ``node`` uses ``name`` inside a ``tl.load/store/atomic`` pointer arg or ``name.dtype.element_ty``."""
+    for sub in ast.walk(node):
+        if (
+            isinstance(sub, ast.Attribute)
+            and sub.attr == "element_ty"
+            and isinstance(sub.value, ast.Attribute)
+            and sub.value.attr == "dtype"
+            and isinstance(sub.value.value, ast.Name)
+            and sub.value.value.id == name
+        ):
+            return True
+        if isinstance(sub, ast.Call) and _is_tl_ptr_call(sub, tl_aliases):
+            ptr_args: list[ast.AST] = []
+            if sub.args:
+                ptr_args.append(sub.args[0])
+            for kw in sub.keywords:
+                if kw.arg == "pointer":
+                    ptr_args.append(kw.value)
+            for pa in ptr_args:
+                for pn in ast.walk(pa):
+                    if isinstance(pn, ast.Name) and pn.id == name:
+                        return True
+    return False
+
+
+def _collect_all_names_in_fn(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    names: set[str] = set()
+    for arg in (
+        list(fn.args.posonlyargs)
+        + list(fn.args.args)
+        + list(fn.args.kwonlyargs)
+        + ([fn.args.vararg] if fn.args.vararg else [])
+        + ([fn.args.kwarg] if fn.args.kwarg else [])
+    ):
+        names.add(arg.arg)
+    for sub in ast.walk(fn):
+        if isinstance(sub, ast.Name):
+            names.add(sub.id)
+    return names
+
+
+def _repair_pointer_param_shadowing(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    tree: ast.Module,
+    triton_aliases: set[str],
+    tl_aliases: set[str],
+) -> int:
+    """Rename shadowed pointer params ``p`` -> ``_p_ptr`` when ``p`` is reassigned and later used as pointer/element_ty."""
+    constexpr_params = _collect_constexpr_params(fn, tl_aliases)
+    all_params = list(fn.args.posonlyargs) + list(fn.args.args) + list(fn.args.kwonlyargs)
+    cand_params = [a for a in all_params if a.arg not in constexpr_params]
+    if not cand_params:
+        return 0
+
+    cand_name_set = {a.arg for a in cand_params}
+    reassigned_params: set[str] = set()
+    for sub in ast.walk(fn):
+        if (
+            isinstance(sub, ast.Assign)
+            and len(sub.targets) == 1
+            and isinstance(sub.targets[0], ast.Name)
+            and sub.targets[0].id in cand_name_set
+            and not _is_pointer_arith_rhs(sub.value, sub.targets[0].id, tl_aliases)
+        ):
+            reassigned_params.add(sub.targets[0].id)
+    if not reassigned_params:
+        return 0
+    cand_params = [a for a in cand_params if a.arg in reassigned_params]
+
+    def _find_shadowed_with_post_ptr_use(param_name: str, stmts: list[ast.stmt], already_shadowed: bool) -> bool:
+        shadowed = already_shadowed
+        for st in stmts:
+            if (
+                isinstance(st, ast.Assign)
+                and len(st.targets) == 1
+                and isinstance(st.targets[0], ast.Name)
+                and st.targets[0].id == param_name
+                and not _is_pointer_arith_rhs(st.value, param_name, tl_aliases)
+            ):
+                if shadowed and _node_uses_name_as_ptr_or_elemty(st.value, param_name, tl_aliases):
+                    return True
+                shadowed = True
+                continue
+            if shadowed and _node_uses_name_as_ptr_or_elemty(st, param_name, tl_aliases):
+                return True
+            if isinstance(st, ast.For):
+                # Inside a loop, if param_name is shadowed inside the loop body AND used as a pointer anywhere in the loop
+                # (even earlier in the loop body, which hits on iteration >= 2!), it is a shadowing bug.
+                loop_has_shadow = any(
+                    isinstance(bs, ast.Assign)
+                    and len(bs.targets) == 1
+                    and isinstance(bs.targets[0], ast.Name)
+                    and bs.targets[0].id == param_name
+                    and not _is_pointer_arith_rhs(bs.value, param_name, tl_aliases)
+                    for bs in ast.walk(st)
+                )
+                if loop_has_shadow and _node_uses_name_as_ptr_or_elemty(st, param_name, tl_aliases):
+                    return True
+                if _find_shadowed_with_post_ptr_use(param_name, st.body, shadowed):
+                    return True
+                if loop_has_shadow:
+                    shadowed = True
+            elif isinstance(st, ast.If):
+                if _find_shadowed_with_post_ptr_use(param_name, st.body, shadowed):
+                    return True
+                if _find_shadowed_with_post_ptr_use(param_name, st.orelse, shadowed):
+                    return True
+            elif isinstance(st, (ast.With, ast.AsyncWith)) and _find_shadowed_with_post_ptr_use(
+                param_name, st.body, shadowed
+            ):
+                return True
+        return False
+
+    existing_names = _collect_all_names_in_fn(fn)
+    renames: dict[str, str] = {}
+    for arg in cand_params:
+        pname = arg.arg
+        if _find_shadowed_with_post_ptr_use(pname, fn.body, False):
+            new_name = f"_{pname}_ptr"
+            suffix = 0
+            while new_name in existing_names:
+                new_name = f"_{pname}_ptr_{suffix}"
+                suffix += 1
+            existing_names.add(new_name)
+            renames[pname] = new_name
+            arg.arg = new_name
+
+    if not renames:
+        return 0
+
+    # Update `do_not_specialize=[...]` strings on @triton.jit if any renamed param appears there.
+    for dec in fn.decorator_list:
+        if isinstance(dec, ast.Call) and _is_triton_jit_decorator(dec, triton_aliases):
+            for kw in dec.keywords:
+                if kw.arg == "do_not_specialize" and isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
+                    for elt in kw.value.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value in renames:
+                            elt.value = renames[elt.value]
+
+    # Update keyword args in host launch sites `fn_name[grid](..., p=...)` if any renamed param is passed by keyword.
+    for stmt in tree.body:
+        if _is_triton_jit_func(stmt, triton_aliases):
+            continue
+        for sub in ast.walk(stmt):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Subscript)
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id == fn.name
+            ):
+                for kw in sub.keywords:
+                    if kw.arg in renames:
+                        kw.arg = renames[kw.arg]
+
+    class _ReplaceAllLoads(ast.NodeTransformer):
+        def __init__(self, old: str, new: str) -> None:
+            self.old = old
+            self.new = new
+
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            if node.id == self.old and isinstance(node.ctx, ast.Load):
+                return ast.Name(id=self.new, ctx=ast.Load())
+            return node
+
+    class _ReplacePtrContextsOnly(ast.NodeTransformer):
+        def __init__(self, old: str, new: str) -> None:
+            self.old = old
+            self.new = new
+
+        def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
+            if (
+                node.attr == "element_ty"
+                and isinstance(node.value, ast.Attribute)
+                and node.value.attr == "dtype"
+                and isinstance(node.value.value, ast.Name)
+                and node.value.value.id == self.old
+            ):
+                node.value.value = ast.Name(id=self.new, ctx=ast.Load())
+                return node
+            return self.generic_visit(node)
+
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            if _is_tl_ptr_call(node, tl_aliases):
+                if node.args:
+                    node.args[0] = _ReplaceAllLoads(self.old, self.new).visit(node.args[0])
+                    node.args[1:] = [self.visit(a) for a in node.args[1:]]
+                for kw in node.keywords:
+                    if kw.arg == "pointer":
+                        kw.value = _ReplaceAllLoads(self.old, self.new).visit(kw.value)
+                    else:
+                        kw.value = self.visit(kw.value)
+                return node
+            return self.generic_visit(node)
+
+    def _rewrite_block_for_param(stmts: list[ast.stmt], old: str, new: str, shadowed: bool) -> bool:
+        for st in stmts:
+            if (
+                isinstance(st, ast.Assign)
+                and len(st.targets) == 1
+                and isinstance(st.targets[0], ast.Name)
+                and st.targets[0].id == old
+                and not _is_pointer_arith_rhs(st.value, old, tl_aliases)
+            ):
+                if not shadowed:
+                    st.value = _ReplaceAllLoads(old, new).visit(st.value)
+                else:
+                    st.value = _ReplacePtrContextsOnly(old, new).visit(st.value)
+                shadowed = True
+                continue
+            if isinstance(st, ast.For):
+                loop_has_shadow = any(
+                    isinstance(bs, ast.Assign)
+                    and len(bs.targets) == 1
+                    and isinstance(bs.targets[0], ast.Name)
+                    and bs.targets[0].id == old
+                    and not _is_pointer_arith_rhs(bs.value, old, tl_aliases)
+                    for bs in ast.walk(st)
+                )
+                if not shadowed:
+                    st.iter = _ReplaceAllLoads(old, new).visit(st.iter)
+                else:
+                    st.iter = _ReplacePtrContextsOnly(old, new).visit(st.iter)
+                _rewrite_block_for_param(st.body, old, new, shadowed or loop_has_shadow)
+                if loop_has_shadow:
+                    shadowed = True
+            elif isinstance(st, ast.If):
+                if not shadowed:
+                    st.test = _ReplaceAllLoads(old, new).visit(st.test)
+                else:
+                    st.test = _ReplacePtrContextsOnly(old, new).visit(st.test)
+                _rewrite_block_for_param(st.body, old, new, shadowed)
+                _rewrite_block_for_param(st.orelse, old, new, shadowed)
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                _rewrite_block_for_param(st.body, old, new, shadowed)
+            else:
+                if not shadowed:
+                    _ReplaceAllLoads(old, new).visit(st)
+                else:
+                    _ReplacePtrContextsOnly(old, new).visit(st)
+        return shadowed
+
+    for old_name, new_name in renames.items():
+        _rewrite_block_for_param(fn.body, old_name, new_name, False)
+
+    return len(renames)
+
+
+def _contains_any_none_subscript(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Subscript):
+            sl = sub.slice
+            if isinstance(sl, ast.Constant) and sl.value is None:
+                return True
+            if isinstance(sl, ast.Tuple) and any(isinstance(e, ast.Constant) and e.value is None for e in sl.elts):
+                return True
+    return False
+
+
+def _contains_col_broadcast_subscript(node: ast.AST) -> bool:
+    """Return True if ``node`` explicitly contains ``[None, :]`` and does NOT contain ``[:, None]``."""
+    has_col = False
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Subscript) and isinstance(sub.slice, ast.Tuple) and len(sub.slice.elts) == 2:
+            e0, e1 = sub.slice.elts
+            if isinstance(e0, ast.Constant) and e0.value is None and isinstance(e1, ast.Slice):
+                has_col = True
+            elif isinstance(e0, ast.Slice) and isinstance(e1, ast.Constant) and e1.value is None:
+                return False
+    return has_col
+
+
+def _wrap_row_col_none(expr: ast.expr) -> ast.Subscript:
+    return ast.Subscript(
+        value=expr,
+        slice=ast.Tuple(elts=[ast.Slice(), ast.Constant(value=None)], ctx=ast.Load()),
+        ctx=ast.Load(),
+    )
+
+
+def _repair_2d_broadcast_missing_col_axis(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    tl_aliases: set[str],
+) -> int:
+    """Wrap 1D row operands in ``(:, None)`` when combined with an explicit ``[None, :]`` col broadcast."""
+    fixes = 0
+
+    def _visit_expr(expr: ast.expr, var_shapes: dict[str, tuple[ast.expr, ...]]) -> ast.expr:
+        nonlocal fixes
+        if isinstance(expr, ast.BinOp):
+            expr.left = _visit_expr(expr.left, var_shapes)
+            expr.right = _visit_expr(expr.right, var_shapes)
+            if isinstance(expr.op, (ast.Add, ast.Sub, ast.BitAnd, ast.BitOr)):
+                ls = _infer_expr_tensor_shape(expr.left, var_shapes, tl_aliases)
+                rs = _infer_expr_tensor_shape(expr.right, var_shapes, tl_aliases)
+                # Left is 1D row, right is explicit (1, BLOCK_D) col broadcast on a different axis
+                if (
+                    ls is not None
+                    and len(ls) == 1
+                    and not _contains_any_none_subscript(expr.left)
+                    and rs is not None
+                    and len(rs) == 2
+                    and isinstance(rs[0], ast.Constant)
+                    and rs[0].value == 1
+                    and _contains_col_broadcast_subscript(expr.right)
+                    and ast.unparse(ls[0]) != ast.unparse(rs[1])
+                ):
+                    # Preserve flat `ptr + (row_expr)[:, None] + col[None, :]` when left is `scalar_ptr + row_1d`.
+                    if (
+                        isinstance(expr.op, ast.Add)
+                        and isinstance(expr.left, ast.BinOp)
+                        and isinstance(expr.left.op, ast.Add)
+                        and _infer_expr_tensor_shape(expr.left.left, var_shapes, tl_aliases) is None
+                        and _infer_expr_tensor_shape(expr.left.right, var_shapes, tl_aliases) is not None
+                    ):
+                        expr.left.right = _wrap_row_col_none(expr.left.right)
+                    else:
+                        expr.left = _wrap_row_col_none(expr.left)
+                    fixes += 1
+                # Symmetric: left is explicit (1, BLOCK_D), right is 1D row on a different axis
+                elif (
+                    rs is not None
+                    and len(rs) == 1
+                    and not _contains_any_none_subscript(expr.right)
+                    and ls is not None
+                    and len(ls) == 2
+                    and isinstance(ls[0], ast.Constant)
+                    and ls[0].value == 1
+                    and _contains_col_broadcast_subscript(expr.left)
+                    and ast.unparse(rs[0]) != ast.unparse(ls[1])
+                ):
+                    expr.right = _wrap_row_col_none(expr.right)
+                    fixes += 1
+            return expr
+        if isinstance(expr, ast.UnaryOp):
+            expr.operand = _visit_expr(expr.operand, var_shapes)
+            return expr
+        if isinstance(expr, ast.Call):
+            expr.func = _visit_expr(expr.func, var_shapes)
+            expr.args = [_visit_expr(a, var_shapes) for a in expr.args]
+            for kw in expr.keywords:
+                kw.value = _visit_expr(kw.value, var_shapes)
+            return expr
+        if isinstance(expr, ast.Attribute):
+            expr.value = _visit_expr(expr.value, var_shapes)
+            return expr
+        if isinstance(expr, ast.Subscript):
+            expr.value = _visit_expr(expr.value, var_shapes)
+            return expr
+        if isinstance(expr, ast.Compare):
+            expr.left = _visit_expr(expr.left, var_shapes)
+            expr.comparators = [_visit_expr(c, var_shapes) for c in expr.comparators]
+            return expr
+        if isinstance(expr, ast.BoolOp):
+            expr.values = [_visit_expr(v, var_shapes) for v in expr.values]
+            return expr
+        return expr
+
+    def _walk_stmts(stmts: list[ast.stmt], var_shapes: dict[str, tuple[ast.expr, ...]]) -> None:
+        for st in stmts:
+            if isinstance(st, ast.Assign):
+                st.value = _visit_expr(st.value, var_shapes)
+                if len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                    vname = st.targets[0].id
+                    shp = _infer_expr_tensor_shape(st.value, var_shapes, tl_aliases)
+                    if shp is not None:
+                        var_shapes[vname] = shp
+                    else:
+                        var_shapes.pop(vname, None)
+            elif isinstance(st, (ast.AugAssign, ast.Expr)) or (isinstance(st, ast.Return) and st.value is not None):
+                st.value = _visit_expr(st.value, var_shapes)
+            elif isinstance(st, ast.For):
+                _walk_stmts(st.body, dict(var_shapes))
+                _walk_stmts(st.orelse, dict(var_shapes))
+            elif isinstance(st, ast.If):
+                st.test = _visit_expr(st.test, var_shapes)
+                _walk_stmts(st.body, dict(var_shapes))
+                _walk_stmts(st.orelse, dict(var_shapes))
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                _walk_stmts(st.body, dict(var_shapes))
+
+    _walk_stmts(fn.body, {})
+    return fixes
+
+
+def _collect_autotune_or_heuristics_keys_for_fn(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    triton_aliases: set[str],
+    tl_aliases: set[str],
+) -> tuple[set[str], bool]:
+    """Return ``(injected_keys, has_opaque_injector)`` from ``@triton.autotune`` / ``@triton.heuristics``."""
+    keys: set[str] = set()
+    opaque = False
+    for dec in fn.decorator_list:
+        if not isinstance(dec, ast.Call):
+            continue
+        parts = _decorator_chain(dec)
+        is_auto = _is_triton_autotune_decorator(dec, triton_aliases)
+        is_heur = (len(parts) == 2 and parts[0] in triton_aliases and parts[1] == "heuristics") or parts == [
+            "heuristics"
+        ]
+        if is_auto:
+            cfg_list = (
+                dec.args[0] if dec.args else next((kw.value for kw in dec.keywords if kw.arg == "configs"), None)
+            )
+            if isinstance(cfg_list, (ast.List, ast.Tuple)):
+                for elt in cfg_list.elts:
+                    if not isinstance(elt, ast.Call):
+                        continue
+                    d_node = elt.args[0] if (elt.args and isinstance(elt.args[0], ast.Dict)) else None
+                    if d_node is None:
+                        d_node = next(
+                            (kw.value for kw in elt.keywords if kw.arg == "kwargs" and isinstance(kw.value, ast.Dict)),
+                            None,
+                        )
+                    if d_node is not None:
+                        for k in d_node.keys:
+                            if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                                keys.add(k.value)
+            else:
+                opaque = True
+        elif is_heur:
+            h_arg = dec.args[0] if dec.args else next((kw.value for kw in dec.keywords if kw.arg == "values"), None)
+            if isinstance(h_arg, ast.Dict):
+                for k in h_arg.keys:
+                    if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                        keys.add(k.value)
+            else:
+                opaque = True
+    return keys, opaque
+
+
+def _prune_unused_ptr_params(
+    tree: ast.Module,
+    triton_aliases: set[str],
+    tl_aliases: set[str],
+) -> list[str]:
+    """Drop a single unused ``*_ptr`` param from ``@triton.jit`` when every launch passes ``len(pos) - 1`` args."""
+    repairs: list[str] = []
+    jit_fns: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for node in tree.body:
+        if _is_triton_jit_func(node, triton_aliases):
+            assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            jit_fns[node.name] = node
+    if not jit_fns:
+        return repairs
+
+    launches_by_name: dict[str, list[ast.Call]] = {name: [] for name in jit_fns}
+    for stmt in tree.body:
+        if _is_triton_jit_func(stmt, triton_aliases):
+            continue
+        for sub in ast.walk(stmt):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Subscript)
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id in launches_by_name
+            ):
+                launches_by_name[sub.func.value.id].append(sub)
+
+    for fn_name, fn in jit_fns.items():
+        calls = launches_by_name.get(fn_name) or []
+        if not calls or fn.args.vararg is not None or fn.args.kwarg is not None:
+            continue
+        if any(
+            any(isinstance(a, ast.Starred) for a in c.args) or any(kw.arg is None for kw in c.keywords) for c in calls
+        ):
+            continue
+
+        injected_keys, has_opaque = _collect_autotune_or_heuristics_keys_for_fn(fn, triton_aliases, tl_aliases)
+        if has_opaque:
+            continue
+
+        all_pos = list(fn.args.posonlyargs) + list(fn.args.args)
+        n_req = max(0, len(all_pos) - len(fn.args.defaults))
+        req_pos = all_pos[:n_req]
+
+        # Verify EVERY launch site is short by exactly 1 positional argument!
+        all_short_by_one = True
+        all_call_kw_names: set[str] = set()
+        for c in calls:
+            kw_names = {kw.arg for kw in c.keywords if kw.arg is not None} | injected_keys
+            all_call_kw_names.update(kw_names)
+            eff_req_pos = [a for a in req_pos if a.arg not in kw_names]
+            if len(c.args) != len(eff_req_pos) - 1:
+                all_short_by_one = False
+                break
+        if not all_short_by_one:
+            continue
+
+        body_names: set[str] = set()
+        for st in fn.body:
+            for sub in ast.walk(st):
+                if isinstance(sub, ast.Name):
+                    body_names.add(sub.id)
+
+        unused_ptr_args = [
+            a for a in req_pos if a.arg.endswith("_ptr") and a.arg not in body_names and a.arg not in all_call_kw_names
+        ]
+        if len(unused_ptr_args) != 1:
+            continue
+
+        drop_arg = unused_ptr_args[0]
+        if drop_arg in fn.args.args:
+            fn.args.args.remove(drop_arg)
+        elif drop_arg in fn.args.posonlyargs:
+            fn.args.posonlyargs.remove(drop_arg)
+        else:
+            continue
+
+        # Also clean `do_not_specialize` if the dropped param was listed there.
+        for dec in fn.decorator_list:
+            if isinstance(dec, ast.Call) and _is_triton_jit_decorator(dec, triton_aliases):
+                for kw in dec.keywords:
+                    if kw.arg == "do_not_specialize" and isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
+                        kw.value.elts = [
+                            e for e in kw.value.elts if not (isinstance(e, ast.Constant) and e.value == drop_arg.arg)
+                        ]
+
+        repairs.append(f"prune_unused_ptr_param({fn_name}:{drop_arg.arg})")
+
+    return repairs
+
+
+def _is_neg_inf_or_large_neg(node: ast.AST | None) -> bool:
+    """Return True for ``-float('inf')``, ``float('-inf')``, or numeric constants ``<= -1e9``."""
+    if node is None:
+        return False
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value) <= -1e9
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        inner = node.operand
+        if (
+            isinstance(inner, ast.Constant)
+            and isinstance(inner.value, (int, float))
+            and not isinstance(inner.value, bool)
+        ):
+            return float(inner.value) >= 1e9
+        if (
+            isinstance(inner, ast.Call)
+            and isinstance(inner.func, ast.Name)
+            and inner.func.id == "float"
+            and len(inner.args) == 1
+            and isinstance(inner.args[0], ast.Constant)
+            and isinstance(inner.args[0].value, str)
+            and inner.args[0].value.strip().lower() in ("inf", "+inf", "infinity", "+infinity")
+        ):
+            return True
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "float"
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+        and node.args[0].value.strip().lower() in ("-inf", "-infinity")
+    )
+
+
+def _expr_references_name(node: ast.AST | None, name: str) -> bool:
+    if node is None:
+        return False
+    return any(isinstance(sub, ast.Name) and sub.id == name for sub in ast.walk(node))
+
+
+def _expr_preserves_neginf_mask(node: ast.AST, neginf_vars: set[str], mask_var: str, tl_aliases: set[str]) -> bool:
+    """Return True if ``node`` is already ``-inf``-masked for OOB lanes under ``mask_var``."""
+    if isinstance(node, ast.Name):
+        return node.id in neginf_vars
+    if isinstance(node, ast.Call):
+        parts = _attr_chain(node.func)
+        # `tl.where(mask, ..., -inf)`
+        if (
+            len(parts) == 2
+            and parts[0] in tl_aliases
+            and parts[1] == "where"
+            and len(node.args) >= 3
+            and _expr_references_name(node.args[0], mask_var)
+            and _is_neg_inf_or_large_neg(node.args[2])
+        ):
+            return True
+        # `tl.load(..., mask=mask, other=-inf)`
+        if len(parts) == 2 and parts[0] in tl_aliases and parts[1] == "load":
+            mask_arg = next((kw.value for kw in node.keywords if kw.arg == "mask"), None)
+            other_arg = next((kw.value for kw in node.keywords if kw.arg == "other"), None)
+            if mask_arg is None and len(node.args) >= 2:
+                mask_arg = node.args[1]
+            if other_arg is None and len(node.args) >= 3:
+                other_arg = node.args[2]
+            if _expr_references_name(mask_arg, mask_var) and _is_neg_inf_or_large_neg(other_arg):
+                return True
+        # `.to(...)` preserves `-inf`
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "to":
+            return _expr_preserves_neginf_mask(node.func.value, neginf_vars, mask_var, tl_aliases)
+        return False
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+        return _expr_preserves_neginf_mask(node.left, neginf_vars, mask_var, tl_aliases) or (
+            isinstance(node.op, (ast.Add, ast.Mult))
+            and _expr_preserves_neginf_mask(node.right, neginf_vars, mask_var, tl_aliases)
+        )
+    return False
+
+
+def _repair_loop_unmasked_sum_exp(
+    stmts: list[ast.stmt],
+    tl_aliases: set[str],
+    primary_tl: str,
+) -> int:
+    """Inside ``@triton.jit`` loops defining ``mask = ... < ...``, guard unmasked ``tl.sum(tl.exp(expr), ...)``."""
+    fixes = 0
+
+    for st in stmts:
+        if isinstance(st, ast.If):
+            fixes += _repair_loop_unmasked_sum_exp(st.body, tl_aliases, primary_tl)
+            fixes += _repair_loop_unmasked_sum_exp(st.orelse, tl_aliases, primary_tl)
+            continue
+        if isinstance(st, (ast.With, ast.AsyncWith)):
+            fixes += _repair_loop_unmasked_sum_exp(st.body, tl_aliases, primary_tl)
+            continue
+        if not isinstance(st, ast.For):
+            continue
+
+        # Recurse into nested loops/ifs first
+        fixes += _repair_loop_unmasked_sum_exp(st.body, tl_aliases, primary_tl)
+
+        mask_var: str | None = None
+        neginf_masked: set[str] = set()
+
+        class _SumExpMasker(ast.NodeTransformer):
+            def __init__(self, mvar: str, masked_set: set[str]) -> None:
+                self.mvar = mvar
+                self.masked_set = masked_set
+
+            def visit_Call(self, call: ast.Call) -> ast.AST:
+                nonlocal fixes
+                self.generic_visit(call)
+                parts = _attr_chain(call.func)
+                if not (len(parts) == 2 and parts[0] in tl_aliases and parts[1] == "sum"):
+                    return call
+                if not call.args:
+                    return call
+                arg0 = call.args[0]
+                if not isinstance(arg0, ast.Call):
+                    return call
+                exp_parts = _attr_chain(arg0.func)
+                if not (
+                    len(exp_parts) == 2
+                    and exp_parts[0] in tl_aliases
+                    and exp_parts[1] == "exp"
+                    and len(arg0.args) == 1
+                    and not arg0.keywords
+                ):
+                    return call
+                inner_expr = arg0.args[0]
+                if _expr_preserves_neginf_mask(inner_expr, self.masked_set, self.mvar, tl_aliases):
+                    return call
+                call.args[0] = ast.Call(
+                    func=_build_attr(primary_tl, "where"),
+                    args=[
+                        ast.Name(id=self.mvar, ctx=ast.Load()),
+                        arg0,
+                        ast.Constant(value=0.0),
+                    ],
+                    keywords=[],
+                )
                 fixes += 1
+                return call
+
+        for body_st in st.body:
+            if (
+                isinstance(body_st, ast.Assign)
+                and len(body_st.targets) == 1
+                and isinstance(body_st.targets[0], ast.Name)
+            ):
+                tname = body_st.targets[0].id
+                val = body_st.value
+                # Detect `mask = offs < N` (or similar `<` comparison)
+                if isinstance(val, ast.Compare) and any(isinstance(op, (ast.Lt, ast.LtE)) for op in val.ops):
+                    if mask_var is None or tname == "mask" or "mask" in tname.lower():
+                        mask_var = tname
+                    neginf_masked.discard(tname)
+                    continue
+                if mask_var is not None:
+                    if _expr_preserves_neginf_mask(val, neginf_masked, mask_var, tl_aliases):
+                        neginf_masked.add(tname)
+                    else:
+                        neginf_masked.discard(tname)
+                    body_st.value = _SumExpMasker(mask_var, neginf_masked).visit(val)
+            elif mask_var is not None:
+                _SumExpMasker(mask_var, neginf_masked).visit(body_st)
 
     return fixes
 
@@ -931,35 +1767,147 @@ def repair_standalone_triton3_and_shmem(
     triton_aliases, tl_aliases, primary_triton, primary_tl = _collect_import_aliases(tree)
     repairs: list[str] = []
 
-    # Rule 1: `tl.Config(...)` -> `triton.Config(...)` anywhere in module (autotune decorators, etc.)
+    # Rule 1: `tl.Config(...)` -> `triton.Config(...)` and hoist `num_warps`/`num_stages`/`num_ctas`/`maxnreg`
+    # out of the Config meta-dict into top-level kwargs (deduplicating if already passed as kwargs).
     tl_config_fixes = 0
+    config_hoist_fixes = 0
 
     class _TlConfigTransformer(ast.NodeTransformer):
         def visit_Call(self, node: ast.Call) -> ast.AST:
-            nonlocal tl_config_fixes
+            nonlocal tl_config_fixes, config_hoist_fixes
             self.generic_visit(node)
             parts = _attr_chain(node.func)
-            if len(parts) == 2 and parts[0] in tl_aliases and parts[1] == "Config":
+            is_cfg = (len(parts) == 2 and parts[0] in (triton_aliases | tl_aliases) and parts[1] == "Config") or (
+                parts == ["Config"]
+            )
+            if not is_cfg:
+                return node
+            if len(parts) == 2 and parts[0] in tl_aliases and parts[0] not in triton_aliases and parts[1] == "Config":
                 node.func = _build_attr(primary_triton, "Config")
                 tl_config_fixes += 1
+
+            d_node = node.args[0] if (node.args and isinstance(node.args[0], ast.Dict)) else None
+            if d_node is None:
+                d_node = next(
+                    (kw.value for kw in node.keywords if kw.arg == "kwargs" and isinstance(kw.value, ast.Dict)),
+                    None,
+                )
+            if d_node is not None:
+                existing_kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+                new_keys: list[ast.expr | None] = []
+                new_vals: list[ast.expr] = []
+                hoisted_any = False
+                for k, v in zip(d_node.keys, d_node.values, strict=False):
+                    if isinstance(k, ast.Constant) and isinstance(k.value, str) and k.value in _CONFIG_HOIST_KEYS:
+                        if k.value not in existing_kw_names:
+                            node.keywords.append(ast.keyword(arg=k.value, value=v))
+                            existing_kw_names.add(k.value)
+                        hoisted_any = True
+                        config_hoist_fixes += 1
+                        continue
+                    new_keys.append(k)
+                    new_vals.append(v)
+                if hoisted_any:
+                    d_node.keys = new_keys
+                    d_node.values = new_vals
             return node
 
-    tree = _TlConfigTransformer().visit(tree)
+    if "Config" in code:
+        tree = _TlConfigTransformer().visit(tree)
     if tl_config_fixes:
         repairs.append(f"tl_config_to_triton_config({tl_config_fixes})")
+    if config_hoist_fixes:
+        repairs.append(f"hoist_triton_config_kwargs({config_hoist_fixes})")
 
-    # Rules 2, 3, 4, 5: strictly inside `@triton.jit` functions
+    # Rules 2..10: strictly inside `@triton.jit` functions
     float_fixes = 0
     static_range_fixes = 0
     log1p_fixes = 0
-    ssa_fixes = 0
+    arange_pow2_fixes = 0
+    ptr_shadow_fixes = 0
+    broadcast_2d_fixes = 0
+    ssa_s2t_fixes = 0
+    ssa_t2s_fixes = 0
+    oob_sum_exp_fixes = 0
 
     class _JitBodyTransformer(ast.NodeTransformer):
-        def __init__(self, constexpr_params: set[str]) -> None:
+        def __init__(
+            self,
+            constexpr_params: set[str],
+            all_param_names: set[str],
+            lt_compared_names: set[str],
+        ) -> None:
             self._constexpr_params = constexpr_params
+            self._all_param_names = all_param_names
+            self._lt_compared_names = lt_compared_names
+
+        def _resolve_non_pow2_arange_arg(self, arg: ast.expr) -> ast.expr | None:
+            # Handle `tl.arange(0, D // 2)` when `BLOCK_D` is a constexpr param.
+            if (
+                isinstance(arg, ast.BinOp)
+                and isinstance(arg.op, ast.FloorDiv)
+                and isinstance(arg.left, ast.Name)
+                and isinstance(arg.right, ast.Constant)
+                and arg.right.value == 2
+                and arg.left.id in self._all_param_names
+                and not arg.left.id.upper().startswith(_BLOCK_PREFIXES)
+            ):
+                xname = arg.left.id
+                if f"BLOCK_{xname}" in self._constexpr_params:
+                    return ast.BinOp(
+                        left=ast.Name(id=f"BLOCK_{xname}", ctx=ast.Load()),
+                        op=ast.FloorDiv(),
+                        right=ast.Constant(value=2),
+                    )
+                if "BLOCK_D" in self._constexpr_params and xname.upper() in _DIM_PARAM_NAMES:
+                    return ast.BinOp(
+                        left=ast.Name(id="BLOCK_D", ctx=ast.Load()),
+                        op=ast.FloorDiv(),
+                        right=ast.Constant(value=2),
+                    )
+                return None
+
+            if not isinstance(arg, ast.Name):
+                return None
+            xname = arg.id
+            xup = xname.upper()
+            if xname not in self._all_param_names or xup.startswith(_BLOCK_PREFIXES):
+                return None
+
+            if xup in _HALF_PARAM_NAMES:
+                if f"BLOCK_{xname}" in self._constexpr_params:
+                    return ast.Name(id=f"BLOCK_{xname}", ctx=ast.Load())
+                if "BLOCK_HALF" in self._constexpr_params:
+                    return ast.Name(id="BLOCK_HALF", ctx=ast.Load())
+                if "BLOCK_D" in self._constexpr_params:
+                    return ast.BinOp(
+                        left=ast.Name(id="BLOCK_D", ctx=ast.Load()),
+                        op=ast.FloorDiv(),
+                        right=ast.Constant(value=2),
+                    )
+                if "BLOCK" in self._constexpr_params:
+                    return ast.BinOp(
+                        left=ast.Name(id="BLOCK", ctx=ast.Load()),
+                        op=ast.FloorDiv(),
+                        right=ast.Constant(value=2),
+                    )
+                if "BLOCK_SIZE" in self._constexpr_params:
+                    return ast.BinOp(
+                        left=ast.Name(id="BLOCK_SIZE", ctx=ast.Load()),
+                        op=ast.FloorDiv(),
+                        right=ast.Constant(value=2),
+                    )
+                return None
+
+            if xup in _DIM_PARAM_NAMES and xname in self._lt_compared_names:
+                if f"BLOCK_{xname}" in self._constexpr_params:
+                    return ast.Name(id=f"BLOCK_{xname}", ctx=ast.Load())
+                if "BLOCK_D" in self._constexpr_params:
+                    return ast.Name(id="BLOCK_D", ctx=ast.Load())
+            return None
 
         def visit_Call(self, call: ast.Call) -> ast.AST:
-            nonlocal float_fixes, static_range_fixes, log1p_fixes
+            nonlocal float_fixes, static_range_fixes, log1p_fixes, arange_pow2_fixes
             self.generic_visit(call)
 
             # Rule 2: `<expr>.float()` -> `<expr>.to(tl.float32)` inside `@triton.jit`
@@ -1011,15 +1959,49 @@ def repair_standalone_triton3_and_shmem(
                 log1p_fixes += 1
                 return call
 
+            # Rule 5 (v2): `tl.arange(0, HALF)` / non-pow2 dim param -> `BLOCK_HALF` or `BLOCK_D // 2`
+            if (
+                len(parts) == 2
+                and parts[0] in tl_aliases
+                and parts[1] == "arange"
+                and len(call.args) == 2
+                and not call.keywords
+                and isinstance(call.args[0], ast.Constant)
+                and call.args[0].value == 0
+            ):
+                repl_stop = self._resolve_non_pow2_arange_arg(call.args[1])
+                if repl_stop is not None:
+                    call.args[1] = repl_stop
+                    arange_pow2_fixes += 1
+                    return call
+
             return call
 
+    has_none_kw = "None" in code
+    has_loop_exp = ("exp" in code) and ("for " in code)
     for node in tree.body:
         if not _is_triton_jit_func(node, triton_aliases):
             continue
         assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         constexpr_params = _collect_constexpr_params(node, tl_aliases)
-        _JitBodyTransformer(constexpr_params).visit(node)
-        ssa_fixes += _repair_ssa_scalar_to_tensor_in_block(node.body, tl_aliases, primary_tl)
+        all_param_names = {
+            a.arg for a in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
+        }
+        lt_compared_names: set[str] = set()
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Compare) and any(isinstance(op, (ast.Lt, ast.LtE)) for op in sub.ops):
+                for cmp_rhs in sub.comparators:
+                    if isinstance(cmp_rhs, ast.Name):
+                        lt_compared_names.add(cmp_rhs.id)
+        _JitBodyTransformer(constexpr_params, all_param_names, lt_compared_names).visit(node)
+        ptr_shadow_fixes += _repair_pointer_param_shadowing(node, tree, triton_aliases, tl_aliases)
+        if has_none_kw:
+            broadcast_2d_fixes += _repair_2d_broadcast_missing_col_axis(node, tl_aliases)
+        s2t, t2s = _repair_ssa_loop_in_block(node.body, tl_aliases, primary_tl)
+        ssa_s2t_fixes += s2t
+        ssa_t2s_fixes += t2s
+        if has_loop_exp:
+            oob_sum_exp_fixes += _repair_loop_unmasked_sum_exp(node.body, tl_aliases, primary_tl)
 
     if float_fixes:
         repairs.append(f"jit_float_to_f32({float_fixes})")
@@ -1027,8 +2009,21 @@ def repair_standalone_triton3_and_shmem(
         repairs.append(f"static_range_to_range({static_range_fixes})")
     if log1p_fixes:
         repairs.append(f"tl_log1p_to_log({log1p_fixes})")
-    if ssa_fixes:
-        repairs.append(f"ssa_loop_scalar_to_tensor({ssa_fixes})")
+    if arange_pow2_fixes:
+        repairs.append(f"arange_non_pow2_to_block({arange_pow2_fixes})")
+    if ptr_shadow_fixes:
+        repairs.append(f"ptr_param_shadow_rename({ptr_shadow_fixes})")
+    if broadcast_2d_fixes:
+        repairs.append(f"broadcast_2d_row_expand({broadcast_2d_fixes})")
+    if ssa_s2t_fixes:
+        repairs.append(f"ssa_loop_scalar_to_tensor({ssa_s2t_fixes})")
+    if ssa_t2s_fixes:
+        repairs.append(f"ssa_loop_tensor_to_scalar({ssa_t2s_fixes})")
+    if oob_sum_exp_fixes:
+        repairs.append(f"loop_oob_sum_exp_mask({oob_sum_exp_fixes})")
+
+    # Rule 11 (v2): Unused pointer param auto-prune when every launch passes `len(pos) - 1` args
+    repairs.extend(_prune_unused_ptr_params(tree, triton_aliases, tl_aliases))
 
     # Rule 6: SM120 (101 KB shmem cliff) config clamp to safe <= 96 KB
     norm_arch = str(target_arch or "").strip().upper().replace("_", "").replace("-", "")
@@ -1045,4 +2040,9 @@ def repair_standalone_triton3_and_shmem(
         return code, []
 
     ast.fix_missing_locations(tree)
-    return ast.unparse(tree), repairs
+    repaired = ast.unparse(tree)
+    try:
+        ast.parse(repaired)
+    except SyntaxError:
+        return code, []
+    return repaired, repairs

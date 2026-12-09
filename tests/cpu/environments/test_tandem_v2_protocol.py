@@ -722,7 +722,7 @@ def test_tandem_v3_hybrid_escalation_sub1x_full_code_and_above1x_sig_crash_recov
 def test_tandem_v3_cli_flags_surgical_cap_decode_guard_and_compile_mode() -> None:
     # 1. CLI defaults and hybrid / surgical-max-tokens / compile-decode-mode parsing.
     args_default = parse_args([])
-    assert args_default.surgical_max_tokens == 1792
+    assert args_default.surgical_max_tokens == 2816
     assert args_default.frontier_escalate_mode == "architect_plan"
     assert args_default.compile_decode_mode is None
 
