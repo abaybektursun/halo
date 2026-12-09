@@ -99,6 +99,8 @@ def load_local_hf_model_and_tokenizer(
     *,
     revision: str | None = None,
     adapter_path: str | None = None,
+    expert_lora_path: str | Sequence[str] | None = None,
+    expert_lora_merge_mode: str = "bf16_rtn",
     merge_adapter: bool = False,
     merge_mode: str = "rtn",
     sr_seed: int = 42,
@@ -194,6 +196,25 @@ def load_local_hf_model_and_tokenizer(
                 model_id,
             )
         tok_source = model_id
+
+    if expert_lora_path:
+        from halo.environments.tasks.kernelforge.sparse_expert_lora import (  # noqa: PLC0415
+            fold_sparse_expert_lora_into_model,
+        )
+
+        expert_fold_stats = fold_sparse_expert_lora_into_model(
+            model,
+            expert_lora_path,
+            merge_mode=expert_lora_merge_mode,
+            sr_seed=sr_seed,
+            verify_untouched_sha256=True,
+        )
+        logger.info(
+            "Folded sparse MoE Expert LoRA (%s) into model (merge_mode=%s): %s",
+            expert_lora_path,
+            expert_lora_merge_mode,
+            expert_fold_stats,
+        )
 
     base_cfg = getattr(getattr(model, "base_model", model), "config", getattr(model, "config", None))
     if base_cfg is not None:

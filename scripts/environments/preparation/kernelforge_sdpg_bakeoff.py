@@ -5449,6 +5449,38 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Print decoded Step-0 input_ids, labels!=-100 preview, advantages, sdpg_gate, and per-(mode, role) loss weights (AGENTS.md §5).",
     )
+    p.add_argument(
+        "--sigreg_coef",
+        "--sigreg-coef",
+        dest="sigreg_coef",
+        type=float,
+        default=0.0,
+        help="Optional RMS-SIGReg manifold regularization coefficient (default: 0.0 = disabled).",
+    )
+    p.add_argument(
+        "--sigreg_num_slices",
+        "--sigreg-num-slices",
+        dest="sigreg_num_slices",
+        type=int,
+        default=64,
+        help="Number of random projections for RMS-SIGReg when --sigreg_coef > 0 (default: 64).",
+    )
+    p.add_argument(
+        "--pion_ortho",
+        "--pion-ortho",
+        dest="pion_ortho",
+        action="store_true",
+        default=False,
+        help="Optional High-Pass PION gradient spectral pre-filter on self_attn LoRA params (default: False).",
+    )
+    p.add_argument(
+        "--pion_drop_bottom_frac",
+        "--pion-drop-bottom-frac",
+        dest="pion_drop_bottom_frac",
+        type=float,
+        default=0.35,
+        help="Fraction of bottom singular gradient modes damped when --pion_ortho is set (default: 0.35).",
+    )
     p.add_argument("--seed", type=int, default=100)
     p.add_argument("--output_dir", required=True)
     args = p.parse_args(argv)
@@ -5567,6 +5599,24 @@ def main() -> None:
                 calib_path=sst_calib_path,
                 allow_eval_path_for_test=args.sst_allow_eval_path_for_test,
             )
+
+    sigreg_pion_handle: Any = None
+    if float(getattr(args, "sigreg_coef", 0.0)) > 0.0 or bool(getattr(args, "pion_ortho", False)):
+        import sys as _sys  # noqa: PLC0415
+
+        from scripts.environments.preparation.rlvr_sigreg_pion_hooks import (  # noqa: PLC0415
+            install_bakeoff_sigreg_pion_hooks,
+        )
+
+        sigreg_pion_handle = install_bakeoff_sigreg_pion_hooks(
+            _sys.modules[__name__],
+            arm_name="sigreg_pion",
+            telemetry_dir=out_dir / "sigreg_pion_telemetry",
+            sigreg_weight=float(args.sigreg_coef),
+            sigreg_num_slices=int(args.sigreg_num_slices),
+            enable_pion=bool(args.pion_ortho),
+            pion_drop_bottom_frac=float(args.pion_drop_bottom_frac),
+        )
 
     optimizer = build_bakeoff_optimizer(
         model,
@@ -6309,6 +6359,8 @@ def main() -> None:
             (out_dir / "train_summary.json").write_text(json.dumps(summary_payload, indent=2) + "\n", encoding="utf-8")
         logger.info("Saved checkpoint to %s and summary to %s", ckpt_dir, out_dir / "train_summary.json")
     finally:
+        if sigreg_pion_handle is not None:
+            sigreg_pion_handle.uninstall()
         for h in sst_hooks:
             h.remove()
         env.close()

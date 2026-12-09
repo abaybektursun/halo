@@ -1558,6 +1558,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--adapter_path", default=None, help="Optional PEFT LoRA adapter directory on top of --local_hf_model."
     )
     p.add_argument(
+        "--expert_lora_path",
+        "--expert-lora-path",
+        dest="expert_lora_path",
+        default=None,
+        help=(
+            "Optional sparse MoE Expert LoRA checkpoint dir/safetensors (48-expert Iter 2c or 72-expert Wave 5.1; "
+            "or comma-separated stack) to fold via BF16 RTN on top of --local_hf_model."
+        ),
+    )
+    p.add_argument(
         "--no_merge_adapter",
         action="store_true",
         help="Keep PEFT LoRA adapter wrappers unmerged instead of calling merge_and_unload() for read-only eval.",
@@ -1896,15 +1906,22 @@ def main() -> None:
             rollout = rollout_config_from_args(args, contract, env, default_temperature=RolloutConfig.temperature)
             if args.local_hf_model:
                 t_ml = time.perf_counter()
+                load_hf_kwargs: dict[str, Any] = {
+                    "revision": args.model_revision,
+                    "adapter_path": args.adapter_path,
+                    "merge_adapter": not args.no_merge_adapter,
+                    "merge_mode": str(getattr(args, "merge_mode", "rtn")),
+                    "sr_seed": int(getattr(args, "sr_seed", 42)),
+                    "fast_decode": args.fast_decode,
+                    "loop_cd_alpha": args.loop_cd_alpha,
+                }
+                if getattr(args, "expert_lora_path", None) is not None and _callable_accepts_kwarg(
+                    load_local_hf_model_and_tokenizer, "expert_lora_path"
+                ):
+                    load_hf_kwargs["expert_lora_path"] = args.expert_lora_path
                 hf_model_obj, hf_tokenizer = load_local_hf_model_and_tokenizer(
                     args.local_hf_model,
-                    revision=args.model_revision,
-                    adapter_path=args.adapter_path,
-                    merge_adapter=not args.no_merge_adapter,
-                    merge_mode=str(getattr(args, "merge_mode", "rtn")),
-                    sr_seed=int(getattr(args, "sr_seed", 42)),
-                    fast_decode=args.fast_decode,
-                    loop_cd_alpha=args.loop_cd_alpha,
+                    **load_hf_kwargs,
                 )
                 model_load_s = time.perf_counter() - t_ml
                 logger.info("Loaded local HF model %s in %.2fs", args.local_hf_model, model_load_s)
@@ -1951,6 +1968,11 @@ def main() -> None:
                 "loop_cd_alpha": loop_cd_alpha,
                 "merge_mode": str(getattr(args, "merge_mode", "rtn")),
                 "sr_seed": int(getattr(args, "sr_seed", 42)),
+                **(
+                    {"expert_lora_path": args.expert_lora_path}
+                    if getattr(args, "expert_lora_path", None) is not None
+                    else {}
+                ),
                 "unclosed_fence_eos_mask": bool(getattr(args, "unclosed_fence_eos_mask", False)),
                 "ast_stub_retry": bool(getattr(args, "ast_stub_retry", False)),
                 "standalone_triton_guards": bool(getattr(args, "standalone_triton_guards", False)),
