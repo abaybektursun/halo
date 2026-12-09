@@ -7,6 +7,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPSharedExpertsMoELayerBase
+from halo.kernels.cohere2_topk_sigmoid_router import (
+    fused_cohere2_topk_sigmoid_router,
+    fused_cohere2_topk_sigmoid_router_enabled,
+)
 from halo.models.moe.family_specs import COHERE2_MOE
 
 
@@ -56,6 +60,22 @@ class EPCohere2MoELayer(EPSharedExpertsMoELayerBase):
 
     def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Top-k on the raw logits (bias-perturbable), gate weights from the unbiased selected scores."""
+        if (
+            fused_cohere2_topk_sigmoid_router_enabled()
+            and router_logits.is_cuda
+            and self.expert_selection_fn == "sigmoid"
+            and self.norm_topk_prob
+            and (router_logits.dtype == torch.float32 or not router_logits.requires_grad)
+            and self._forced_topk_indices is None
+            and self._transient_balancing_bias(router_logits) is None
+        ):
+            return fused_cohere2_topk_sigmoid_router(
+                router_logits,
+                None,
+                top_k=self.top_k,
+                norm_topk_prob=self.norm_topk_prob,
+                eps=self._TOPK_WEIGHT_NORM_EPS,
+            )
         return self._biased_route(router_logits)
 
     def _gate_weights_at(self, router_logits: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:

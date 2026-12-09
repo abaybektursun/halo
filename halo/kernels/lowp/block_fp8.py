@@ -5,6 +5,11 @@ served-checkpoint tool, so what is pushed is what a fresh boot reads."""
 import torch
 import torch.nn.functional as F
 
+from halo.kernels.lowp.block_fp8_triton import (
+    can_use_triton_block_fp8,
+    fused_block_fp8_quant_enabled,
+    quantize_block_fp8_triton,
+)
 from halo.kernels.lowp.quantization import E4M3_MAX
 
 BLOCK = 128
@@ -24,6 +29,8 @@ def quantize_block_fp8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     """``(q, scale_inv)`` for ``weight`` ``[..., N, K]``: ``q`` has its shape in float8_e4m3fn, ``scale_inv`` is fp32
     ``[..., ceil(N/128), ceil(K/128)]`` and ``q * scale_inv`` (broadcast over blocks) reconstructs the weight. A
     dimension off the block size pads with zeros, which change no block's maximum."""
+    if fused_block_fp8_quant_enabled() and can_use_triton_block_fp8(weight, BLOCK):
+        return quantize_block_fp8_triton(weight, BLOCK)
     n, k = weight.shape[-2:]
     padded = F.pad(weight.float(), (0, -k % BLOCK, 0, -n % BLOCK))
     blocks = padded.reshape(*padded.shape[:-2], padded.shape[-2] // BLOCK, BLOCK, padded.shape[-1] // BLOCK, BLOCK)
