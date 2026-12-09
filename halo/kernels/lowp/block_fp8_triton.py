@@ -109,9 +109,10 @@ if _HAS_TRITON:
         se = e - 8 + (mant > 0x600000).to(tl.int32)
         scale = (se << 23).to(tl.float32, bitcast=True)
         inv = ((254 - se) << 23).to(tl.float32, bitcast=True)
-        # Match eager _pow2_ceil(NaN) == ldexp(1.0, 0) == 1.0 bit-for-bit when a block contains NaN.
-        scale = tl.where(has_nan != 0, 1.0, scale)
-        inv = tl.where(has_nan != 0, 1.0, inv)
+        # Match eager _pow2_ceil(NaN | +inf) == ldexp(1.0, 0) == 1.0 bit-for-bit when amax is non-finite.
+        nonfinite = (has_nan != 0) | (e == 255)
+        scale = tl.where(nonfinite, 1.0, scale)
+        inv = tl.where(nonfinite, 1.0, inv)
         tl.store(s_ptr + pid, scale)
 
         # Pass 2: quantize to IEEE float8_e4m3fn bit pattern (RNE, saturating at +-448).

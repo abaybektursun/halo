@@ -115,7 +115,7 @@ def _scatter_rows_kernel(
     tl.store(dst, val.to(dst_ptr.dtype.element_ty), mask=m)
 
 
-@triton.jit(do_not_specialize=["m_offset", "V"])
+@triton.jit(do_not_specialize=["m_offset", "M_chunk", "V"])
 def _pred_gemm_fwd_u_kernel(
     h_ptr,
     w_ptr,
@@ -123,6 +123,7 @@ def _pred_gemm_fwd_u_kernel(
     u_ptr,
     n_act_ptr,
     m_offset,
+    M_chunk,
     V,
     H: tl.constexpr,
     stride_hm,
@@ -141,7 +142,8 @@ def _pred_gemm_fwd_u_kernel(
 ):
     """Predicated forward GEMM: ``u = h_act @ W.T + bias``, skipping inactive rows without host sync."""
     n_active = tl.load(n_act_ptr)
-    if m_offset >= n_active:
+    n_act_chunk = tl.minimum(m_offset + M_chunk, n_active) - m_offset
+    if n_act_chunk <= 0:
         return
     grid_m = tl.program_id(0)
     grid_n = tl.program_id(1)
@@ -156,7 +158,7 @@ def _pred_gemm_fwd_u_kernel(
     pid_n = (linear % group_size) // group_size_m
 
     row0 = pid_m * BM
-    if m_offset + row0 >= n_active:
+    if row0 >= n_act_chunk:
         return
     col0 = pid_n * BN
     if col0 >= V:
@@ -164,7 +166,7 @@ def _pred_gemm_fwd_u_kernel(
 
     offs_m = row0 + tl.arange(0, BM)
     abs_m = m_offset + offs_m
-    mask_m = abs_m < n_active
+    mask_m = offs_m < n_act_chunk
     offs_n = col0 + tl.arange(0, BN)
     mask_n = offs_n < V
     offs_k_init = tl.arange(0, BK)
@@ -307,13 +309,14 @@ def _reduce_du_colsum_kernel(
     tl.store(db_ptr + offs_v, prev + acc, mask=mask_v)
 
 
-@triton.jit(do_not_specialize=["m_offset", "K_in"])
+@triton.jit(do_not_specialize=["m_offset", "M_chunk", "K_in"])
 def _pred_gemm_dh_kernel(
     a_ptr,
     b_ptr,
     c_ptr,
     n_act_ptr,
     m_offset,
+    M_chunk,
     K_in,
     N_out: tl.constexpr,
     stride_am,
@@ -331,7 +334,7 @@ def _pred_gemm_dh_kernel(
 ):
     """Predicated backward activation GEMM ``dh = du @ W``, keeping ``K_in=V`` unspecialized."""
     n_active = tl.load(n_act_ptr)
-    n_act_chunk = tl.minimum(m_offset + tl.num_programs(0) * BM, n_active) - m_offset
+    n_act_chunk = tl.minimum(m_offset + M_chunk, n_active) - m_offset
     if n_act_chunk <= 0:
         return
 
@@ -349,7 +352,7 @@ def _pred_gemm_dh_kernel(
     pid_n = (linear % group_size) // group_size_m
 
     row0 = pid_m * BM
-    if m_offset + row0 >= n_active:
+    if row0 >= n_act_chunk:
         return
     col0 = pid_n * BN
     if col0 >= N_out:
@@ -368,7 +371,7 @@ def _pred_gemm_dh_kernel(
 
     offs_m = row0 + tl.arange(0, BM)
     offs_n = col0 + tl.arange(0, BN)
-    mask_m = (m_offset + offs_m) < n_active
+    mask_m = offs_m < n_act_chunk
     mask_n = offs_n < N_out
     offs_k_init = tl.arange(0, BK)
 
@@ -507,21 +510,29 @@ def _eager_softcap_linear_ce(
     return loss, acc
 
 
+# Datacenter Hopper/Blackwell GPUs with 228 KiB SMEM per SM (SM120 workstation Blackwell caps at 99 KiB).
+_HIGH_SMEM_CCS = ((9, 0), (10, 0), (10, 3))
+
+
 def _fwd_tile_config(n_rows: int, vocab_size: int, hidden_dim: int, cc: tuple[int, int], use_ieee: bool):
     if use_ieee:
         return 64, 64, 32, 4, 2
-    if cc >= (9, 0) and hidden_dim >= 1024 and vocab_size >= 32768:
+    if cc in _HIGH_SMEM_CCS and hidden_dim >= 1024 and vocab_size >= 32768:
         return (64 if n_rows <= 1024 else 128), 256, 64, 8, 3
-    if cc >= (9, 0):
+    if cc in _HIGH_SMEM_CCS:
         return 64, 128, 64, 4, 3
+    if cc >= (9, 0):
+        return 64, 128, 64, 4, 2
     return 64, 128, 32, 4, 3
 
 
 def _dh_tile_config(m_rows: int, vocab_size: int, hidden_dim: int, cc: tuple[int, int], use_ieee: bool):
     if use_ieee:
         bm, bn, bk, nw, ns = 64, max(16, min(64, triton.next_power_of_2(hidden_dim))), 32, 4, 2
-    elif cc >= (9, 0) and hidden_dim >= 256:
+    elif cc in _HIGH_SMEM_CCS and hidden_dim >= 256:
         bm, bn, bk, nw, ns = 64 if m_rows <= 1024 else 128, 128, 64, 8, 3
+    elif cc >= (9, 0) and hidden_dim >= 256:
+        bm, bn, bk, nw, ns = 64, 128, 64, 4, 2
     else:
         bm, bn, bk, nw, ns = 64, max(16, min(128, triton.next_power_of_2(hidden_dim))), 32, 4, 2
     if vocab_size >= 65536 and m_rows <= 1024 and hidden_dim <= 4096:
@@ -536,8 +547,10 @@ def _dh_tile_config(m_rows: int, vocab_size: int, hidden_dim: int, cc: tuple[int
 def _dw_tile_config(vocab_size: int, hidden_dim: int, cc: tuple[int, int], use_ieee: bool):
     if use_ieee:
         return 64, max(16, min(64, triton.next_power_of_2(hidden_dim))), 32, 4, 2
-    if cc >= (9, 0) and vocab_size >= 128 and hidden_dim >= 256:
+    if cc in _HIGH_SMEM_CCS and vocab_size >= 128 and hidden_dim >= 256:
         return 128, 256, 64, 8, 3
+    if cc >= (9, 0) and vocab_size >= 128 and hidden_dim >= 256:
+        return 64, 128, 64, 4, 2
     return 64, 128, 32, 4, 3
 
 
@@ -632,6 +645,7 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
                     l_view,
                     n_act_dev,
                     start,
+                    n,
                     vocab_size,
                     H=hidden_dim,
                     stride_hm=h_act.stride(0),
@@ -676,6 +690,7 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
                         dh_act,
                         n_act_dev,
                         start,
+                        n,
                         vocab_size,
                         N_out=hidden_dim,
                         stride_am=l_view.stride(0),

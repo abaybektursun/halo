@@ -97,9 +97,9 @@ def _can_use_triton_grpo_score_centering(
         and active.device == dev
     ):
         return False
-    if lp_y.dtype not in _TRITON_DTYPES or lp_head.dtype != lp_y.dtype:
+    if lp_y.dtype not in _TRITON_DTYPES:
         return False
-    if q_y.dtype not in _TRITON_DTYPES or q_head.dtype not in _TRITON_DTYPES:
+    if lp_head.dtype != lp_y.dtype or q_y.dtype != lp_y.dtype or q_head.dtype != lp_y.dtype:
         return False
     if head_mask.dtype != torch.bool or active.dtype != torch.bool:
         return False
@@ -305,7 +305,11 @@ def _launch_triton_fwd(
     head_k = lp_head.shape[-1]
     n_rows = lp_y.numel()
     dev = lp_y.device
-    out = torch.empty((6,) + tuple(lp_y.shape), device=dev, dtype=lp_y.dtype)
+    out_dtype = torch.promote_types(
+        torch.promote_types(lp_y.dtype, lp_head.dtype),
+        torch.promote_types(q_y.dtype, q_head.dtype),
+    )
+    out = torch.empty((6,) + tuple(lp_y.shape), device=dev, dtype=out_dtype)
     if save:
         res = torch.empty((n_rows, head_k), device=dev, dtype=torch.float32)
         gs = torch.empty(n_rows, device=dev, dtype=torch.float32)

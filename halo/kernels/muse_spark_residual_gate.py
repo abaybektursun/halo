@@ -72,7 +72,7 @@ def _can_use_triton_residual_gate(
 
 if _HAS_TRITON:
 
-    @triton.jit(do_not_specialize=["M", "D"])
+    @triton.jit(do_not_specialize=["M"])
     def _rg_fwd_kernel(
         res_ptr,
         hid_ptr,
@@ -122,7 +122,7 @@ if _HAS_TRITON:
                 tl.store(out_ptr + offs, o.to(out_ptr.dtype.element_ty))
             base += D
 
-    @triton.jit(do_not_specialize=["M", "D"])
+    @triton.jit(do_not_specialize=["M"])
     def _rg_bwd_kernel(
         go_ptr,
         res_ptr,

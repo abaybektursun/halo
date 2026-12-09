@@ -218,12 +218,14 @@ def pack_expert_wire_adapters_gpu(
     b_r: list[int] = []
     b_inter: list[int] = []
 
+    keep_alive: list[torch.Tensor] = []
     max_k = max_n = max_e_loc = max_r = 0
     for (wire_key, attr, side, local_shape, rank_tensors), (_, _, off, _) in zip(expert_specs, entries, strict=True):
         bf16_ranks = [
             t if t.dtype == torch.bfloat16 and t.is_contiguous() else t.to(torch.bfloat16).contiguous()
             for t in rank_tensors
         ]
+        keep_alive.extend(bf16_ranks)
         dst_ptr = gpu_wire_arena[off:].data_ptr()
         e_loc = local_shape[0]
         max_e_loc = max(max_e_loc, e_loc)
@@ -286,6 +288,7 @@ def pack_expert_wire_adapters_gpu(
 
     pinned_host_arena.copy_(gpu_wire_arena, non_blocking=True)
     torch.cuda.current_stream(device).synchronize()
+    keep_alive.clear()
     return {wire_key: pinned_host_arena[off : off + n].view(wire_shape) for wire_key, wire_shape, off, n in entries}
 
 
@@ -351,12 +354,14 @@ def pack_attn_wire_adapters_gpu(
     src_ptrs: list[int] = []
     numel_list: list[int] = []
     scale_list: list[float] = []
+    keep_alive: list[torch.Tensor] = []
     total_elems = 0
     max_n = 0
     for wire_key, tensor in attn_tensors:
         t = tensor.detach()
         if t.dtype != torch.bfloat16 or not t.is_contiguous():
             t = t.to(torch.bfloat16).contiguous()
+        keep_alive.append(t)
         n = int(t.numel())
         entries.append((wire_key, tuple(t.shape), total_elems, n))
         src_ptrs.append(t.data_ptr())
@@ -381,4 +386,5 @@ def pack_attn_wire_adapters_gpu(
 
     pinned_host_arena.copy_(gpu_arena, non_blocking=True)
     torch.cuda.current_stream(device).synchronize()
+    keep_alive.clear()
     return {wire_key: pinned_host_arena[off : off + n].view(shape) for wire_key, shape, off, n in entries}

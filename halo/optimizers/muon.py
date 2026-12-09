@@ -77,7 +77,7 @@ def _momentum_nesterov_kernel(
 ):
     """Fused momentum update and Nesterov lookahead for one param."""
     pid = tl.program_id(0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = pid.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < n_elements
     m_mask = mask
     if HAS_SKIP:
@@ -110,7 +110,7 @@ def _weight_decay_update_kernel(
     """Fused ``p = p * decay - u`` with a stochastically rounded write. The orthogonalized update is ~lr, below the
     bf16 weight ULP, so nearest rounding would truncate it to zero."""
     pid = tl.program_id(0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = pid.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < n_elements
     if HAS_SKIP:
         mask = tl.where(tl.load(skip_ptr), False, mask)
@@ -205,7 +205,10 @@ class Muon(DeviceStepSkipMixin, UpstreamMuon):
         buckets: dict[tuple[tuple[int, ...], bool], tuple[list, list[int]]] = {}
         for p, seed in zip(params, seeds, strict=True):
             local = to_local(p.detach())
-            key = (tuple(local.shape), bool(getattr(self_dt := p, "device_mesh", None) is not None and self_dt is not local))
+            key = (
+                tuple(local.shape),
+                bool(getattr(self_dt := p, "device_mesh", None) is not None and self_dt is not local),
+            )
             bucket = buckets.setdefault(key, ([], []))
             bucket[0].append(p)
             bucket[1].append(seed)
@@ -239,7 +242,12 @@ class Muon(DeviceStepSkipMixin, UpstreamMuon):
             if null_dirs is not None and u.ndim == 2:
                 u_k, v_k = null_dirs
                 out = nulled_polar_subspace(
-                    u, u_k, v_k, kappa=max(self.spectral_kappa, 20.0), steps=max(self.spectral_steps, 5), out_dtype=u.dtype
+                    u,
+                    u_k,
+                    v_k,
+                    kappa=max(self.spectral_kappa, 20.0),
+                    steps=max(self.spectral_steps, 5),
+                    out_dtype=u.dtype,
                 )
             elif min(u.shape[-2:]) <= 64:
                 out = thin_polar_eigh(u, two_pass=(self.spectral_kappa > 50.0), out_dtype=u.dtype)
@@ -305,7 +313,7 @@ class Muon(DeviceStepSkipMixin, UpstreamMuon):
             n = m_local.numel()
             _momentum_nesterov_kernel[(triton.cdiv(n, SR_BLOCK_SIZE),)](
                 m_local.view(-1),
-                to_local(p.grad).view(-1),
+                to_local(p.grad).contiguous().reshape(-1),
                 u.view(-1),
                 momentum,
                 n,
