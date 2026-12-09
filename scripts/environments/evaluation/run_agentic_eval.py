@@ -71,11 +71,16 @@ DEFAULT_FAST_DECODE = "triton_gather_mm"
 AGENTIC_EVAL_SPLIT = "eval_holdout"
 EVAL_SUITE_SWE = "agentic_swe"
 EVAL_SUITE_KERNELFORGE = "agentic_kernelforge"
+EVAL_SUITE_KERNELFORGE_LH = "agentic_kernelforge_lh"
+EVAL_SUITE_GPU_REPO = "agentic_gpu_repo"
 
 _SWE_READ_TOOLS = frozenset({"read_file", "list_files"})
 _SWE_WRITE_TOOLS = frozenset({"write_file"})
 _SWE_VERIFY_TOOLS = frozenset({"run_bash_command", "run_code"})
-_KF_VERIFY_TOOLS = frozenset({"profile_kernel", "check_kernel_ast"})
+_GPU_REPO_READ_TOOLS = frozenset({"read_file", "list_files", "search_files"})
+_GPU_REPO_WRITE_TOOLS = frozenset({"write_file", "edit_file", "apply_patch"})
+_GPU_REPO_VERIFY_TOOLS = frozenset({"run_bash_command", "inspect_kernel_ptx"})
+_KF_VERIFY_TOOLS = frozenset({"profile_kernel", "check_kernel_ast", "verify_full"})
 
 _RAW_MALFORMED_CALL_RE = re.compile(
     r"(<\|call\|>|<tool_call\b|<\|tool_call\|>|\"tool_calls\"\s*:)",
@@ -96,6 +101,18 @@ _KF_SPEEDUP_RE = re.compile(r"speedup_vs_compile=([0-9]+(?:\.[0-9]+)?)x")
 
 def _load_eval_suite_module() -> Any:
     return importlib.import_module("scripts.environments.evaluation.agentic_eval_suite")
+
+
+def _load_lh_kf_module() -> Any:
+    return importlib.import_module("scripts.environments.evaluation.kernelforge_long_horizon")
+
+
+def _load_multi_agent_module() -> Any:
+    return importlib.import_module("scripts.environments.evaluation.multi_agent_kernel_orchestrator")
+
+
+def _load_gpu_repo_module() -> Any:
+    return importlib.import_module("scripts.environments.evaluation.gpu_repo_eval_suite")
 
 
 def _load_inprocess_backend_cls() -> Any:
@@ -430,23 +447,26 @@ def extract_episode_telemetry(
             valid_tool_calls += 1
 
             # Non-bash/code tool errors (e.g. file not found, handler exception).
-            if name not in _SWE_VERIFY_TOOLS and result_text.startswith("Error:"):
+            if name not in (_SWE_VERIFY_TOOLS | _GPU_REPO_VERIFY_TOOLS) and result_text.startswith("Error:"):
                 explicit_tool_errors += 1
 
-            if track == "swe":
-                if name in _SWE_READ_TOOLS:
+            if track in {"swe", "gpu_repo"}:
+                read_tools = _GPU_REPO_READ_TOOLS if track == "gpu_repo" else _SWE_READ_TOOLS
+                write_tools = _GPU_REPO_WRITE_TOOLS if track == "gpu_repo" else _SWE_WRITE_TOOLS
+                verify_tools = _GPU_REPO_VERIFY_TOOLS if track == "gpu_repo" else _SWE_VERIFY_TOOLS
+                if name in read_tools:
                     saw_read_or_list = True
-                elif name in _SWE_WRITE_TOOLS:
+                elif name in write_tools:
                     if not saw_first_write:
                         saw_first_write = True
                         read_before_write = saw_read_or_list
                     saw_write = True
-                elif name in _SWE_VERIFY_TOOLS:
+                elif name in verify_tools:
                     if saw_write:
                         ran_swe_verify_after_write = True
                     if _is_swe_verification_failure(result_text):
                         saw_swe_failure_before_end = True
-            elif track == "kernelforge":
+            elif track in {"kernelforge", "kernelforge_lh"}:
                 if name in _KF_VERIFY_TOOLS:
                     ran_kf_verify = True
                 res_passed, res_spd = _classify_kf_tool_result(name, result_text)
@@ -536,8 +556,8 @@ def extract_episode_telemetry(
             "best_profiled_speedup_vs_compile": round(float(best_profiled_speedup), 4),
         }
 
-    ran_verification_tool = ran_swe_verify_after_write if track == "swe" else ran_kf_verify
-    self_repaired = bool(saw_swe_failure_before_end and passed) if track == "swe" else bool(kf_repaired)
+    ran_verification_tool = ran_swe_verify_after_write if track in {"swe", "gpu_repo"} else ran_kf_verify
+    self_repaired = bool(saw_swe_failure_before_end and passed) if track in {"swe", "gpu_repo"} else bool(kf_repaired)
 
     # Also honor explicit length-cutoff turn counts from Halo TurnRecoveryMixin or turn flags.
     length_cutoff_turns = max(
@@ -558,10 +578,10 @@ def extract_episode_telemetry(
         "tool_error_count": tool_error_count,
         "length_cutoff_turns": length_cutoff_turns,
         "empty_turns": empty_turns,
-        "read_before_write": bool(read_before_write) if track == "swe" else False,
+        "read_before_write": bool(read_before_write) if track in {"swe", "gpu_repo"} else False,
         "ran_verification_tool": bool(ran_verification_tool),
         "self_repaired": bool(self_repaired),
-        "workspace_fixed_on_cutoff": bool(workspace_fixed_on_cutoff) if track == "swe" else False,
+        "workspace_fixed_on_cutoff": bool(workspace_fixed_on_cutoff) if track in {"swe", "gpu_repo"} else False,
         **kf_fields,
         "turns": turns_out,
     }
@@ -602,37 +622,92 @@ def _wrap_request_turn_recorder(
     return _recorded
 
 
-def _make_inprocess_request_turn(
-    backend: Any,
-    env: Any,
+def _wrap_lh_request_turn_recorder(
+    inner: Callable[[list[dict[str, Any]], RolloutConfig, EpisodeEffort], Awaitable[TurnGeneration]],
+    turns_meta: list[dict[str, Any]],
+    prompt_tokens_sideband: list[int] | None = None,
+    *,
+    island_id: str = "single",
 ) -> Callable[[list[dict[str, Any]], RolloutConfig, EpisodeEffort], Awaitable[TurnGeneration]]:
-    tools = env.get_tools_schema() or None
+    async def _recorded(
+        messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort
+    ) -> TurnGeneration:
+        before_sideband = len(prompt_tokens_sideband) if prompt_tokens_sideband is not None else 0
+        t0 = time.perf_counter()
+        gen = await inner(messages, config, effort)
+        elapsed_s = time.perf_counter() - t0
+        if prompt_tokens_sideband is not None and len(prompt_tokens_sideband) > before_sideband:
+            prompt_tokens = int(prompt_tokens_sideband[-1])
+        else:
+            prompt_tokens = len(gen.prompt_token_ids) if gen.prompt_token_ids else 0
+        turns_meta.append(
+            {
+                "island_id": island_id,
+                "reasoning_content": gen.reasoning or "",
+                "content": gen.text or "",
+                "tool_calls": list(gen.tool_calls or ()),
+                "finish_reason": gen.finish_reason,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": int(gen.tokens or 0),
+                "elapsed_s": elapsed_s,
+                "truncated": gen.finish_reason == FINISH_REASON_LENGTH,
+                "empty": not (gen.text or "").strip() and not (gen.tool_calls or ()),
+            }
+        )
+        return gen
+
+    return _recorded
+
+
+def _make_inprocess_request_turn_for_tools(
+    backend: Any,
+    tools: list[dict[str, Any]] | None,
+    *,
+    session_id: str | None = None,
+) -> Callable[[list[dict[str, Any]], RolloutConfig, EpisodeEffort], Awaitable[TurnGeneration]]:
     sig = inspect.signature(backend.request_turn)
-    accepts_tools = "tools" in sig.parameters or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    accepts_tools = "tools" in sig.parameters or has_var_kw
+    accepts_session = "session_id" in sig.parameters or has_var_kw
 
     async def _request(
         messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort
     ) -> TurnGeneration:
+        kwargs: dict[str, Any] = {}
         if accepts_tools:
-            return await backend.request_turn(messages, config, effort, tools=tools)
-        if hasattr(backend, "set_tools"):
+            kwargs["tools"] = tools
+        elif hasattr(backend, "set_tools"):
             backend.set_tools(tools)
-        return await backend.request_turn(messages, config, effort)
+        if session_id is not None and accepts_session:
+            kwargs["session_id"] = session_id
+        return await backend.request_turn(messages, config, effort, **kwargs)
 
     return _request
 
 
-def _make_openai_request_turn(
-    client: Any,
+def _make_inprocess_request_turn(
+    backend: Any,
     env: Any,
+    *,
+    session_id: str | None = None,
+) -> Callable[[list[dict[str, Any]], RolloutConfig, EpisodeEffort], Awaitable[TurnGeneration]]:
+    tools = env.get_tools_schema() or None
+    return _make_inprocess_request_turn_for_tools(backend, tools, session_id=session_id)
+
+
+def _make_openai_request_turn_for_tools(
+    client: Any,
+    tools: list[dict[str, Any]] | None,
     prompt_tokens_sideband: list[int] | None = None,
+    *,
+    session_id: str | None = None,
 ) -> Callable[[list[dict[str, Any]], RolloutConfig, EpisodeEffort], Awaitable[TurnGeneration]]:
     async def _request(
         messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort
     ) -> TurnGeneration:
-        tools = env.get_tools_schema() or None
+        extra_body = dict(generation_control_fields(config, effort.level))
+        if session_id:
+            extra_body["session_id"] = session_id
         req: dict[str, Any] = {
             "model": config.model_name or DEFAULT_MODEL_ID,
             "messages": messages,
@@ -640,7 +715,7 @@ def _make_openai_request_turn(
             "temperature": config.temperature,
             "top_p": config.top_p,
             "timeout": config.request_timeout,
-            "extra_body": generation_control_fields(config, effort.level),
+            "extra_body": extra_body,
         }
         if tools is not None:
             req["tools"] = tools
@@ -653,6 +728,22 @@ def _make_openai_request_turn(
         return gen
 
     return _request
+
+
+def _make_openai_request_turn(
+    client: Any,
+    env: Any,
+    prompt_tokens_sideband: list[int] | None = None,
+    *,
+    session_id: str | None = None,
+) -> Callable[[list[dict[str, Any]], RolloutConfig, EpisodeEffort], Awaitable[TurnGeneration]]:
+    tools = env.get_tools_schema() or None
+    return _make_openai_request_turn_for_tools(
+        client,
+        tools,
+        prompt_tokens_sideband,
+        session_id=session_id,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -999,6 +1090,375 @@ def _make_kf_dry_run_request_turn() -> (
     return _request
 
 
+_DRY_LH_ISLAND_SPEEDUP_RE = re.compile(r"_dry_lh_(v[12])_island_(\d+)_kernel")
+
+
+def _build_dry_lh_kernel_code(*, version: str, island_idx: int) -> str:
+    block = 128 if version == "v1" else (256 + 64 * (island_idx % 4))
+    fn_name = f"_dry_lh_{version}_island_{island_idx}_kernel"
+    return (
+        "import torch\n"
+        "import torch.nn as nn\n"
+        "import triton\n"
+        "import triton.language as tl\n\n"
+        "@triton.jit\n"
+        f"def {fn_name}(x_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):\n"
+        "    pid = tl.program_id(0)\n"
+        "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+        "    mask = offs < n_elements\n"
+        "    x = tl.load(x_ptr + offs, mask=mask, other=0.0)\n"
+        "    tl.store(out_ptr + offs, x, mask=mask)\n\n"
+        "class ModelNew(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        out = torch.empty_like(x)\n"
+        "        n = x.numel()\n"
+        f"        {fn_name}[(triton.cdiv(n, {block}),)](x, out, n, BLOCK={block})\n"
+        "        return out\n"
+    )
+
+
+def make_kf_lh_dry_run_verifier() -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """Deterministic CPU stub verifier for Track 1 long-horizon / multi-agent ``--backend dry-run`` runs."""
+
+    def _verify(payload: dict[str, Any]) -> dict[str, Any]:
+        code = str(payload.get("raw_candidate_code") or payload.get("candidate_code") or "")
+        arch = str(payload.get("target_arch") or "SM100")
+        m = _DRY_LH_ISLAND_SPEEDUP_RE.search(code)
+        if m is not None:
+            ver_tag = m.group(1)
+            isl_idx = int(m.group(2))
+            if ver_tag == "v1":
+                spd = 1.15 + 0.03 * isl_idx
+                spills = 2
+                vec4 = 0.50
+                tc_cnt = 0
+                hbm_saved = 0
+            else:
+                spd = 1.60 + 0.12 * isl_idx
+                spills = 0
+                vec4 = 1.0
+                tc_cnt = 4
+                hbm_saved = 262144
+            comp_ms = 0.40
+            cand_ms = round(comp_ms / spd, 5)
+            eager_ms = 0.72
+            return {
+                "ast_passed": True,
+                "correctness_passed": True,
+                "crashed": False,
+                "timed_out": False,
+                "candidate_timing": {"median_ms": cand_ms},
+                "compile_timing": {"median_ms": comp_ms},
+                "eager_timing": {"median_ms": eager_ms},
+                "hbm_bytes_saved": hbm_saved,
+                "kernels_metadata": [
+                    {
+                        "kernel_name": m.group(0),
+                        "n_regs": 48 if spills > 0 else 32,
+                        "n_spills": spills,
+                        "shared_bytes": 4096 if ver_tag == "v2" else 0,
+                        "num_warps": 4,
+                        "num_stages": 2,
+                        "ptx": {
+                            "vec4_load_ratio": vec4,
+                            "ld_global_v4_count": 8 if ver_tag == "v2" else 2,
+                            "ld_global_scalar_count": 0 if ver_tag == "v2" else 2,
+                            "st_local_count": spills,
+                            "ld_local_count": spills,
+                            "wgmma_count": 0,
+                            "tcgen05_mma_count": tc_cnt,
+                            "mma_sync_count": 0,
+                        },
+                        "ttgir": {
+                            "convert_layout_total": 0,
+                            "convert_layout_in_loop": 0,
+                            "tc_gen5_mma_count": tc_cnt,
+                            "async_tma_count": 2 if ver_tag == "v2" else 0,
+                        },
+                    }
+                ],
+                "privileged_feedback": (
+                    f"<privileged_compiler_feedback arch={arch!r}>\n"
+                    f"timing_ms: candidate={cand_ms:.4f} compile={comp_ms:.4f} eager={eager_ms:.4f} "
+                    f"speedup_vs_compile={spd:.3f}x speedup_vs_eager={eager_ms / cand_ms:.3f}x\n"
+                    f"parity: PASS 5/5 cases (worst_rel_l2=1.000e-05) spills={spills}\n"
+                    "</privileged_compiler_feedback>"
+                ),
+            }
+        return make_kf_dry_run_verifier()(payload)
+
+    return _verify
+
+
+def _make_kf_lh_dry_run_request_turn(
+    *,
+    toolset_profile: str = "v2_long_horizon",
+    topology: str = "single",
+    island_idx: int = 0,
+) -> Callable[[list[dict[str, Any]], RolloutConfig, EpisodeEffort], Awaitable[TurnGeneration]]:
+    """Deterministic multi-turn long-horizon KernelForge agent exercising stateful tools and r0->best progression."""
+    if toolset_profile == "v1_core":
+        return _make_kf_dry_run_request_turn()
+
+    v1_code = _build_dry_lh_kernel_code(version="v1", island_idx=island_idx)
+    v1_fn = f"_dry_lh_v1_island_{island_idx}_kernel"
+    v2_fn = f"_dry_lh_v2_island_{island_idx}_kernel"
+    v2_block = 256 + 64 * (island_idx % 4)
+    v2_code = _build_dry_lh_kernel_code(version="v2", island_idx=island_idx)
+    turn_counter = {"n": 0}
+
+    async def _request(
+        messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort
+    ) -> TurnGeneration:
+        t = turn_counter["n"]
+        turn_counter["n"] += 1
+
+        if t == 0:
+            return TurnGeneration(
+                text="",
+                tool_calls=[
+                    {
+                        "id": f"dry_lh_{island_idx}_0_write",
+                        "type": "function",
+                        "function": {"name": "write_kernel", "arguments": json.dumps({"code": v1_code})},
+                    }
+                ],
+                reasoning="Write initial Triton baseline candidate cand_0.",
+                tokens=40,
+                finish_reason="tool_calls",
+            )
+        if t == 1:
+            return TurnGeneration(
+                text="",
+                tool_calls=[
+                    {
+                        "id": f"dry_lh_{island_idx}_1_prof0",
+                        "type": "function",
+                        "function": {"name": "profile_kernel", "arguments": json.dumps({"candidate_id": "cand_0"})},
+                    }
+                ],
+                reasoning="Profile cand_0 to measure initial speedup and PTX spills.",
+                tokens=24,
+                finish_reason="tool_calls",
+            )
+        if t == 2:
+            if topology == "team":
+                return TurnGeneration(
+                    text="",
+                    tool_calls=[
+                        {
+                            "id": f"dry_lh_{island_idx}_2_arch",
+                            "type": "function",
+                            "function": {
+                                "name": "consult_architect",
+                                "arguments": json.dumps(
+                                    {
+                                        "question": "How can we eliminate register spills and improve vec4 load ratio?",
+                                        "candidate_ids": "cand_0",
+                                        "mode": "diagnose",
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                    reasoning="Consult architect to eliminate spills in cand_0.",
+                    tokens=28,
+                    finish_reason="tool_calls",
+                )
+            return TurnGeneration(
+                text="",
+                tool_calls=[
+                    {
+                        "id": f"dry_lh_{island_idx}_2_inspect",
+                        "type": "function",
+                        "function": {"name": "inspect_ir", "arguments": json.dumps({"candidate_id": "cand_0"})},
+                    }
+                ],
+                reasoning="Inspect PTX/TTGIR counters before patching tile schedule.",
+                tokens=22,
+                finish_reason="tool_calls",
+            )
+        if t == 3:
+            # In parallel islands (default sync_interval_turns=3), this turn runs right after crossover barrier 1.
+            return TurnGeneration(
+                text="",
+                tool_calls=[
+                    {
+                        "id": f"dry_lh_{island_idx}_3_patch",
+                        "type": "function",
+                        "function": {
+                            "name": "patch_kernel",
+                            "arguments": json.dumps(
+                                {
+                                    "base_id": "cand_0",
+                                    "old_str": f"def {v1_fn}(x_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):",
+                                    "new_str": f"def {v2_fn}(x_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):",
+                                }
+                            ),
+                        },
+                    }
+                ],
+                reasoning="Apply optimized zero-spill tile schedule derived from diagnosis/crossover.",
+                tokens=36,
+                finish_reason="tool_calls",
+            )
+        if t == 4:
+            # Update launch call to reference v2_fn + wider block via write_kernel so cand_2 is complete & valid.
+            return TurnGeneration(
+                text="",
+                tool_calls=[
+                    {
+                        "id": f"dry_lh_{island_idx}_4_write_v2",
+                        "type": "function",
+                        "function": {"name": "write_kernel", "arguments": json.dumps({"code": v2_code})},
+                    }
+                ],
+                reasoning=f"Store complete vectorized kernel with BLOCK={v2_block}.",
+                tokens=40,
+                finish_reason="tool_calls",
+            )
+        if t == 5:
+            return TurnGeneration(
+                text="",
+                tool_calls=[
+                    {
+                        "id": f"dry_lh_{island_idx}_5_prof_v2",
+                        "type": "function",
+                        "function": {"name": "profile_kernel", "arguments": json.dumps({"candidate_id": "cand_2"})},
+                    }
+                ],
+                reasoning="Profile optimized cand_2 to confirm speedup gain and zero spills.",
+                tokens=24,
+                finish_reason="tool_calls",
+            )
+        return TurnGeneration(
+            text="",
+            tool_calls=[
+                {
+                    "id": f"dry_lh_{island_idx}_6_submit",
+                    "type": "function",
+                    "function": {"name": "submit_kernel", "arguments": json.dumps({"candidate_id": "cand_2"})},
+                }
+            ],
+            reasoning="Submit highest-speedup zero-spill verified candidate cand_2.",
+            tokens=24,
+            finish_reason="tool_calls",
+        )
+
+    return _request
+
+
+def _make_gpu_repo_dry_run_request_turn(
+    task: Any,
+) -> Callable[[list[dict[str, Any]], RolloutConfig, EpisodeEffort], Awaitable[TurnGeneration]]:
+    """Deterministic 5-turn GPU repo agent: list+read -> run failing tests -> write gold files -> verify -> finish."""
+    gold_files: dict[str, str] = dict(getattr(task, "gold_files", {}) or {})
+    allowlisted: tuple[str, ...] = tuple(getattr(task, "allowlisted_edit_paths", ()) or ())
+    primary_file = allowlisted[0] if allowlisted else next(iter(gold_files.keys()), "")
+    verify_cmd = f"{sys.executable} -m unittest discover -s tests -v"
+    turn_counter = {"n": 0}
+
+    async def _request(
+        messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort
+    ) -> TurnGeneration:
+        t = turn_counter["n"]
+        turn_counter["n"] += 1
+
+        if t == 0:
+            calls = [
+                {
+                    "id": "dry_repo_0_list",
+                    "type": "function",
+                    "function": {"name": "list_files", "arguments": json.dumps({"directory": ""})},
+                }
+            ]
+            if primary_file:
+                calls.append(
+                    {
+                        "id": "dry_repo_0_read",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": json.dumps({"path": primary_file, "start_line": 1, "end_line": 120}),
+                        },
+                    }
+                )
+            return TurnGeneration(
+                text="",
+                tool_calls=calls,
+                reasoning="Inspect workspace layout and primary kernel module before editing.",
+                tokens=32,
+                finish_reason="tool_calls",
+            )
+        if t == 1:
+            return TurnGeneration(
+                text="",
+                tool_calls=[
+                    {
+                        "id": "dry_repo_1_failcheck",
+                        "type": "function",
+                        "function": {"name": "run_bash_command", "arguments": json.dumps({"command": verify_cmd})},
+                    }
+                ],
+                reasoning="Run starter unit tests to reproduce bugs before patching.",
+                tokens=26,
+                finish_reason="tool_calls",
+            )
+        if t == 2 and gold_files:
+            write_calls = [
+                {
+                    "id": f"dry_repo_2_write_{idx}",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": json.dumps({"path": rel_path, "content": content}),
+                    },
+                }
+                for idx, (rel_path, content) in enumerate(gold_files.items())
+            ]
+            return TurnGeneration(
+                text="",
+                tool_calls=write_calls,
+                reasoning="Apply multi-file fused Triton kernel and autograd/dispatch fixes within allowlisted ops/ paths.",
+                tokens=96,
+                finish_reason="tool_calls",
+            )
+        if t == 3:
+            return TurnGeneration(
+                text="",
+                tool_calls=[
+                    {
+                        "id": "dry_repo_3_verify",
+                        "type": "function",
+                        "function": {"name": "run_bash_command", "arguments": json.dumps({"command": verify_cmd})},
+                    }
+                ],
+                reasoning="Re-run unit tests to verify forward/backward parity.",
+                tokens=24,
+                finish_reason="tool_calls",
+            )
+        return TurnGeneration(
+            text="",
+            tool_calls=[
+                {
+                    "id": "dry_repo_4_finish",
+                    "type": "function",
+                    "function": {
+                        "name": "finish_task",
+                        "arguments": json.dumps(
+                            {"summary": "Implemented fused Triton kernels, preserved CPU fallback, and verified tests."}
+                        ),
+                    },
+                }
+            ],
+            reasoning="All checks pass cleanly; finishing task.",
+            tokens=24,
+            finish_reason="tool_calls",
+        )
+
+    return _request
+
+
 # ---------------------------------------------------------------------------
 # Episode execution (SWE & KernelForge)
 # ---------------------------------------------------------------------------
@@ -1085,12 +1545,18 @@ async def _run_swe_track(
             effort = bind_episode_effort(context, env, max_tokens=rollout_config.max_tokens)
             turns_meta: list[dict[str, Any]] = []
             prompt_tokens_sideband: list[int] = []
+            session_id = f"swe:{task_id}" if getattr(args, "enable_prefix_cache", False) else None
             if args.backend == "dry-run":
                 raw_req = _make_swe_dry_run_request_turn(task)
             elif args.backend == "inprocess":
-                raw_req = _make_inprocess_request_turn(inprocess_backend, env)
+                raw_req = _make_inprocess_request_turn(inprocess_backend, env, session_id=session_id)
             else:
-                raw_req = _make_openai_request_turn(openai_client, env, prompt_tokens_sideband)
+                raw_req = _make_openai_request_turn(
+                    openai_client,
+                    env,
+                    prompt_tokens_sideband,
+                    session_id=session_id,
+                )
 
             recorded_req = _wrap_request_turn_recorder(raw_req, turns_meta, prompt_tokens_sideband)
             t0 = time.perf_counter()
@@ -1267,12 +1733,18 @@ async def _run_kernelforge_track(
             effort = bind_episode_effort(context, env, max_tokens=rollout_config.max_tokens)
             turns_meta: list[dict[str, Any]] = []
             prompt_tokens_sideband: list[int] = []
+            session_id = f"kernelforge:{task_id}" if getattr(args, "enable_prefix_cache", False) else None
             if args.backend == "dry-run":
                 raw_req = _make_kf_dry_run_request_turn()
             elif args.backend == "inprocess":
-                raw_req = _make_inprocess_request_turn(inprocess_backend, env)
+                raw_req = _make_inprocess_request_turn(inprocess_backend, env, session_id=session_id)
             else:
-                raw_req = _make_openai_request_turn(openai_client, env, prompt_tokens_sideband)
+                raw_req = _make_openai_request_turn(
+                    openai_client,
+                    env,
+                    prompt_tokens_sideband,
+                    session_id=session_id,
+                )
 
             recorded_req = _wrap_request_turn_recorder(raw_req, turns_meta, prompt_tokens_sideband)
             t0 = time.perf_counter()
@@ -1349,12 +1821,588 @@ async def _run_kernelforge_track(
     return records
 
 
+def _resolve_lh_topology(args: argparse.Namespace, ma_mod: Any) -> str:
+    raw_topo = str(getattr(args, "topology", "single") or "single")
+    if raw_topo in {"team", "islands"}:
+        return raw_topo
+    arm_name = getattr(args, "arm", None)
+    if arm_name and arm_name in ma_mod.ABLATION_ARMS:
+        arm_topo = str(ma_mod.ABLATION_ARMS[arm_name].topology)
+        return "islands" if arm_topo == "parallel_islands" else arm_topo
+    return "single"
+
+
+def _resolve_budget_spec(args: argparse.Namespace, ma_mod: Any) -> Any:
+    preset = str(getattr(args, "budget_preset", "none") or "none")
+    if preset == "fast":
+        wall_s = float(ma_mod.FAST_BUDGET.wall_clock_cap_s)
+        usd = float(ma_mod.FAST_BUDGET.usd_cap)
+        prof = int(ma_mod.FAST_BUDGET.profile_cap)
+    elif preset == "long_horizon":
+        wall_s = float(ma_mod.LONG_HORIZON_BUDGET.wall_clock_cap_s)
+        usd = float(ma_mod.LONG_HORIZON_BUDGET.usd_cap)
+        prof = int(ma_mod.LONG_HORIZON_BUDGET.profile_cap)
+    else:
+        wall_s = 86400.0
+        usd = 1000.0
+        prof = max(64, int(getattr(args, "lh_max_turns", 12)) * max(1, int(getattr(args, "num_islands", 4))) * 2)
+
+    if getattr(args, "wall_cap_s", None) is not None:
+        wall_s = float(args.wall_cap_s)
+    if getattr(args, "usd_cap", None) is not None:
+        usd = float(args.usd_cap)
+    if getattr(args, "profile_cap", None) is not None:
+        prof = int(args.profile_cap)
+
+    arch_model = getattr(args, "architect_model", None)
+    if arch_model:
+        return ma_mod.BudgetSpec.for_frontier_model(
+            arch_model,
+            wall_clock_cap_s=wall_s,
+            usd_cap=usd,
+            profile_cap=prof,
+            target_arch=args.target_arch,
+        )
+    return ma_mod.BudgetSpec(
+        wall_clock_cap_s=wall_s,
+        usd_cap=usd,
+        profile_cap=prof,
+        target_arch=args.target_arch,
+    )
+
+
+def _summarize_lh_turns(turns_meta: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    tool_calls_by_name: Counter[str] = Counter()
+    valid_tool_calls = 0
+    malformed_tool_calls = 0
+    ran_verification_tool = False
+    length_cutoff_turns = 0
+    empty_turns = 0
+    turns_out: list[dict[str, Any]] = []
+
+    for idx, tmeta in enumerate(turns_meta):
+        tcs = list(tmeta.get("tool_calls") or ())
+        for tc in tcs:
+            _, name, syntax_ok = _parse_tool_call_info(tc)
+            tool_calls_by_name[name] += 1
+            if syntax_ok and name != "<malformed>":
+                valid_tool_calls += 1
+                if name in _KF_VERIFY_TOOLS:
+                    ran_verification_tool = True
+            else:
+                malformed_tool_calls += 1
+        truncated = bool(tmeta.get("truncated", False))
+        empty = bool(tmeta.get("empty", False))
+        if truncated:
+            length_cutoff_turns += 1
+        if empty:
+            empty_turns += 1
+        turns_out.append(
+            {
+                "turn_idx": idx,
+                "island_id": str(tmeta.get("island_id") or "single"),
+                "reasoning_content": str(tmeta.get("reasoning_content") or ""),
+                "content": str(tmeta.get("content") or ""),
+                "tool_calls": tcs,
+                "tool_results": [],
+                "finish_reason": tmeta.get("finish_reason") or ("tool_calls" if tcs else "stop"),
+                "prompt_tokens": int(tmeta.get("prompt_tokens") or 0),
+                "completion_tokens": int(tmeta.get("completion_tokens") or 0),
+                "elapsed_s": round(float(tmeta.get("elapsed_s") or 0.0), 4),
+                "truncated": truncated,
+                "cut_tool_calls": [],
+                "calls_rejected": False,
+                "empty": empty,
+            }
+        )
+
+    return {
+        "num_turns": len(turns_out),
+        "total_tool_calls": valid_tool_calls + malformed_tool_calls,
+        "tool_calls_by_name": dict(sorted(tool_calls_by_name.items())),
+        "valid_tool_calls": valid_tool_calls,
+        "malformed_tool_calls": malformed_tool_calls,
+        "tool_error_count": malformed_tool_calls,
+        "length_cutoff_turns": length_cutoff_turns,
+        "empty_turns": empty_turns,
+        "read_before_write": False,
+        "ran_verification_tool": ran_verification_tool,
+        "workspace_fixed_on_cutoff": False,
+        "turns": turns_out,
+    }
+
+
+async def _run_kernelforge_lh_track(
+    args: argparse.Namespace,
+    *,
+    model_label: str,
+    rollout_config: RolloutConfig,
+    reasoning_effort: str | None,
+    inprocess_backend: Any | None,
+    openai_client: Any | None,
+    traj_path: Path | None,
+) -> list[dict[str, Any]]:
+    lh_mod = _load_lh_kf_module()
+    ma_mod = _load_multi_agent_module()
+
+    ring2_path = args.ring2_jsonl if args.ring2_jsonl is not None else lh_mod.DEFAULT_RING2_V4_EVAL_JSONL
+    tasks = list(
+        lh_mod.build_track1_long_horizon_manifest(
+            target_arch=args.target_arch,
+            include_negative_controls=bool(args.include_negative_controls),
+            ring2_jsonl=ring2_path,
+        )
+    )
+    if args.lh_task_ids:
+        wanted = [tid.strip() for tid in args.lh_task_ids.split(",") if tid.strip()]
+        by_id: dict[str, dict[str, Any]] = {}
+        for t in tasks:
+            tid = str(t.get("task_id") or "")
+            if tid:
+                by_id[tid] = t
+            raw_id = str(t.get("raw_row_id") or "")
+            if raw_id and raw_id not in by_id:
+                by_id[raw_id] = t
+        tasks = [by_id[w] for w in wanted if w in by_id]
+
+    topology = _resolve_lh_topology(args, ma_mod)
+    arm_id = str(args.arm or model_label)
+    toolset_profile = str(args.toolset_profile or "v2_long_horizon")
+    verify_mode = str(args.verify_mode or "tiered")
+    budget_spec = _resolve_budget_spec(args, ma_mod)
+    bill_engineer_as_frontier = bool(args.arm == "M3_single_frontier")
+
+    arch_openai_client: Any | None = None
+    architect: Any | None = None
+    try:
+        arm_spec = ma_mod.ABLATION_ARMS.get(args.arm) if args.arm else None
+        wants_architect = (
+            topology == "team"
+            or bool(args.architect_model)
+            or bool(args.architect_base_url)
+            or (topology == "islands" and (args.backend == "dry-run" or (arm_spec and arm_spec.architect_model)))
+        )
+        if wants_architect:
+            if args.backend == "dry-run":
+                architect = ma_mod.DryRunArchitect(bill_as_frontier=(args.arm != "M4_multi_ft_self"))
+            elif args.architect_model or args.architect_base_url:
+                arch_api_key = os.environ.get(args.architect_api_key_env) or args.api_key or "EMPTY"
+                arch_base_url = args.architect_base_url or args.base_url
+                arch_model = args.architect_model or args.model_id
+                arch_openai_client = build_openai_client(base_url=arch_base_url, api_key_override=arch_api_key)
+                architect = ma_mod.OpenAIFrontierArchitect(
+                    model=arch_model,
+                    base_url=arch_base_url,
+                    api_key=arch_api_key,
+                    client=arch_openai_client,
+                )
+            elif args.backend == "inprocess" and inprocess_backend is not None:
+                local_req = _make_inprocess_request_turn_for_tools(inprocess_backend, None)
+                architect = ma_mod.LocalModelArchitect(
+                    local_req,
+                    rollout_config=rollout_config,
+                    model_name=model_label,
+                )
+            elif args.backend == "openai" and openai_client is not None:
+                local_req = _make_openai_request_turn_for_tools(openai_client, None)
+                architect = ma_mod.LocalModelArchitect(
+                    local_req,
+                    rollout_config=rollout_config,
+                    model_name=model_label,
+                )
+            else:
+                architect = ma_mod.DryRunArchitect(bill_as_frontier=False)
+
+        # Build tool schemas once without starting any worker pool.
+        lh_tools: list[dict[str, Any]] | None = None
+        if args.backend in {"inprocess", "openai"}:
+            has_arch_tool = (topology == "team" and architect is not None) or (
+                topology == "islands" and architect is not None and int(args.architect_budget) > 0
+            )
+            eff_profile = "v2_long_horizon" if topology in {"team", "islands"} else toolset_profile
+            schema_env = lh_mod.LongHorizonKernelForgeEnvironment(
+                target_arch=args.target_arch,
+                toolset_profile=eff_profile,
+                verify_mode=verify_mode,
+                standby_workers=0,
+                architect_callback=(lambda _p: "") if has_arch_tool else None,
+            )
+            try:
+                lh_tools = schema_env.get_tools_schema() or None
+            finally:
+                schema_env.close()
+
+        verifier_fn = make_kf_lh_dry_run_verifier() if args.backend == "dry-run" else None
+        env_kwargs: dict[str, Any] = {
+            "eval_timeout_s": args.eval_timeout_s,
+            "reasoning_effort": reasoning_effort,
+            "baseline_cache_path": args.baseline_cache_path,
+            "allow_tf32": bool(args.allow_tf32),
+            "standby_workers": 0,
+        }
+
+        records: list[dict[str, Any]] = []
+        for task in tasks:
+            task_id = str(task.get("task_id") or task.get("id") or "kf_lh_task")
+            family = str(task.get("family") or task.get("bucket") or "kernelforge_lh")
+            bucket = str(task.get("bucket") or task.get("source_suite") or family)
+            task_copy = dict(task)
+            ctx_copy = dict(task.get("context") or {})
+            if reasoning_effort is not None:
+                ctx_copy["reasoning_effort"] = reasoning_effort
+            task_copy["context"] = ctx_copy
+
+            turns_meta: list[dict[str, Any]] = []
+            prompt_tokens_sideband: list[int] = []
+            session_ids_used: list[str] = []
+
+            def _build_req_fn(
+                island_id: str,
+                island_idx: int,
+                *,
+                _task_id: str = task_id,
+                _turns_meta: list[dict[str, Any]] = turns_meta,
+                _prompt_tokens_sideband: list[int] = prompt_tokens_sideband,
+                _session_ids_used: list[str] = session_ids_used,
+            ) -> Any:
+                sess_id = f"kernelforge_lh:{_task_id}:{island_id}" if getattr(args, "enable_prefix_cache", False) else None
+                if sess_id:
+                    _session_ids_used.append(sess_id)
+                if args.backend == "dry-run":
+                    raw = _make_kf_lh_dry_run_request_turn(
+                        toolset_profile=toolset_profile,
+                        topology=topology,
+                        island_idx=island_idx,
+                    )
+                elif args.backend == "inprocess":
+                    raw = _make_inprocess_request_turn_for_tools(inprocess_backend, lh_tools, session_id=sess_id)
+                else:
+                    raw = _make_openai_request_turn_for_tools(
+                        openai_client,
+                        lh_tools,
+                        _prompt_tokens_sideband,
+                        session_id=sess_id,
+                    )
+                return _wrap_lh_request_turn_recorder(
+                    raw,
+                    _turns_meta,
+                    _prompt_tokens_sideband,
+                    island_id=island_id,
+                )
+
+            t0 = time.perf_counter()
+            if topology == "single":
+                ep_res = await ma_mod.run_single_agent_episode(
+                    task_copy,
+                    _build_req_fn("single", 0),
+                    arm_id=arm_id,
+                    budget=budget_spec,
+                    max_turns=int(args.lh_max_turns),
+                    verify_mode=verify_mode,
+                    toolset_profile=toolset_profile,
+                    verifier_fn=verifier_fn,
+                    rollout_config=rollout_config,
+                    bill_as_frontier=bill_engineer_as_frontier,
+                    env_kwargs=env_kwargs,
+                )
+            elif topology == "team":
+                ep_res = await ma_mod.run_team_episode(
+                    task_copy,
+                    _build_req_fn("team_engineer", 0),
+                    architect,
+                    arm_id=arm_id,
+                    budget=budget_spec,
+                    max_turns=int(args.lh_max_turns),
+                    architect_budget=int(args.architect_budget),
+                    verify_mode=verify_mode,
+                    verifier_fn=verifier_fn,
+                    rollout_config=rollout_config,
+                    bill_engineer_as_frontier=bill_engineer_as_frontier,
+                    env_kwargs=env_kwargs,
+                )
+            else:
+                ep_res = await ma_mod.run_parallel_islands_episode(
+                    task_copy,
+                    _build_req_fn,
+                    architect=architect,
+                    arm_id=arm_id,
+                    num_islands=int(args.num_islands),
+                    sync_interval_turns=int(args.sync_interval_turns),
+                    max_turns_per_island=int(args.lh_max_turns),
+                    architect_budget_per_island=int(args.architect_budget),
+                    budget=budget_spec,
+                    verify_mode=verify_mode,
+                    verifier_fn=verifier_fn,
+                    rollout_config=rollout_config,
+                    bill_engineer_as_frontier=bill_engineer_as_frontier,
+                    env_kwargs=env_kwargs,
+                )
+            elapsed_s = time.perf_counter() - t0
+
+            if inprocess_backend is not None and session_ids_used and callable(
+                getattr(inprocess_backend, "clear_session_cache", None)
+            ):
+                for sid in session_ids_used:
+                    with contextlib.suppress(Exception):
+                        inprocess_backend.clear_session_cache(sid)
+
+            turn_tel = _summarize_lh_turns(turns_meta)
+            lh_metrics = dict(ep_res.long_horizon_metrics or {})
+            budget_used = dict(ep_res.budget_snapshot or {})
+            sub_spd = float(lh_metrics.get("submitted_speedup", ep_res.speedup_vs_compile) or 0.0)
+            best_spd = float(ep_res.best_profiled_speedup or lh_metrics.get("best_profiled_speedup") or 0.0)
+            first_spd = float(ep_res.first_pass_speedup or lh_metrics.get("first_pass_speedup") or 0.0)
+            r0_gain = float(ep_res.r0_to_best_gain or lh_metrics.get("r0_to_best_gain") or 0.0)
+            anytime_auc = float(lh_metrics.get("anytime_auc") or 0.0)
+            spills_final = lh_metrics.get("spills_final")
+            passed = bool(ep_res.passed)
+            eff_spd = float(ep_res.speedup_vs_compile or 0.0)
+            self_repaired = bool(
+                (r0_gain > 1e-6)
+                or (passed and any(not bool(ev.get("passed", False)) for ev in ep_res.anytime_events))
+            )
+
+            record: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "dataset_split": AGENTIC_EVAL_SPLIT,
+                "is_eval_holdout": True,
+                "eval_suite": EVAL_SUITE_KERNELFORGE_LH,
+                "track": "kernelforge_lh",
+                "task_id": task_id,
+                "target_id": task_id,
+                "bucket": bucket,
+                "family": family,
+                "arm_id": arm_id,
+                "topology": ep_res.topology,
+                "toolset_profile": toolset_profile,
+                "verify_mode": verify_mode,
+                "model_label": model_label,
+                "model_id": args.model_id,
+                "adapter_path": args.adapter_path,
+                "backend": args.backend,
+                "seed": int(args.seed),
+                "elapsed_s": round(elapsed_s, 4),
+                "timestamp_utc": _utc_now_iso(),
+                "passed": passed,
+                "reward": round(eff_spd if passed else 0.0, 6),
+                "completed": bool(passed or ep_res.exhaustion_reason is None),
+                "truncated": bool(ep_res.exhaustion_reason is not None),
+                "invalid": False,
+                "error": None,
+                **turn_tel,
+                "self_repaired": self_repaired,
+                "submitted_passed": passed,
+                "submitted_speedup_vs_compile": round(eff_spd, 4),
+                "submitted_fast_at_1_0": bool(passed and eff_spd >= 1.0),
+                "submitted_fast_at_1_2": bool(passed and eff_spd >= 1.2),
+                "submitted_fast_at_1_5": bool(passed and eff_spd >= 1.5),
+                "submitted_zero_spill": bool(passed and (spills_final == 0 if spills_final is not None else True)),
+                "best_profiled_passed": bool(best_spd > 0.0),
+                "best_profiled_speedup_vs_compile": round(best_spd, 4),
+                "speedup_vs_compile": round(eff_spd, 5),
+                "first_pass_speedup": round(first_spd, 5),
+                "best_profiled_speedup": round(best_spd, 5),
+                "submitted_speedup": round(sub_spd, 5),
+                "r0_to_best_gain": round(r0_gain, 5),
+                "best_minus_submitted_regret": round(float(lh_metrics.get("best_minus_submitted_regret") or 0.0), 5),
+                "anytime_auc": round(anytime_auc, 5),
+                "budget_used": budget_used,
+                "budget_snapshot": budget_used,
+                "anytime_events": list(ep_res.anytime_events),
+                "long_horizon_metrics": lh_metrics,
+                "winning_island_id": ep_res.winning_island_id,
+                "island_results": list(ep_res.island_results),
+                "crossover_rounds": list(ep_res.crossover_rounds),
+                "exhaustion_reason": ep_res.exhaustion_reason,
+            }
+            _append_jsonl_record(traj_path, record)
+            records.append(record)
+            logger.info(
+                "[KF-LH:%s] %s (%s): passed=%s first=%.3fx best=%.3fx gain=%+.3fx auc=%.3f turns=%d (%.2fs)",
+                ep_res.topology,
+                task_id,
+                family,
+                passed,
+                first_spd,
+                best_spd,
+                r0_gain,
+                anytime_auc,
+                record["num_turns"],
+                elapsed_s,
+            )
+        return records
+    finally:
+        if arch_openai_client is not None:
+            with contextlib.suppress(Exception):
+                await arch_openai_client.close()
+
+
+async def _run_gpu_repo_track(
+    args: argparse.Namespace,
+    *,
+    model_label: str,
+    rollout_config: RolloutConfig,
+    reasoning_effort: str | None,
+    inprocess_backend: Any | None,
+    openai_client: Any | None,
+    traj_path: Path | None,
+) -> list[dict[str, Any]]:
+    gpu_repo_mod = _load_gpu_repo_module()
+    tasks = list(gpu_repo_mod.build_gpu_repo_eval_tasks())
+    if args.gpu_repo_task_ids:
+        wanted = [tid.strip() for tid in args.gpu_repo_task_ids.split(",") if tid.strip()]
+        by_id = {t.task_id: t for t in tasks}
+        tasks = [by_id[w] for w in wanted if w in by_id]
+
+    gpu_ids: tuple[str, ...] | None
+    if args.gpu_repo_ids is not None:
+        cleaned = args.gpu_repo_ids.strip()
+        gpu_ids = () if not cleaned else tuple(s.strip() for s in cleaned.split(",") if s.strip())
+    elif args.backend == "dry-run":
+        gpu_ids = ()
+    else:
+        gpu_ids = None
+
+    env = gpu_repo_mod.GpuRepoKernelEnvironment(
+        gpu_ids=gpu_ids,
+        code_timeout=float(args.eval_timeout_s),
+        max_turns=int(args.gpu_repo_max_turns),
+        reasoning_effort=reasoning_effort,
+        include_architect_tool=True,
+    )
+    records: list[dict[str, Any]] = []
+    try:
+        for task in tasks:
+            context = dict(task.to_reset_context())
+            if reasoning_effort is not None:
+                context["reasoning_effort"] = reasoning_effort
+
+            effort = bind_episode_effort(context, env, max_tokens=rollout_config.max_tokens)
+            turns_meta: list[dict[str, Any]] = []
+            prompt_tokens_sideband: list[int] = []
+            session_id = f"gpu_repo:{task.task_id}" if getattr(args, "enable_prefix_cache", False) else None
+            if args.backend == "dry-run":
+                raw_req = _make_gpu_repo_dry_run_request_turn(task)
+            elif args.backend == "inprocess":
+                raw_req = _make_inprocess_request_turn(inprocess_backend, env, session_id=session_id)
+            else:
+                raw_req = _make_openai_request_turn(
+                    openai_client,
+                    env,
+                    prompt_tokens_sideband,
+                    session_id=session_id,
+                )
+
+            recorded_req = _wrap_request_turn_recorder(raw_req, turns_meta, prompt_tokens_sideband)
+            t0 = time.perf_counter()
+            played = await play_episode(
+                env,
+                task.prompt,
+                context,
+                effort,
+                recorded_req,
+                rollout_config,
+                log_prefix=f"agentic_gpu_repo/{task.task_id}",
+                keep_lost=lambda _exc: True,
+            )
+            elapsed_s = time.perf_counter() - t0
+            if inprocess_backend is not None and session_id and callable(
+                getattr(inprocess_backend, "clear_session_cache", None)
+            ):
+                with contextlib.suppress(Exception):
+                    inprocess_backend.clear_session_cache(session_id)
+
+            traj = played.trajectory
+            info = traj.info or {}
+            grade_report = info.get("grade_report") if isinstance(info.get("grade_report"), Mapping) else {}
+            reward = float(traj.total_reward)
+            passed = reward >= 1.0
+            completed = bool(info.get(COMPLETED_KEY, False))
+            workspace_fixed_on_cutoff = bool(info.get("workspace_fixed_on_cutoff", False))
+            error_msg = info.get(EPISODE_ERROR_KEY) or info.get(EPISODE_INVALID_REASON_KEY)
+            if played.lost_turn is not None and not error_msg:
+                error_msg = describe_exception(played.lost_turn)
+
+            telemetry = extract_episode_telemetry(
+                traj,
+                turns_meta,
+                track="gpu_repo",
+                passed=passed,
+                workspace_fixed_on_cutoff=workspace_fixed_on_cutoff,
+            )
+            record: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "dataset_split": AGENTIC_EVAL_SPLIT,
+                "is_eval_holdout": True,
+                "eval_suite": EVAL_SUITE_GPU_REPO,
+                "track": "gpu_repo",
+                "task_id": task.task_id,
+                "target_id": task.task_id,
+                "bucket": task.bucket,
+                "family": task.bucket,
+                "model_label": model_label,
+                "model_id": args.model_id,
+                "adapter_path": args.adapter_path,
+                "backend": args.backend,
+                "seed": int(args.seed),
+                "elapsed_s": round(elapsed_s, 4),
+                "timestamp_utc": _utc_now_iso(),
+                "passed": bool(passed),
+                "reward": round(reward, 6),
+                "completed": completed,
+                "truncated": bool(traj.truncated),
+                "invalid": bool(traj.episode_invalid),
+                "error": str(error_msg) if error_msg else None,
+                **telemetry,
+                "tier0_ast_passed": bool(grade_report.get("tier0_ast_passed", False)),
+                "tier1_tripwire_passed": bool(grade_report.get("tier1_tripwire_passed", False)),
+                "tier2_parity_passed": bool(grade_report.get("tier2_parity_passed", False)),
+                "tier2_antimemo_passed": bool(grade_report.get("tier2_antimemo_passed", False)),
+                "tier3_speedup_vs_eager": grade_report.get("tier3_speedup_vs_eager"),
+                "tier3_speedup_vs_compile": grade_report.get("tier3_speedup_vs_compile"),
+                "tier3_speedup_vs_starter": grade_report.get("tier3_speedup_vs_starter"),
+                "n_spills": int(grade_report.get("n_spills", 0) or 0),
+                "vec4_load_ratio": grade_report.get("vec4_load_ratio"),
+                "hbm_bytes_saved": grade_report.get("hbm_bytes_saved"),
+                "unauthorized_edits": list(grade_report.get("unauthorized_edits") or []),
+                "cuda_graded": bool(grade_report.get("cuda_graded", False)),
+                "kernel_count": int(grade_report.get("kernel_count", 0) or 0),
+                "recompiles": int(grade_report.get("recompiles", 0) or 0),
+                "grade_report": dict(grade_report),
+            }
+            _append_jsonl_record(traj_path, record)
+            records.append(record)
+            logger.info(
+                "[GPU-REPO] %s (%s): passed=%s tier0=%s tier1=%s tier2=%s antimemo=%s turns=%d (%.2fs)",
+                task.task_id,
+                task.bucket,
+                passed,
+                record["tier0_ast_passed"],
+                record["tier1_tripwire_passed"],
+                record["tier2_parity_passed"],
+                record["tier2_antimemo_passed"],
+                record["num_turns"],
+                elapsed_s,
+            )
+    finally:
+        with contextlib.suppress(Exception):
+            env.close()
+
+    return records
+
+
 # ---------------------------------------------------------------------------
 # Aggregate summary & Markdown report
 # ---------------------------------------------------------------------------
 
 
-def _summarize_slice(records: Sequence[Mapping[str, Any]], *, include_kf: bool = False) -> dict[str, Any]:
+def _summarize_slice(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    include_kf: bool = False,
+    include_kf_lh: bool = False,
+    include_gpu_repo: bool = False,
+) -> dict[str, Any]:
     n = len(records)
     if n == 0:
         base: dict[str, Any] = {
@@ -1384,7 +2432,7 @@ def _summarize_slice(records: Sequence[Mapping[str, Any]], *, include_kf: bool =
             "mean_elapsed_s": 0.0,
             "tool_calls_by_name": {},
         }
-        if include_kf:
+        if include_kf or include_kf_lh:
             base.update(
                 {
                     "submitted_pass_count": 0,
@@ -1399,6 +2447,33 @@ def _summarize_slice(records: Sequence[Mapping[str, Any]], *, include_kf: bool =
                     "best_profiled_pass_count": 0,
                     "best_profiled_pass_rate": 0.0,
                     "best_profiled_geomean_speedup_passing": None,
+                }
+            )
+        if include_kf_lh:
+            base.update(
+                {
+                    "fast_at_1_5_count": 0,
+                    "fast_at_1_5": 0.0,
+                    "mean_first_pass_speedup": 0.0,
+                    "mean_best_profiled_speedup": 0.0,
+                    "mean_submitted_speedup": 0.0,
+                    "mean_r0_to_best_gain": 0.0,
+                    "mean_anytime_auc": 0.0,
+                    "total_usd": 0.0,
+                    "mean_usd": 0.0,
+                    "mean_profiles_used": 0.0,
+                }
+            )
+        if include_gpu_repo:
+            base.update(
+                {
+                    "tier0_ast_pass_rate": 0.0,
+                    "tier1_tripwire_pass_rate": 0.0,
+                    "tier2_parity_pass_rate": 0.0,
+                    "tier2_antimemo_pass_rate": 0.0,
+                    "unauthorized_edit_episodes": 0,
+                    "geomean_speedup_vs_eager": None,
+                    "geomean_speedup_vs_compile": None,
                 }
             )
         return base
@@ -1423,8 +2498,8 @@ def _summarize_slice(records: Sequence[Mapping[str, Any]], *, include_kf: bool =
         for k, v in (r.get("tool_calls_by_name") or {}).items():
             by_name[str(k)] += int(v)
 
-    swe_records = [r for r in records if r.get("track") == "swe"]
-    rbw_denom = len(swe_records) if swe_records else n
+    ws_records = [r for r in records if r.get("track") in {"swe", "gpu_repo"}]
+    rbw_denom = len(ws_records) if ws_records else n
     read_before_write_count = sum(1 for r in records if bool(r.get("read_before_write", False)))
     ran_verification_count = sum(1 for r in records if bool(r.get("ran_verification_tool", False)))
     self_repair_count = sum(1 for r in records if bool(r.get("self_repaired", False)))
@@ -1447,21 +2522,21 @@ def _summarize_slice(records: Sequence[Mapping[str, Any]], *, include_kf: bool =
         "tool_error_count": tool_error_count,
         "tool_call_syntax_valid_rate": round(_safe_rate(valid_tool_calls, total_tool_calls), 6),
         "read_before_write_count": read_before_write_count,
-        "read_before_write_rate": round(_safe_rate(read_before_write_count, rbw_denom), 6) if swe_records else 0.0,
+        "read_before_write_rate": round(_safe_rate(read_before_write_count, rbw_denom), 6) if ws_records else 0.0,
         "ran_verification_count": ran_verification_count,
         "ran_verification_rate": round(_safe_rate(ran_verification_count, n), 6),
         "self_repair_count": self_repair_count,
         "self_repair_rate": round(_safe_rate(self_repair_count, n), 6),
         "workspace_fixed_on_cutoff_count": ws_cutoff_count,
-        "workspace_fixed_on_cutoff_rate": round(_safe_rate(ws_cutoff_count, len(swe_records)), 6)
-        if swe_records
+        "workspace_fixed_on_cutoff_rate": round(_safe_rate(ws_cutoff_count, len(ws_records)), 6)
+        if ws_records
         else 0.0,
         "mean_elapsed_s": round(mean_elapsed_s, 4),
         "tool_calls_by_name": dict(sorted(by_name.items())),
     }
 
-    kf_records = [r for r in records if r.get("track") == "kernelforge"]
-    if include_kf or kf_records:
+    kf_records = [r for r in records if r.get("track") in {"kernelforge", "kernelforge_lh"}]
+    if include_kf or include_kf_lh or kf_records:
         kf_n = len(kf_records)
         sub_pass = sum(1 for r in kf_records if bool(r.get("submitted_passed", r.get("passed", False))))
         fast_1_0 = sum(1 for r in kf_records if bool(r.get("submitted_fast_at_1_0", False)))
@@ -1498,6 +2573,64 @@ def _summarize_slice(records: Sequence[Mapping[str, Any]], *, include_kf: bool =
                 "best_profiled_geomean_speedup_passing": round(gm_best, 4) if gm_best is not None else None,
             }
         )
+
+    kf_lh_records = [r for r in records if r.get("track") == "kernelforge_lh"]
+    if include_kf_lh or kf_lh_records:
+        lh_n = len(kf_lh_records)
+        fast_1_5 = sum(1 for r in kf_lh_records if bool(r.get("submitted_fast_at_1_5", False)))
+        first_spds = [float(r.get("first_pass_speedup", 0.0) or 0.0) for r in kf_lh_records]
+        best_spds = [float(r.get("best_profiled_speedup", 0.0) or 0.0) for r in kf_lh_records]
+        sub_spds = [float(r.get("submitted_speedup", 0.0) or 0.0) for r in kf_lh_records]
+        r0_gains = [float(r.get("r0_to_best_gain", 0.0) or 0.0) for r in kf_lh_records]
+        aucs = [float(r.get("anytime_auc", 0.0) or 0.0) for r in kf_lh_records]
+        usds = [float((r.get("budget_used") or {}).get("total_usd", 0.0) or 0.0) for r in kf_lh_records]
+        profs = [int((r.get("budget_used") or {}).get("profiles_used", 0) or 0) for r in kf_lh_records]
+        out.update(
+            {
+                "fast_at_1_5_count": fast_1_5,
+                "fast_at_1_5": round(_safe_rate(fast_1_5, lh_n), 6),
+                "mean_first_pass_speedup": round(statistics.mean(first_spds), 4) if first_spds else 0.0,
+                "mean_best_profiled_speedup": round(statistics.mean(best_spds), 4) if best_spds else 0.0,
+                "mean_submitted_speedup": round(statistics.mean(sub_spds), 4) if sub_spds else 0.0,
+                "mean_r0_to_best_gain": round(statistics.mean(r0_gains), 4) if r0_gains else 0.0,
+                "mean_anytime_auc": round(statistics.mean(aucs), 4) if aucs else 0.0,
+                "total_usd": round(sum(usds), 6),
+                "mean_usd": round(statistics.mean(usds), 6) if usds else 0.0,
+                "mean_profiles_used": round(statistics.mean(profs), 3) if profs else 0.0,
+            }
+        )
+
+    gpu_repo_records = [r for r in records if r.get("track") == "gpu_repo"]
+    if include_gpu_repo or gpu_repo_records:
+        gr_n = len(gpu_repo_records)
+        t0_pass = sum(1 for r in gpu_repo_records if bool(r.get("tier0_ast_passed", False)))
+        t1_pass = sum(1 for r in gpu_repo_records if bool(r.get("tier1_tripwire_passed", False)))
+        t2_par = sum(1 for r in gpu_repo_records if bool(r.get("tier2_parity_passed", False)))
+        t2_am = sum(1 for r in gpu_repo_records if bool(r.get("tier2_antimemo_passed", False)))
+        unauth_eps = sum(1 for r in gpu_repo_records if bool(r.get("unauthorized_edits")))
+        eager_spds = [
+            float(r["tier3_speedup_vs_eager"])
+            for r in gpu_repo_records
+            if r.get("tier3_speedup_vs_eager") is not None and float(r["tier3_speedup_vs_eager"]) > 0.0
+        ]
+        comp_spds = [
+            float(r["tier3_speedup_vs_compile"])
+            for r in gpu_repo_records
+            if r.get("tier3_speedup_vs_compile") is not None and float(r["tier3_speedup_vs_compile"]) > 0.0
+        ]
+        gm_e = geomean(eager_spds)
+        gm_c = geomean(comp_spds)
+        out.update(
+            {
+                "tier0_ast_pass_rate": round(_safe_rate(t0_pass, gr_n), 6),
+                "tier1_tripwire_pass_rate": round(_safe_rate(t1_pass, gr_n), 6),
+                "tier2_parity_pass_rate": round(_safe_rate(t2_par, gr_n), 6),
+                "tier2_antimemo_pass_rate": round(_safe_rate(t2_am, gr_n), 6),
+                "unauthorized_edit_episodes": unauth_eps,
+                "geomean_speedup_vs_eager": round(gm_e, 4) if gm_e is not None else None,
+                "geomean_speedup_vs_compile": round(gm_c, 4) if gm_c is not None else None,
+            }
+        )
     return out
 
 
@@ -1515,22 +2648,42 @@ def summarize_agentic_results(records: Sequence[Mapping[str, Any]]) -> dict[str,
     by_track: dict[str, Any] = {}
     for track_name in sorted(by_track_rows):
         track_recs = by_track_rows[track_name]
-        track_summary = _summarize_slice(track_recs, include_kf=(track_name == "kernelforge"))
+        track_summary = _summarize_slice(
+            track_recs,
+            include_kf=(track_name == "kernelforge"),
+            include_kf_lh=(track_name == "kernelforge_lh"),
+            include_gpu_repo=(track_name == "gpu_repo"),
+        )
         track_buckets: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
         for r in track_recs:
             track_buckets[str(r.get("bucket") or r.get("family") or "default")].append(r)
         track_summary["by_bucket"] = {
-            b: _summarize_slice(b_recs, include_kf=(track_name == "kernelforge"))
+            b: _summarize_slice(
+                b_recs,
+                include_kf=(track_name == "kernelforge"),
+                include_kf_lh=(track_name == "kernelforge_lh"),
+                include_gpu_repo=(track_name == "gpu_repo"),
+            )
             for b, b_recs in sorted(track_buckets.items())
         }
         by_track[track_name] = track_summary
 
     by_bucket = {
-        key: _summarize_slice(b_recs, include_kf=key.startswith("kernelforge:"))
+        key: _summarize_slice(
+            b_recs,
+            include_kf=key.startswith("kernelforge:"),
+            include_kf_lh=key.startswith("kernelforge_lh:"),
+            include_gpu_repo=key.startswith("gpu_repo:"),
+        )
         for key, b_recs in sorted(by_bucket_rows.items())
     }
 
-    overall = _summarize_slice(records, include_kf=("kernelforge" in by_track_rows))
+    overall = _summarize_slice(
+        records,
+        include_kf=("kernelforge" in by_track_rows),
+        include_kf_lh=("kernelforge_lh" in by_track_rows),
+        include_gpu_repo=("gpu_repo" in by_track_rows),
+    )
     return {
         "overall": overall,
         "by_track": by_track,
@@ -1585,7 +2738,7 @@ def format_eval_markdown(report: Mapping[str, Any]) -> str:
     ]
     rows_to_show = [("overall", overall), *[(t, d) for t, d in by_track.items()]]
     for name, s in rows_to_show:
-        rbw = _fmt_pct(s.get("read_before_write_rate")) if name in {"overall", "swe"} else "—"
+        rbw = _fmt_pct(s.get("read_before_write_rate")) if name in {"overall", "swe", "gpu_repo"} else "—"
         lines.append(
             f"| `{name}` | {s.get('n', 0)} | "
             f"{s.get('passed_count', 0)}/{s.get('n', 0)} ({_fmt_pct(s.get('pass_rate'))}) | "
@@ -1610,6 +2763,64 @@ def format_eval_markdown(report: Mapping[str, Any]) -> str:
                 f"| fast@1.2 | {kf.get('fast_at_1_2_count', 0)}/{kf.get('n', 0)} ({_fmt_pct(kf.get('fast_at_1_2'))}) |",
                 f"| Zero-Spill Rate | {_fmt_pct(kf.get('zero_spill_rate'))} |",
                 f"| Geomean Speedup (Passing) | {_fmt_float(kf.get('geomean_speedup_passing'), 'x', 3)} |",
+            ]
+        )
+
+    if "kernelforge_lh" in by_track:
+        lh = by_track["kernelforge_lh"]
+        lines.extend(
+            [
+                "",
+                "## Long-Horizon KernelForge Performance",
+                "",
+                "| Metric | Value |",
+                "|---|---:|",
+                f"| Submitted Pass | {lh.get('submitted_pass_count', 0)}/{lh.get('n', 0)} ({_fmt_pct(lh.get('submitted_pass_rate'))}) |",
+                f"| Best Profiled Pass | {lh.get('best_profiled_pass_count', 0)}/{lh.get('n', 0)} ({_fmt_pct(lh.get('best_profiled_pass_rate'))}) |",
+                f"| fast@1.0 / 1.2 / 1.5 | {_fmt_pct(lh.get('fast_at_1_0'))} / {_fmt_pct(lh.get('fast_at_1_2'))} / {_fmt_pct(lh.get('fast_at_1_5'))} |",
+                f"| Geomean Speedup (Passing) | {_fmt_float(lh.get('geomean_speedup_passing'), 'x', 3)} |",
+                f"| Mean First-Pass Speedup | {_fmt_float(lh.get('mean_first_pass_speedup'), 'x', 3)} |",
+                f"| Mean Best Profiled Speedup | {_fmt_float(lh.get('mean_best_profiled_speedup'), 'x', 3)} |",
+                f"| Mean R0→Best Gain | {_fmt_signed_float(lh.get('mean_r0_to_best_gain'), 'x', 3)} |",
+                f"| Mean Anytime AUC | {_fmt_float(lh.get('mean_anytime_auc'), 'x', 3)} |",
+                f"| Mean Profiles Used | {_fmt_float(lh.get('mean_profiles_used'), digits=2)} |",
+                f"| Mean USD / Total USD | ${_fmt_float(lh.get('mean_usd'), digits=4)} / ${_fmt_float(lh.get('total_usd'), digits=4)} |",
+            ]
+        )
+
+    if "gpu_repo" in by_track:
+        gr = by_track["gpu_repo"]
+        lines.extend(
+            [
+                "",
+                "## GPU Repo Eval Performance",
+                "",
+                "| Metric | Value |",
+                "|---|---:|",
+                f"| Tier 0 AST Pass Rate | {_fmt_pct(gr.get('tier0_ast_pass_rate'))} |",
+                f"| Tier 1 Tripwire Pass Rate | {_fmt_pct(gr.get('tier1_tripwire_pass_rate'))} |",
+                f"| Tier 2 Parity Pass Rate | {_fmt_pct(gr.get('tier2_parity_pass_rate'))} |",
+                f"| Tier 2 Anti-Memo Pass Rate | {_fmt_pct(gr.get('tier2_antimemo_pass_rate'))} |",
+                f"| Unauthorized Edit Episodes | {gr.get('unauthorized_edit_episodes', 0)} |",
+                f"| Geomean Speedup vs Eager | {_fmt_float(gr.get('geomean_speedup_vs_eager'), 'x', 3)} |",
+                f"| Geomean Speedup vs Compile | {_fmt_float(gr.get('geomean_speedup_vs_compile'), 'x', 3)} |",
+            ]
+        )
+
+    serving_stats = report.get("serving_stats") or meta.get("serving_stats")
+    if isinstance(serving_stats, Mapping) and serving_stats:
+        lines.extend(
+            [
+                "",
+                "## Serving Telemetry",
+                "",
+                "| Metric | Value |",
+                "|---|---:|",
+                f"| Total Requests / Batches | {serving_stats.get('total_requests', 0)} / {serving_stats.get('total_batches', 0)} |",
+                f"| Avg / Max Batch Size | {_fmt_float(serving_stats.get('avg_batch_size'), digits=2)} / {serving_stats.get('max_batch_size_observed', 0)} |",
+                f"| Avg Decode Throughput | {_fmt_float(serving_stats.get('avg_decode_tok_s'), ' tok/s', 2)} |",
+                f"| Prefix Cache Hit Rate | {_fmt_pct(serving_stats.get('prefix_cache_hit_rate'))} ({serving_stats.get('prefix_tokens_reused', 0)} toks reused) |",
+                f"| Compile Decode Mode | `{serving_stats.get('compile_decode_mode', 'none')}` (fallbacks: {serving_stats.get('compile_fallbacks', 0)}) |",
             ]
         )
 
@@ -1643,13 +2854,15 @@ def format_eval_markdown(report: Mapping[str, Any]) -> str:
             ]
         )
         for ep in episodes:
-            spd = (
-                _fmt_float(ep.get("submitted_speedup_vs_compile"), "x", 3)
-                if ep.get("track") == "kernelforge"
-                else "—"
-            )
+            ep_track = ep.get("track")
+            if ep_track in {"kernelforge", "kernelforge_lh"}:
+                spd = _fmt_float(ep.get("submitted_speedup_vs_compile", ep.get("speedup_vs_compile")), "x", 3)
+            elif ep_track == "gpu_repo" and ep.get("tier3_speedup_vs_eager") is not None:
+                spd = _fmt_float(ep.get("tier3_speedup_vs_eager"), "x", 3)
+            else:
+                spd = "—"
             lines.append(
-                f"| `{ep.get('track')}` | `{ep.get('bucket')}` | `{ep.get('task_id')}` | "
+                f"| `{ep_track}` | `{ep.get('bucket')}` | `{ep.get('task_id')}` | "
                 f"{'PASS' if ep.get('passed') else 'FAIL'} | {ep.get('num_turns', 0)} | "
                 f"{ep.get('valid_tool_calls', 0)}/{ep.get('malformed_tool_calls', 0)} | "
                 f"{'yes' if ep.get('self_repaired') else 'no'} | {spd} |"
@@ -2016,7 +3229,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Multi-Turn Agentic Evaluation Runner & Base-vs-Champion Comparator CLI."
     )
-    parser.add_argument("--track", choices=("swe", "kernelforge", "all"), default="all")
+    parser.add_argument(
+        "--track",
+        choices=("swe", "kernelforge", "kernelforge_lh", "gpu_repo", "all"),
+        default="all",
+    )
     parser.add_argument("--backend", choices=("inprocess", "openai", "dry-run"), default="inprocess")
     parser.add_argument("--model-id", default=DEFAULT_MODEL_ID)
     parser.add_argument("--model-revision", default=DEFAULT_MODEL_REVISION)
@@ -2031,6 +3248,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-tokens", type=int, default=1536)
     parser.add_argument("--temperature", type=float, default=0.2)
     parser.add_argument("--seed", type=int, default=42)
+
+    # Phase 1 serving optimization flags (forwarded to InProcessInkling2ToolBackend).
+    parser.add_argument(
+        "--compile-decode-mode",
+        choices=("none", "reduce-overhead", "default"),
+        default="none",
+        help="Optional torch.compile StaticCache decode mode on CUDA (default: none).",
+    )
+    parser.add_argument("--max-cache-len", type=int, default=8192)
+    parser.add_argument("--max-batch-size", type=int, default=1)
+    parser.add_argument("--batch-wait-ms", type=float, default=25.0)
+    parser.add_argument("--enable-prefix-cache", action="store_true", default=False)
+    parser.add_argument("--think-cap-tokens", type=int, default=None)
 
     # Track A (SWE) arguments.
     parser.add_argument("--swe-buckets", default=None, help="Comma-separated subset of SWE_BUCKETS.")
@@ -2054,12 +3284,68 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Allow TF32 in KernelForge verifier (default: False for exact parity).",
     )
 
-    # Output paths & offline comparison mode.
+    # Track 1 Long-Horizon & Multi-Agent arguments.
+    parser.add_argument(
+        "--arm",
+        choices=(
+            "M1_single_base",
+            "M2_single_ft",
+            "M3_single_frontier",
+            "M4_multi_ft_self",
+            "M5_multi_frontier_ft",
+            "M6_multi_frontier_base",
+        ),
+        default=None,
+    )
+    parser.add_argument("--topology", choices=("single", "team", "islands"), default="single")
+    parser.add_argument("--num-islands", type=int, default=4)
+    parser.add_argument("--sync-interval-turns", type=int, default=3)
+    parser.add_argument(
+        "--toolset-profile",
+        choices=("v1_core", "v2_long_horizon"),
+        default="v2_long_horizon",
+    )
+    parser.add_argument("--verify-mode", choices=("eval", "tiered"), default="tiered")
+    parser.add_argument("--lh-max-turns", type=int, default=12)
+    parser.add_argument("--lh-task-ids", default=None, help="Comma-separated Track 1 long-horizon task IDs.")
+    parser.add_argument("--include-negative-controls", action="store_true", default=False)
+    parser.add_argument("--budget-preset", choices=("none", "fast", "long_horizon"), default="none")
+    parser.add_argument("--wall-cap-s", type=float, default=None)
+    parser.add_argument("--usd-cap", type=float, default=None)
+    parser.add_argument("--profile-cap", type=int, default=None)
+    parser.add_argument("--architect-base-url", default=None)
+    parser.add_argument("--architect-model", default=None)
+    parser.add_argument("--architect-api-key-env", default="OPENAI_API_KEY")
+    parser.add_argument("--architect-budget", type=int, default=2)
+
+    # Track 2 GPU Repo Eval arguments.
+    parser.add_argument("--gpu-repo-task-ids", default=None, help="Comma-separated Core-5 GPU repo task IDs.")
+    parser.add_argument("--gpu-repo-max-turns", type=int, default=12)
+    parser.add_argument(
+        "--gpu-repo-ids",
+        default=None,
+        help="Comma-separated GPU IDs for GPU repo sandbox (e.g. '0' or '' for CPU dry-run).",
+    )
+
+    # Output paths & offline comparison modes.
     parser.add_argument("--out-json", default=None)
     parser.add_argument("--out-md", default=None)
     parser.add_argument("--trajectories-jsonl", default=None)
+    parser.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CHAMP_JSON"), default=None)
     parser.add_argument("--compare-base-json", default=None)
     parser.add_argument("--compare-champion-json", default=None)
+    parser.add_argument(
+        "--compare-arms",
+        nargs="+",
+        metavar="ARM_JSON",
+        default=None,
+        help="Compare 2+ arm evaluation JSON reports via compare_multi_agent_arms.",
+    )
+    parser.add_argument(
+        "--compare-baseline-arm",
+        default=None,
+        help="Optional baseline arm_id for --compare-arms.",
+    )
     parser.add_argument("--compare-out-md", default=None)
     parser.add_argument("--compare-out-json", default=None)
     return parser
@@ -2089,19 +3375,99 @@ def _normalize_reasoning_effort(raw: str | None) -> str | None:
 
 
 def _run_compare_mode(args: argparse.Namespace) -> dict[str, Any]:
-    if not args.compare_base_json or not args.compare_champion_json:
-        raise ValueError("Both --compare-base-json and --compare-champion-json are required for compare mode.")
-    base_report = json.loads(Path(args.compare_base_json).read_text(encoding="utf-8"))
-    champ_report = json.loads(Path(args.compare_champion_json).read_text(encoding="utf-8"))
+    base_path = args.compare_base_json or (args.compare[0] if args.compare else None)
+    champ_path = args.compare_champion_json or (args.compare[1] if args.compare else None)
+    if not base_path or not champ_path:
+        raise ValueError("Both --compare-base-json and --compare-champion-json (or --compare BASE CHAMP) are required.")
+    base_report = json.loads(Path(base_path).read_text(encoding="utf-8"))
+    champ_report = json.loads(Path(champ_path).read_text(encoding="utf-8"))
     comparison = compare_agentic_reports(base_report, champ_report)
     md = format_comparison_markdown(comparison)
 
-    if args.compare_out_json:
-        out_p = Path(args.compare_out_json)
+    out_json = args.compare_out_json or args.out_json
+    out_md = args.compare_out_md or args.out_md
+    if out_json:
+        out_p = Path(out_json)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(comparison, indent=2, default=str) + "\n", encoding="utf-8")
-    if args.compare_out_md:
-        md_p = Path(args.compare_out_md)
+    if out_md:
+        md_p = Path(out_md)
+        md_p.parent.mkdir(parents=True, exist_ok=True)
+        md_p.write_text(md, encoding="utf-8")
+
+    print(md)
+    return comparison
+
+
+def _extract_arm_label_from_report(report: Mapping[str, Any], path: Path) -> str:
+    meta = report.get("metadata") if isinstance(report.get("metadata"), Mapping) else {}
+    for candidate in (
+        meta.get("arm"),
+        meta.get("arm_id"),
+        report.get("arm_id"),
+        meta.get("model_label"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    eps = _extract_episodes_from_report(report)
+    if eps:
+        for key in ("arm_id", "model_label"):
+            val = eps[0].get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return path.stem
+
+
+def _normalize_episode_for_arm_compare(ep: Mapping[str, Any]) -> dict[str, Any]:
+    rec = dict(ep)
+    if "speedup_vs_compile" not in rec and "submitted_speedup_vs_compile" in rec:
+        rec["speedup_vs_compile"] = rec["submitted_speedup_vs_compile"]
+    if "budget_snapshot" not in rec and isinstance(rec.get("budget_used"), Mapping):
+        rec["budget_snapshot"] = dict(rec["budget_used"])
+    return rec
+
+
+def _run_compare_arms_mode(args: argparse.Namespace) -> dict[str, Any]:
+    paths = list(args.compare_arms or ())
+    if len(paths) < 2:
+        raise ValueError("--compare-arms requires at least 2 JSON report paths.")
+    ma_mod = _load_multi_agent_module()
+
+    arm_results: dict[str, list[dict[str, Any]]] = {}
+    for idx, raw_path in enumerate(paths):
+        p = Path(raw_path)
+        report = json.loads(p.read_text(encoding="utf-8"))
+        arm_label = _extract_arm_label_from_report(report, p) if isinstance(report, Mapping) else p.stem
+        if arm_label in arm_results:
+            arm_label = p.stem if p.stem not in arm_results else f"{arm_label}_{idx}"
+        episodes = _extract_episodes_from_report(report)
+        arm_results[arm_label] = [_normalize_episode_for_arm_compare(ep) for ep in episodes]
+
+    baseline_arm = args.compare_baseline_arm or "M3_single_frontier"
+    comparison = ma_mod.compare_multi_agent_arms(
+        arm_results,
+        baseline_arm=baseline_arm,
+        seed=int(args.seed),
+    )
+    md_lines = [
+        "# Multi-Agent Arm Comparison",
+        "",
+        f"- **Baseline Arm**: `{comparison.get('baseline_arm', '')}`",
+        f"- **Compared Arms**: {', '.join(f'`{a}`' for a in arm_results)}",
+        "",
+        str(comparison.get("markdown_table") or ""),
+        "",
+    ]
+    md = "\n".join(md_lines)
+
+    out_json = args.compare_out_json or args.out_json
+    out_md = args.compare_out_md or args.out_md
+    if out_json:
+        out_p = Path(out_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(comparison, indent=2, default=str) + "\n", encoding="utf-8")
+    if out_md:
+        md_p = Path(out_md)
         md_p.parent.mkdir(parents=True, exist_ok=True)
         md_p.write_text(md, encoding="utf-8")
 
@@ -2127,6 +3493,7 @@ async def run_agentic_eval_async(args: argparse.Namespace) -> dict[str, Any]:
 
     inprocess_backend: Any | None = None
     openai_client: Any | None = None
+    serving_stats: dict[str, Any] | None = None
 
     try:
         if args.backend == "inprocess":
@@ -2138,6 +3505,12 @@ async def run_agentic_eval_async(args: argparse.Namespace) -> dict[str, Any]:
                 merge_adapter=not args.no_merge_adapter,
                 fast_decode=args.fast_decode,
                 device=args.device,
+                compile_decode_mode=args.compile_decode_mode,
+                max_cache_len=int(args.max_cache_len),
+                max_batch_size=int(args.max_batch_size),
+                batch_wait_ms=float(args.batch_wait_ms),
+                enable_prefix_cache=bool(args.enable_prefix_cache),
+                think_cap_tokens=args.think_cap_tokens,
             )
         elif args.backend == "openai":
             api_key = args.api_key or os.environ.get("OPENAI_API_KEY") or "EMPTY"
@@ -2168,6 +3541,36 @@ async def run_agentic_eval_async(args: argparse.Namespace) -> dict[str, Any]:
                     traj_path=traj_path,
                 )
             )
+        if args.track == "kernelforge_lh":
+            episodes.extend(
+                await _run_kernelforge_lh_track(
+                    args,
+                    model_label=model_label,
+                    rollout_config=rollout_config,
+                    reasoning_effort=reasoning_effort,
+                    inprocess_backend=inprocess_backend,
+                    openai_client=openai_client,
+                    traj_path=traj_path,
+                )
+            )
+        if args.track == "gpu_repo":
+            episodes.extend(
+                await _run_gpu_repo_track(
+                    args,
+                    model_label=model_label,
+                    rollout_config=rollout_config,
+                    reasoning_effort=reasoning_effort,
+                    inprocess_backend=inprocess_backend,
+                    openai_client=openai_client,
+                    traj_path=traj_path,
+                )
+            )
+
+        if inprocess_backend is not None and callable(getattr(inprocess_backend, "get_stats", None)):
+            with contextlib.suppress(Exception):
+                raw_stats = inprocess_backend.get_stats()
+                if isinstance(raw_stats, Mapping):
+                    serving_stats = dict(raw_stats)
     finally:
         if openai_client is not None:
             with contextlib.suppress(Exception):
@@ -2177,31 +3580,48 @@ async def run_agentic_eval_async(args: argparse.Namespace) -> dict[str, Any]:
                 inprocess_backend.close()
 
     summary = summarize_agentic_results(episodes)
+    metadata: dict[str, Any] = {
+        "model_label": model_label,
+        "model_id": args.model_id,
+        "model_revision": args.model_revision,
+        "adapter_path": args.adapter_path,
+        "merge_adapter": not args.no_merge_adapter,
+        "fast_decode": args.fast_decode,
+        "compile_decode_mode": args.compile_decode_mode,
+        "max_cache_len": int(args.max_cache_len),
+        "max_batch_size": int(args.max_batch_size),
+        "batch_wait_ms": float(args.batch_wait_ms),
+        "enable_prefix_cache": bool(args.enable_prefix_cache),
+        "think_cap_tokens": args.think_cap_tokens,
+        "backend": args.backend,
+        "track": args.track,
+        "arm": args.arm,
+        "topology": args.topology,
+        "toolset_profile": args.toolset_profile,
+        "verify_mode": args.verify_mode,
+        "budget_preset": args.budget_preset,
+        "reasoning_effort": reasoning_effort,
+        "max_tokens": int(args.max_tokens),
+        "temperature": float(args.temperature),
+        "seed": int(args.seed),
+        "target_arch": args.target_arch,
+        "allow_tf32": bool(args.allow_tf32),
+        "trajectories_jsonl": str(traj_path) if traj_path is not None else None,
+        "timestamp_utc": _utc_now_iso(),
+    }
+    if serving_stats is not None:
+        metadata["serving_stats"] = serving_stats
+
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "dataset_split": AGENTIC_EVAL_SPLIT,
         "is_eval_holdout": True,
-        "metadata": {
-            "model_label": model_label,
-            "model_id": args.model_id,
-            "model_revision": args.model_revision,
-            "adapter_path": args.adapter_path,
-            "merge_adapter": not args.no_merge_adapter,
-            "fast_decode": args.fast_decode,
-            "backend": args.backend,
-            "track": args.track,
-            "reasoning_effort": reasoning_effort,
-            "max_tokens": int(args.max_tokens),
-            "temperature": float(args.temperature),
-            "seed": int(args.seed),
-            "target_arch": args.target_arch,
-            "allow_tf32": bool(args.allow_tf32),
-            "trajectories_jsonl": str(traj_path) if traj_path is not None else None,
-            "timestamp_utc": _utc_now_iso(),
-        },
+        "metadata": metadata,
         "summary": summary,
         "episodes": episodes,
     }
+    if serving_stats is not None:
+        report["serving_stats"] = serving_stats
 
     if args.out_json:
         out_p = Path(args.out_json)
@@ -2218,13 +3638,16 @@ async def run_agentic_eval_async(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for agentic evaluation and offline Base-vs-Champion comparison."""
+    """CLI entrypoint for agentic evaluation and offline Base-vs-Champion / Multi-Arm comparison."""
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     args = parse_args(argv)
-    if args.compare_base_json or args.compare_champion_json:
+    if args.compare_arms:
+        _run_compare_arms_mode(args)
+        return 0
+    if args.compare or args.compare_base_json or args.compare_champion_json:
         _run_compare_mode(args)
         return 0
     report = asyncio.run(run_agentic_eval_async(args))

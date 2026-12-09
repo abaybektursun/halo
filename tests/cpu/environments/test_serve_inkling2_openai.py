@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import copy
 import json
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.request import Request, urlopen
 
 import pytest
 import torch
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, GPT2Config, GPT2LMHeadModel
 
 from halo.environments.environment_base import EnvironmentBase
 from halo.environments.episodes.episode_scoring import EpisodeGrade
@@ -21,10 +23,13 @@ from halo.environments.episodes.reasoning_effort import EpisodeEffort
 from halo.environments.rollout_config import RolloutConfig
 from halo.environments.rollouts.episode_loop import TurnGeneration, play_episode, step_context_from_generation
 from halo.rewards.samples import CUT_TOOL_CALLS_KEY
+from scripts.environments.inference.local_hf_generator import ThinkCapTransitionProcessor
 from scripts.environments.inference.serve_inkling2_openai import (
     INKLING2_EOS_TOKEN_IDS,
     InProcessInkling2ToolBackend,
     ParsedInkling2Turn,
+    SessionPrefixCache,
+    _parse_args,
     build_openai_app,
     canonicalize_messages_for_inkling2,
     parse_inkling2_turn,
@@ -632,6 +637,725 @@ def test_localhost_openai_http_server_endpoints() -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+# ---------------------------------------------------------------------------
+# 5. Micro-batching, SessionPrefixCache, Adapter Hot-Switching, Compile Fallback & CLI tests
+# ---------------------------------------------------------------------------
+
+
+class _VarLenPromptTokenizer:
+    """Mock tokenizer that encodes prompts to variable-length deterministic token sequences."""
+
+    def __init__(self) -> None:
+        self.eos_token_id = INKLING2_EOS_TOKEN_IDS[0]
+        self.pad_token_id = 999
+        self.unk_token_id = 0
+        self._str_to_id: dict[str, int] = {
+            "<|content_model_end_sampling|>": INKLING2_EOS_TOKEN_IDS[0],
+            "<|endoftext|>": INKLING2_EOS_TOKEN_IDS[1],
+            "<|end_message|>": 200010,
+            "<|message_model|>": 200011,
+            "<|content_text|>": 200012,
+        }
+        self._id_to_str: dict[int, str] = {v: k for k, v in self._str_to_id.items()}
+        self._next_id = 100
+
+    def _alloc(self, token: str) -> int:
+        if token not in self._str_to_id:
+            tid = self._next_id
+            self._next_id += 1
+            self._str_to_id[token] = tid
+            self._id_to_str[tid] = token
+        return self._str_to_id[token]
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        return self._str_to_id.get(token, self.unk_token_id)
+
+    def register_text(self, text: str) -> int:
+        return self._alloc(text)
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tokenize: bool = False,
+        add_generation_prompt: bool = True,
+        reasoning_effort: str | float | None = None,
+    ) -> str:
+        del tools, tokenize, add_generation_prompt, reasoning_effort
+        return " ".join(f"{m['role']}:{m.get('content', '')}" for m in messages)
+
+    def __call__(self, prompt: str, *, return_tensors: str = "pt", add_special_tokens: bool = False) -> dict[str, Any]:
+        del return_tensors, add_special_tokens
+        ids = [self._alloc(part) for part in prompt.split()]
+        return {
+            "input_ids": torch.tensor([ids], dtype=torch.long),
+            "attention_mask": torch.ones((1, len(ids)), dtype=torch.long),
+        }
+
+    def decode(self, token_ids: list[int], *, skip_special_tokens: bool = False) -> str:
+        del skip_special_tokens
+        return "".join(self._id_to_str.get(int(tid), f"<tok:{tid}>") for tid in token_ids)
+
+
+class _BatchedEchoMockModel:
+    """Mock model inspecting left-padded batches and emitting a distinct response per row's last prompt token."""
+
+    def __init__(self, tok: _VarLenPromptTokenizer, reply_by_last_tok: dict[int, list[int]]) -> None:
+        self.device = torch.device("cpu")
+        self._tok = tok
+        self._reply_by_last_tok = reply_by_last_tok
+        self.generate_calls: list[dict[str, Any]] = []
+
+    def generate(self, **kwargs: Any) -> torch.Tensor:
+        self.generate_calls.append(
+            {
+                "input_ids": kwargs["input_ids"].clone(),
+                "attention_mask": kwargs["attention_mask"].clone(),
+                "max_new_tokens": kwargs["max_new_tokens"],
+                "cache_implementation": kwargs.get("cache_implementation"),
+                "logits_processor": kwargs.get("logits_processor"),
+            }
+        )
+        input_ids: torch.Tensor = kwargs["input_ids"]
+        max_new = int(kwargs["max_new_tokens"])
+        batch_size = int(input_ids.shape[0])
+        pad_id = int(kwargs.get("pad_token_id", self._tok.pad_token_id))
+
+        rows: list[list[int]] = []
+        max_gen = 0
+        for i in range(batch_size):
+            last_tok = int(input_ids[i, -1].item())
+            gen = list(self._reply_by_last_tok[last_tok])[:max_new]
+            rows.append(gen)
+            max_gen = max(max_gen, len(gen))
+
+        gen_mat = torch.full((batch_size, max_gen), pad_id, dtype=torch.long, device=input_ids.device)
+        for i, gen in enumerate(rows):
+            if gen:
+                gen_mat[i, : len(gen)] = torch.tensor(gen, dtype=torch.long, device=input_ids.device)
+        return torch.cat([input_ids, gen_mat], dim=1)
+
+
+def test_micro_batch_coalesces_four_concurrent_threads_with_left_padding() -> None:
+    tok = _VarLenPromptTokenizer()
+    prompts = [
+        "a b",
+        "c d e f",
+        "g h i",
+        "j k l m n",
+    ]
+    reply_map: dict[int, list[int]] = {}
+    for idx, text in enumerate(prompts):
+        last_piece = text.split()[-1]
+        last_id = tok.register_text(last_piece)
+        body_id = tok.register_text(f"<|message_model|><|content_text|>resp_{idx}<|end_message|>")
+        reply_map[last_id] = [body_id, INKLING2_EOS_TOKEN_IDS[0]]
+
+    model = _BatchedEchoMockModel(tok, reply_map)
+    backend = InProcessInkling2ToolBackend(
+        model=model,
+        tokenizer=tok,
+        device="cpu",
+        max_batch_size=4,
+        batch_wait_ms=200.0,
+    )
+    barrier = threading.Barrier(4)
+
+    def _run_one(idx: int) -> tuple[ParsedInkling2Turn, dict[str, Any]]:
+        barrier.wait(timeout=2.0)
+        return backend.generate_turn([{"role": "user", "content": prompts[idx]}], max_tokens=16)
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(_run_one, i) for i in range(4)]
+            results = [f.result(timeout=5.0) for f in futs]
+
+        assert len(model.generate_calls) == 1
+        call = model.generate_calls[0]
+        assert call["input_ids"].shape == (4, 5)
+        assert call["attention_mask"].shape == (4, 5)
+
+        # Verify left-padding alignment (leading 0s in attention_mask match pad_token_id in input_ids).
+        for row_i in range(4):
+            mask_row = call["attention_mask"][row_i].tolist()
+            ids_row = call["input_ids"][row_i].tolist()
+            first_one = mask_row.index(1)
+            assert all(m == 0 for m in mask_row[:first_one])
+            assert all(m == 1 for m in mask_row[first_one:])
+            assert all(tid == tok.pad_token_id for tid in ids_row[:first_one])
+
+        for idx, (parsed, meta) in enumerate(results):
+            assert parsed.content == f"resp_{idx}"
+            assert parsed.finish_reason == "stop"
+            assert meta["metrics"]["batch_size"] == 4
+            assert meta["metrics"]["compile_decode_mode"] == "none"
+
+        stats = backend.get_stats()
+        assert stats["total_requests"] == 4
+        assert stats["total_batches"] == 1
+        assert stats["avg_batch_size"] == 4.0
+        assert stats["max_batch_size_observed"] == 4
+    finally:
+        backend.close()
+
+
+def test_micro_batch_coalesces_concurrent_async_coroutines_with_per_row_max_tokens() -> None:
+    tok = _VarLenPromptTokenizer()
+    prompts = ["alpha", "beta gamma", "delta epsilon zeta", "eta"]
+    reply_map: dict[int, list[int]] = {}
+    for idx, text in enumerate(prompts):
+        rendered = tok.apply_chat_template([{"role": "user", "content": text}])
+        last_id = int(tok(rendered)["input_ids"][0, -1].item())
+        t1 = tok.register_text(f"<|message_model|><|content_text|>out_{idx}")
+        t2 = tok.register_text("_tail<|end_message|>")
+        reply_map[last_id] = [t1, t2, INKLING2_EOS_TOKEN_IDS[0]]
+
+    model = _BatchedEchoMockModel(tok, reply_map)
+    backend = InProcessInkling2ToolBackend(
+        model=model,
+        tokenizer=tok,
+        device="cpu",
+        max_batch_size=4,
+        batch_wait_ms=150.0,
+    )
+
+    async def _run_all() -> list[tuple[ParsedInkling2Turn, dict[str, Any]]]:
+        return await asyncio.gather(
+            backend.generate_turn_async([{"role": "user", "content": prompts[0]}], max_tokens=1),
+            backend.generate_turn_async([{"role": "user", "content": prompts[1]}], max_tokens=8),
+            backend.generate_turn_async([{"role": "user", "content": prompts[2]}], max_tokens=8),
+            backend.generate_turn_async([{"role": "user", "content": prompts[3]}], max_tokens=8),
+        )
+
+    try:
+        results = asyncio.run(_run_all())
+        assert len(model.generate_calls) == 1
+        assert model.generate_calls[0]["max_new_tokens"] == 8
+
+        # Row 0 had max_tokens=1 -> truncated cleanly to 1 token with finish_reason="length".
+        assert results[0][0].content == "out_0"
+        assert results[0][0].finish_reason == "length"
+        assert results[0][1]["completion_tokens"] == 1
+
+        # Rows 1..3 had max_tokens=8 -> full completion + EOS stop.
+        for idx in (1, 2, 3):
+            assert results[idx][0].content == f"out_{idx}_tail"
+            assert results[idx][0].finish_reason == "stop"
+            assert results[idx][1]["metrics"]["batch_size"] == 4
+    finally:
+        backend.close()
+
+
+class _FakeInklingCacheLayer:
+    def __init__(self, seq_len: int) -> None:
+        self.keys = torch.arange(seq_len, dtype=torch.float32).view(1, 1, seq_len, 1)
+        self.values = self.keys * 2.0
+        self.conv_states = {0: torch.full((1, 4, 4), float(seq_len))}
+        self.recurrent_states = {0: None}
+        self.is_conv_states_initialized = {0: True}
+
+
+class _FakeInklingCache:
+    """Minimal cache mimicking Inkling-2 ``DynamicCache`` with KV tensors and ``conv_states``."""
+
+    def __init__(self, seq_len: int) -> None:
+        self.layers = [_FakeInklingCacheLayer(seq_len)]
+
+    def get_seq_length(self) -> int:
+        return int(self.layers[0].keys.shape[2])
+
+
+class _PrefixCacheMockModel:
+    """Mock model returning ``_FakeInklingCache`` and verifying cached prefix reuse without mutation."""
+
+    def __init__(self, tok: _VarLenPromptTokenizer, reply_texts: list[str]) -> None:
+        self.device = torch.device("cpu")
+        self._tok = tok
+        self._replies = [[tok.register_text(txt), INKLING2_EOS_TOKEN_IDS[0]] for txt in reply_texts]
+        self.calls: list[dict[str, Any]] = []
+
+    def generate(self, **kwargs: Any) -> Any:
+        pkv = kwargs.get("past_key_values") or kwargs.get("cache")
+        received_len = pkv.get_seq_length() if pkv is not None else 0
+        # Deliberately mutate incoming cache tensors to prove SessionPrefixCache cloned its snapshot safely.
+        if pkv is not None:
+            pkv.layers[0].keys.zero_()
+            pkv.layers[0].conv_states[0].zero_()
+
+        self.calls.append(
+            {
+                "input_len": int(kwargs["input_ids"].shape[1]),
+                "had_cache": pkv is not None,
+                "received_cache_len": received_len,
+                "cache_implementation": kwargs.get("cache_implementation"),
+                "return_dict_in_generate": kwargs.get("return_dict_in_generate"),
+            }
+        )
+        input_ids: torch.Tensor = kwargs["input_ids"]
+        gen = self._replies.pop(0)
+        gen_t = torch.tensor([gen], dtype=torch.long, device=input_ids.device)
+        seq = torch.cat([input_ids, gen_t], dim=1)
+        # Match HF generate semantics: cache holds seq_len - 1 tokens (prompt + generated[:-1]).
+        out_cache = _FakeInklingCache(int(seq.shape[1]) - 1)
+        if kwargs.get("return_dict_in_generate"):
+            return SimpleNamespace(sequences=seq, past_key_values=out_cache)
+        return seq
+
+
+def test_session_prefix_cache_hit_miss_compaction_and_immutability() -> None:
+    tok = _VarLenPromptTokenizer()
+    replies = [
+        "<|message_model|><|content_text|>t0<|end_message|>",
+        "<|message_model|><|content_text|>t1<|end_message|>",
+        "<|message_model|><|content_text|>t2<|end_message|>",
+        "<|message_model|><|content_text|>t3<|end_message|>",
+    ]
+    model = _PrefixCacheMockModel(tok, replies)
+    backend = InProcessInkling2ToolBackend(
+        model=model,
+        tokenizer=tok,
+        device="cpu",
+        enable_prefix_cache=True,
+    )
+
+    # Turn 0: cold miss, populates cache with prompt + first generated token (prompt_len + 1 = 3).
+    p0, m0 = backend.generate_turn([{"role": "user", "content": "one two"}], session_id="ep-1")
+    assert p0.content == "t0"
+    assert m0["metrics"]["prefix_cache_hit"] is False
+    assert m0["metrics"]["prefix_tokens_reused"] == 0
+    assert model.calls[0]["had_cache"] is False
+    assert model.calls[0]["cache_implementation"] == "dynamic"
+
+    # Turn 1: append-only growth extending exact Turn 0 cached prefix (prompt + t0 token + new user turn).
+    p1, m1 = backend.generate_turn(
+        [
+            {"role": "user", "content": "one two"},
+            {"role": "assistant", "content": "t0"},
+        ],
+        session_id="ep-1",
+    )
+    # Note: _VarLenPromptTokenizer encodes Turn 0 prompt as ["user:one", "two"] (2 tokens),
+    # and Turn 0 generated [tok("...t0..."), EOS]; to ensure exact token prefix match on Turn 1,
+    # also test exact prefix extension below via direct message alignment!
+    assert p1.content == "t1"
+
+    # Now drive exact append-only token match using matching prefix tokens:
+    backend.clear_session_cache()
+    model2 = _PrefixCacheMockModel(tok, replies)
+    # Override apply_chat_template to emit space-separated tokens matching exact append-only growth.
+    backend2 = InProcessInkling2ToolBackend(
+        model=model2,
+        tokenizer=tok,
+        device="cpu",
+        enable_prefix_cache=True,
+    )
+    # Turn 0: 3 prompt tokens -> generates 2 tokens ([body, EOS]) -> cache stores first 4 tokens.
+    # For a clean append-only test, make model cache exactly prompt_len tokens (3) and check Turn 1 (5 tokens).
+    orig_gen = model2.generate
+
+    def _prompt_len_cache_gen(**kwargs: Any) -> Any:
+        res = orig_gen(**kwargs)
+        prompt_len = int(kwargs["input_ids"].shape[1])
+        return SimpleNamespace(sequences=res.sequences, past_key_values=_FakeInklingCache(prompt_len))
+
+    model2.generate = _prompt_len_cache_gen  # type: ignore[method-assign]
+
+    _, meta0 = backend2.generate_turn([{"role": "user", "content": "alpha beta"}], session_id="sess-1")
+    assert meta0["metrics"]["prefix_cache_hit"] is False
+    assert meta0["metrics"]["prefix_tokens_reused"] == 0
+    assert model2.calls[0]["had_cache"] is False
+
+    # Turn 1 appends a second message -> prompt starts with exact Turn 0 prompt tokens -> HIT!
+    _, meta1 = backend2.generate_turn(
+        [
+            {"role": "user", "content": "alpha beta"},
+            {"role": "user", "content": "gamma delta"},
+        ],
+        session_id="sess-1",
+    )
+    assert meta1["metrics"]["prefix_cache_hit"] is True
+    assert meta1["metrics"]["prefix_tokens_reused"] == 2
+    assert model2.calls[1]["had_cache"] is True
+    assert model2.calls[1]["received_cache_len"] == 2
+    assert model2.calls[1]["cache_implementation"] is None
+
+    # Turn 2 compacts/rewrites history (prefix changed) -> MISS + clean cache refresh!
+    _, meta2 = backend2.generate_turn(
+        [{"role": "user", "content": "compacted summary"}],
+        session_id="sess-1",
+    )
+    assert meta2["metrics"]["prefix_cache_hit"] is False
+    assert meta2["metrics"]["prefix_tokens_reused"] == 0
+    assert model2.calls[2]["had_cache"] is False
+    assert model2.calls[2]["cache_implementation"] == "dynamic"
+
+    # Turn 3 extends Turn 2's compacted history -> HIT again!
+    _, meta3 = backend2.generate_turn(
+        [
+            {"role": "user", "content": "compacted summary"},
+            {"role": "user", "content": "next step"},
+        ],
+        session_id="sess-1",
+    )
+    assert meta3["metrics"]["prefix_cache_hit"] is True
+    assert meta3["metrics"]["prefix_tokens_reused"] == 2
+
+    stats = backend2.get_stats()
+    assert stats["prefix_cache_hits"] == 2
+    assert stats["prefix_cache_misses"] == 2
+    assert stats["prefix_tokens_reused"] == 4
+    assert stats["prefix_cache_sessions"] == 1
+
+
+def test_session_prefix_cache_real_gpt2_exact_continuation() -> None:
+    """Verify SessionPrefixCache continuation matches fresh prefill bit-for-bit on a real HF CausalLM."""
+    torch.manual_seed(0)
+    cfg = GPT2Config(vocab_size=128, n_embd=32, n_layer=2, n_head=2, bos_token_id=1, eos_token_id=2)
+    hf_model = GPT2LMHeadModel(cfg).eval()
+
+    class _IntTokenizer:
+        eos_token_id = 2
+        pad_token_id = 0
+        unk_token_id = 3
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            tools: Any = None,
+            tokenize: bool = False,
+            add_generation_prompt: bool = True,
+            reasoning_effort: Any = None,
+        ) -> str:
+            del tools, tokenize, add_generation_prompt, reasoning_effort
+            return " ".join(str(m["content"]) for m in messages)
+
+        def __call__(self, prompt: str, *, return_tensors: str = "pt", add_special_tokens: bool = False) -> dict[str, Any]:
+            del return_tensors, add_special_tokens
+            ids = [int(tok) for tok in prompt.split()]
+            return {"input_ids": torch.tensor([ids], dtype=torch.long), "attention_mask": torch.ones((1, len(ids)), dtype=torch.long)}
+
+        def decode(self, token_ids: list[int], *, skip_special_tokens: bool = False) -> str:
+            del skip_special_tokens
+            return " ".join(str(t) for t in token_ids)
+
+    tok = _IntTokenizer()
+    cached_backend = InProcessInkling2ToolBackend(
+        model=hf_model,
+        tokenizer=tok,
+        device="cpu",
+        enable_prefix_cache=True,
+    )
+    fresh_backend = InProcessInkling2ToolBackend(
+        model=hf_model,
+        tokenizer=tok,
+        device="cpu",
+        enable_prefix_cache=False,
+    )
+
+    _, m0 = cached_backend.generate_turn([{"role": "user", "content": "10 11 12 13"}], max_tokens=3, session_id="gpt2")
+    assert m0["metrics"]["prefix_cache_hit"] is False
+    turn0_gen = " ".join(str(t) for t in m0["generated_token_ids"])
+
+    # Turn 1 appends Turn 0's generated tokens + new user tokens "20 21".
+    turn1_msgs = [
+        {"role": "user", "content": "10 11 12 13"},
+        {"role": "assistant", "content": turn0_gen},
+        {"role": "user", "content": "20 21"},
+    ]
+    _, m1_cached = cached_backend.generate_turn(turn1_msgs, max_tokens=4, session_id="gpt2")
+    _, m1_fresh = fresh_backend.generate_turn(turn1_msgs, max_tokens=4)
+
+    assert m1_cached["metrics"]["prefix_cache_hit"] is True
+    assert m1_cached["metrics"]["prefix_tokens_reused"] == 4 + len(m0["generated_token_ids"]) - 1
+    assert m1_cached["generated_token_ids"] == m1_fresh["generated_token_ids"]
+
+
+def test_session_prefix_cache_lru_eviction_and_clear() -> None:
+    cache = SessionPrefixCache(max_sessions=2)
+    cache.put("s1", [1, 2], _FakeInklingCache(2))
+    cache.put("s2", [3, 4], _FakeInklingCache(2))
+    assert cache.size == 2
+
+    # Touch s1 so s2 becomes LRU, and verify mutating returned clone never corrupts stored KV or conv_states.
+    hit = cache.get_matching_prefix("s1", [1, 2, 99])
+    assert hit is not None
+    cloned_cache, reused = hit
+    assert reused == 2
+    cloned_cache.layers[0].keys.zero_()
+    cloned_cache.layers[0].conv_states[0].zero_()
+    hit_again = cache.get_matching_prefix("s1", [1, 2, 99])
+    assert hit_again is not None
+    assert float(hit_again[0].layers[0].keys.sum().item()) > 0.0
+    assert float(hit_again[0].layers[0].conv_states[0].sum().item()) > 0.0
+
+    # Inserting s3 must evict s2 (LRU), keeping s1 and s3.
+    cache.put("s3", [5, 6], _FakeInklingCache(2))
+    assert cache.size == 2
+    assert cache.evictions == 1
+    assert cache.get_matching_prefix("s2", [3, 4, 99]) is None
+    assert cache.get_matching_prefix("s1", [1, 2, 100]) is not None
+    assert cache.get_matching_prefix("s3", [5, 6, 100]) is not None
+
+    assert cache.clear("s1") == 1
+    assert cache.clear("s1") == 0
+    assert cache.size == 1
+    assert cache.clear() == 1
+    assert cache.size == 0
+
+
+def test_switch_adapter_clears_prefix_cache_and_updates_active_adapter() -> None:
+    class _MockPeftModel:
+        def __init__(self) -> None:
+            self.device = torch.device("cpu")
+            self.peft_config: dict[str, Any] = {}
+            self.events: list[tuple[str, Any]] = []
+
+        def unmerge_adapter(self) -> None:
+            self.events.append(("unmerge", None))
+
+        def enable_adapter_layers(self) -> None:
+            self.events.append(("enable", None))
+
+        def disable_adapter_layers(self) -> None:
+            self.events.append(("disable", None))
+
+        def load_adapter(self, path: str, adapter_name: str = "default") -> None:
+            assert "." not in adapter_name
+            self.peft_config[adapter_name] = {"path": path}
+            self.events.append(("load", (path, adapter_name)))
+
+        def set_adapter(self, adapter_name: str) -> None:
+            self.events.append(("set", adapter_name))
+
+        def merge_adapter(self) -> None:
+            self.events.append(("merge", None))
+
+        def generate(self, **kwargs: Any) -> Any:
+            inp = kwargs["input_ids"]
+            gen = torch.tensor([[INKLING2_EOS_TOKEN_IDS[0]]], dtype=torch.long)
+            seq = torch.cat([inp, gen], dim=1)
+            return SimpleNamespace(sequences=seq, past_key_values=_FakeInklingCache(int(inp.shape[1])))
+
+    tok = _VarLenPromptTokenizer()
+    model = _MockPeftModel()
+    backend = InProcessInkling2ToolBackend(
+        model=model,
+        tokenizer=tok,
+        device="cpu",
+        merge_adapter=True,
+        enable_prefix_cache=True,
+    )
+
+    backend.generate_turn([{"role": "user", "content": "hello world"}], session_id="s-adapter")
+    assert backend.get_stats()["prefix_cache_sessions"] == 1
+
+    res1 = backend.switch_adapter("/tmp/ckpt.v1/lora_a")
+    assert res1["previous_adapter"] is None
+    assert res1["active_adapter"] == "/tmp/ckpt.v1/lora_a"
+    assert res1["cleared_sessions"] == 1
+    assert res1["method"] == "peft_adapter_swap"
+    assert backend.active_adapter == "/tmp/ckpt.v1/lora_a"
+    assert backend.served_model_name == "/tmp/ckpt.v1/lora_a"
+    assert backend.get_stats()["prefix_cache_sessions"] == 0
+    assert any(ev[0] == "load" and ev[1][0] == "/tmp/ckpt.v1/lora_a" for ev in model.events)
+    assert ("merge", None) in model.events
+
+    # Switching back to None restores base weights and disables adapter layers.
+    res2 = backend.switch_adapter(None)
+    assert res2["previous_adapter"] == "/tmp/ckpt.v1/lora_a"
+    assert res2["active_adapter"] is None
+    assert res2["method"] == "peft_disable_adapter"
+    assert ("disable", None) in model.events
+    assert backend.get_stats()["adapter_switches"] == 2
+
+
+def test_compile_decode_fallback_on_cpu_and_runtime_error() -> None:
+    reply_raw = "<|message_model|><|content_text|>Fallback works.<|end_message|><|content_model_end_sampling|>"
+    tok = _TinyMockTokenizer([reply_raw, reply_raw])
+    model = _TinyMockModel(tok.encoded_responses)
+
+    # 1. Non-CUDA CPU backend gracefully falls back to eager DynamicCache.
+    backend = InProcessInkling2ToolBackend(
+        model=model,
+        tokenizer=tok,
+        device="cpu",
+        compile_decode_mode="reduce-overhead",
+        max_cache_len=4096,
+    )
+    parsed, meta = backend.generate_turn([{"role": "user", "content": "hi"}], max_tokens=16)
+    assert parsed.content == "Fallback works."
+    assert meta["metrics"]["compile_decode_mode"] == "none"
+    assert model.generate_calls[0]["cache_implementation"] == "dynamic"
+    assert "compile_config" not in model.generate_calls[0]
+    assert backend.get_stats()["compile_fallbacks"] == 1
+
+    # 2. Runtime compile/StaticCache error automatically retries with eager DynamicCache.
+    class _FailStaticModel:
+        def __init__(self, scripted: list[int]) -> None:
+            self.device = torch.device("cpu")
+            self._scripted = scripted
+            self.attempts: list[dict[str, Any]] = []
+
+        def generate(self, **kwargs: Any) -> torch.Tensor:
+            self.attempts.append(
+                {
+                    "cache_implementation": kwargs.get("cache_implementation"),
+                    "has_compile_config": "compile_config" in kwargs,
+                }
+            )
+            if kwargs.get("cache_implementation") == "static":
+                raise RuntimeError("mock torch.compile failure")
+            inp = kwargs["input_ids"]
+            gen = torch.tensor([self._scripted], dtype=torch.long)
+            return torch.cat([inp, gen], dim=1)
+
+    fail_model = _FailStaticModel(tok.encoded_responses[0])
+    backend2 = InProcessInkling2ToolBackend(
+        model=fail_model,
+        tokenizer=tok,
+        device="cpu",
+        compile_decode_mode="default",
+        max_cache_len=4096,
+    )
+    backend2._can_use_compiled_decode = lambda *_a, **_kw: True  # type: ignore[method-assign]
+    parsed2, meta2 = backend2.generate_turn([{"role": "user", "content": "hi"}], max_tokens=16)
+    assert parsed2.content == "Fallback works."
+    assert meta2["metrics"]["compile_decode_mode"] == "none"
+    assert fail_model.attempts == [
+        {"cache_implementation": "static", "has_compile_config": True},
+        {"cache_implementation": "dynamic", "has_compile_config": False},
+    ]
+    assert backend2.get_stats()["compile_fallbacks"] == 1
+
+
+def test_http_switch_adapter_stats_and_session_id_endpoints() -> None:
+    tok = _VarLenPromptTokenizer()
+    replies = [
+        "<|message_model|><|content_text|>first<|end_message|>",
+        "<|message_model|><|content_text|>second<|end_message|>",
+    ]
+    model = _PrefixCacheMockModel(tok, replies)
+    orig_gen = model.generate
+
+    def _prompt_cache_gen(**kwargs: Any) -> Any:
+        res = orig_gen(**kwargs)
+        return SimpleNamespace(sequences=res.sequences, past_key_values=_FakeInklingCache(int(kwargs["input_ids"].shape[1])))
+
+    model.generate = _prompt_cache_gen  # type: ignore[method-assign]
+    backend = InProcessInkling2ToolBackend(
+        model=model,
+        tokenizer=tok,
+        device="cpu",
+        enable_prefix_cache=True,
+    )
+    server = build_openai_app(backend, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        status, r0 = _http_json(
+            f"{base}/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "one two"}],
+                "max_tokens": 16,
+                "extra_body": {"session_id": "http-sess"},
+            },
+        )
+        assert status == 200
+        assert r0["choices"][0]["message"]["content"] == "first"
+        assert r0["metrics"]["prefix_cache_hit"] is False
+
+        status, r1 = _http_json(
+            f"{base}/v1/chat/completions",
+            {
+                "messages": [
+                    {"role": "user", "content": "one two"},
+                    {"role": "user", "content": "three"},
+                ],
+                "max_tokens": 16,
+                "session_id": "http-sess",
+            },
+        )
+        assert status == 200
+        assert r1["choices"][0]["message"]["content"] == "second"
+        assert r1["metrics"]["prefix_cache_hit"] is True
+        assert r1["metrics"]["prefix_tokens_reused"] == 2
+
+        status, stats = _http_json(f"{base}/v1/stats")
+        assert status == 200
+        assert stats["total_requests"] == 2
+        assert stats["prefix_cache_hits"] == 1
+        assert stats["prefix_cache_sessions"] == 1
+
+        status, sw = _http_json(f"{base}/v1/switch_adapter", {"adapter_path": "lora_hot_v2"})
+        assert status == 200
+        assert sw["status"] == "ok"
+        assert sw["active_adapter"] == "lora_hot_v2"
+        assert sw["cleared_sessions"] == 1
+
+        status, stats_after = _http_json(f"{base}/v1/stats")
+        assert status == 200
+        assert stats_after["active_adapter"] == "lora_hot_v2"
+        assert stats_after["prefix_cache_sessions"] == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_think_cap_tokens_wires_logits_processor() -> None:
+    tok = _VarLenPromptTokenizer()
+    rendered = tok.apply_chat_template([{"role": "user", "content": "hello"}])
+    last_id = int(tok(rendered)["input_ids"][0, -1].item())
+    body_id = tok.register_text("<|message_model|><|content_text|>done<|end_message|>")
+    model = _BatchedEchoMockModel(tok, {last_id: [body_id, INKLING2_EOS_TOKEN_IDS[0]]})
+    backend = InProcessInkling2ToolBackend(
+        model=model,
+        tokenizer=tok,
+        device="cpu",
+        think_cap_tokens=8,
+    )
+    parsed, _ = backend.generate_turn([{"role": "user", "content": "hello"}], max_tokens=32)
+    assert parsed.content == "done"
+    procs = model.generate_calls[0]["logits_processor"]
+    assert any(isinstance(p, ThinkCapTransitionProcessor) for p in procs)
+
+
+def test_cli_parse_args_fast_serving_flags() -> None:
+    defaults = _parse_args([])
+    assert defaults.compile_decode_mode == "none"
+    assert defaults.max_cache_len == 8192
+    assert defaults.max_batch_size == 1
+    assert defaults.batch_wait_ms == 25.0
+    assert defaults.enable_prefix_cache is False
+    assert defaults.think_cap_tokens is None
+
+    parsed = _parse_args(
+        [
+            "--compile-decode-mode",
+            "reduce-overhead",
+            "--max-cache-len",
+            "16384",
+            "--max-batch-size",
+            "8",
+            "--batch-wait-ms",
+            "15.5",
+            "--enable-prefix-cache",
+            "--think-cap-tokens",
+            "512",
+        ]
+    )
+    assert parsed.compile_decode_mode == "reduce-overhead"
+    assert parsed.max_cache_len == 16384
+    assert parsed.max_batch_size == 8
+    assert parsed.batch_wait_ms == 15.5
+    assert parsed.enable_prefix_cache is True
+    assert parsed.think_cap_tokens == 512
 
 
 if __name__ == "__main__":

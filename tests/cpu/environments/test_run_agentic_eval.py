@@ -16,6 +16,7 @@ from halo.environments.episodes.messages import Message, Trajectory
 from halo.environments.episodes.reasoning_effort import bind_episode_effort
 from halo.environments.rollout_config import RolloutConfig
 from halo.environments.rollouts.episode_loop import TurnGeneration, play_episode
+from halo.environments.tasks.kernelforge.search_space import HARDWARE_SPECS
 from halo.environments.tasks.kernelforge.trajectory_dataset import (
     EVAL_HOLDOUT_SPLITS,
     AnnotatedTrajectoryRecord,
@@ -23,6 +24,7 @@ from halo.environments.tasks.kernelforge.trajectory_dataset import (
 )
 from halo.environments.tools.accounting import TOTAL_TOOL_CALLS_KEY
 from halo.inference.response import FINISH_REASON_LENGTH
+from scripts.environments.evaluation import gpu_repo_eval_suite as gr_mod
 from scripts.environments.evaluation import run_agentic_eval as runner_mod
 from scripts.environments.evaluation.agentic_eval_suite import (
     SeededSweEnvironment,
@@ -854,6 +856,343 @@ def test_runner_halo_conventions() -> None:
             assert not (node.value.startswith("halo/") and node.value.endswith(".py")), (
                 f"Forbidden halo path literal: {node.value!r}"
             )
+
+
+def test_phase1_serving_flags_and_stats_recording(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Phase 1 serving optimization flags are forwarded and backend.get_stats() is recorded."""
+    args_default = parse_args([])
+    assert args_default.compile_decode_mode == "none"
+    assert args_default.max_cache_len == 8192
+    assert args_default.max_batch_size == 1
+    assert args_default.batch_wait_ms == pytest.approx(25.0)
+    assert args_default.enable_prefix_cache is False
+    assert args_default.think_cap_tokens is None
+    assert args_default.topology == "single"
+    assert args_default.num_islands == 4
+    assert args_default.sync_interval_turns == 3
+    assert args_default.toolset_profile == "v2_long_horizon"
+    assert args_default.verify_mode == "tiered"
+    assert args_default.lh_max_turns == 12
+    assert args_default.budget_preset == "none"
+    assert args_default.architect_budget == 2
+    assert args_default.gpu_repo_max_turns == 12
+
+    seen: dict[str, Any] = {"init": None, "session_ids": []}
+
+    class _FakeOptimizedBackend:
+        def __init__(self, model_id: str, **kwargs: Any) -> None:
+            seen["init"] = (model_id, kwargs)
+
+        async def request_turn(
+            self,
+            messages: list[dict[str, Any]],
+            config: RolloutConfig,
+            effort: Any = None,
+            *,
+            tools: list[dict[str, Any]] | None = None,
+            session_id: str | None = None,
+        ) -> TurnGeneration:
+            seen["session_ids"].append(session_id)
+            return TurnGeneration(
+                text="Done.",
+                tool_calls=[],
+                reasoning="Checked.",
+                tokens=6,
+                finish_reason="stop",
+                prompt_token_ids=[1, 2, 3],
+            )
+
+        def get_stats(self) -> dict[str, Any]:
+            return {
+                "total_requests": 1,
+                "total_batches": 1,
+                "avg_batch_size": 1.0,
+                "max_batch_size_observed": 1,
+                "avg_decode_tok_s": 95.5,
+                "prefix_cache_enabled": True,
+                "prefix_cache_hit_rate": 0.5,
+                "prefix_tokens_reused": 128,
+                "compile_decode_mode": "reduce-overhead",
+                "compile_fallbacks": 0,
+            }
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(runner_mod, "_load_inprocess_backend_cls", lambda: _FakeOptimizedBackend)
+    out_json = tmp_path / "opt_serving.json"
+    out_md = tmp_path / "opt_serving.md"
+    rc = main(
+        [
+            "--track",
+            "swe",
+            "--backend",
+            "inprocess",
+            "--swe-buckets",
+            "python_debug",
+            "--swe-limit",
+            "1",
+            "--compile-decode-mode",
+            "reduce-overhead",
+            "--max-cache-len",
+            "4096",
+            "--max-batch-size",
+            "4",
+            "--batch-wait-ms",
+            "12.5",
+            "--enable-prefix-cache",
+            "--think-cap-tokens",
+            "512",
+            "--out-json",
+            str(out_json),
+            "--out-md",
+            str(out_md),
+        ]
+    )
+    assert rc == 0
+    _, init_kwargs = seen["init"]
+    assert init_kwargs["compile_decode_mode"] == "reduce-overhead"
+    assert init_kwargs["max_cache_len"] == 4096
+    assert init_kwargs["max_batch_size"] == 4
+    assert init_kwargs["batch_wait_ms"] == pytest.approx(12.5)
+    assert init_kwargs["enable_prefix_cache"] is True
+    assert init_kwargs["think_cap_tokens"] == 512
+    assert seen["session_ids"] and seen["session_ids"][0].startswith("swe:")
+
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    assert report["serving_stats"]["avg_decode_tok_s"] == pytest.approx(95.5)
+    assert report["metadata"]["serving_stats"]["compile_decode_mode"] == "reduce-overhead"
+    md = out_md.read_text(encoding="utf-8")
+    assert "## Serving Telemetry" in md
+    assert "95.50 tok/s" in md
+
+
+def test_cli_dry_run_kernelforge_lh_single_islands_and_compare_arms(tmp_path: Path) -> None:
+    """End-to-end dry-run tests for kernelforge_lh (single & islands) and --compare-arms."""
+    single_json = tmp_path / "lh_single.json"
+    single_md = tmp_path / "lh_single.md"
+    single_traj = tmp_path / "lh_single_trajectories.jsonl"
+
+    rc_single = main(
+        [
+            "--track",
+            "kernelforge_lh",
+            "--topology",
+            "single",
+            "--arm",
+            "M2_single_ft",
+            "--backend",
+            "dry-run",
+            "--lh-task-ids",
+            "inkling2_topk_router,divergences_reverse_kl",
+            "--budget-preset",
+            "fast",
+            "--out-json",
+            str(single_json),
+            "--out-md",
+            str(single_md),
+        ]
+    )
+    assert rc_single == 0
+    assert single_json.is_file()
+    assert single_md.is_file()
+    assert single_traj.is_file()
+
+    rep_single = json.loads(single_json.read_text(encoding="utf-8"))
+    assert rep_single["dataset_split"] == "eval_holdout"
+    assert rep_single["is_eval_holdout"] is True
+    assert len(rep_single["episodes"]) == 2
+    for ep in rep_single["episodes"]:
+        assert ep["track"] == "kernelforge_lh"
+        assert ep["dataset_split"] == "eval_holdout"
+        assert ep["is_eval_holdout"] is True
+        assert ep["passed"] is True
+        assert ep["first_pass_speedup"] > 1.0
+        assert ep["best_profiled_speedup"] > ep["first_pass_speedup"]
+        assert ep["submitted_speedup"] == pytest.approx(ep["best_profiled_speedup"], abs=1e-4)
+        assert ep["r0_to_best_gain"] > 0.3
+        assert ep["anytime_auc"] > 0.0
+        assert ep["budget_used"]["profiles_used"] >= 2
+        annotated = AnnotatedTrajectoryRecord.from_dict(ep)
+        assert is_record_eval_holdout(annotated) is True
+
+    single_traj_rows = [json.loads(line) for line in single_traj.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(single_traj_rows) == 2
+    assert all(r["is_eval_holdout"] is True and r["dataset_split"] == "eval_holdout" for r in single_traj_rows)
+    assert "## Long-Horizon KernelForge Performance" in single_md.read_text(encoding="utf-8")
+
+    # Parallel islands topology (2 islands, sync barrier at turn 3).
+    islands_json = tmp_path / "lh_islands.json"
+    islands_md = tmp_path / "lh_islands.md"
+    islands_traj = tmp_path / "lh_islands_trajectories.jsonl"
+
+    rc_islands = main(
+        [
+            "--track",
+            "kernelforge_lh",
+            "--topology",
+            "islands",
+            "--arm",
+            "M5_multi_frontier_ft",
+            "--num-islands",
+            "2",
+            "--sync-interval-turns",
+            "3",
+            "--backend",
+            "dry-run",
+            "--lh-task-ids",
+            "inkling2_topk_router,divergences_reverse_kl",
+            "--budget-preset",
+            "long_horizon",
+            "--out-json",
+            str(islands_json),
+            "--out-md",
+            str(islands_md),
+        ]
+    )
+    assert rc_islands == 0
+    assert islands_json.is_file()
+    assert islands_md.is_file()
+    assert islands_traj.is_file()
+
+    rep_islands = json.loads(islands_json.read_text(encoding="utf-8"))
+    assert len(rep_islands["episodes"]) == 2
+    for ep in rep_islands["episodes"]:
+        assert ep["topology"] == "parallel_islands"
+        assert ep["passed"] is True
+        assert len(ep["island_results"]) == 2
+        assert len(ep["crossover_rounds"]) >= 1
+        # Island 1 achieves higher speedup than Island 0 (1.72x vs 1.60x) and wins the shared ledger.
+        assert ep["winning_island_id"] == "island_1"
+        assert ep["best_profiled_speedup"] > 1.65
+        assert ep["dataset_split"] == "eval_holdout"
+        assert ep["is_eval_holdout"] is True
+
+    # Offline --compare-arms across the two dry-run JSON reports.
+    cmp_arms_json = tmp_path / "compare_arms.json"
+    cmp_arms_md = tmp_path / "compare_arms.md"
+    rc_cmp = main(
+        [
+            "--compare-arms",
+            str(single_json),
+            str(islands_json),
+            "--compare-baseline-arm",
+            "M2_single_ft",
+            "--compare-out-json",
+            str(cmp_arms_json),
+            "--compare-out-md",
+            str(cmp_arms_md),
+        ]
+    )
+    assert rc_cmp == 0
+    assert cmp_arms_json.is_file()
+    assert cmp_arms_md.is_file()
+
+    cmp_data = json.loads(cmp_arms_json.read_text(encoding="utf-8"))
+    assert cmp_data["baseline_arm"] == "M2_single_ft"
+    assert set(cmp_data["arms"].keys()) == {"M2_single_ft", "M5_multi_frontier_ft"}
+    assert "M5_multi_frontier_ft" in cmp_data["pairwise_vs_baseline"]
+    assert cmp_data["pairwise_vs_baseline"]["M5_multi_frontier_ft"]["matched_tasks"] == 2
+    assert cmp_data["arms"]["M5_multi_frontier_ft"]["effective_geomean_speedup_all"] > (
+        cmp_data["arms"]["M2_single_ft"]["effective_geomean_speedup_all"]
+    )
+    cmp_md_text = cmp_arms_md.read_text(encoding="utf-8")
+    assert "# Multi-Agent Arm Comparison" in cmp_md_text
+    assert "`M2_single_ft`" in cmp_md_text
+    assert "`M5_multi_frontier_ft`" in cmp_md_text
+    assert "EffGM(all)" in cmp_md_text
+
+
+def test_cli_dry_run_gpu_repo_track(tmp_path: Path) -> None:
+    """End-to-end dry-run test for Track 2 GPU Repo Eval through real pristine-overlay CPU grading."""
+    out_json = tmp_path / "gpu_repo_dry.json"
+    out_md = tmp_path / "gpu_repo_dry.md"
+    out_traj = tmp_path / "gpu_repo_dry_trajectories.jsonl"
+
+    rc = main(
+        [
+            "--track",
+            "gpu_repo",
+            "--backend",
+            "dry-run",
+            "--gpu-repo-task-ids",
+            "repo_glu_softcap_packed",
+            "--gpu-repo-ids",
+            "",
+            "--gpu-repo-max-turns",
+            "8",
+            "--out-json",
+            str(out_json),
+            "--out-md",
+            str(out_md),
+        ]
+    )
+    assert rc == 0
+    assert out_json.is_file()
+    assert out_md.is_file()
+    assert out_traj.is_file()
+
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    assert report["dataset_split"] == "eval_holdout"
+    assert report["is_eval_holdout"] is True
+    assert len(report["episodes"]) == 1
+
+    ep = report["episodes"][0]
+    assert ep["track"] == "gpu_repo"
+    assert ep["task_id"] == "repo_glu_softcap_packed"
+    assert ep["dataset_split"] == "eval_holdout"
+    assert ep["is_eval_holdout"] is True
+    assert ep["passed"] is True
+    assert ep["completed"] is True
+    assert ep["tier0_ast_passed"] is True
+    assert ep["tier1_tripwire_passed"] is True
+    assert ep["tier2_parity_passed"] is True
+    assert ep["tier2_antimemo_passed"] is True
+    assert ep["unauthorized_edits"] == []
+    assert ep["read_before_write"] is True
+    assert ep["ran_verification_tool"] is True
+    assert ep["self_repaired"] is True
+
+    traj_rows = [json.loads(line) for line in out_traj.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(traj_rows) == 1
+    assert is_record_eval_holdout(AnnotatedTrajectoryRecord.from_dict(traj_rows[0])) is True
+
+    md_text = out_md.read_text(encoding="utf-8")
+    assert "## GPU Repo Eval Performance" in md_text
+    assert "repo_glu_softcap_packed" in md_text
+
+
+def test_gpu_repo_dynamic_blackwell_l2_flush_sizing() -> None:
+    """Verify Tier 3 L2 flush sizing uses >=384 MiB on SM100/SM103 and 168 MiB on SM80/SM90."""
+    ns: dict[str, Any] = {}
+    exec(gr_mod._GRADER_COMMON_HEADER, ns, ns)
+    resolve_fn = ns["_resolve_l2_flush_bytes"]
+
+    class _FakeCuda:
+        def __init__(self, cap: tuple[int, int]) -> None:
+            self._cap = cap
+
+        def get_device_capability(self) -> tuple[int, int]:
+            return self._cap
+
+    class _FakeTorch:
+        def __init__(self, cap: tuple[int, int]) -> None:
+            self.cuda = _FakeCuda(cap)
+
+    orig_torch = ns["torch"]
+    try:
+        for cap in ((10, 0), (10, 3)):
+            ns["torch"] = _FakeTorch(cap)
+            size_bytes = resolve_fn()
+            assert size_bytes >= HARDWARE_SPECS["SM100"].l2_flush_min_bytes
+            assert size_bytes == 384 * 1024 * 1024
+
+        for cap in ((8, 0), (8, 9), (9, 0)):
+            ns["torch"] = _FakeTorch(cap)
+            size_bytes = resolve_fn()
+            assert size_bytes == 168 * 1024 * 1024
+    finally:
+        ns["torch"] = orig_torch
 
 
 if __name__ == "__main__":
