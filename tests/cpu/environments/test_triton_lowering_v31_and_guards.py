@@ -785,6 +785,151 @@ class ModelNew(nn.Module):
     assert rep_ok == code_masked_single_pass
 
 
+def test_guard_v21_strip_triton_config_prune_configs_by_surgical_and_preserves_autotune() -> None:
+    """v2.1: Strip invalid `prune_configs_by=...` from `triton.Config(...)` while preserving `@triton.autotune` & formatting."""
+    code = """\
+# Preserve header comment and formatting
+import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+
+def _prune(configs, named_args, **kwargs):
+    return configs
+
+
+@triton.autotune(
+    configs=[
+        # Single-line last kwarg
+        triton.Config({'BLOCK_M': 64, 'BLOCK_N': 64}, num_warps=4, prune_configs_by={'early_config_prune': _prune}),
+        # Single-line middle kwarg
+        triton.Config({'BLOCK_M': 128, 'BLOCK_N': 64}, prune_configs_by={'early_config_prune': _prune}, num_warps=8),
+        # Single-line trailing comma
+        triton.Config({'BLOCK_M': 64, 'BLOCK_N': 128}, num_warps=4, prune_configs_by=_prune,),
+        # Multi-line dict kwarg with comment on previous line
+        triton.Config(
+            {'BLOCK_M': 32, 'BLOCK_N': 64},
+            num_warps=2,  # keep inline comment
+            prune_configs_by={
+                'early_config_prune': _prune,
+                'perf_model': None,
+            },
+        ),
+    ],
+    key=['M', 'N'],
+    prune_configs_by={'early_config_prune': _prune},
+)
+@triton.jit
+def _k(x_ptr, out_ptr, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    offs = tl.arange(0, BLOCK_M)
+    tl.store(out_ptr + offs, tl.load(x_ptr + offs, mask=offs < M, other=0.0), mask=offs < M)
+
+
+class ModelNew(nn.Module):
+    def forward(self, x):
+        out = torch.empty_like(x)
+        _k[(1,)](x, out, x.shape[0], x.shape[1])
+        return out
+"""
+    repaired, tags = repair_standalone_triton3_and_shmem(code, target_arch="SM120")
+    assert tags == ["strip_triton_config_prune_configs_by(4)"]
+    # Formatting and comments must be preserved verbatim.
+    assert "# Preserve header comment and formatting" in repaired
+    assert "# Single-line last kwarg" in repaired
+    assert "num_warps=2,  # keep inline comment" in repaired
+    assert "triton.Config({'BLOCK_M': 64, 'BLOCK_N': 64}, num_warps=4)," in repaired
+    assert "triton.Config({'BLOCK_M': 128, 'BLOCK_N': 64}, num_warps=8)," in repaired
+    assert "triton.Config({'BLOCK_M': 64, 'BLOCK_N': 128}, num_warps=4,)," in repaired
+    # Valid `@triton.autotune(..., prune_configs_by=...)` MUST remain intact!
+    assert "    prune_configs_by={'early_config_prune': _prune},\n)" in repaired
+    assert repaired.count("prune_configs_by") == 1
+    assert validate_kernel_ast(repaired, target_arch="SM90").passed
+
+
+def test_guard_v21_prune_configs_by_aliases_combined_repairs_and_zero_false_positives() -> None:
+    """v2.1: Handle `from triton import Config as TConfig`, combined `tl.Config` + SM120 repairs, and never touch valid code."""
+    # 1. Valid `@triton.autotune(..., prune_configs_by=...)` with clean `triton.Config` -> byte-for-byte no-op.
+    clean_autotune = """\
+import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+def _prune(configs, named_args, **kwargs):
+    return configs
+
+@triton.autotune(
+    configs=[triton.Config({'BLOCK': 128}, num_warps=4)],
+    key=['N'],
+    prune_configs_by={'early_config_prune': _prune},
+)
+@triton.jit
+def _k(x_ptr, out_ptr, N, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    tl.store(out_ptr + offs, tl.load(x_ptr + offs, mask=offs < N, other=0.0), mask=offs < N)
+
+class ModelNew(nn.Module):
+    def forward(self, x):
+        out = torch.empty_like(x)
+        _k[(1,)](x, out, x.numel())
+        return out
+"""
+    rep_clean, tags_clean = repair_standalone_triton3_and_shmem(clean_autotune, target_arch="SM120")
+    assert tags_clean == []
+    assert rep_clean == clean_autotune
+
+    # 2. Local non-Triton `class Config` accepting `prune_configs_by` must NEVER be rewritten.
+    local_cfg_code = """\
+class Config:
+    def __init__(self, prune_configs_by=None):
+        self.prune_configs_by = prune_configs_by
+
+cfg = Config(prune_configs_by={'early_config_prune': None})
+"""
+    rep_local, tags_local = repair_standalone_triton3_and_shmem(local_cfg_code, target_arch="SM120")
+    assert tags_local == []
+    assert rep_local == local_cfg_code
+
+    # 3. Aliased `from triton import Config as TConfig` strips invalid kwarg while preserving formatting.
+    aliased_code = """\
+from triton import Config as TConfig
+import triton
+
+# keep comment
+CFGS = [TConfig({'BLOCK': 64}, prune_configs_by=None, num_warps=4)]
+"""
+    rep_alias, tags_alias = repair_standalone_triton3_and_shmem(aliased_code, target_arch="SM120")
+    assert tags_alias == ["strip_triton_config_prune_configs_by(1)"]
+    assert "# keep comment" in rep_alias
+    assert "CFGS = [TConfig({'BLOCK': 64}, num_warps=4)]" in rep_alias
+
+    # 4. Combined with `tl.Config` -> `triton.Config` + SM120 clamp (AST fallback path).
+    combined_code = """\
+import triton
+import triton.language as tl
+
+@triton.autotune(
+    configs=[
+        tl.Config({'BLOCK_M': 128, 'BLOCK_N': 128, 'BLOCK_K': 64}, num_warps=8, num_stages=3, prune_configs_by=None),
+    ],
+    key=['M', 'N', 'K'],
+)
+@triton.jit
+def _k(a, b1, b2, c, M, N, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+    g = tl.dot(a, b1, input_precision='ieee')
+    u = tl.dot(a, b2, input_precision='ieee')
+    tl.store(c, g + u)
+"""
+    rep_comb, tags_comb = repair_standalone_triton3_and_shmem(combined_code, target_arch="SM120")
+    assert "tl_config_to_triton_config(1)" in tags_comb
+    assert "strip_triton_config_prune_configs_by(1)" in tags_comb
+    assert any("sm120_shmem_autotune_clamp" in t for t in tags_comb)
+    assert "prune_configs_by" not in rep_comb
+    assert "triton.Config" in rep_comb
+    assert "num_stages=3" not in rep_comb
+
+
 # ---------------------------------------------------------------------------
 # Part 3: Real-Log Zero-False-Positive & Cycle 12 Regression Suite
 # ---------------------------------------------------------------------------
@@ -816,6 +961,7 @@ def test_standalone_guards_v2_zero_false_positives_on_real_ring2_passing_kernels
 
     spurious_rules = (
         "hoist_triton_config_kwargs",
+        "strip_triton_config_prune_configs_by",
         "ptr_param_shadow_rename",
         "arange_non_pow2_to_block",
         "broadcast_2d_row_expand",

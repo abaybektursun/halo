@@ -19,8 +19,9 @@ import math
 import os
 import random
 import re
+import shutil
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -231,6 +232,308 @@ def validate_resume_lora_scope(
             "Pass --merge_resume_adapter to merge the resumed adapter into base weights and attach a fresh "
             f"{norm_scope!r} LoRA."
         )
+
+
+ADAPTER_DELTA_GROUPS = (
+    "down_proj",
+    "o_proj.gate_proj",
+    "forget_gate_proj",
+    "message_gate_proj",
+    "self_attn",
+)
+
+
+def classify_looped_core_module_group(module_name: str) -> str:
+    """Classify an Inkling-2-Mini LoRA module name into its Looped-Core Stability telemetry bucket."""
+    if "_message_gate.down_proj" in module_name:
+        return "down_proj"
+    if "o_proj.gate_proj" in module_name:
+        return "o_proj.gate_proj"
+    if "forget_gate_proj" in module_name:
+        return "forget_gate_proj"
+    if "message_gate_proj" in module_name:
+        return "message_gate_proj"
+    if "self_attn" in module_name:
+        return "self_attn"
+    return "other"
+
+
+def save_peft_adapter_checkpoint(
+    model: torch.nn.Module,
+    tokenizer: Any,
+    save_dir: str | Path,
+    *,
+    save_adapter_fp32: bool = False,
+) -> Path:
+    """Save a PEFT LoRA checkpoint, optionally upcasting ``adapter_model.safetensors`` to exact ``float32``.
+
+    Live model parameters are never mutated (safe to call mid-run between Muon rounds).
+    """
+    out_dir = Path(save_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(str(out_dir))
+    if tokenizer is not None:
+        tokenizer.save_pretrained(str(out_dir))
+    if save_adapter_fp32:
+        st_path = out_dir / "adapter_model.safetensors"
+        if st_path.is_file():
+            from safetensors.torch import load_file, save_file  # noqa: PLC0415
+
+            raw_sd = load_file(str(st_path), device="cpu")
+            fp32_sd = {
+                k: (t.to(torch.float32).contiguous() if t.is_floating_point() else t.contiguous())
+                for k, t in raw_sd.items()
+            }
+            save_file(fp32_sd, str(st_path), metadata={"format": "pt"})
+            logger.info(
+                "Saved PEFT adapter %s in exact float32 (%d tensors, zero BF16 souping quantization noise).",
+                st_path,
+                len(fp32_sd),
+            )
+    return out_dir
+
+
+def soup_lora_adapters_fp32(
+    state_a: Mapping[str, torch.Tensor],
+    state_b: Mapping[str, torch.Tensor],
+    *,
+    weight_a: float = 0.5,
+    weight_b: float = 0.5,
+) -> dict[str, torch.Tensor]:
+    """Linearly soup two LoRA state dicts in exact ``torch.float32`` without sub-ULP BF16 RTN rounding noise.
+
+    Supports mixed input dtypes (e.g. BF16 ``V7.5-Soup`` + FP32 ``V8.1`` -> FP32 ``V8.1-Soup``).
+    """
+    keys_a = set(state_a.keys())
+    keys_b = set(state_b.keys())
+    if keys_a != keys_b:
+        raise ValueError(
+            f"Adapter key mismatch when souping in fp32: only_a={len(keys_a - keys_b)}, only_b={len(keys_b - keys_a)}"
+        )
+    wa = float(weight_a)
+    wb = float(weight_b)
+    souped: dict[str, torch.Tensor] = {}
+    for k in sorted(keys_a):
+        ta = state_a[k]
+        tb = state_b[k]
+        if tuple(ta.shape) != tuple(tb.shape):
+            raise ValueError(f"Shape mismatch souping key {k!r}: {tuple(ta.shape)} vs {tuple(tb.shape)}")
+        if ta.is_floating_point() or tb.is_floating_point():
+            souped[k] = (wa * ta.detach().float() + wb * tb.detach().float()).to(torch.float32).contiguous()
+        else:
+            souped[k] = tb.detach().clone()
+    return souped
+
+
+def soup_lora_adapter_dirs_fp32(
+    adapter_a_dir: str | Path,
+    adapter_b_dir: str | Path,
+    out_dir: str | Path,
+    *,
+    weight_a: float = 0.5,
+    weight_b: float = 0.5,
+) -> dict[str, Any]:
+    """Load two PEFT adapter directories (BF16 or FP32) and write their exact FP32 soup to ``out_dir``."""
+    from safetensors.torch import load_file, save_file  # noqa: PLC0415
+
+    dir_a = Path(adapter_a_dir)
+    dir_b = Path(adapter_b_dir)
+    dst = Path(out_dir)
+    dst.mkdir(parents=True, exist_ok=True)
+    for src_file in dir_b.iterdir():
+        if src_file.is_file() and src_file.name not in ("adapter_model.safetensors", "adapter_model.bin"):
+            shutil.copy2(src_file, dst / src_file.name)
+    state_a = load_file(str(dir_a / "adapter_model.safetensors"), device="cpu")
+    state_b = load_file(str(dir_b / "adapter_model.safetensors"), device="cpu")
+    souped = soup_lora_adapters_fp32(state_a, state_b, weight_a=weight_a, weight_b=weight_b)
+    save_file(souped, str(dst / "adapter_model.safetensors"), metadata={"format": "pt"})
+    return {
+        "adapter_a_dir": str(dir_a),
+        "adapter_b_dir": str(dir_b),
+        "out_dir": str(dst),
+        "weight_a": float(weight_a),
+        "weight_b": float(weight_b),
+        "num_tensors": len(souped),
+        "output_dtype": "float32",
+        "delta_vs_a": compute_adapter_delta_telemetry(dir_a, dst),
+    }
+
+
+def _load_adapter_lora_pairs_and_scale(
+    adapter_dir: str | Path,
+) -> tuple[dict[str, tuple[torch.Tensor, torch.Tensor]], float]:
+    ckpt_dir = Path(adapter_dir)
+    cfg_path = ckpt_dir / "adapter_config.json"
+    scale = 2.0
+    if cfg_path.is_file():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        rank = max(1, int(cfg.get("r", 16)))
+        alpha = float(cfg.get("lora_alpha", 32.0))
+        use_rslora = bool(cfg.get("use_rslora", False))
+        scale = alpha / math.sqrt(rank) if use_rslora else alpha / float(rank)
+
+    st_path = ckpt_dir / "adapter_model.safetensors"
+    bin_path = ckpt_dir / "adapter_model.bin"
+    if st_path.is_file():
+        from safetensors.torch import load_file  # noqa: PLC0415
+
+        raw_sd = load_file(str(st_path), device="cpu")
+    elif bin_path.is_file():
+        raw_sd = torch.load(str(bin_path), map_location="cpu", weights_only=True)
+    else:
+        raise FileNotFoundError(f"No adapter_model.safetensors or adapter_model.bin in {ckpt_dir}")
+
+    a_map: dict[str, torch.Tensor] = {}
+    b_map: dict[str, torch.Tensor] = {}
+    for k, t in raw_sd.items():
+        norm_k = k.replace(".lora_A.default.weight", ".lora_A.weight").replace(
+            ".lora_B.default.weight", ".lora_B.weight"
+        )
+        if norm_k.endswith(".lora_A.weight"):
+            a_map[norm_k[: -len(".lora_A.weight")]] = t
+        elif norm_k.endswith(".lora_B.weight"):
+            b_map[norm_k[: -len(".lora_B.weight")]] = t
+    pairs = {m: (a_map[m], b_map[m]) for m in sorted(set(a_map) & set(b_map))}
+    return pairs, scale
+
+
+@torch.no_grad()
+def _effective_lora_fro_sq(a: torch.Tensor, b: torch.Tensor, scale: float) -> float:
+    a64 = a.to(torch.float64)
+    b64 = b.to(torch.float64)
+    val = float(((b64.T @ b64) * (a64 @ a64.T)).sum().item())
+    return max(0.0, (float(scale) ** 2) * val)
+
+
+@torch.no_grad()
+def _effective_lora_delta_fro_sq(
+    a_ref: torch.Tensor | None,
+    b_ref: torch.Tensor | None,
+    scale_ref: float,
+    a_cur: torch.Tensor | None,
+    b_cur: torch.Tensor | None,
+    scale_cur: float,
+) -> float:
+    if a_ref is None or b_ref is None:
+        return 0.0 if (a_cur is None or b_cur is None) else _effective_lora_fro_sq(a_cur, b_cur, scale_cur)
+    if a_cur is None or b_cur is None:
+        return _effective_lora_fro_sq(a_ref, b_ref, scale_ref)
+
+    a0, b0 = a_ref.to(torch.float64), b_ref.to(torch.float64)
+    a1, b1 = a_cur.to(torch.float64), b_cur.to(torch.float64)
+    if abs(float(scale_cur) - float(scale_ref)) <= 1e-12 and a0.shape == a1.shape and b0.shape == b1.shape:
+        # B1 @ A1 - B0 @ A0 = (B1 - B0) @ A1 + B0 @ (A1 - A0) -> bit-exact 0.0 when weights are identical.
+        db = b1 - b0
+        da = a1 - a0
+        b_cat = torch.cat([db, b0], dim=1)
+        a_cat = torch.cat([a1, da], dim=0)
+        val = float(((b_cat.T @ b_cat) * (a_cat @ a_cat.T)).sum().item())
+        return max(0.0, (float(scale_cur) ** 2) * val)
+
+    b_cat = torch.cat([float(scale_cur) * b1, -float(scale_ref) * b0], dim=1)
+    a_cat = torch.cat([a1, a0], dim=0)
+    val = float(((b_cat.T @ b_cat) * (a_cat @ a_cat.T)).sum().item())
+    return max(0.0, val)
+
+
+@torch.no_grad()
+def compute_adapter_delta_telemetry(
+    resume_adapter_path: str | Path,
+    current_adapter_path: str | Path,
+    *,
+    merged_resume_delta_only: bool = False,
+) -> dict[str, Any]:
+    """Compute exact per-group effective ``||ΔW||_F`` & relative ``%`` against a resumed LoRA checkpoint.
+
+    Uses the exact ``O(r^2 (d_in + d_out))`` float64 Gram-trace identity for ``||s1*B1@A1 - s0*B0@A0||_F^2``
+    across ``down_proj``, ``o_proj.gate_proj``, ``forget_gate_proj``, ``message_gate_proj``, and ``self_attn``.
+    """
+    ref_pairs, scale_ref = _load_adapter_lora_pairs_and_scale(resume_adapter_path)
+    cur_pairs, scale_cur = _load_adapter_lora_pairs_and_scale(current_adapter_path)
+
+    accum: dict[str, dict[str, float]] = {
+        g: {"dw_sq": 0.0, "ref_sq": 0.0, "raw_d_sq": 0.0, "raw_ref_sq": 0.0, "count": 0.0}
+        for g in (*ADAPTER_DELTA_GROUPS, "other", "total")
+    }
+
+    for mod_name in sorted(set(ref_pairs) | set(cur_pairs)):
+        grp = classify_looped_core_module_group(mod_name)
+        ref_ab = ref_pairs.get(mod_name)
+        cur_ab = cur_pairs.get(mod_name)
+        a_ref, b_ref = ref_ab if ref_ab is not None else (None, None)
+        a_cur, b_cur = cur_ab if cur_ab is not None else (None, None)
+
+        ref_sq = 0.0 if ref_ab is None else _effective_lora_fro_sq(a_ref, b_ref, scale_ref)
+        if merged_resume_delta_only:
+            dw_sq = 0.0 if cur_ab is None else _effective_lora_fro_sq(a_cur, b_cur, scale_cur)
+        else:
+            dw_sq = _effective_lora_delta_fro_sq(a_ref, b_ref, scale_ref, a_cur, b_cur, scale_cur)
+
+        raw_ref_sq = 0.0
+        if a_ref is not None and b_ref is not None:
+            raw_ref_sq = float(
+                a_ref.to(torch.float64).pow(2).sum().item() + b_ref.to(torch.float64).pow(2).sum().item()
+            )
+        raw_d_sq = 0.0
+        if merged_resume_delta_only:
+            if a_cur is not None and b_cur is not None:
+                raw_d_sq = float(
+                    a_cur.to(torch.float64).pow(2).sum().item() + b_cur.to(torch.float64).pow(2).sum().item()
+                )
+        elif a_ref is not None and b_ref is not None and a_cur is not None and b_cur is not None:
+            if a_ref.shape == a_cur.shape and b_ref.shape == b_cur.shape:
+                raw_d_sq = float(
+                    (a_cur.to(torch.float64) - a_ref.to(torch.float64)).pow(2).sum().item()
+                    + (b_cur.to(torch.float64) - b_ref.to(torch.float64)).pow(2).sum().item()
+                )
+        elif a_cur is not None and b_cur is not None:
+            raw_d_sq = float(a_cur.to(torch.float64).pow(2).sum().item() + b_cur.to(torch.float64).pow(2).sum().item())
+        elif a_ref is not None and b_ref is not None:
+            raw_d_sq = raw_ref_sq
+
+        for bucket in (grp, "total"):
+            accum[bucket]["dw_sq"] += dw_sq
+            accum[bucket]["ref_sq"] += ref_sq
+            accum[bucket]["raw_d_sq"] += raw_d_sq
+            accum[bucket]["raw_ref_sq"] += raw_ref_sq
+            accum[bucket]["count"] += 1.0
+
+    groups_out: dict[str, dict[str, Any]] = {}
+    for g in (*ADAPTER_DELTA_GROUPS, "other", "total"):
+        st = accum[g]
+        if g == "other" and st["count"] == 0.0:
+            continue
+        dw_fro = math.sqrt(max(0.0, st["dw_sq"]))
+        ref_fro = math.sqrt(max(0.0, st["ref_sq"]))
+        raw_d_fro = math.sqrt(max(0.0, st["raw_d_sq"]))
+        raw_ref_fro = math.sqrt(max(0.0, st["raw_ref_sq"]))
+        groups_out[g] = {
+            "delta_w_fro": round(dw_fro, 6),
+            "ref_w_fro": round(ref_fro, 6),
+            "rel_pct": round(100.0 * dw_fro / ref_fro, 4) if ref_fro > 0.0 else 0.0,
+            "raw_ab_delta_fro": round(raw_d_fro, 6),
+            "raw_ab_rel_pct": round(100.0 * raw_d_fro / raw_ref_fro, 4) if raw_ref_fro > 0.0 else 0.0,
+            "num_modules": int(st["count"]),
+        }
+
+    return {
+        "resume_adapter_path": str(resume_adapter_path),
+        "current_adapter_path": str(current_adapter_path),
+        "merged_resume_delta_only": bool(merged_resume_delta_only),
+        "groups": groups_out,
+    }
+
+
+def format_adapter_delta_telemetry(telemetry: Mapping[str, Any], *, stage: str = "final") -> str:
+    """Format a compact single-line per-group ``||ΔW||_F`` & relative ``%`` telemetry summary for logging."""
+    groups = telemetry.get("groups", {})
+    parts = []
+    for g in (*ADAPTER_DELTA_GROUPS, "total"):
+        info = groups.get(g)
+        if not info:
+            continue
+        parts.append(f"{g}: ||ΔW||={info['delta_w_fro']:.6f} ({info['rel_pct']:.4f}%)")
+    return f"Looped-Core Delta Telemetry [{stage}] vs resume: " + " | ".join(parts)
 
 
 SDPG_KERNELFORGE_HINT_TEMPLATE = (
@@ -1468,7 +1771,7 @@ def sample_adaptive_round_problems(
 
     enforce_pool_cap = target <= len(train_rows)
     cap_by_fam = {f: len(by_family[f]) for f in families}
-    alloc: dict[str, int] = {f: 0 for f in families}
+    alloc: dict[str, int] = dict.fromkeys(families, 0)
     active = list(families)
     remaining = target
 
@@ -2151,8 +2454,9 @@ def build_bakeoff_optimizer(
     matrices and routes any 1D / embedding / head trainable params through its internal ``AdamWBF16`` scalar leg.
     When ``nulled_subspaces`` is provided for Muon, enables ``use_spectral_polar=True`` and attaches each group's
     ``nulled_subspaces`` map directly so ``nulled_polar_subspace`` eliminates ambient NS repulsion (KILL-B3-K7).
-    ``down_proj_lr_mult`` (0.0 freezes) and ``loop_gate_lr_mult`` enforce the Looped-Core ``down_proj`` Stability Law
-    (keeping ``*_message_gate.down_proj`` relative shift ``<= 2.0%`` during post-soup on-policy RL).
+    ``down_proj_lr_mult`` (0.0 freezes) and ``loop_gate_lr_mult`` enforce the Looped-Core Stability Law
+    (keeping ``*_message_gate.down_proj`` frozen/<=2.0% and damping ``forget_gate_proj``, ``message_gate_proj``,
+    and ``self_attn.o_proj.gate_proj`` during cold-start SFT and post-soup on-policy RL).
     """
     choice = str(optimizer_name).strip().lower()
     if choice not in ("muon", "adamw"):
@@ -2173,7 +2477,7 @@ def build_bakeoff_optimizer(
         for name, p in trainable_named:
             if "_message_gate.down_proj." in name:
                 dp_params.append(p)
-            elif "forget_gate_proj." in name or "message_gate_proj." in name:
+            elif "forget_gate_proj." in name or "message_gate_proj." in name or "o_proj.gate_proj." in name:
                 lg_params.append(p)
             else:
                 std_params.append(p)
@@ -2225,7 +2529,8 @@ def build_bakeoff_optimizer(
         lg_ids = {
             id(p)
             for name, p in trainable_named
-            if ("forget_gate_proj." in name or "message_gate_proj." in name) and id(p) not in dp_ids
+            if ("forget_gate_proj." in name or "message_gate_proj." in name or "o_proj.gate_proj." in name)
+            and id(p) not in dp_ids
         }
         muon_groups = getattr(opt, "_muon_param_groups", None)
         target_groups = muon_groups if muon_groups is not None else opt.param_groups
@@ -4928,7 +5233,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--loop_gate_lr_mult",
         type=float,
         default=1.0,
-        help="LR multiplier for forget_gate_proj / message_gate_proj LoRA params (e.g. 0.25).",
+        help="LR multiplier for forget_gate_proj / message_gate_proj / o_proj.gate_proj LoRA params (e.g. 0.25).",
+    )
+    p.add_argument(
+        "--save_adapter_fp32",
+        action="store_true",
+        default=False,
+        help=(
+            "Save final/round PEFT LoRA adapter_model.safetensors in float32 (default: False for backward compat), "
+            "eliminating sub-ULP BF16 RTN quantization noise when souping small LoRA deltas."
+        ),
     )
     p.add_argument("--lora_r", type=int, default=16)
     p.add_argument("--lora_alpha", type=int, default=32)
@@ -5426,6 +5740,8 @@ def main() -> None:
                     weight_decay=0.01,
                     use_spectral_polar=bool(sst_nulled_subspaces),
                     nulled_subspaces=sst_nulled_subspaces,
+                    down_proj_lr_mult=args.down_proj_lr_mult,
+                    loop_gate_lr_mult=args.loop_gate_lr_mult,
                 )
                 cold_sched = build_cosine_schedule_with_nonzero_warmup(
                     cold_opt,
@@ -5511,14 +5827,22 @@ def main() -> None:
                 model.eval()
                 tokenizer.padding_side = "left"
                 cs_ckpt_dir = out_dir / "checkpoint_cold_start"
-                cs_ckpt_dir.mkdir(parents=True, exist_ok=True)
-                model.save_pretrained(str(cs_ckpt_dir))
-                tokenizer.save_pretrained(str(cs_ckpt_dir))
-                ckpt_dir.mkdir(parents=True, exist_ok=True)
-                model.save_pretrained(str(ckpt_dir))
-                tokenizer.save_pretrained(str(ckpt_dir))
+                save_peft_adapter_checkpoint(
+                    model, tokenizer, cs_ckpt_dir, save_adapter_fp32=bool(args.save_adapter_fp32)
+                )
+                save_peft_adapter_checkpoint(
+                    model, tokenizer, ckpt_dir, save_adapter_fp32=bool(args.save_adapter_fp32)
+                )
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
+            cold_delta_telemetry: dict[str, Any] | None = None
+            if args.resume_adapter_path and (ckpt_dir / "adapter_model.safetensors").is_file():
+                cold_delta_telemetry = compute_adapter_delta_telemetry(
+                    args.resume_adapter_path,
+                    ckpt_dir,
+                    merged_resume_delta_only=bool(args.merge_resume_adapter),
+                )
+                logger.info(format_adapter_delta_telemetry(cold_delta_telemetry, stage="cold_start"))
             cold_start_summary = {
                 "path": str(args.cold_start_jsonl),
                 "loaded_rows": len(cold_rows),
@@ -5528,6 +5852,8 @@ def main() -> None:
                 "steps": cold_steps,
                 "lr": float(args.cold_start_lr_scale) * effective_lr,
                 "runtime_s": cold_runtime_s,
+                "save_adapter_fp32": bool(args.save_adapter_fp32),
+                "adapter_delta_vs_resume": cold_delta_telemetry,
             }
             logger.info("Completed V4 verified SFT cold-start warm-start: %s", json.dumps(cold_start_summary))
             if args.num_rounds == 0:
@@ -5537,6 +5863,8 @@ def main() -> None:
                             "model_id": args.model_id,
                             "cold_start_jsonl": args.cold_start_jsonl,
                             "cold_start_summary": cold_start_summary,
+                            "save_adapter_fp32": bool(args.save_adapter_fp32),
+                            "adapter_delta_vs_resume": cold_delta_telemetry,
                             "num_rounds": 0,
                             "loss_history": loss_history,
                         },
@@ -5893,13 +6221,20 @@ def main() -> None:
             logger.info("Bakeoff round %d complete: %s", r_idx, json.dumps(r_stats))
 
             ckpt_dir = out_dir / "checkpoint"
-            ckpt_dir.mkdir(parents=True, exist_ok=True)
-            model.save_pretrained(str(ckpt_dir))
-            tokenizer.save_pretrained(str(ckpt_dir))
+            save_peft_adapter_checkpoint(model, tokenizer, ckpt_dir, save_adapter_fp32=bool(args.save_adapter_fp32))
             round_ckpt_dir = out_dir / f"checkpoint_r{r_idx}"
-            round_ckpt_dir.mkdir(parents=True, exist_ok=True)
-            model.save_pretrained(str(round_ckpt_dir))
-            tokenizer.save_pretrained(str(round_ckpt_dir))
+            save_peft_adapter_checkpoint(
+                model, tokenizer, round_ckpt_dir, save_adapter_fp32=bool(args.save_adapter_fp32)
+            )
+            round_delta_telemetry: dict[str, Any] | None = None
+            if args.resume_adapter_path and (ckpt_dir / "adapter_model.safetensors").is_file():
+                round_delta_telemetry = compute_adapter_delta_telemetry(
+                    args.resume_adapter_path,
+                    ckpt_dir,
+                    merged_resume_delta_only=bool(args.merge_resume_adapter),
+                )
+                r_stats["adapter_delta_vs_resume"] = round_delta_telemetry
+                logger.info(format_adapter_delta_telemetry(round_delta_telemetry, stage=f"round_{r_idx}"))
             (out_dir / "all_train_trajectories.jsonl").write_text(
                 "\n".join(json.dumps(x, ensure_ascii=False) for x in all_trajectories)
                 + ("\n" if all_trajectories else ""),
@@ -5960,6 +6295,10 @@ def main() -> None:
                 "coder_code_cap": args.coder_code_cap,
                 "inkling_lora_scope": args.inkling_lora_scope,
                 "merge_resume_adapter": bool(args.merge_resume_adapter),
+                "save_adapter_fp32": bool(args.save_adapter_fp32),
+                "down_proj_lr_mult": float(args.down_proj_lr_mult),
+                "loop_gate_lr_mult": float(args.loop_gate_lr_mult),
+                "adapter_delta_vs_resume": round_delta_telemetry,
                 "sst_protect_rank": args.sst_protect_rank,
                 "sst_num_prompts": args.sst_num_prompts,
                 "adaptive_family_sampling": bool(args.adaptive_family_sampling),

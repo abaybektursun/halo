@@ -37,6 +37,7 @@ SM120_HW_SHMEM_BYTES = 101_376
 SM120_SAFE_SHMEM_BYTES = 96 * 1024 - 2048
 _LOW_SHMEM_ARCHS = frozenset({"SM120", "SM120A", "SM89", "L40S", "ADA"})
 _CONFIG_HOIST_KEYS = frozenset({"num_warps", "num_stages", "num_ctas", "maxnreg"})
+_CONFIG_INVALID_KWARGS = frozenset({"prune_configs_by"})
 
 _SCALAR_REDUCTION_OPS = frozenset({"sum", "max", "min", "argmax", "argmin"})
 _TENSOR_CREATORS = frozenset({"arange", "zeros", "full", "load"})
@@ -88,6 +89,114 @@ def _collect_import_aliases(tree: ast.Module) -> tuple[set[str], set[str], str, 
                     tl_aliases.add(name)
                     primary_tl = name
     return triton_aliases, tl_aliases, primary_triton, primary_tl
+
+
+def _collect_triton_config_aliases(tree: ast.Module) -> set[str]:
+    """Collect bare names referring to ``triton.Config`` (explicit imports plus non-shadowed ``Config``)."""
+    defined_locally = {
+        node.name for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    aliases: set[str] = set()
+    if "Config" not in defined_locally:
+        aliases.add("Config")
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module in (
+            "triton",
+            "triton.runtime",
+            "triton.runtime.autotuner",
+            "triton.autotuner",
+        ):
+            for alias in node.names:
+                if alias.name == "Config":
+                    name = alias.asname or "Config"
+                    if name not in defined_locally:
+                        aliases.add(name)
+    return aliases
+
+
+def _ast_pos_to_char_offset(lines: list[str], line_starts: list[int], lineno: int, col_byte_offset: int) -> int:
+    """Convert 1-indexed ``lineno`` and UTF-8 byte ``col_offset`` to an exact character index in ``code``."""
+    line = lines[lineno - 1]
+    char_col = len(line.encode("utf-8")[:col_byte_offset].decode("utf-8"))
+    return line_starts[lineno - 1] + char_col
+
+
+def _strip_kwarg_nodes_preserving_format(
+    code: str,
+    kw_nodes: Sequence[ast.keyword],
+    expected_tree: ast.Module,
+) -> str | None:
+    """Surgically remove ``ast.keyword`` spans from ``code`` while preserving surrounding formatting/comments.
+
+    Verifies exact AST equivalence against ``expected_tree``; returns ``None`` to fall back to ``ast.unparse``
+    if any unexpected lexical edge case prevents a verified formatting-preserving edit.
+    """
+    lines = code.splitlines(keepends=True)
+    if not lines:
+        return None
+    line_starts: list[int] = []
+    pos = 0
+    for ln in lines:
+        line_starts.append(pos)
+        pos += len(ln)
+
+    spans: list[tuple[int, int, int, int]] = []
+    for kw in kw_nodes:
+        if kw.lineno is None or kw.end_lineno is None or kw.col_offset is None or kw.end_col_offset is None:
+            return None
+        start_idx = _ast_pos_to_char_offset(lines, line_starts, kw.lineno, kw.col_offset)
+        end_idx = _ast_pos_to_char_offset(lines, line_starts, kw.end_lineno, kw.end_col_offset)
+        spans.append((start_idx, end_idx, kw.lineno, kw.end_lineno))
+
+    # Apply edits from end to start so earlier character indices remain valid.
+    spans.sort(key=lambda item: item[0], reverse=True)
+    out = code
+    for start_idx, end_idx, start_lineno, end_lineno in spans:
+        line_start = line_starts[start_lineno - 1]
+        line_end = line_starts[end_lineno - 1] + len(lines[end_lineno - 1])
+        prefix_on_line = code[line_start:start_idx]
+        suffix_raw = code[end_idx:line_end].rstrip("\r\n")
+        suffix_trim = suffix_raw.lstrip(" \t")
+        suffix_after_comma = suffix_trim[1:].lstrip(" \t") if suffix_trim.startswith(",") else suffix_trim
+        suffix_own_line_ok = suffix_after_comma == "" or suffix_after_comma.startswith("#")
+
+        if prefix_on_line.strip(" \t") == "" and suffix_own_line_ok:
+            # Kwarg occupies its own line(s) exclusively: remove whole line(s) cleanly.
+            del_start, del_end = line_start, line_end
+        else:
+            # Inline kwarg inside single-line or compact call.
+            j = end_idx
+            while j < len(out) and out[j] in " \t":
+                j += 1
+            if j < len(out) and out[j] == ",":
+                after_comma = j + 1
+                while after_comma < len(out) and out[after_comma] in " \t":
+                    after_comma += 1
+                # Check if this is the last argument with a trailing comma (`..., prune_configs_by=x,)`).
+                k = start_idx - 1
+                while k >= 0 and out[k] in " \t\r\n":
+                    k -= 1
+                if after_comma < len(out) and out[after_comma] == ")" and k >= 0 and out[k] == ",":
+                    del_start, del_end = k, end_idx
+                else:
+                    del_start, del_end = start_idx, after_comma
+            else:
+                k = start_idx - 1
+                while k >= 0 and out[k] in " \t\r\n":
+                    k -= 1
+                if k >= 0 and out[k] == ",":
+                    del_start, del_end = k, end_idx
+                else:
+                    del_start, del_end = start_idx, end_idx
+        out = out[:del_start] + out[del_end:]
+
+    try:
+        reparsed = ast.parse(out)
+    except SyntaxError:
+        return None
+    if ast.dump(reparsed) != ast.dump(expected_tree):
+        return None
+    return out
 
 
 def _decorator_chain(dec: ast.AST) -> list[str]:
@@ -1748,7 +1857,8 @@ def repair_standalone_triton3_and_shmem(
     """Deterministically repair Triton 3.x API/SSA errors and SM120 (101 KB) shared-memory cliffs.
 
     Repairs applied:
-      1. ``tl.Config(...)`` -> ``triton.Config(...)``
+      1. ``tl.Config(...)`` -> ``triton.Config(...)``, hoist meta-dict config keys, and strip invalid
+         ``prune_configs_by=...`` kwargs from ``triton.Config(...)`` calls (belongs on ``@triton.autotune(...)``)
       2. ``<expr>.float()`` inside ``@triton.jit`` -> ``<expr>.to(tl.float32)``
       3. ``tl.static_range(non_constexpr)`` inside ``@triton.jit`` -> ``range(...)``
       4. ``tl.log1p(x)`` inside ``@triton.jit`` -> ``tl.log(1.0 + x)``
@@ -1765,26 +1875,41 @@ def repair_standalone_triton3_and_shmem(
         return code, []
 
     triton_aliases, tl_aliases, primary_triton, primary_tl = _collect_import_aliases(tree)
+    config_aliases = _collect_triton_config_aliases(tree)
     repairs: list[str] = []
 
-    # Rule 1: `tl.Config(...)` -> `triton.Config(...)` and hoist `num_warps`/`num_stages`/`num_ctas`/`maxnreg`
-    # out of the Config meta-dict into top-level kwargs (deduplicating if already passed as kwargs).
+    # Rule 1: `tl.Config(...)` -> `triton.Config(...)`, hoist `num_warps`/`num_stages`/`num_ctas`/`maxnreg`
+    # out of the Config meta-dict into top-level kwargs, and strip invalid `prune_configs_by=...` kwargs
+    # passed directly to `triton.Config(...)` (belongs on `@triton.autotune(...)`, not `triton.Config(...)`).
     tl_config_fixes = 0
     config_hoist_fixes = 0
+    config_invalid_kw_fixes = 0
+    removed_config_kw_nodes: list[ast.keyword] = []
 
     class _TlConfigTransformer(ast.NodeTransformer):
         def visit_Call(self, node: ast.Call) -> ast.AST:
-            nonlocal tl_config_fixes, config_hoist_fixes
+            nonlocal tl_config_fixes, config_hoist_fixes, config_invalid_kw_fixes
             self.generic_visit(node)
             parts = _attr_chain(node.func)
-            is_cfg = (len(parts) == 2 and parts[0] in (triton_aliases | tl_aliases) and parts[1] == "Config") or (
-                parts == ["Config"]
+            is_cfg = (len(parts) >= 2 and parts[0] in (triton_aliases | tl_aliases) and parts[-1] == "Config") or (
+                len(parts) == 1 and parts[0] in config_aliases
             )
             if not is_cfg:
                 return node
             if len(parts) == 2 and parts[0] in tl_aliases and parts[0] not in triton_aliases and parts[1] == "Config":
                 node.func = _build_attr(primary_triton, "Config")
                 tl_config_fixes += 1
+
+            if node.keywords:
+                kept_kws: list[ast.keyword] = []
+                for kw in node.keywords:
+                    if kw.arg in _CONFIG_INVALID_KWARGS:
+                        removed_config_kw_nodes.append(kw)
+                        config_invalid_kw_fixes += 1
+                        continue
+                    kept_kws.append(kw)
+                if len(kept_kws) != len(node.keywords):
+                    node.keywords = kept_kws
 
             d_node = node.args[0] if (node.args and isinstance(node.args[0], ast.Dict)) else None
             if d_node is None:
@@ -1812,12 +1937,14 @@ def repair_standalone_triton3_and_shmem(
                     d_node.values = new_vals
             return node
 
-    if "Config" in code:
+    if "Config" in code or any(alias in code for alias in config_aliases):
         tree = _TlConfigTransformer().visit(tree)
     if tl_config_fixes:
         repairs.append(f"tl_config_to_triton_config({tl_config_fixes})")
     if config_hoist_fixes:
         repairs.append(f"hoist_triton_config_kwargs({config_hoist_fixes})")
+    if config_invalid_kw_fixes:
+        repairs.append(f"strip_triton_config_prune_configs_by({config_invalid_kw_fixes})")
 
     # Rules 2..10: strictly inside `@triton.jit` functions
     float_fixes = 0
@@ -2040,6 +2167,15 @@ def repair_standalone_triton3_and_shmem(
         return code, []
 
     ast.fix_missing_locations(tree)
+    if (
+        len(repairs) == 1
+        and repairs[0].startswith("strip_triton_config_prune_configs_by(")
+        and removed_config_kw_nodes
+    ):
+        surgical = _strip_kwarg_nodes_preserving_format(code, removed_config_kw_nodes, tree)
+        if surgical is not None:
+            return surgical, repairs
+
     repaired = ast.unparse(tree)
     try:
         ast.parse(repaired)
