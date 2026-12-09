@@ -38,6 +38,7 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
 _SEQ_IDX_ATTR = "_inkling2_seq_idx"
+_Q_OFFSET_ATTR = "_inkling2_q_offset"
 
 
 def _is_sigmoid_score_fn(score_fn: object) -> bool:
@@ -254,18 +255,41 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     return weights.transpose(-1, -2) @ stacked_states
 
 
+def _find_first_full_attention_index(cache) -> int:
+    for idx, is_sliding in enumerate(cache.is_sliding):
+        if not is_sliding:
+            return idx
+    return 0
+
+
 def _relative_distance_forward(upstream):
-    """Without a cache, every layer's distance is ``arange(q)[:, None] - arange(q)[None, :]``, which the model builds
-    as two dense int64 ``[q_len, q_len]`` matrices held through the decoder loop (16 GiB at 32,768 tokens) while
-    ``inkling2_relative_flex`` reads only their shape. Here it is a zero-stride view of that shape, and the eager bias
-    rebuilds the values for its own layer."""
+    """Without a cache, or on multi-query cached continuation (``q_len > 1``), return a zero-stride stand-in
+    carrying ``(q_len, kv_len)`` and exact ``q_offset - kv_offset`` as a 1-element int32 GPU tensor so neither
+    square prefill nor rectangular KV-graft continuation allocates dense ``[q_len, kv_len]`` int64 matrices."""
 
     @functools.wraps(upstream)
     def get_relative_distance(inputs_embeds, cache, is_sliding):
-        if cache is not None:
-            return upstream(inputs_embeds, cache, is_sliding)
         q_len = inputs_embeds.shape[1]
-        return torch.zeros((), dtype=torch.long, device=inputs_embeds.device).expand(q_len, q_len)
+        if cache is None:
+            return torch.zeros((), dtype=torch.long, device=inputs_embeds.device).expand(q_len, q_len)
+        if q_len <= 1:
+            return upstream(inputs_embeds, cache, is_sliding)
+        if not is_sliding:
+            layer_idx = _find_first_full_attention_index(cache)
+        elif True in cache.is_sliding:
+            layer_idx = cache.is_sliding.index(True)
+        else:
+            layer_idx = 0
+        kv_len, kv_offset = cache.get_mask_sizes(q_len, layer_idx)
+        q_offset = cache.get_query_offset(layer_idx)
+        eff_offset = q_offset - kv_offset
+        if torch.is_tensor(eff_offset):
+            q_offset_t = eff_offset.reshape(1).to(dtype=torch.int32, device=inputs_embeds.device)
+        else:
+            q_offset_t = torch.tensor([int(eff_offset)], dtype=torch.int32, device=inputs_embeds.device)
+        standin = torch.zeros((), dtype=torch.long, device=inputs_embeds.device).expand(q_len, kv_len)
+        setattr(standin, _Q_OFFSET_ATTR, q_offset_t)
+        return standin
 
     return get_relative_distance
 
@@ -283,11 +307,20 @@ def _relative_position_bias_forward(upstream):
         relative_states = self.norm(relative_states, position_ids)
         # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
         rel_logits = (relative_states @ self.proj).transpose(1, 2)
-        if getattr(self, "emits_compact_logits", False) and q_len == kv_len:
+        if getattr(self, "emits_compact_logits", False) and q_len > 1 and kv_len >= q_len:
+            q_off = getattr(relative_distance, _Q_OFFSET_ATTR, None)
+            if q_off is None and relative_distance.stride() != (0, 0):
+                q_off = relative_distance[0:1, 0].to(dtype=torch.int32)
+            self._compact_q_offset = q_off
             return rel_logits
-        if relative_distance.stride() == (0, 0):  # get_relative_distance's stand-in for an uncached forward
-            positions = torch.arange(q_len, device=relative_distance.device)
-            relative_distance = positions[:, None] - positions[None, :]
+        self._compact_q_offset = None
+        if relative_distance.stride() == (0, 0):  # get_relative_distance's stand-in for uncached / cached prefill
+            q_off = getattr(relative_distance, _Q_OFFSET_ATTR, None)
+            q_pos = torch.arange(q_len, device=relative_distance.device)
+            if q_off is not None:
+                q_pos = q_pos + q_off.to(dtype=torch.long)
+            kv_pos = torch.arange(kv_len, device=relative_distance.device)
+            relative_distance = q_pos[:, None] - kv_pos[None, :]
         in_range = (relative_distance >= 0) & (relative_distance < self.rel_extent)
         gather_index = torch.where(in_range, relative_distance, 0).expand(*rel_logits.shape[:2], -1, -1)
         position_bias = rel_logits.gather(-1, gather_index)
@@ -320,6 +353,7 @@ def _decoder_layer_forward(upstream):
         try:
             return upstream(self, *args, **kwargs)
         finally:
+            attention.relative_position_bias._compact_q_offset = None
             for convolution in convolutions:
                 convolution.document_positions = None
 
@@ -427,6 +461,39 @@ def _can_use_triton_short_conv(convolution, hidden_states: torch.Tensor, cache) 
     )
 
 
+def _cached_triton_short_conv_state_update(
+    hidden_states: torch.Tensor,
+    cache,
+    cache_layer_idx: int,
+    conv_idx: int,
+    kernel_size: int,
+) -> torch.Tensor | None:
+    """Zero-cat in-place conv_state update for multi-token cached prefill/continuation (``seq_len > 1``).
+    Returns ``prev_k_minus_1`` ``[B, K-1, D]`` in ``hidden_states.dtype`` if a prefix state existed, else ``None``."""
+    layer = cache.layers[cache_layer_idx]
+    seq_len = hidden_states.shape[1]
+    if not layer.is_conv_states_initialized[conv_idx]:
+        tail_f32 = hidden_states[:, -kernel_size:, :].float().transpose(1, 2).contiguous()
+        layer.lazy_initialization(conv_states=tail_f32, state_idx=conv_idx, conv_kernel_size=kernel_size)
+    if not layer.has_previous_state[conv_idx]:
+        layer.has_previous_state[conv_idx] = True
+        tail = hidden_states[:, -kernel_size:, :].transpose(1, 2).to(layer.conv_states[conv_idx].dtype)
+        if tail.shape[-1] < kernel_size:
+            tail = F.pad(tail, (kernel_size - tail.shape[-1], 0), value=0)
+        layer.conv_states[conv_idx].copy_(tail)
+        return None
+    prev_state = layer.conv_states[conv_idx]
+    prev_k_minus_1 = prev_state[..., -(kernel_size - 1) :].transpose(1, 2).to(hidden_states.dtype).contiguous()
+    if seq_len >= kernel_size:
+        new_tail = hidden_states[:, -kernel_size:, :].transpose(1, 2).to(prev_state.dtype)
+    else:
+        new_tail = torch.cat([prev_state, hidden_states.transpose(1, 2).to(prev_state.dtype)], dim=-1)[
+            ..., -kernel_size:
+        ]
+    layer.conv_states[conv_idx].copy_(new_tail)
+    return prev_k_minus_1
+
+
 def _short_convolution_forward(upstream):
     """On CUDA without cache: zero-sync Triton short convolution (eliminating eager fp32 intermediates and packed-row
     host syncs). CPU / cache paths preserve upstream and crossing-tap subtraction."""
@@ -468,6 +535,100 @@ def _short_convolution_forward(upstream):
                 out_scale=1.0,
             )
             return ((conv_out.float() + hidden_states.float()) * scale).to(hidden_states.dtype)
+
+        if (
+            cache is not None
+            and conv_mask is None
+            and hidden_states.shape[1] > 1
+            and hidden_states.is_cuda
+            and not torch.compiler.is_compiling()
+            and fused_short_conv_enabled()
+            and hidden_states.dtype in _TRITON_DTYPES
+            and self.conv_kernel_size in (3, 4, 5)
+            and kwargs.get("seq_idx") is None
+            and type(conv) is nn.Conv1d
+            and not hasattr(conv, "_fsdp_state")
+            and type(conv.weight.data) is torch.Tensor
+            and hasattr(cache, "layers")
+            and not getattr(cache.layers[self.layer_idx + cache_offset], "record_past", False)
+        ):
+            k = self.conv_kernel_size
+            km1 = k - 1
+            prev_km1 = _cached_triton_short_conv_state_update(
+                hidden_states, cache, self.layer_idx + cache_offset, self.conv_idx, k
+            )
+            w_lag = _static_conv_w_lag(self, conv.weight)
+            scale = 1.0 / math.sqrt(k + 1)
+            if prev_km1 is None or hidden_states.shape[1] <= km1:
+                x_in = hidden_states if prev_km1 is None else torch.cat([prev_km1, hidden_states], dim=1)
+                out = triton_short_conv(
+                    x_in, w_static=w_lag, bias=conv.bias, kernel_size=k, residual_add=True, out_scale=scale
+                )
+                return out[:, km1:, :] if prev_km1 is not None else out
+            out = triton_short_conv(
+                hidden_states, w_static=w_lag, bias=conv.bias, kernel_size=k, residual_add=True, out_scale=scale
+            )
+            x_bnd = torch.cat([prev_km1, hidden_states[:, :km1, :]], dim=1)
+            bnd_out = triton_short_conv(
+                x_bnd, w_static=w_lag, bias=conv.bias, kernel_size=k, residual_add=True, out_scale=scale
+            )
+            out[:, :km1, :].copy_(bnd_out[:, km1:, :])
+            return out
+
+        if (
+            cache is not None
+            and conv_mask is None
+            and hidden_states.shape[1] > 1
+            and hidden_states.is_cuda
+            and not torch.compiler.is_compiling()
+            and fused_short_conv_enabled()
+            and hidden_states.dtype in _TRITON_DTYPES
+            and self.conv_kernel_size in (3, 4, 5)
+            and kwargs.get("seq_idx") is None
+            and type(self.static_weight.data) is torch.Tensor
+            and hasattr(cache, "layers")
+            and not getattr(cache.layers[self.layer_idx + cache_offset], "record_past", False)
+        ):
+            b, s, _ = hidden_states.shape
+            k = self.conv_kernel_size
+            km1 = k - 1
+            prev_km1 = _cached_triton_short_conv_state_update(
+                hidden_states, cache, self.layer_idx + cache_offset, self.conv_idx, k
+            )
+            dyn_w = self.weight_proj(dynamic_input).view(b, s, self.num_heads, k)
+            scale = 1.0 / math.sqrt(2 * k + 1)
+            if prev_km1 is None or s <= km1:
+                x_in = hidden_states if prev_km1 is None else torch.cat([prev_km1, hidden_states], dim=1)
+                dw_in = dyn_w if prev_km1 is None else F.pad(dyn_w, (0, 0, 0, 0, km1, 0))
+                out = triton_short_conv(
+                    x_in,
+                    w_static=self.static_weight,
+                    dyn_weight=dw_in,
+                    kernel_size=k,
+                    residual_add=True,
+                    out_scale=scale,
+                )
+                return out[:, km1:, :] if prev_km1 is not None else out
+            out = triton_short_conv(
+                hidden_states,
+                w_static=self.static_weight,
+                dyn_weight=dyn_w,
+                kernel_size=k,
+                residual_add=True,
+                out_scale=scale,
+            )
+            x_bnd = torch.cat([prev_km1, hidden_states[:, :km1, :]], dim=1)
+            dw_bnd = F.pad(dyn_w[:, :km1, :, :], (0, 0, 0, 0, km1, 0))
+            bnd_out = triton_short_conv(
+                x_bnd,
+                w_static=self.static_weight,
+                dyn_weight=dw_bnd,
+                kernel_size=k,
+                residual_add=True,
+                out_scale=scale,
+            )
+            out[:, :km1, :].copy_(bnd_out[:, km1:, :])
+            return out
 
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:

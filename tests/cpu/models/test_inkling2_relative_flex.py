@@ -441,5 +441,92 @@ def test_document_seq_idx_derivation_is_cached_and_matches_restarts():
     assert seq_a.tolist() == [[0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2]]
 
 
+@pytest.mark.parametrize(
+    ("q_len", "kv_len", "q_offset", "window"),
+    [
+        (160, 320, 160, None),
+        (160, 320, 160, 200),
+        (160, 280, 119, 120),
+    ],
+)
+def test_rectangular_block_mask_matches_dense_offset_reference(
+    q_len: int, kv_len: int, q_offset: int, window: int | None
+):
+    """Rectangular ``1 < Q <= KV`` block masks match the exact ``q_offset`` causal, window, and padding layout."""
+    batch = 2
+    position_ids = (torch.arange(q_len) + q_offset).unsqueeze(0).expand(batch, -1).contiguous()
+    padding_mask = torch.ones(batch, kv_len, dtype=torch.long)
+    padding_mask[1, :19] = 0
+    q_offset_t = torch.tensor([q_offset], dtype=torch.int32)
+
+    q_pos = torch.arange(q_len) + q_offset
+    kv_pos = torch.arange(kv_len)
+    keep = (kv_pos[None, :] <= q_pos[:, None]).unsqueeze(0).expand(batch, -1, -1)
+    if window is not None:
+        keep = keep & ((q_pos[:, None] - kv_pos[None, :]) < window).unsqueeze(0)
+    keep = keep & padding_mask.bool()[:, None, :]
+
+    block_masks = kernel._row_block_masks(
+        position_ids, padding_mask, window, batch, q_len, kv_len=kv_len, q_offset_t=q_offset_t
+    )
+    assert len(block_masks) == batch
+    for row, block_mask in enumerate(block_masks):
+        per_score = create_mask(block_mask.mask_mod, 1, 1, q_len, kv_len, device="cpu")[0, 0]
+        assert torch.equal(per_score, keep[row])
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+@pytest.mark.parametrize("prefix_len", [10, 24], ids=["within_window", "past_window_wrap"])
+def test_rectangular_cached_continuation_matches_one_shot_and_uses_zero_stride_distance(family: str, prefix_len: int):
+    """Multi-token cached continuation (``1 < Q <= KV``) runs on rectangular ``inkling2_relative_flex`` with
+    zero-stride ``relative_distance`` stand-ins and matches one-shot eager logits across full and sliding layers."""
+    model = _model(family=family).eval()
+    suffix_len = 12
+    full_ids = _ids(model, 2, prefix_len + suffix_len, seed=19)
+    prefix_ids = full_ids[:, :prefix_len]
+    suffix_ids = full_ids[:, prefix_len:]
+
+    eager_full = _logits(model, "eager", full_ids)[:, prefix_len:]
+
+    bias_cls = type(model.model.layers[0].self_attn.relative_position_bias)
+    patched, seen = bias_cls.forward, []
+
+    def recording(self, hidden_states, relative_distance, position_ids):
+        seen.append(relative_distance)
+        return patched(self, hidden_states, relative_distance, position_ids)
+
+    calls: list = []
+    with mock.patch.object(bias_cls, "forward", recording), kernel_on_cpu(calls):
+        model.config._attn_implementation = INKLING2_RELATIVE_FLEX
+        with torch.no_grad():
+            prefix_out = model(input_ids=prefix_ids, use_cache=True)
+            seen.clear()
+            calls.clear()
+            cont_out = model(
+                input_ids=suffix_ids,
+                cache=prefix_out.past_key_values,
+                use_cache=True,
+            )
+
+    assert len(calls) == _layer_calls(model), "rectangular continuation runs on compiled FlexAttention"
+    assert len(seen) == _layer_calls(model)
+    assert all(d.shape[0] == suffix_len and d.untyped_storage().nbytes() == d.element_size() for d in seen)
+    assert _gap(cont_out.logits, eager_full) < TOLERANCE
+
+
+def test_uniform_padding_mask_shares_one_batched_flex_call():
+    model = _model().eval()
+    input_ids = _ids(model, 2, LENGTH, seed=23)
+    attention_mask = torch.ones_like(input_ids)
+    attention_mask[:, :5] = 0
+    eager = _logits(model, "eager", input_ids, attention_mask=attention_mask)
+    calls: list = []
+    with kernel_on_cpu(calls):
+        flex = _logits(model, INKLING2_RELATIVE_FLEX, input_ids, attention_mask=attention_mask)
+    assert len(calls) == _layer_calls(model), "identical per-row padding masks run one batched FlexAttention call"
+    real = attention_mask.bool()
+    assert _gap(flex[real], eager[real]) < TOLERANCE
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
