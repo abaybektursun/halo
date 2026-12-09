@@ -109,9 +109,7 @@ def test_extract_python_source_prefers_last_triton_model_new_and_falls_back_clea
     # 2. Two @triton.jit + ModelNew blocks: pick the last revised block, ignoring a trailing usage block.
     revised = _VALID_TRITON_SOURCE.replace("BLOCK=256", "BLOCK=512")
     text_two_triton = (
-        f"```python\n{_VALID_TRITON_SOURCE}\n```\n"
-        f"```python\n{revised}\n```\n"
-        "```python\nassert True\n```\n"
+        f"```python\n{_VALID_TRITON_SOURCE}\n```\n```python\n{revised}\n```\n```python\nassert True\n```\n"
     )
     assert extract_python_source(text_two_triton) == revised.strip()
 
@@ -520,7 +518,9 @@ def test_submission_yaml_hygiene_cutoff_date_cache_len_and_string_extra() -> Non
     extra = data.get("extra")
     assert isinstance(extra, dict) and len(extra) > 0
     for key, val in extra.items():
-        assert isinstance(val, str), f"competition/submission.yaml extra[{key!r}] must be str, got {type(val).__name__}"
+        assert isinstance(val, str), (
+            f"competition/submission.yaml extra[{key!r}] must be str, got {type(val).__name__}"
+        )
 
 
 def test_sm100_cross_module_integration() -> None:
@@ -736,7 +736,10 @@ def test_eval_capture_path_defaults_opt_out_and_fail_closed_split_inference(tmp_
             str(traj_dir),
         ]
     )
-    assert eval_kernelforge.resolve_captured_data_path(args_traj_dir) == traj_dir / "ring2_op_dag_eval_all_generations.jsonl"
+    assert (
+        eval_kernelforge.resolve_captured_data_path(args_traj_dir)
+        == traj_dir / "ring2_op_dag_eval_all_generations.jsonl"
+    )
     assert eval_kernelforge._resolve_prescriber_coder_trajectory_path(args_traj_dir) == (
         traj_dir / "ring2_op_dag_eval_trajectories.jsonl"
     )
@@ -745,7 +748,9 @@ def test_eval_capture_path_defaults_opt_out_and_fail_closed_split_inference(tmp_
     assert eval_kernelforge.infer_eval_dataset_split("suites/kernelbench_l1.jsonl") == "ring1_eval_holdout"
     assert eval_kernelforge.infer_eval_dataset_split("suites/ring2_v4.jsonl") == "ring2_eval_holdout"
     assert eval_kernelforge.infer_eval_dataset_split("suites/op_dag_holdout.jsonl") == "ring2_eval_holdout"
-    assert eval_kernelforge.infer_eval_dataset_split("suites/general_check.jsonl", is_gate4=True) == "gate4_eval_holdout"
+    assert (
+        eval_kernelforge.infer_eval_dataset_split("suites/general_check.jsonl", is_gate4=True) == "gate4_eval_holdout"
+    )
     assert eval_kernelforge.infer_eval_dataset_split("suites/custom_suite.jsonl") == "eval_holdout"
 
     # Fail-closed guard: even if a caller passes "prod_rl_train", EvalDataCaptureStore coerces it to eval_holdout!
@@ -797,7 +802,9 @@ def test_swarm_capture_preserves_all_prescriber_coder_t0_and_t1_winners_and_lose
     code_c0 = _VALID_TRITON_SOURCE.replace("BLOCK=256", "BLOCK=128")  # loser T0: parity fail
     code_c1 = _VALID_TRITON_SOURCE  # winner T0: passes parity with 2 spills (triggers Turn-1!)
     code_c2 = _VALID_TRITON_SOURCE.replace("BLOCK=256", "BLOCK=512")  # loser T0 NULL_PLAN: slower
-    code_t1_losing = _VALID_TRITON_SOURCE.replace("BLOCK=256", "BLOCK=64")  # Turn-1 regression (must NOT overwrite T0!)
+    code_t1_losing = _VALID_TRITON_SOURCE.replace(
+        "BLOCK=256", "BLOCK=64"
+    )  # Turn-1 regression (must NOT overwrite T0!)
 
     class _SlotSpyGenerator:
         def __init__(self) -> None:
@@ -1008,7 +1015,9 @@ def test_local_generator_last_batch_raw_records_avoids_duplicate_prompt_collisio
         def decode(self, ids: Any, skip_special_tokens: bool = False) -> str:
             tok_list = list(ids)
             if 50 in tok_list:
-                return "<|content_thinking|>slot_zero_thought<|end_message|><|message_model|><|content_text|>same_output"
+                return (
+                    "<|content_thinking|>slot_zero_thought<|end_message|><|message_model|><|content_text|>same_output"
+                )
             return "<|content_thinking|>slot_one_thought<|end_message|><|message_model|><|content_text|>same_output"
 
     class _DupModel(torch.nn.Module):
@@ -1443,8 +1452,24 @@ def test_eval_data_capture_store_mixed_jsonl_firewall_through_trajectory_store_a
             reasoning_text="fast",
             content_text=f"```python\n{_VALID_TRITON_SOURCE}\n```",
             extracted_code=_VALID_TRITON_SOURCE,
-            ver={"ast_passed": True, "correctness_passed": True, "n_spills": 0, "candidate_ms": 0.4, "compile_ms": 0.8},
-            rec={"ast_passed": True, "correctness_passed": True, "n_spills": 0, "fast_1_0": True, "fast_1_2": True, "fast_1_5": True, "speedup_vs_compile": 2.0, "reward": 1.0, "solve_rate": 1.0},
+            ver={
+                "ast_passed": True,
+                "correctness_passed": True,
+                "n_spills": 0,
+                "candidate_ms": 0.4,
+                "compile_ms": 0.8,
+            },
+            rec={
+                "ast_passed": True,
+                "correctness_passed": True,
+                "n_spills": 0,
+                "fast_1_0": True,
+                "fast_1_2": True,
+                "fast_1_5": True,
+                "speedup_vs_compile": 2.0,
+                "reward": 1.0,
+                "solve_rate": 1.0,
+            },
             spec=spec,
         )
         store.record_endpoint_episode(
@@ -1503,6 +1528,100 @@ def test_eval_data_capture_store_mixed_jsonl_firewall_through_trajectory_store_a
         "frontier_distill_sft.jsonl",
     ):
         assert [ln for ln in (out_dir / fname).read_text(encoding="utf-8").splitlines() if ln.strip()] == []
+
+
+def test_prepare_kernelforge_suites_suite_version_v3_v4_both(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--suite_version {v3,v4,both} emits exact 6-family V3 and 10-family V4 Ring-2 Op-DAG suites."""
+    # Default is 'both' so a judge running prepare_kernelforge_suites.py gets both V3 and V4 cleanly.
+    args_default = prepare_kernelforge_suites.parse_args(["--output_dir", str(tmp_path)])
+    assert args_default.suite_version == "both"
+    assert len(prepare_kernelforge_suites.RING2_V3_FAMILIES) == 6
+    assert len(prepare_kernelforge_suites.RING2_V4_FAMILIES) == 10
+
+    orig_parse_args = prepare_kernelforge_suites.parse_args
+
+    def _run_suite(mode: str, sub: str, extra_cli: list[str] | None = None) -> tuple[Path, dict[str, Any]]:
+        out_dir = tmp_path / sub
+        cli = [
+            "--output_dir",
+            str(out_dir),
+            "--suite_version",
+            mode,
+            "--train_seed_start",
+            "1000",
+            "--train_count",
+            "10",
+            "--eval_seed_start",
+            "0",
+            "--eval_count",
+            "10",
+            "--scale_profile",
+            "small",
+            "--skip_kernelbench",
+            "--skip_general_check",
+            *(extra_cli or []),
+        ]
+        monkeypatch.setattr(prepare_kernelforge_suites, "parse_args", lambda: orig_parse_args(cli))
+        prepare_kernelforge_suites.main()
+        manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        return out_dir, manifest
+
+    # 1. --suite_version v3 -> 6-family V3 file + backward-compatible ring2_op_dag_eval.jsonl, no V4 file
+    v3_dir, v3_manifest = _run_suite("v3", "suite_v3")
+    v3_rows = [
+        json.loads(ln)
+        for ln in (v3_dir / "ring2_v3_op_dag_eval.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert len(v3_rows) == 10
+    assert {r["family"] for r in v3_rows} == set(prepare_kernelforge_suites.RING2_V3_FAMILIES)
+    assert (v3_dir / "ring2_op_dag_eval.jsonl").is_file()
+    assert not (v3_dir / "ring2_v4_op_dag_eval.jsonl").exists()
+    assert v3_manifest["suite_version"] == "v3"
+    assert v3_manifest["counts"]["ring2_v3"] == 10
+
+    # 2. --suite_version v4 -> 10-family V4 file + backward-compatible ring2_op_dag_eval.jsonl, no V3 file
+    v4_dir, v4_manifest = _run_suite("v4", "suite_v4")
+    v4_rows = [
+        json.loads(ln)
+        for ln in (v4_dir / "ring2_v4_op_dag_eval.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert len(v4_rows) == 10
+    assert {r["family"] for r in v4_rows} == set(prepare_kernelforge_suites.RING2_V4_FAMILIES)
+    assert not (v4_dir / "ring2_v3_op_dag_eval.jsonl").exists()
+    assert v4_manifest["suite_version"] == "v4"
+    assert v4_manifest["counts"]["ring2_v4"] == 10
+
+    # 3. --suite_version both -> BOTH ring2_v3_op_dag_eval.jsonl (6 families) and ring2_v4_op_dag_eval.jsonl (10 families)
+    both_dir, both_manifest = _run_suite("both", "suite_both", ["--v4_eval_seed_start", "302600"])
+    both_v3 = [
+        json.loads(ln)
+        for ln in (both_dir / "ring2_v3_op_dag_eval.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    both_v4 = [
+        json.loads(ln)
+        for ln in (both_dir / "ring2_v4_op_dag_eval.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    both_alias = [
+        json.loads(ln)
+        for ln in (both_dir / "ring2_op_dag_eval.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert {r["family"] for r in both_v3} == set(prepare_kernelforge_suites.RING2_V3_FAMILIES)
+    assert {r["family"] for r in both_v4} == set(prepare_kernelforge_suites.RING2_V4_FAMILIES)
+    assert [r["seed"] for r in both_v3] == list(range(0, 10))
+    assert [r["seed"] for r in both_v4] == list(range(302600, 302610))
+    assert both_alias == both_v4
+    assert both_manifest["counts"]["ring2_v3"] == 10
+    assert both_manifest["counts"]["ring2_v4"] == 10
+    assert "ring2_v3_op_dag_eval.jsonl" in both_manifest["hashes"]
+    assert "ring2_v4_op_dag_eval.jsonl" in both_manifest["hashes"]
 
 
 if __name__ == "__main__":

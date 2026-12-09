@@ -9,8 +9,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
 POLICIES_JSON="${REPO_ROOT}/examples/grpo/environmental/inkling2/whitecircle-kernelforge-policies.json"
 ENV_RECIPE_YAML="${REPO_ROOT}/examples/grpo/environmental/inkling2/inkling2-mini-kernelforge-whitecircle.yaml"
-DEFAULT_INPUT="/home/ubuntu/halo-scratch/checkpoints/kernelforge/trained_trajectories.jsonl"
-DEFAULT_OUTPUT="/home/ubuntu/halo-scratch/checkpoints/kernelforge/trained_trajectories_wc_scored.jsonl"
+DATA_ROOT="${HALO_DATA_ROOT:-${HOME}/.cache/halo}"
+DEFAULT_INPUT="${DATA_ROOT}/checkpoints/kernelforge/trained_trajectories.jsonl"
+DEFAULT_OUTPUT="${DATA_ROOT}/checkpoints/kernelforge/trained_trajectories_wc_scored.jsonl"
 
 ENV_ID="${WHITECIRCLE_ENVIRONMENT_ID:-}"
 REGION="${WHITECIRCLE_REGION:-us}"
@@ -30,9 +31,9 @@ Options:
   --environment-id ID      White Circle environment ID (or set WHITECIRCLE_ENVIRONMENT_ID).
   --region us|eu           White Circle API region (default: us).
   --input PATH             Input trajectories JSONL for score-offline-grpo.
-                           (default: /home/ubuntu/halo-scratch/checkpoints/kernelforge/trained_trajectories.jsonl)
+                           (default: ${HALO_DATA_ROOT:-~/.cache/halo}/checkpoints/kernelforge/trained_trajectories.jsonl)
   --output PATH            Output scored JSONL path.
-                           (default: /home/ubuntu/halo-scratch/checkpoints/kernelforge/trained_trajectories_wc_scored.jsonl)
+                           (default: ${HALO_DATA_ROOT:-~/.cache/halo}/checkpoints/kernelforge/trained_trajectories_wc_scored.jsonl)
   --patched-recipe PATH    Optional path to write a copy of inkling2-mini-kernelforge-whitecircle.yaml
                            updated with the created environment_id and White Circle policy IDs.
   --answer-field FIELD     Row field passed as --answer_field to score-offline-grpo (default: answer; "" to omit).

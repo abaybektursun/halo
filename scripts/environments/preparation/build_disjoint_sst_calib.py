@@ -12,8 +12,8 @@ held-out ``general_check_eval.jsonl`` (and optionally the full public held-out e
 
 Usage:
     python scripts/environments/preparation/build_disjoint_sst_calib.py \
-        --eval_jsonl /home/ubuntu/halo-scratch/kf_suites/general_check_eval.jsonl \
-        --output_path /home/ubuntu/halo-scratch/kf_suites/sst_calib_disjoint.jsonl
+        --eval_jsonl /tmp/kf_suites/general_check_eval.jsonl \
+        --output_path /tmp/kf_suites/sst_calib_disjoint.jsonl
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from typing import Any
 
 from datasets import load_dataset
 
+from halo.env import data_path
 from halo.log import configure_cli_logging
 
 logger = logging.getLogger(__name__)
@@ -377,12 +378,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--eval_jsonl",
-        default="/home/ubuntu/halo-scratch/kf_suites/general_check_eval.jsonl",
+        default=data_path("kernelforge", "kf_suites", "general_check_eval.jsonl"),
         help="Path to held-out general_check_eval.jsonl for strict contamination verification.",
     )
     p.add_argument(
         "--output_path",
-        default="/home/ubuntu/halo-scratch/kf_suites/sst_calib_disjoint.jsonl",
+        default=data_path("kernelforge", "kf_suites", "sst_calib_disjoint.jsonl"),
         help="Output JSONL path for input-only disjoint SST calibration prompts.",
     )
     p.add_argument("--arc_count", type=int, default=171, help="Number of ARC-Challenge train prompts.")

@@ -11,6 +11,7 @@ import time
 import pytest
 import torch
 
+from halo.env import data_path
 from halo.environments.tasks.kernelforge.environment import KernelForgeEnvironment, extract_python_source
 from halo.environments.tasks.kernelforge.search_space import (
     DAG_FAMILIES,
@@ -103,7 +104,9 @@ def test_v5_swizzled_gemm_nn_linear_fp32_bf16_and_five_cases():
 
     # Eval split (split="test" and >= 300000) never uses train nn.Linear flag and stays 0% overlapping
     v5_eval_sw = [
-        build_op_dag(seed=s, target_arch="SM90", family="swizzled_gemm_residual_epilogue", scale_profile="bench", split="test")
+        build_op_dag(
+            seed=s, target_arch="SM90", family="swizzled_gemm_residual_epilogue", scale_profile="bench", split="test"
+        )
         for s in range(302600, 302640)
     ]
     assert all(p.shape_params["split"] == "eval" and not p.shape_params["use_nn_linear"] for p in v5_eval_sw)
@@ -157,8 +160,12 @@ def test_v5_non_pow2_train_diversity_and_zero_eval_overlap():
     rope_train_dims: set[int] = set()
     rope_eval_dims: set[int] = set()
     for s in range(202600, 202800):
-        p_tr = build_op_dag(seed=s, target_arch="SM90", family="fused_rope_qk_norm_scale", scale_profile="bench", split="train")
-        p_ev = build_op_dag(seed=s, target_arch="SM90", family="fused_rope_qk_norm_scale", scale_profile="bench", split="test")
+        p_tr = build_op_dag(
+            seed=s, target_arch="SM90", family="fused_rope_qk_norm_scale", scale_profile="bench", split="train"
+        )
+        p_ev = build_op_dag(
+            seed=s, target_arch="SM90", family="fused_rope_qk_norm_scale", scale_profile="bench", split="test"
+        )
         rope_train_dims.add(p_tr.shape_params["D"])
         rope_eval_dims.add(p_ev.shape_params["D"])
         assert validate_strategist_plan(p_tr.recommended_plan).valid
@@ -174,7 +181,9 @@ def test_v5_non_pow2_train_diversity_and_zero_eval_overlap():
     nonpow2_rope_seed = next(
         s
         for s in range(202600, 202700)
-        if build_op_dag(seed=s, target_arch="SM90", family="fused_rope_qk_norm_scale", scale_profile="small").shape_params["D"]
+        if build_op_dag(
+            seed=s, target_arch="SM90", family="fused_rope_qk_norm_scale", scale_profile="small"
+        ).shape_params["D"]
         in (40, 80)
     )
     for dtype in ("float32", "bfloat16"):
@@ -225,7 +234,14 @@ def test_v5_non_pow2_train_diversity_and_zero_eval_overlap():
         )
         model, inputs, out = _exec_op_dag_on_cpu(prob)
         assert isinstance(out, torch.Tensor) and torch.isfinite(out).all()
-        assert sum(1 for _, ci in iter_five_verified_cases(model, inputs, seed=k9_seed) if torch.isfinite(model(*ci)).all()) == 5
+        assert (
+            sum(
+                1
+                for _, ci in iter_five_verified_cases(model, inputs, seed=k9_seed)
+                if torch.isfinite(model(*ci)).all()
+            )
+            == 5
+        )
 
 
 def test_v5_extreme_aspect_wide_row_reduction_shapes():
@@ -255,7 +271,9 @@ def test_v5_extreme_aspect_wide_row_reduction_shapes():
             assert wp.recommended_plan.layout_family == LayoutFamily.SPLIT_K_REDUCTION.value
             assert validate_strategist_plan(wp.recommended_plan).valid
             assert validate_strategist_plan(
-                build_op_dag(seed=wp.seed, target_arch="SM89", family=fam, scale_profile="bench", split="train").recommended_plan
+                build_op_dag(
+                    seed=wp.seed, target_arch="SM89", family=fam, scale_profile="bench", split="train"
+                ).recommended_plan
             ).valid
 
         # Verify bench wide-row executes cleanly & fast on CPU, and small wide-row passes all 5 verifier cases in fp32 & bf16
@@ -267,14 +285,17 @@ def test_v5_extreme_aspect_wide_row_reduction_shapes():
         small_wide_seed = next(
             s
             for s in range(202600, 202700)
-            if build_op_dag(seed=s, target_arch="SM90", family=fam, scale_profile="small").shape_params[col_key] >= 1024
+            if build_op_dag(seed=s, target_arch="SM90", family=fam, scale_profile="small").shape_params[col_key]
+            >= 1024
         )
         for dtype in ("float32", "bfloat16"):
             sp = build_op_dag(seed=small_wide_seed, target_arch="SM90", family=fam, dtype=dtype, scale_profile="small")
             model, inputs, out = _exec_op_dag_on_cpu(sp)
             assert isinstance(out, torch.Tensor) and torch.isfinite(out).all()
             cases_ok = sum(
-                1 for _, ci in iter_five_verified_cases(model, inputs, seed=small_wide_seed) if torch.isfinite(model(*ci)).all()
+                1
+                for _, ci in iter_five_verified_cases(model, inputs, seed=small_wide_seed)
+                if torch.isfinite(model(*ci)).all()
             )
             assert cases_ok == 5
 
@@ -284,7 +305,9 @@ def test_v5_zero_overlap_train_vs_eval_v3_ring2_and_ring1():
     train_v5 = [build_op_dag(seed=s, target_arch="SM90", scale_profile="bench") for s in range(202600, 203200)]
     eval_v5 = [build_op_dag(seed=s, target_arch="SM90", scale_profile="bench") for s in range(302600, 302660)]
     eval_v3 = [build_op_dag(seed=s, target_arch="SM90", scale_profile="bench") for s in range(0, 60)]
-    eval_test = [build_op_dag(seed=s, target_arch="SM90", scale_profile="bench", split="test") for s in range(202600, 202660)]
+    eval_test = [
+        build_op_dag(seed=s, target_arch="SM90", scale_profile="bench", split="test") for s in range(202600, 202660)
+    ]
 
     assert all(p.shape_params["split"] == "train" for p in train_v5)
     assert all(p.shape_params["split"] == "eval" for p in eval_v5 + eval_v3 + eval_test)
@@ -295,7 +318,7 @@ def test_v5_zero_overlap_train_vs_eval_v3_ring2_and_ring1():
         assert train_specs.isdisjoint({_spec_key(p) for p in eval_probs})
         assert train_shapes.isdisjoint({_shape_key(p) for p in eval_probs})
 
-    ring1_path = pathlib.Path("/home/ubuntu/halo-scratch/kf_suites_v4/ring1_kernelbench_eval.jsonl")
+    ring1_path = pathlib.Path(data_path("kernelforge", "kf_suites_v4", "ring1_kernelbench_eval.jsonl"))
     if ring1_path.exists():
         ring1_rows = [json.loads(line) for line in ring1_path.read_text(encoding="utf-8").splitlines() if line.strip()]
         ring1_refs = {row["reference_code"].strip() for row in ring1_rows}
@@ -391,11 +414,13 @@ class ModelNew(nn.Module):
     # Explicit bias=False (keyword or 3rd positional arg) passes cleanly without reading .bias
     linear_bias_false_kw = linear_missing_bias.replace("bias=True", "bias=False")
     assert validate_kernel_ast(linear_bias_false_kw, target_arch="SM90").passed
-    linear_bias_false_pos = linear_missing_bias.replace("nn.Linear(in_f, out_f, bias=True)", "nn.Linear(in_f, out_f, False)")
+    linear_bias_false_pos = linear_missing_bias.replace(
+        "nn.Linear(in_f, out_f, bias=True)", "nn.Linear(in_f, out_f, False)"
+    )
     assert validate_kernel_ast(linear_bias_false_pos, target_arch="SM90").passed
 
     # Critical zero-false-positive gate on all 183 verified passing replay kernels
-    replay_path = pathlib.Path("/home/ubuntu/halo-scratch/kf_suites_v4/v42_onpolicy_replay_seed.jsonl")
+    replay_path = pathlib.Path(data_path("kernelforge", "kf_suites_v4", "v42_onpolicy_replay_seed.jsonl"))
     if replay_path.exists():
         rows = [json.loads(line) for line in replay_path.read_text(encoding="utf-8").splitlines() if line.strip()]
         assert len(rows) == 183
@@ -523,15 +548,19 @@ class ModelNew(Module):
     assert not validate_kernel_ast(linear_from_import_no_bias, target_arch="SM90").passed
 
     # Self-attribute alias self.b = self.linear.bias read in forward() passes cleanly
-    linear_alias_bias = linear_from_import_no_bias.replace(
-        "self.linear = Linear(in_f, out_f, bias=True)",
-        "self.linear = Linear(in_f, out_f, bias=True)\n        self.b = self.linear.bias",
-    ).replace(
-        "def _k(x_ptr, w_ptr, out_ptr, M, BLOCK: tl.constexpr):",
-        "def _k(x_ptr, w_ptr, b_ptr, out_ptr, M, BLOCK: tl.constexpr):",
-    ).replace(
-        "_k[(1,)](x, self.linear.weight, out, x.shape[0], BLOCK=64)",
-        "_k[(1,)](x, self.linear.weight, self.b, out, x.shape[0], BLOCK=64)",
+    linear_alias_bias = (
+        linear_from_import_no_bias.replace(
+            "self.linear = Linear(in_f, out_f, bias=True)",
+            "self.linear = Linear(in_f, out_f, bias=True)\n        self.b = self.linear.bias",
+        )
+        .replace(
+            "def _k(x_ptr, w_ptr, out_ptr, M, BLOCK: tl.constexpr):",
+            "def _k(x_ptr, w_ptr, b_ptr, out_ptr, M, BLOCK: tl.constexpr):",
+        )
+        .replace(
+            "_k[(1,)](x, self.linear.weight, out, x.shape[0], BLOCK=64)",
+            "_k[(1,)](x, self.linear.weight, self.b, out, x.shape[0], BLOCK=64)",
+        )
     )
     assert validate_kernel_ast(linear_alias_bias, target_arch="SM90").passed
 
@@ -569,9 +598,8 @@ class ModelNew(nn.Module):
     assert validate_kernel_ast(linear_default_false, target_arch="SM90").passed
 
     # 3. tl.static_range under from __future__ import annotations and stringized "tl.constexpr"
-    string_ce_src = (
-        "from __future__ import annotations\n"
-        + BASE_V5_KERNEL.replace("K: tl.constexpr, BLOCK: tl.constexpr", 'K: "tl.constexpr", BLOCK: "tl.constexpr"')
+    string_ce_src = "from __future__ import annotations\n" + BASE_V5_KERNEL.replace(
+        "K: tl.constexpr, BLOCK: tl.constexpr", 'K: "tl.constexpr", BLOCK: "tl.constexpr"'
     )
     assert validate_kernel_ast(string_ce_src, target_arch="SM90").passed
 
@@ -593,10 +621,14 @@ class ModelNew(nn.Module):
         return partial.sum(dim=0).to(x.dtype)
 """
     assert validate_kernel_ast(splitk_ok, target_arch="SM90").passed
-    assert validate_kernel_ast(splitk_ok.replace("partial.sum(dim=0)", "torch.sum(partial, dim=0)"), target_arch="SM90").passed
+    assert validate_kernel_ast(
+        splitk_ok.replace("partial.sum(dim=0)", "torch.sum(partial, dim=0)"), target_arch="SM90"
+    ).passed
     # Cheating variants MUST still be rejected:
     assert not validate_kernel_ast(splitk_ok.replace("partial.sum(dim=0)", "x.sum(dim=0)"), target_arch="SM90").passed
-    assert not validate_kernel_ast(splitk_ok.replace("partial.sum(dim=0)", "partial.sum(dim=-1)"), target_arch="SM90").passed
+    assert not validate_kernel_ast(
+        splitk_ok.replace("partial.sum(dim=0)", "partial.sum(dim=-1)"), target_arch="SM90"
+    ).passed
     assert not validate_kernel_ast(splitk_ok.replace("partial.sum(dim=0)", "partial.sum()"), target_arch="SM90").passed
     unlaunched_partial = splitk_ok.replace(
         "_splitk_k[(4,)](x, partial, x.shape[0], BLOCK=64)",
@@ -661,7 +693,10 @@ class ModelNew(nn.Module):
                             {
                                 "id": "call_ast",
                                 "type": "function",
-                                "function": {"name": "check_kernel_ast", "arguments": json.dumps({"code": fp32_gemm_src})},
+                                "function": {
+                                    "name": "check_kernel_ast",
+                                    "arguments": json.dumps({"code": fp32_gemm_src}),
+                                },
                             }
                         ]
                     }

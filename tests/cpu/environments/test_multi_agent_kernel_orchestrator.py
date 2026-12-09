@@ -51,7 +51,7 @@ import triton
 import triton.language as tl
 
 @triton.jit
-def k_{tag or 'v'}(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+def k_{tag or "v"}(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offs < n_elements
@@ -63,7 +63,7 @@ class ModelNew(nn.Module):
         out = torch.empty_like(x)
         n = x.numel()
         grid = lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"]),)
-        k_{tag or 'v'}[grid](x, out, n, BLOCK_SIZE={block_size})
+        k_{tag or "v"}[grid](x, out, n, BLOCK_SIZE={block_size})
         return out
 """
 
@@ -112,7 +112,10 @@ def _mock_verifier_factory(speedup_by_block: dict[int, float]):
                     "name": "k_v",
                     "n_regs": 32,
                     "n_spills": spills,
-                    "ptx": {"vec4_load_ratio": 1.0 if spills == 0 else 0.5, "tcgen05_mma_count": 1 if spills == 0 else 0},
+                    "ptx": {
+                        "vec4_load_ratio": 1.0 if spills == 0 else 0.5,
+                        "tcgen05_mma_count": 1 if spills == 0 else 0,
+                    },
                 }
             ],
             "privileged_feedback": (
@@ -254,7 +257,11 @@ def test_topology_a_team_episode_dry_run() -> None:
             return TurnGeneration(
                 text="",
                 tool_calls=[
-                    _tc("t1_a", "consult_architect", {"question": "How to hit >1.5x?", "candidate_ids": "cand_0", "mode": "diagnose"})
+                    _tc(
+                        "t1_a",
+                        "consult_architect",
+                        {"question": "How to hit >1.5x?", "candidate_ids": "cand_0", "mode": "diagnose"},
+                    )
                 ],
                 reasoning="Ask architect.",
                 tokens=30,
@@ -264,7 +271,11 @@ def test_topology_a_team_episode_dry_run() -> None:
             return TurnGeneration(
                 text="",
                 tool_calls=[
-                    _tc("t2_patch", "patch_kernel", {"base_id": "cand_0", "old_str": "BLOCK_SIZE=256", "new_str": "BLOCK_SIZE=512"}),
+                    _tc(
+                        "t2_patch",
+                        "patch_kernel",
+                        {"base_id": "cand_0", "old_str": "BLOCK_SIZE=256", "new_str": "BLOCK_SIZE=512"},
+                    ),
                     _tc("t2_prof", "profile_kernel", {"candidate_id": "cand_1"}),
                 ],
                 reasoning="Apply architect tile advice.",
@@ -326,7 +337,9 @@ def test_topology_b_parallel_islands_concurrent_barrier_and_crossover() -> None:
                     saw_prior_by_island[island_id] = f"Island {idx}" in joined
                     return TurnGeneration(
                         text="",
-                        tool_calls=[_tc(f"{island_id}_w0", "write_kernel", {"code": _make_kernel(init_bs, f"i{idx}")})],
+                        tool_calls=[
+                            _tc(f"{island_id}_w0", "write_kernel", {"code": _make_kernel(init_bs, f"i{idx}")})
+                        ],
                         reasoning="Write initial prior kernel.",
                         tokens=25,
                         finish_reason="tool_calls",
@@ -357,7 +370,11 @@ def test_topology_b_parallel_islands_concurrent_barrier_and_crossover() -> None:
                             _tc(
                                 f"{island_id}_patch3",
                                 "patch_kernel",
-                                {"base_id": "cand_0", "old_str": f"BLOCK_SIZE={init_bs}", "new_str": "BLOCK_SIZE=2048"},
+                                {
+                                    "base_id": "cand_0",
+                                    "old_str": f"BLOCK_SIZE={init_bs}",
+                                    "new_str": "BLOCK_SIZE=2048",
+                                },
                             ),
                             _tc(f"{island_id}_prof3", "profile_kernel", {"candidate_id": "cand_1"}),
                         ],
@@ -421,7 +438,9 @@ def test_parallel_islands_hard_stop_and_local_self_architect_zero_frontier_usd()
             state["t"] += 1
             return TurnGeneration(
                 text="",
-                tool_calls=[_tc(f"{island_id}_{t}", "profile_kernel", {"code": _make_kernel(128 + 16 * t, f"h{idx}_{t}")})],
+                tool_calls=[
+                    _tc(f"{island_id}_{t}", "profile_kernel", {"code": _make_kernel(128 + 16 * t, f"h{idx}_{t}")})
+                ],
                 reasoning="Keep profiling until budget cap hits.",
                 tokens=15,
                 finish_reason="tool_calls",
@@ -450,7 +469,9 @@ def test_parallel_islands_hard_stop_and_local_self_architect_zero_frontier_usd()
     # Single-agent smoke test
     s_turn = {"n": 0}
 
-    async def _single_req(messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort) -> TurnGeneration:
+    async def _single_req(
+        messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort
+    ) -> TurnGeneration:
         if s_turn["n"] == 0:
             s_turn["n"] += 1
             return TurnGeneration(
@@ -489,11 +510,29 @@ def test_ablation_arms_and_statistical_comparator() -> None:
     # Synthetic matched 6-task dataset comparing M3_single_frontier vs M5_multi_frontier_ft
     arm_results = {
         "M3_single_frontier": [
-            {"task_id": f"op_{i}", "passed": i < 3, "speedup_vs_compile": 1.2 if i < 3 else 0.0, "first_pass_speedup": 1.1 if i < 3 else 0.0, "best_profiled_speedup": 1.2 if i < 3 else 0.0, "total_usd": 0.40, "wall_clock_s": 120.0, "num_profiles": 8}
+            {
+                "task_id": f"op_{i}",
+                "passed": i < 3,
+                "speedup_vs_compile": 1.2 if i < 3 else 0.0,
+                "first_pass_speedup": 1.1 if i < 3 else 0.0,
+                "best_profiled_speedup": 1.2 if i < 3 else 0.0,
+                "total_usd": 0.40,
+                "wall_clock_s": 120.0,
+                "num_profiles": 8,
+            }
             for i in range(6)
         ],
         "M5_multi_frontier_ft": [
-            {"task_id": f"op_{i}", "passed": True, "speedup_vs_compile": 1.6, "first_pass_speedup": 1.15, "best_profiled_speedup": 1.6, "total_usd": 0.35, "wall_clock_s": 110.0, "num_profiles": 12}
+            {
+                "task_id": f"op_{i}",
+                "passed": True,
+                "speedup_vs_compile": 1.6,
+                "first_pass_speedup": 1.15,
+                "best_profiled_speedup": 1.6,
+                "total_usd": 0.35,
+                "wall_clock_s": 110.0,
+                "num_profiles": 12,
+            }
             for i in range(6)
         ],
     }
@@ -504,7 +543,7 @@ def test_ablation_arms_and_statistical_comparator() -> None:
     m3 = rep1["arms"]["M3_single_frontier"]
     m5 = rep1["arms"]["M5_multi_frontier_ft"]
     # Survivorship-free effective geomean: 3 passes at 1.2x + 3 fails at 1.0x -> sqrt(1.2) ~= 1.095445
-    assert m3["effective_geomean_speedup_all"] == pytest.approx(1.2 ** 0.5, abs=1e-4)
+    assert m3["effective_geomean_speedup_all"] == pytest.approx(1.2**0.5, abs=1e-4)
     assert m3["pass_weighted_geomean"] == pytest.approx(0.5 * 1.2, abs=1e-4)
     assert m5["effective_geomean_speedup_all"] == pytest.approx(1.6, abs=1e-4)
     assert m5["fast_at_1_5"] == pytest.approx(1.0, abs=1e-6)
@@ -522,4 +561,4 @@ def test_ablation_arms_and_statistical_comparator() -> None:
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))
+    raise SystemExit(pytest.main([__file__, "-v"]))

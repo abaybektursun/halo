@@ -32,6 +32,7 @@ from typing import Any, Literal
 
 import torch
 
+from halo.env import data_path
 from halo.environments.tasks.kernelforge.custom_op import (
     OperatorSpec,
     OutputSpec,
@@ -44,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 HALOBENCH_BASE_COMMIT = "2e91de0e"
 HALOBENCH_TRANSFORMERS_VERSION = "5.24.1"
-DEFAULT_KF_SUITES_DIR = Path("/home/ubuntu/halo-scratch/kf_suites_v7")
+DEFAULT_KF_SUITES_DIR = Path(data_path("kernelforge", "kf_suites_v7"))
 
 HaloBucket = Literal[
     "moe_routing_gates",

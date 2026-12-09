@@ -219,5 +219,27 @@ print("FINDINGS:" + "|".join(findings))
     assert not findings, "\n".join(findings)
 
 
+def test_transformers_5_26_kernels_func_wrapper_early_returns_cleanly(monkeypatch):
+    """transformers >= 5.26 wraps kernel funcs in ``kernels.Func`` (no ``__code__``) and handles device fallback
+    natively; ``ensure_device_aware_kernel_dispatch`` must no-op cleanly without crashing at import."""
+
+    class _FakeKernelsFunc:
+        def __call__(self, *args, **kwargs):
+            return None
+
+    def _v526_factory(func_name, package, internal_path=None):
+        def _decorator(fn):
+            return _FakeKernelsFunc()
+
+        return _decorator
+
+    monkeypatch.setattr(hub_kernels, hub_kernel_dispatch._PATCHED_FLAG, False, raising=False)
+    monkeypatch.setattr(hub_kernels, "use_kernel_func_from_hub_with_fallback", _v526_factory)
+
+    ensure_device_aware_kernel_dispatch()
+    assert getattr(hub_kernels, hub_kernel_dispatch._PATCHED_FLAG) is True
+    assert hub_kernels.use_kernel_func_from_hub_with_fallback is _v526_factory
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

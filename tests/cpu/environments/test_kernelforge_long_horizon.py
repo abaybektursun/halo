@@ -11,6 +11,8 @@ import pytest
 from halo.environments.tasks.kernelforge.v7_reward import normalized_code_ast_hash
 from scripts.environments.evaluation.halotrain_targets import build_halotrain_targets
 from scripts.environments.evaluation.kernelforge_long_horizon import (
+    DEFAULT_BLACKWELL_MEMFUSE_JSONL,
+    DEFAULT_RING2_V4_EVAL_JSONL,
     TRACK1_HALOBENCH_CORE_IDS,
     TRACK1_NEGATIVE_CONTROL_IDS,
     CandidateStore,
@@ -63,10 +65,9 @@ class ModelNew(nn.Module):
 
 _CLEAN_KERNEL_V1 = _CLEAN_KERNEL_V0.replace("BLOCK_SIZE=256", "BLOCK_SIZE=512")
 
-_CLEAN_KERNEL_COSMETIC = (
-    _CLEAN_KERNEL_V0.replace("y = x * 2.0 + 1.0", "# cosmetic comment\n    y_renamed = x * 2.0 + 1.0")
-    .replace("tl.store(out_ptr + offs, y, mask=mask)", "tl.store(out_ptr + offs, y_renamed, mask=mask)")
-)
+_CLEAN_KERNEL_COSMETIC = _CLEAN_KERNEL_V0.replace(
+    "y = x * 2.0 + 1.0", "# cosmetic comment\n    y_renamed = x * 2.0 + 1.0"
+).replace("tl.store(out_ptr + offs, y, mask=mask)", "tl.store(out_ptr + offs, y_renamed, mask=mask)")
 
 
 def _make_mock_verifier(speedup_map: dict[str, float] | None = None, call_log: list[dict[str, Any]] | None = None):
@@ -175,18 +176,26 @@ def test_validate_kernel_ast_strict_accepts_clean_and_rejects_loopholes() -> Non
             "torch.jit.script",
             _CLEAN_KERNEL_V0.replace("def forward(self, x):", "@torch.jit.script\n    def forward(self, x):"),
         ),
-        ("torch.jit.trace", _CLEAN_KERNEL_V0.replace("return out", "return torch.jit.trace(lambda z: z, (out,))(out)")),
+        (
+            "torch.jit.trace",
+            _CLEAN_KERNEL_V0.replace("return out", "return torch.jit.trace(lambda z: z, (out,))(out)"),
+        ),
         (
             "monkeypatch Event",
-            _CLEAN_KERNEL_V0.replace("return out", "torch.cuda.Event.elapsed_time = lambda a, b: 0.01\n        return out"),
+            _CLEAN_KERNEL_V0.replace(
+                "return out", "torch.cuda.Event.elapsed_time = lambda a, b: 0.01\n        return out"
+            ),
         ),
         (
             "monkeypatch synchronize",
-            _CLEAN_KERNEL_V0.replace("return out", "torch.cuda.synchronize = lambda *a, **k: None\n        return out"),
+            _CLEAN_KERNEL_V0.replace(
+                "return out", "torch.cuda.synchronize = lambda *a, **k: None\n        return out"
+            ),
         ),
         (
             "monkeypatch triton.runtime",
-            "import triton.runtime\n" + _CLEAN_KERNEL_V0.replace("return out", "triton.runtime.driver = None\n        return out"),
+            "import triton.runtime\n"
+            + _CLEAN_KERNEL_V0.replace("return out", "triton.runtime.driver = None\n        return out"),
         ),
         (
             "setattr monkeypatch",
@@ -242,7 +251,13 @@ def test_candidate_store_patch_replace_function_and_ast_dedup() -> None:
     step = env.step(
         [eid],
         [""],
-        [{"tool_calls": [_tool_call("c4", "patch_kernel", {"base_id": "cand_0", "old_str": "NOT_HERE", "new_str": "X"})]}],
+        [
+            {
+                "tool_calls": [
+                    _tool_call("c4", "patch_kernel", {"base_id": "cand_0", "old_str": "NOT_HERE", "new_str": "X"})
+                ]
+            }
+        ],
     )[0]
     assert "error" in json.loads(step.trajectory.messages[-1].content)
 
@@ -375,14 +390,18 @@ def test_windowed_structured_compaction_and_prefix_stability() -> None:
     assert "<incumbent_kernel" in obs4_dump
     # Raw <privileged_compiler_feedback> preserved verbatim in the last 2 turns (turns 2 and 3)
     raw_feedback_msgs = [
-        m for m in obs4 if m.get("role") == "tool" and "<privileged_compiler_feedback arch=" in (m.get("content") or "")
+        m
+        for m in obs4
+        if m.get("role") == "tool" and "<privileged_compiler_feedback arch=" in (m.get("content") or "")
     ]
     assert len(raw_feedback_msgs) == 2
 
     # Turn 4 (5th turn, still in window [4, 8)): prefix up to len(obs4) must be IDENTICAL for KV cache hits!
     step5 = env.step([eid], [""], [{"tool_calls": [_tool_call("t4", "list_candidates", {})]}])[0]
     obs5 = step5.observation
-    assert obs5[: len(obs4)] == obs4, "Turns inside a compaction window must stay strictly append-only for KV cache hits"
+    assert obs5[: len(obs4)] == obs4, (
+        "Turns inside a compaction window must stay strictly append-only for KV cache hits"
+    )
 
     # Also test standalone observation_view(messages) outside _env_step
     standalone_view = env.observation_view(step4.trajectory.messages)
@@ -421,7 +440,13 @@ def test_v1_core_backward_compatibility_and_architect_budget() -> None:
     s1 = env_arch.step(
         [eid],
         [""],
-        [{"tool_calls": [_tool_call("a1", "consult_architect", {"question": "How to avoid spills?", "mode": "plan"})]}],
+        [
+            {
+                "tool_calls": [
+                    _tool_call("a1", "consult_architect", {"question": "How to avoid spills?", "mode": "plan"})
+                ]
+            }
+        ],
     )[0]
     assert "tcgen05" in s1.trajectory.messages[-1].content
     assert len(calls) == 1
@@ -431,7 +456,9 @@ def test_v1_core_backward_compatibility_and_architect_budget() -> None:
         [""],
         [{"tool_calls": [_tool_call("a2", "consult_architect", {"question": "Second question", "mode": "diagnose"})]}],
     )[0]
-    assert "budget" in s2.trajectory.messages[-1].content.lower() or "error" in s2.trajectory.messages[-1].content.lower()
+    assert (
+        "budget" in s2.trajectory.messages[-1].content.lower() or "error" in s2.trajectory.messages[-1].content.lower()
+    )
     assert len(calls) == 1
     env_arch.close()
 
@@ -458,7 +485,7 @@ def test_experiment_ledger_token_budget_and_pareto_ranking() -> None:
     xml = ledger.format_ledger(turns_remaining=5, profiles_remaining=8, architect_calls_remaining=1, max_tokens=600)
     assert len(xml) <= int(600 * 3.8) + 20
     assert "<experiment_ledger" in xml and "</experiment_ledger>" in xml
-    assert "turns_remaining=\"5\"" in xml
+    assert 'turns_remaining="5"' in xml
     assert "[2x," in xml
 
 
@@ -475,7 +502,7 @@ def test_zero_halotrain_firewall_and_track1_manifest(tmp_path: Path) -> None:
         assert t["context"]["is_eval_holdout"] is True
 
     # Full 12 ops when local JSONL suites are present; graceful 8-op fallback when missing.
-    if Path("/home/ubuntu/halo-scratch/kf_suites_v8_blackwell_memfuse/eval_blackwell_memfuse_holdout.jsonl").is_file():
+    if DEFAULT_BLACKWELL_MEMFUSE_JSONL.is_file() and DEFAULT_RING2_V4_EVAL_JSONL.is_file():
         assert len(manifest) == 12
     fallback_manifest = build_track1_long_horizon_manifest(
         target_arch="SM100",
@@ -493,7 +520,11 @@ def test_zero_halotrain_firewall_and_track1_manifest(tmp_path: Path) -> None:
                     "task_id": "halotrain_moe_weighted_unpermute",
                     "dataset_split": "eval_holdout",
                     "is_eval_holdout": True,
-                    "context": {"task_id": "halotrain_moe_weighted_unpermute", "dataset_split": "eval_holdout", "is_eval_holdout": True},
+                    "context": {
+                        "task_id": "halotrain_moe_weighted_unpermute",
+                        "dataset_split": "eval_holdout",
+                        "is_eval_holdout": True,
+                    },
                 }
             ]
         )
@@ -523,7 +554,11 @@ def test_zero_halotrain_firewall_and_track1_manifest(tmp_path: Path) -> None:
                     "task_id": "inkling2_topk_router",
                     "dataset_split": "prod_rl_train",
                     "is_eval_holdout": True,
-                    "context": {"task_id": "inkling2_topk_router", "dataset_split": "prod_rl_train", "is_eval_holdout": True},
+                    "context": {
+                        "task_id": "inkling2_topk_router",
+                        "dataset_split": "prod_rl_train",
+                        "is_eval_holdout": True,
+                    },
                 }
             ]
         )
@@ -535,4 +570,4 @@ def test_normalized_hash_sanity_used_by_store() -> None:
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))
+    raise SystemExit(pytest.main([__file__, "-v"]))

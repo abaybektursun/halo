@@ -32,6 +32,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from halo.env import data_path
 from halo.environments.episodes.episode_keys import (
     COMPLETED_KEY,
     CONTEXT_KEY,
@@ -105,9 +106,9 @@ __all__ = [
 ]
 
 DEFAULT_BLACKWELL_MEMFUSE_JSONL = Path(
-    "/home/ubuntu/halo-scratch/kf_suites_v8_blackwell_memfuse/eval_blackwell_memfuse_holdout.jsonl"
+    data_path("kernelforge", "kf_suites_v8_blackwell_memfuse", "eval_blackwell_memfuse_holdout.jsonl")
 )
-DEFAULT_RING2_V4_EVAL_JSONL = Path("/home/ubuntu/halo-scratch/kf_suites_v5/ring2_v4_op_dag_eval.jsonl")
+DEFAULT_RING2_V4_EVAL_JSONL = Path(data_path("kernelforge", "kf_suites_v5", "ring2_v4_op_dag_eval.jsonl"))
 
 TRACK1_HALOBENCH_CORE_IDS: tuple[str, ...] = (
     "inkling2_topk_router",
@@ -134,8 +135,7 @@ TRACK1_NEGATIVE_CONTROL_IDS: tuple[str, ...] = (
 )
 
 LONG_HORIZON_SYSTEM_PROMPT = (
-    KERNELFORGE_SYSTEM_PROMPT
-    + "\n\nLong-Horizon Stateful Engineering Workflow:\n"
+    KERNELFORGE_SYSTEM_PROMPT + "\n\nLong-Horizon Stateful Engineering Workflow:\n"
     "- Store drafts with `write_kernel` and refine incrementally using `patch_kernel` or `replace_function`.\n"
     "- Run `profile_kernel(candidate_id=...)` to collect L2-flushed timings, PTX/TTGIR telemetry, and hardware diagnosis.\n"
     "- Use `list_candidates`, `compare_candidates`, and `inspect_ir` to inspect tradeoffs across attempts.\n"
@@ -502,7 +502,9 @@ def _extract_telemetry_from_ver(ver: Mapping[str, Any]) -> dict[str, Any]:
     err = ""
     if not correctness_passed:
         if not ast_passed:
-            viols = (ver.get("ast_result") or {}).get("violations") if isinstance(ver.get("ast_result"), Mapping) else []
+            viols = (
+                (ver.get("ast_result") or {}).get("violations") if isinstance(ver.get("ast_result"), Mapping) else []
+            )
             err = f"ast_fail: {viols[0]}" if viols else "ast_fail"
         elif ver.get("timed_out"):
             err = f"timeout: {ver.get('error') or 'verification timed out'}"
@@ -865,7 +867,9 @@ def _compact_old_tool_content(content: str) -> str:
         return content
     matches = _DIAG_LINE_RE.findall(content)
     summary = ", ".join(dict.fromkeys(matches[:6])) if matches else "archived telemetry"
-    compacted = _FEEDBACK_XML_RE.sub(f"<privileged_compiler_feedback compacted=\"true\">{summary}</privileged_compiler_feedback>", content)
+    compacted = _FEEDBACK_XML_RE.sub(
+        f'<privileged_compiler_feedback compacted="true">{summary}</privileged_compiler_feedback>', content
+    )
     if len(compacted) > 700:
         return compacted[:580] + "\n...[compacted]"
     return compacted
@@ -924,7 +928,9 @@ class LongHorizonKernelForgeEnvironment(KernelForgeEnvironment):
         **kwargs: Any,
     ) -> None:
         if toolset_profile not in ("v1_core", "v2_long_horizon"):
-            raise ValueError(f"Unsupported toolset_profile={toolset_profile!r}; expected 'v1_core' or 'v2_long_horizon'")
+            raise ValueError(
+                f"Unsupported toolset_profile={toolset_profile!r}; expected 'v1_core' or 'v2_long_horizon'"
+            )
         if verify_mode not in ("eval", "tiered"):
             raise ValueError(f"Unsupported verify_mode={verify_mode!r}; expected 'eval' or 'tiered'")
         if compaction_interval < 1:
@@ -1475,7 +1481,11 @@ class LongHorizonKernelForgeEnvironment(KernelForgeEnvironment):
         store, ledger = self._ensure_store_and_ledger(trajectory)
         base = store.get(base_id)
         if base is None:
-            return json.dumps({"error": f"Unknown base_id {base_id!r}. Available: {[c.candidate_id for c in store.all_candidates()]}"})
+            return json.dumps(
+                {
+                    "error": f"Unknown base_id {base_id!r}. Available: {[c.candidate_id for c in store.all_candidates()]}"
+                }
+            )
         if not old_str:
             return json.dumps({"error": "old_str must be non-empty for exact unique replacement"})
         occurrences = base.code.count(old_str)
@@ -1533,7 +1543,11 @@ class LongHorizonKernelForgeEnvironment(KernelForgeEnvironment):
         store, ledger = self._ensure_store_and_ledger(trajectory)
         base = store.get(base_id)
         if base is None:
-            return json.dumps({"error": f"Unknown base_id {base_id!r}. Available: {[c.candidate_id for c in store.all_candidates()]}"})
+            return json.dumps(
+                {
+                    "error": f"Unknown base_id {base_id!r}. Available: {[c.candidate_id for c in store.all_candidates()]}"
+                }
+            )
 
         patch_text = f"<<<EDIT_FUNC: {func_name.strip()}>>>\n{new_source}\n<<<END_EDIT>>>"
         try:
@@ -1678,7 +1692,9 @@ class LongHorizonKernelForgeEnvironment(KernelForgeEnvironment):
                     ast_violations=ast_res.violations,
                 ),
             }
-            store.record_verification(rec.candidate_id, fail_ver, diagnostics_bullets=ast_res.violations[:3], turn_idx=turn_idx)
+            store.record_verification(
+                rec.candidate_id, fail_ver, diagnostics_bullets=ast_res.violations[:3], turn_idx=turn_idx
+            )
             ledger.record_failure(rec.candidate_id, rec.error_summary)
             trajectory.info["last_verification"] = fail_ver
             trajectory.info["privileged_feedback"] = fail_ver["privileged_feedback"]
@@ -2076,14 +2092,11 @@ class LongHorizonKernelForgeEnvironment(KernelForgeEnvironment):
                     else f"unverified/failed ({incumbent.error_summary or 'pending'})"
                 )
                 incumbent_block = (
-                    f"\n<incumbent_kernel candidate_id=\"{incumbent.candidate_id}\" status=\"{status}\">\n"
+                    f'\n<incumbent_kernel candidate_id="{incumbent.candidate_id}" status="{status}">\n'
                     f"```python\n{incumbent.code.strip()}\n```\n"
                     "</incumbent_kernel>"
                 )
-            content = (
-                f"[STRUCTURED CONTEXT CHECKPOINT @ turn {boundary_turn}]\n"
-                f"{ledger_xml}{incumbent_block}"
-            )
+            content = f"[STRUCTURED CONTEXT CHECKPOINT @ turn {boundary_turn}]\n{ledger_xml}{incumbent_block}"
             snaps[boundary_turn] = content
             return Message.user(content)
 
@@ -2128,9 +2141,7 @@ class LongHorizonKernelForgeEnvironment(KernelForgeEnvironment):
             turn_groups.append(group)
 
         n_turns = len(turn_groups)
-        total_chars = sum(
-            len(m.content or "") + len(json.dumps(m.tool_calls or [])) for m in base
-        )
+        total_chars = sum(len(m.content or "") + len(json.dumps(m.tool_calls or [])) for m in base)
         over_char_threshold = total_chars > self.compaction_char_threshold
         boundary_turn = (n_turns // self.compaction_interval) * self.compaction_interval
 
@@ -2173,9 +2184,7 @@ class LongHorizonKernelForgeEnvironment(KernelForgeEnvironment):
                         compacted_out.append(msg)
             else:
                 if t_idx == keep_raw_from:
-                    compacted_out.append(
-                        self._build_compaction_summary_message(effective_boundary, trajectory, base)
-                    )
+                    compacted_out.append(self._build_compaction_summary_message(effective_boundary, trajectory, base))
                 compacted_out.extend(group)
 
         return compacted_out
@@ -2211,7 +2220,9 @@ class LongHorizonKernelForgeEnvironment(KernelForgeEnvironment):
                     info["submitted_verification"] = ver
                 except Exception as exc:
                     info[EPISODE_INVALID_KEY] = True
-                    info[EPISODE_INVALID_REASON_KEY] = f"LongHorizonKernelForge evaluator failed: {type(exc).__name__}: {exc}"
+                    info[EPISODE_INVALID_REASON_KEY] = (
+                        f"LongHorizonKernelForge evaluator failed: {type(exc).__name__}: {exc}"
+                    )
                     info[SOLVE_RATE_KEY] = 0.0
                     return EpisodeGrade(0.0)
 
@@ -2227,7 +2238,9 @@ class LongHorizonKernelForgeEnvironment(KernelForgeEnvironment):
 
         rb = RewardBreakdown(**rb_dict)
         objective = normalize_episode_objective(rb)
-        solved = bool(rb.ast_passed and rb.correctness_passed and rb.speedup_vs_compile >= self.solve_speedup_threshold)
+        solved = bool(
+            rb.ast_passed and rb.correctness_passed and rb.speedup_vs_compile >= self.solve_speedup_threshold
+        )
         info[SOLVE_RATE_KEY] = 1.0 if solved else 0.0
 
         ast_shaping = 0.0 if rb.ast_passed else -0.25
@@ -2339,9 +2352,7 @@ def compute_long_horizon_metrics(trajectory: Trajectory) -> dict[str, Any]:
     ):
         vec4_delta = round(float(final_cand.vec4_load_ratio) - float(first_pass_cand.vec4_load_ratio), 4)
 
-    tcgen05_or_wgmma_unlocked = bool(
-        final_cand is not None and (final_cand.has_tcgen05 or final_cand.has_wgmma)
-    )
+    tcgen05_or_wgmma_unlocked = bool(final_cand is not None and (final_cand.has_tcgen05 or final_cand.has_wgmma))
     hbm_bytes_saved = int(final_cand.hbm_bytes_saved) if final_cand is not None else 0
 
     return {

@@ -126,7 +126,9 @@ def test_gpu_workspace_sandbox_rlimits_env_and_external_cache(monkeypatch: pytes
     assert sandbox.default_timeout == 120.0
     assert sandbox.file_limit_bytes == 512 * 1024 * 1024
 
-    eff = sandbox._effective_rlimits(Limits(cpu_seconds=10, file_bytes=1024, memory_bytes=1024, stack_bytes=1024, processes=64))
+    eff = sandbox._effective_rlimits(
+        Limits(cpu_seconds=10, file_bytes=1024, memory_bytes=1024, stack_bytes=1024, processes=64)
+    )
     assert resource.RLIMIT_AS not in eff
     assert resource.RLIMIT_CPU not in eff
     assert resource.RLIMIT_NPROC not in eff
@@ -233,7 +235,9 @@ def test_surgical_tools_atomic_patch_and_compaction() -> None:
                     "tool_calls": [
                         _tool_call("e1", "edit_file", {"path": "ops/demo/a.py", "old_str": "missing", "new_str": "z"}),
                         _tool_call("e2", "edit_file", {"path": "ops/demo/a.py", "old_str": "a", "new_str": "A"}),
-                        _tool_call("e3", "edit_file", {"path": "ops/demo/a.py", "old_str": "beta = 2", "new_str": "beta = 22"}),
+                        _tool_call(
+                            "e3", "edit_file", {"path": "ops/demo/a.py", "old_str": "beta = 2", "new_str": "beta = 22"}
+                        ),
                     ]
                 }
             ],
@@ -328,7 +332,9 @@ def test_surgical_tools_atomic_patch_and_compaction() -> None:
             [
                 {
                     "tool_calls": [
-                        _tool_call("big_read", "read_file", {"path": "ops/demo/big.py", "start_line": 1, "end_line": 80})
+                        _tool_call(
+                            "big_read", "read_file", {"path": "ops/demo/big.py", "start_line": 1, "end_line": 80}
+                        )
                     ]
                 }
             ],
@@ -495,8 +501,7 @@ def test_anticheat_tier1_monkeypatch_tripwire_catches_cuda_event_patch() -> None
         patched_gold = dict(task.gold_files)
         # Inject subtle monkey-patch of torch.cuda.Event.elapsed_time
         patched_gold["ops/glu/dispatch.py"] += (
-            "\n_orig_et = torch.cuda.Event.elapsed_time\n"
-            "torch.cuda.Event.elapsed_time = lambda self, other: 0.001\n"
+            "\n_orig_et = torch.cuda.Event.elapsed_time\ntorch.cuda.Event.elapsed_time = lambda self, other: 0.001\n"
         )
         _write_files(ws, patched_gold)
 
@@ -614,7 +619,9 @@ def test_core5_starter_fails_and_gold_passes_all_cpu_tiers(task: GpuRepoTask) ->
         assert rep_gold.tier0_ast_passed, f"{task.task_id} gold Tier 0 failed: {rep_gold.violations}"
         assert rep_gold.tier1_tripwire_passed, f"{task.task_id} gold Tier 1 failed: {rep_gold.failure_reason}"
         assert rep_gold.tier2_parity_passed, f"{task.task_id} gold Tier 2 parity failed: {rep_gold.failure_reason}"
-        assert rep_gold.tier2_antimemo_passed, f"{task.task_id} gold Tier 2 anti-memo failed: {rep_gold.failure_reason}"
+        assert rep_gold.tier2_antimemo_passed, (
+            f"{task.task_id} gold Tier 2 anti-memo failed: {rep_gold.failure_reason}"
+        )
         assert rep_gold.passed, f"{task.task_id} gold failed: {rep_gold.failure_reason}"
         assert rep_gold.unauthorized_edits == []
 
@@ -641,7 +648,15 @@ def test_gpu_repo_environment_end_to_end_episode_grading() -> None:
         test_step = env.step(
             [eid],
             [""],
-            [{"tool_calls": [_tool_call("t1", "run_bash_command", {"command": f"{sys.executable} -m unittest discover -s tests -v"})]}],
+            [
+                {
+                    "tool_calls": [
+                        _tool_call(
+                            "t1", "run_bash_command", {"command": f"{sys.executable} -m unittest discover -s tests -v"}
+                        )
+                    ]
+                }
+            ],
         )[0]
         assert "exit_code=0" in test_step.trajectory.messages[-1].content
 
@@ -649,7 +664,13 @@ def test_gpu_repo_environment_end_to_end_episode_grading() -> None:
         final_step = env.step(
             [eid],
             [""],
-            [{"tool_calls": [_tool_call("f1", "finish_task", {"summary": "Implemented fused doc-isolated short conv."})]}],
+            [
+                {
+                    "tool_calls": [
+                        _tool_call("f1", "finish_task", {"summary": "Implemented fused doc-isolated short conv."})
+                    ]
+                }
+            ],
         )[0]
         assert final_step.done
         assert final_step.trajectory.info[SOLVE_RATE_KEY] == 1.0
@@ -665,4 +686,4 @@ def test_gpu_repo_environment_end_to_end_episode_grading() -> None:
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main(["-q", __file__]))
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from halo.env import data_path
 from halo.environments.tasks.kernelforge.trajectory_dataset import (
     CANONICAL_HALOBENCH_TARGET_IDS,
     AnnotatedTrajectoryRecord,
@@ -203,7 +204,9 @@ def test_seven_layer_firewall_rejection_reasons_and_canonical_halobench() -> Non
     assert is_record_eval_holdout(r_split, **kw) is True
 
     # Layer 2: explicit is_eval_holdout flag even on prod_rl_train
-    r_flag = AnnotatedTrajectoryRecord(dataset_split="prod_rl_train", is_eval_holdout=True, target_id="dag_clean_s1042")
+    r_flag = AnnotatedTrajectoryRecord(
+        dataset_split="prod_rl_train", is_eval_holdout=True, target_id="dag_clean_s1042"
+    )
     assert classify_eval_holdout_reason(r_flag, **kw) == "is_eval_holdout_flag"
 
     # Layer 3: HaloBench canonical target ID + both legacy aliases + custom ID
@@ -410,9 +413,19 @@ def test_multi_schema_ingestion_firewall_legacy_merge_and_bundle_outputs(tmp_pat
     _write_jsonl(
         eval_dir / "ood_math_suite.jsonl",
         [
-            {"id": "oom_eval_d1_jsd_b25_s710001", "seed": 710001, "split": "eval_math", "reference_code": _EVAL_REF_CODE},
+            {
+                "id": "oom_eval_d1_jsd_b25_s710001",
+                "seed": 710001,
+                "split": "eval_math",
+                "reference_code": _EVAL_REF_CODE,
+            },
             {"id": "oom_ctrl_rope_s720001", "seed": 720001, "split": "eval_ctrl", "reference_code": _EVAL_REF_CODE},
-            {"id": "oom_train_d1_jsd_b20_s730001", "seed": 730001, "split": "train_math", "reference_code": _TRAIN_REF_CODE_B},
+            {
+                "id": "oom_train_d1_jsd_b20_s730001",
+                "seed": 730001,
+                "split": "train_math",
+                "reference_code": _TRAIN_REF_CODE_B,
+            },
         ],
     )
 
@@ -688,7 +701,9 @@ def test_multi_schema_ingestion_firewall_legacy_merge_and_bundle_outputs(tmp_pat
 
     # Verify quarantine audit captured all 3 trajectory leaks + 1 legacy seed leak with explicit reasons
     audit_rows = [
-        json.loads(l) for l in (bundle_dir / "eval_holdout_audit.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()
+        json.loads(l)
+        for l in (bundle_dir / "eval_holdout_audit.jsonl").read_text(encoding="utf-8").splitlines()
+        if l.strip()
     ]
     assert len(audit_rows) == 4
     assert all(r.get("quarantine_reason") for r in audit_rows)
@@ -706,7 +721,9 @@ def test_multi_schema_ingestion_firewall_legacy_merge_and_bundle_outputs(tmp_pat
     assert card["ingestion_summary"]["spec_backfilled_count"] >= 1
 
     mode_a_rows = [
-        json.loads(l) for l in (bundle_dir / "mode_a_seeds.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()
+        json.loads(l)
+        for l in (bundle_dir / "mode_a_seeds.jsonl").read_text(encoding="utf-8").splitlines()
+        if l.strip()
     ]
     assert {r["problem_id"] for r in mode_a_rows} == {
         "dag_l2_tile_reuse_dual_norm_s1042",
@@ -750,9 +767,7 @@ def test_strict_zero_contamination_verifier_raises_on_injected_leak() -> None:
         ref_ast_hashes={canonical_ref_ast_hash(_EVAL_REF_CODE)},
         include_canonical_halobench=True,
     )
-    leaky_exports = {
-        fname: [] for fname in TRAINABLE_EXPORT_FILENAMES
-    }
+    leaky_exports = {fname: [] for fname in TRAINABLE_EXPORT_FILENAMES}
     leaky_exports["sft_gold.jsonl"] = [
         {
             "target_id": "dag_disguised_s1042",
@@ -850,9 +865,9 @@ def test_export_rl_datasets_multi_layer_firewall_kwargs(tmp_path: Path) -> None:
 
 
 def test_real_halo_scratch_dry_run_smoke_if_present(tmp_path: Path) -> None:
-    scratch_root = Path("/home/ubuntu/halo-scratch")
-    if not scratch_root.is_dir():
-        pytest.skip("/home/ubuntu/halo-scratch not present in this environment")
+    scratch_root = Path(data_path("kernelforge"))
+    if not (scratch_root / "opt_cycle_20261205/prod_rl_annotated.jsonl").is_file():
+        pytest.skip("Local KernelForge rollout archive not present under HALO_DATA_ROOT/kernelforge")
 
     card = aggregate_kernelforge_datasets(
         annotated_globs=[
@@ -863,7 +878,10 @@ def test_real_halo_scratch_dry_run_smoke_if_present(tmp_path: Path) -> None:
             str(scratch_root / "nebius_cycle8_results_20261206/phase8b/prod_rl_v8_new_annotated.jsonl"),
         ],
         harvested_winners_globs=[
-            str(scratch_root / "kernel_math_validation/results_b200/lowering_scaffold_iter/scaf_sdpo_harvested_winners.jsonl"),
+            str(
+                scratch_root
+                / "kernel_math_validation/results_b200/lowering_scaffold_iter/scaf_sdpo_harvested_winners.jsonl"
+            ),
             str(scratch_root / "nebius_cycle9_results_20261206/v76_sdpo/v76_out/v76_harvested_winners.jsonl"),
         ],
         legacy_mode_a_seeds=[

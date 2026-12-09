@@ -20,6 +20,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from halo.env import data_path
 from halo.environments.tasks.kernelforge.environment import (
     CODER_LOSS_WEIGHT,
     KERNELFORGE_SYSTEM_PROMPT,
@@ -37,18 +38,18 @@ from scripts.environments.preparation.kernelforge_sdpg_bakeoff import (
 )
 
 DEFAULT_INPUT_GLOBS: tuple[str, ...] = (
-    "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/v23_bakeoff/k0/round_*_train.jsonl",
-    "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/v23_bakeoff/k3/round_*_train.jsonl",
-    "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/v3_bakeoff/k0/round_*_train.jsonl",
-    "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/v3_bakeoff/k3/round_*_train.jsonl",
-    "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/v4_outputs/v4_sdpg_k3_round_*_train.jsonl",
+    data_path("kernelforge", "rollouts", "v23_bakeoff", "k0", "round_*_train.jsonl"),
+    data_path("kernelforge", "rollouts", "v23_bakeoff", "k3", "round_*_train.jsonl"),
+    data_path("kernelforge", "rollouts", "v3_bakeoff", "k0", "round_*_train.jsonl"),
+    data_path("kernelforge", "rollouts", "v3_bakeoff", "k3", "round_*_train.jsonl"),
+    data_path("kernelforge", "rollouts", "v4_outputs", "v4_sdpg_k3_round_*_train.jsonl"),
 )
 DEFAULT_EVAL_FILES: tuple[str, ...] = (
-    "/home/ubuntu/halo-scratch/kf_suites_v3/ring1_kernelbench_eval.jsonl",
-    "/home/ubuntu/halo-scratch/kf_suites_v3/ring2_op_dag_eval.jsonl",
-    "/home/ubuntu/halo-scratch/kf_suites_v4/ring2_op_dag_eval.jsonl",
+    data_path("kernelforge", "kf_suites_v3", "ring1_kernelbench_eval.jsonl"),
+    data_path("kernelforge", "kf_suites_v3", "ring2_op_dag_eval.jsonl"),
+    data_path("kernelforge", "kf_suites_v4", "ring2_op_dag_eval.jsonl"),
 )
-DEFAULT_OUTPUT_JSONL = "/home/ubuntu/halo-scratch/kf_suites_v4/v4_cold_start_verified.jsonl"
+DEFAULT_OUTPUT_JSONL = data_path("kernelforge", "kf_suites_v4", "v4_cold_start_verified.jsonl")
 
 _DAG_SEED_RE = re.compile(r"^dag_(.+)_s(\d+)$")
 _ARCH_RE = re.compile(r"arch=['\"]?(SM89|SM90)['\"]?", re.IGNORECASE)
@@ -188,7 +189,9 @@ def synthesize_hardware_physics_reasoning(code: str, *, family: str, arch: str =
     )
     parts: list[str] = [f"{fam_desc} on {arch}."]
     if phys["uses_dot"]:
-        parts.append("Use tensor-core `tl.dot` with power-of-two tiles (`BLOCK_M >= 64` for SM90 wgmma) and fp32 accumulation.")
+        parts.append(
+            "Use tensor-core `tl.dot` with power-of-two tiles (`BLOCK_M >= 64` for SM90 wgmma) and fp32 accumulation."
+        )
     else:
         parts.append("Keep tile footprint compact for `<64` regs/thread, high occupancy, and zero register spills.")
     if phys["blocks"]:
@@ -198,7 +201,9 @@ def synthesize_hardware_physics_reasoning(code: str, *, family: str, arch: str =
     else:
         parts.append("Coalesce inner-axis accesses along unit stride for vectorized global loads/stores.")
     if phys["dns_args"]:
-        parts.append(f"Keep dynamic dims ({', '.join(phys['dns_args'])}) in `do_not_specialize` without breaking stride alignment.")
+        parts.append(
+            f"Keep dynamic dims ({', '.join(phys['dns_args'])}) in `do_not_specialize` without breaking stride alignment."
+        )
     summary = " ".join(parts)
     # Hard safety guard: strictly < 120 tokens (~<= 420 chars) and zero prescription/turn tags.
     assert _P2S_HYGIENE_RE.search(summary) is None, f"Hygiene leak in reasoning summary: {summary!r}"
@@ -415,9 +420,7 @@ def build_cold_start_rows(
         "by_family": dict(sorted(family_counts.items())),
         "rejected": dict(sorted(rejected_counts.items())),
         "min_speedup": round(min((r["speedup_vs_compile"] for r in cold_rows), default=0.0), 4),
-        "median_speedup": round(
-            sorted(r["speedup_vs_compile"] for r in cold_rows)[len(cold_rows) // 2], 4
-        )
+        "median_speedup": round(sorted(r["speedup_vs_compile"] for r in cold_rows)[len(cold_rows) // 2], 4)
         if cold_rows
         else 0.0,
         "max_speedup": round(max((r["speedup_vs_compile"] for r in cold_rows), default=0.0), 4),
@@ -431,10 +434,20 @@ def build_cold_start_rows(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build V4 verified SFT cold-start JSONL from V2.3/V3 bakeoff logs.")
     p.add_argument("--inputs", nargs="*", default=None, help="Input round_*_train.jsonl paths or globs.")
-    p.add_argument("--eval_files", nargs="*", default=list(DEFAULT_EVAL_FILES), help="Eval JSONLs to exclude (0% overlap).")
-    p.add_argument("--max_per_family", type=int, default=12, help="Balanced cap of verified kernels per Op-DAG family.")
-    p.add_argument("--reasoning_effort", default="minimal", help="Reasoning effort header matching rollout/eval (default: minimal).")
-    p.add_argument("--min_speedup", type=float, default=1.0, help="Minimum speedup vs torch.compile to include (default: 1.0).")
+    p.add_argument(
+        "--eval_files", nargs="*", default=list(DEFAULT_EVAL_FILES), help="Eval JSONLs to exclude (0% overlap)."
+    )
+    p.add_argument(
+        "--max_per_family", type=int, default=12, help="Balanced cap of verified kernels per Op-DAG family."
+    )
+    p.add_argument(
+        "--reasoning_effort",
+        default="minimal",
+        help="Reasoning effort header matching rollout/eval (default: minimal).",
+    )
+    p.add_argument(
+        "--min_speedup", type=float, default=1.0, help="Minimum speedup vs torch.compile to include (default: 1.0)."
+    )
     p.add_argument("--output", default=DEFAULT_OUTPUT_JSONL, help="Output balanced cold-start JSONL path.")
     return p.parse_args(argv)
 

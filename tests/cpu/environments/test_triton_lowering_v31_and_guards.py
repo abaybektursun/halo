@@ -24,6 +24,7 @@ from typing import Any
 
 import pytest
 
+from halo.env import data_path
 from halo.environments.tasks.kernelforge.environment import validate_kernel_ast
 from halo.environments.tasks.kernelforge.standalone_guards import repair_standalone_triton3_and_shmem
 from halo.environments.tasks.kernelforge.triton_lowering import (
@@ -791,7 +792,7 @@ class ModelNew(nn.Module):
 
 def test_standalone_guards_v2_zero_false_positives_on_real_ring2_passing_kernels() -> None:
     """Run standalone_guards v2 on >=100 actual PASSING Cycle 11 Ring-2 kernels and assert 0 regressions."""
-    stage2_dir = Path("/home/ubuntu/halo-scratch/cycle11_h100_v80/stage2_eval")
+    stage2_dir = Path(data_path("kernelforge", "cycle11_h100_v80", "stage2_eval"))
     if not stage2_dir.is_dir():
         pytest.skip("Cycle 11 Ring-2 stage2_eval logs not present in this environment")
 
@@ -839,8 +840,12 @@ def test_standalone_guards_v2_zero_false_positives_on_real_ring2_passing_kernels
 def test_tandem_v31_against_real_cycle12_annotated_traces() -> None:
     """Validate Tandem v3.1 fixes directly on real Cycle 12 tandem_v3_v80soup_primary_6op_annotated.jsonl records."""
     trace_file = Path(
-        "/home/ubuntu/halo-scratch/cycle12_h200_v80soup_tandem_and_s44/task1_tandem/"
-        "tandem_v3_v80soup_primary_6op_annotated.jsonl"
+        data_path(
+            "kernelforge",
+            "cycle12_h200_v80soup_tandem_and_s44",
+            "task1_tandem",
+            "tandem_v3_v80soup_primary_6op_annotated.jsonl",
+        )
     )
     if not trace_file.is_file():
         pytest.skip("Cycle 12 Tandem v3 annotated trace not present in this environment")
@@ -908,3 +913,7 @@ def test_tandem_v31_against_real_cycle12_annotated_traces() -> None:
     )
     assert "Inference overhead alert" in usr_muse
     assert "Exact verbatim signatures" in usr_muse
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

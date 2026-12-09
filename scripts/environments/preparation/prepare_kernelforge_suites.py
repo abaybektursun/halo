@@ -2,7 +2,7 @@
 """Build disjoint KernelForge Train, Ring-2 Op-DAG Eval, Ring-1 KernelBench Eval, and Gate #4 General Check suites.
 
 Usage:
-    python scripts/environments/preparation/prepare_kernelforge_suites.py --target_arch SM90 --output_dir /tmp/kf_suites
+    python scripts/environments/preparation/prepare_kernelforge_suites.py --target_arch SM90 --suite_version both --output_dir /tmp/kf_suites
 """
 
 from __future__ import annotations
@@ -27,6 +27,10 @@ from scripts.environments.preparation.generate_kernelforge_dataset import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Frozen 6-family Ring-2 V3 and 10-family Ring-2 V4 Op-DAG suites.
+RING2_V3_FAMILIES: tuple[str, ...] = DAG_FAMILIES[:6]
+RING2_V4_FAMILIES: tuple[str, ...] = DAG_FAMILIES
 
 # Curated, non-conv, non-pool, non-dropout deterministic public ScalingIntelligence/KernelBench tasks
 # as (split, problem_id, bottleneck_class, blind_spot) tuples across L1 and L2 SM90 bottlenecks.
@@ -217,7 +221,9 @@ def build_general_check_rows(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Prepare KernelForge train, Ring-2, Ring-1 KernelBench, and General Check JSONLs.")
+    p = argparse.ArgumentParser(
+        description="Prepare KernelForge train, Ring-2, Ring-1 KernelBench, and General Check JSONLs."
+    )
     p.add_argument("--train_seed_start", type=int, default=1000)
     p.add_argument("--train_count", type=int, default=600)
     p.add_argument(
@@ -229,6 +235,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Starting seed for Ring-2 Op-DAG eval split (alias: --seed).",
     )
     p.add_argument("--eval_count", type=int, default=60)
+    p.add_argument(
+        "--suite_version",
+        default="both",
+        choices=["v3", "v4", "both"],
+        help=(
+            "Ring-2 Op-DAG eval suite version to generate: 'v3' (6-family V3), 'v4' (10-family V4), "
+            "or 'both' (default; emits ring2_v3_op_dag_eval.jsonl, ring2_v4_op_dag_eval.jsonl, and "
+            "the backward-compatible ring2_op_dag_eval.jsonl alias)."
+        ),
+    )
+    p.add_argument(
+        "--v4_eval_seed_start",
+        type=int,
+        default=None,
+        help="Optional separate starting seed for Ring-2 V4 when --suite_version=both (defaults to --eval_seed_start).",
+    )
     p.add_argument("--target_arch", default="SM90", choices=["SM89", "SM90", "SM100"])
     p.add_argument("--dtype", default="auto", choices=["auto", "bfloat16", "float16", "float32"])
     p.add_argument("--scale_profile", default="bench", choices=["bench", "small"])
@@ -257,33 +279,102 @@ def main() -> None:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    assert_disjoint_seed_ranges(args.train_seed_start, args.train_count, args.eval_seed_start, args.eval_count)
-    train_rows, ring2_rows = build_dataset_splits(
-        train_seed_start=args.train_seed_start,
-        train_count=args.train_count,
-        eval_seed_start=args.eval_seed_start,
-        eval_count=args.eval_count,
-        target_arch=args.target_arch,
-        dtype=args.dtype,
-        scale_profile=args.scale_profile,
-        fmt="env",
-        families=list(DAG_FAMILIES),
-    )
+    suite_version = str(getattr(args, "suite_version", "both"))
+    raw_v4_seed = getattr(args, "v4_eval_seed_start", None)
+    v4_seed_start = args.eval_seed_start if raw_v4_seed is None else int(raw_v4_seed)
+
+    if suite_version in ("v3", "both"):
+        assert_disjoint_seed_ranges(args.train_seed_start, args.train_count, args.eval_seed_start, args.eval_count)
+    if suite_version in ("v4", "both"):
+        assert_disjoint_seed_ranges(args.train_seed_start, args.train_count, v4_seed_start, args.eval_count)
+
+    ring2_v3_rows: list[dict[str, Any]] | None = None
+    ring2_v4_rows: list[dict[str, Any]] | None = None
+    if suite_version == "v3":
+        train_rows, ring2_v3_rows = build_dataset_splits(
+            train_seed_start=args.train_seed_start,
+            train_count=args.train_count,
+            eval_seed_start=args.eval_seed_start,
+            eval_count=args.eval_count,
+            target_arch=args.target_arch,
+            dtype=args.dtype,
+            scale_profile=args.scale_profile,
+            fmt="env",
+            families=list(RING2_V3_FAMILIES),
+        )
+        ring2_alias_rows = ring2_v3_rows
+    elif suite_version == "v4":
+        train_rows, ring2_v4_rows = build_dataset_splits(
+            train_seed_start=args.train_seed_start,
+            train_count=args.train_count,
+            eval_seed_start=v4_seed_start,
+            eval_count=args.eval_count,
+            target_arch=args.target_arch,
+            dtype=args.dtype,
+            scale_profile=args.scale_profile,
+            fmt="env",
+            families=list(RING2_V4_FAMILIES),
+        )
+        ring2_alias_rows = ring2_v4_rows
+    else:
+        train_rows, ring2_v4_rows = build_dataset_splits(
+            train_seed_start=args.train_seed_start,
+            train_count=args.train_count,
+            eval_seed_start=v4_seed_start,
+            eval_count=args.eval_count,
+            target_arch=args.target_arch,
+            dtype=args.dtype,
+            scale_profile=args.scale_profile,
+            fmt="env",
+            families=list(RING2_V4_FAMILIES),
+        )
+        _, ring2_v3_rows = build_dataset_splits(
+            train_seed_start=args.train_seed_start,
+            train_count=0,
+            eval_seed_start=args.eval_seed_start,
+            eval_count=args.eval_count,
+            target_arch=args.target_arch,
+            dtype=args.dtype,
+            scale_profile=args.scale_profile,
+            fmt="env",
+            families=list(RING2_V3_FAMILIES),
+        )
+        ring2_alias_rows = ring2_v4_rows
 
     train_path = out_dir / "train_op_dag_env.jsonl"
     ring2_path = out_dir / "ring2_op_dag_eval.jsonl"
     _write_jsonl(train_path, train_rows)
-    _write_jsonl(ring2_path, ring2_rows)
+    _write_jsonl(ring2_path, ring2_alias_rows)
+
+    counts: dict[str, int] = {"train": len(train_rows), "ring2": len(ring2_alias_rows)}
+    hashes: dict[str, str] = {
+        "train_op_dag_env.jsonl": _sha256(train_path),
+        "ring2_op_dag_eval.jsonl": _sha256(ring2_path),
+    }
+
+    if ring2_v3_rows is not None:
+        v3_path = out_dir / "ring2_v3_op_dag_eval.jsonl"
+        _write_jsonl(v3_path, ring2_v3_rows)
+        counts["ring2_v3"] = len(ring2_v3_rows)
+        hashes["ring2_v3_op_dag_eval.jsonl"] = _sha256(v3_path)
+
+    if ring2_v4_rows is not None:
+        v4_path = out_dir / "ring2_v4_op_dag_eval.jsonl"
+        _write_jsonl(v4_path, ring2_v4_rows)
+        counts["ring2_v4"] = len(ring2_v4_rows)
+        hashes["ring2_v4_op_dag_eval.jsonl"] = _sha256(v4_path)
 
     manifest: dict[str, Any] = {
+        "suite_version": suite_version,
         "target_arch": args.target_arch,
         "dtype": args.dtype,
         "scale_profile": args.scale_profile,
         "train_seed_range": [args.train_seed_start, args.train_seed_start + args.train_count - 1],
         "ring2_seed_range": [args.eval_seed_start, args.eval_seed_start + args.eval_count - 1],
+        "ring2_v4_seed_range": [v4_seed_start, v4_seed_start + args.eval_count - 1],
         "general_check_seed": int(args.general_check_seed),
-        "counts": {"train": len(train_rows), "ring2": len(ring2_rows)},
-        "hashes": {"train_op_dag_env.jsonl": _sha256(train_path), "ring2_op_dag_eval.jsonl": _sha256(ring2_path)},
+        "counts": counts,
+        "hashes": hashes,
     }
 
     if not args.skip_kernelbench:

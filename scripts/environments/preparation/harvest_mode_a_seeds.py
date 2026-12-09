@@ -20,6 +20,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from halo.env import data_path
 from halo.environments.tasks.kernelforge.environment import extract_python_source
 from halo.environments.tasks.kernelforge.search_space import (
     build_prescriber_coder_prefix,
@@ -41,43 +42,43 @@ from scripts.environments.preparation.kernelforge_sdpg_bakeoff import (
 )
 
 DEFAULT_ROLLOUT_GLOBS: tuple[str, ...] = (
-    "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/forensics/ckpt_*/round_*_train.jsonl",
-    "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/forensics/ckpt_*/all_train_trajectories.jsonl",
-    "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/iter1_micro/round_*_train.jsonl",
-    "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/iter2_micro/round_*_train.jsonl",
-    "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/iter2_micro/all_train_trajectories.jsonl",
-    "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/v23_bakeoff/k*/round_*_train.jsonl",
-    "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/v23_bakeoff/k*/all_train_trajectories.jsonl",
-    "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/v3_bakeoff/k*/round_*_train.jsonl",
-    "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/v3_bakeoff/k*/all_train_trajectories.jsonl",
-    "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/v4_outputs/v4*_train.jsonl",
-    "/home/ubuntu/.gemini/antigravity-cli/brain/ffbaf46e-e8cb-4919-8154-1988001e5f45/scratch/v4_outputs/v5*_train.jsonl",
-    "/home/ubuntu/halo-scratch/kf_suites_v4/v42_onpolicy_replay_seed.jsonl",
-    "/home/ubuntu/halo-scratch/kf_suites_v5/v5_onpolicy_replay_seed.jsonl",
-    "/home/ubuntu/halo-scratch/kf_suites_v5/v6_concise_replay_seed.jsonl",
+    data_path("kernelforge", "rollouts", "forensics", "ckpt_*", "round_*_train.jsonl"),
+    data_path("kernelforge", "rollouts", "forensics", "ckpt_*", "all_train_trajectories.jsonl"),
+    data_path("kernelforge", "rollouts", "iter1_micro", "round_*_train.jsonl"),
+    data_path("kernelforge", "rollouts", "iter2_micro", "round_*_train.jsonl"),
+    data_path("kernelforge", "rollouts", "iter2_micro", "all_train_trajectories.jsonl"),
+    data_path("kernelforge", "rollouts", "v23_bakeoff", "k*", "round_*_train.jsonl"),
+    data_path("kernelforge", "rollouts", "v23_bakeoff", "k*", "all_train_trajectories.jsonl"),
+    data_path("kernelforge", "rollouts", "v3_bakeoff", "k*", "round_*_train.jsonl"),
+    data_path("kernelforge", "rollouts", "v3_bakeoff", "k*", "all_train_trajectories.jsonl"),
+    data_path("kernelforge", "rollouts", "v4_outputs", "v4*_train.jsonl"),
+    data_path("kernelforge", "rollouts", "v4_outputs", "v5*_train.jsonl"),
+    data_path("kernelforge", "kf_suites_v4", "v42_onpolicy_replay_seed.jsonl"),
+    data_path("kernelforge", "kf_suites_v5", "v5_onpolicy_replay_seed.jsonl"),
+    data_path("kernelforge", "kf_suites_v5", "v6_concise_replay_seed.jsonl"),
 )
 
 DEFAULT_TRAIN_SPEC_FILES: tuple[str, ...] = (
-    "/home/ubuntu/halo-scratch/kf_suites_v5/train_op_dag_env.jsonl",
-    "/home/ubuntu/halo-scratch/kf_suites_v4/train_op_dag_env.jsonl",
-    "/home/ubuntu/halo-scratch/kf_suites_v3/train_op_dag_env.jsonl",
-    "/home/ubuntu/halo-scratch/kf_suites/train_op_dag_env.jsonl",
-    "/home/ubuntu/halo-scratch/kf_suites_v7/train_op_dag_env_v7.jsonl",
+    data_path("kernelforge", "kf_suites_v5", "train_op_dag_env.jsonl"),
+    data_path("kernelforge", "kf_suites_v4", "train_op_dag_env.jsonl"),
+    data_path("kernelforge", "kf_suites_v3", "train_op_dag_env.jsonl"),
+    data_path("kernelforge", "kf_suites", "train_op_dag_env.jsonl"),
+    data_path("kernelforge", "kf_suites_v7", "train_op_dag_env_v7.jsonl"),
 )
 
 DEFAULT_EVAL_FILES: tuple[str, ...] = (
-    "/home/ubuntu/halo-scratch/kf_suites_v5/ring1_kernelbench_eval.jsonl",
-    "/home/ubuntu/halo-scratch/kf_suites_v5/ring2_op_dag_eval.jsonl",
-    "/home/ubuntu/halo-scratch/kf_suites_v5/ring2_v3_op_dag_eval.jsonl",
-    "/home/ubuntu/halo-scratch/kf_suites_v5/ring2_v4_op_dag_eval.jsonl",
-    "/home/ubuntu/halo-scratch/kf_suites_v4/ring1_kernelbench_eval.jsonl",
-    "/home/ubuntu/halo-scratch/kf_suites_v4/ring2_op_dag_eval.jsonl",
-    "/home/ubuntu/halo-scratch/kf_suites_v4/ring2_v3_op_dag_eval.jsonl",
-    "/home/ubuntu/halo-scratch/kf_suites_v3/ring1_kernelbench_eval.jsonl",
-    "/home/ubuntu/halo-scratch/kf_suites_v3/ring2_op_dag_eval.jsonl",
+    data_path("kernelforge", "kf_suites_v5", "ring1_kernelbench_eval.jsonl"),
+    data_path("kernelforge", "kf_suites_v5", "ring2_op_dag_eval.jsonl"),
+    data_path("kernelforge", "kf_suites_v5", "ring2_v3_op_dag_eval.jsonl"),
+    data_path("kernelforge", "kf_suites_v5", "ring2_v4_op_dag_eval.jsonl"),
+    data_path("kernelforge", "kf_suites_v4", "ring1_kernelbench_eval.jsonl"),
+    data_path("kernelforge", "kf_suites_v4", "ring2_op_dag_eval.jsonl"),
+    data_path("kernelforge", "kf_suites_v4", "ring2_v3_op_dag_eval.jsonl"),
+    data_path("kernelforge", "kf_suites_v3", "ring1_kernelbench_eval.jsonl"),
+    data_path("kernelforge", "kf_suites_v3", "ring2_op_dag_eval.jsonl"),
 )
 
-DEFAULT_OUTPUT_JSONL = "/home/ubuntu/halo-scratch/kf_suites_v7/mode_a_seed_bank.jsonl"
+DEFAULT_OUTPUT_JSONL = data_path("kernelforge", "kf_suites_v7", "mode_a_seed_bank.jsonl")
 
 _ARCH_RE = re.compile(r"arch=['\"]?(SM89|SM90)['\"]?", re.IGNORECASE)
 _SPILLS_RE = re.compile(r"\b(?:n_spills|spills)\s*=\s*(\d+)", re.IGNORECASE)
@@ -349,7 +350,9 @@ def harvest_mode_a_seeds(
             continue
 
         family = str(spec.get("family") or _extract_problem_family(row) or "unknown").strip()
-        bottleneck_class = str(spec.get("bottleneck_class") or row.get("bottleneck_class") or "memory_bound_fusion").strip()
+        bottleneck_class = str(
+            spec.get("bottleneck_class") or row.get("bottleneck_class") or "memory_bound_fusion"
+        ).strip()
         raw_dtype = spec.get("dtype") or row.get("dtype")
         if not raw_dtype:
             m_dt = _DTYPE_RE.search(user_prompt) or _DTYPE_RE.search(ref_code)
@@ -380,9 +383,7 @@ def harvest_mode_a_seeds(
             regime = "near_1x_slow"
 
         shared_prefix = (
-            build_prescriber_coder_prefix(spec)
-            if spec.get("reference_code")
-            else _extract_shared_prefix(user_prompt)
+            build_prescriber_coder_prefix(spec) if spec.get("reference_code") else _extract_shared_prefix(user_prompt)
         )
         n_ops = count_reference_ops(ref_code)
         has_xml = bool(sol_xml and "<privileged_compiler_feedback" in sol_xml)
@@ -437,24 +438,30 @@ def harvest_mode_a_seeds(
             dedup[dedup_key] = cand_record
         else:
             # Prefer record with richer telemetry XML, higher spill visibility, or cleaner speedup.
-            prev_rank = (1 if prev["has_telemetry_xml"] else 0, int(prev["seed_n_spills"]), 1 if prev["seed_speedup_vs_compile"] > 0 else 0)
+            prev_rank = (
+                1 if prev["has_telemetry_xml"] else 0,
+                int(prev["seed_n_spills"]),
+                1 if prev["seed_speedup_vs_compile"] > 0 else 0,
+            )
             curr_rank = (1 if has_xml else 0, int(n_spills), 1 if speedup > 0 else 0)
             if curr_rank > prev_rank:
                 dedup[dedup_key] = cand_record
 
     harvested = sorted(
         dedup.values(),
-        key=lambda r: (r["family"], r["dtype"], r["problem_id"], float(r["seed_speedup_vs_compile"]), r["seed_ast_hash"]),
+        key=lambda r: (
+            r["family"],
+            r["dtype"],
+            r["problem_id"],
+            float(r["seed_speedup_vs_compile"]),
+            r["seed_ast_hash"],
+        ),
     )
 
     # Hard 0/0/0 post-condition overlap verification against eval sets.
     id_ov = sum(1 for r in harvested if r["problem_id"] in eval_ids)
     seed_ov = sum(1 for r in harvested if r.get("seed") is not None and int(r["seed"]) in eval_seeds)
-    ref_ov = sum(
-        1
-        for r in harvested
-        if (_extract_ref_snippet_hash(r["reference_code"]) or "") in eval_ref_hashes
-    )
+    ref_ov = sum(1 for r in harvested if (_extract_ref_snippet_hash(r["reference_code"]) or "") in eval_ref_hashes)
     if id_ov or seed_ov or ref_ov:
         raise RuntimeError(
             f"Eval overlap violation detected after harvest: id={id_ov} seed={seed_ov} ref_hash={ref_ov}"
@@ -538,9 +545,7 @@ def format_raw_inspection_report(
     for idx, r in enumerate(chosen, start=1):
         code_lines = r["seed_code"].splitlines()
         prefix_ok = ("class Model(nn.Module)" in r["shared_prefix"]) and ("[ROLE:" not in r["shared_prefix"])
-        lines.append(
-            f"\n[Sample {idx}] seed_id={r['seed_id']} | problem_id={r['problem_id']}"
-        )
+        lines.append(f"\n[Sample {idx}] seed_id={r['seed_id']} | problem_id={r['problem_id']}")
         lines.append(
             f"  family={r['family']} | bc={r['bottleneck_class']} | dtype={r['dtype']} | arch={r['target_arch']} | "
             f"n_ops={r['n_ops']} | regime={r['seed_regime']}"
