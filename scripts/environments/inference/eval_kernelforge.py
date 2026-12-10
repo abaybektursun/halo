@@ -1602,8 +1602,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="expert_lora_path",
         default=None,
         help=(
-            "Optional sparse MoE Expert LoRA checkpoint dir/safetensors (48-expert Iter 2c or 72-expert Wave 5.1; "
-            "or comma-separated stack) to fold via BF16 RTN on top of --local_hf_model."
+            "Optional sparse MoE Expert LoRA checkpoint dir/safetensors (48-expert Iter 2c, 72-expert Wave 5.1, "
+            "or 96-expert Wave 5.2-MiMiMo; or comma-separated stack) to fold via BF16 RTN on top of --local_hf_model."
+        ),
+    )
+    p.add_argument(
+        "--mimimo-control-plane-path",
+        "--mimimo_control_plane_path",
+        dest="mimimo_control_plane_path",
+        default=None,
+        help=(
+            "Opt-in Wave 5.2-MiMiMo pass-untied control plane checkpoint (.safetensors or directory) "
+            "attaching pass-specific specialist router deltas and Pass-2 message-gate LoRA (default: None = disabled)."
         ),
     )
     p.add_argument(
@@ -1979,6 +1989,10 @@ def main() -> None:
                     load_local_hf_model_and_tokenizer, "expert_lora_path"
                 ):
                     load_hf_kwargs["expert_lora_path"] = args.expert_lora_path
+                if getattr(args, "mimimo_control_plane_path", None) is not None and _callable_accepts_kwarg(
+                    load_local_hf_model_and_tokenizer, "mimimo_control_plane_path"
+                ):
+                    load_hf_kwargs["mimimo_control_plane_path"] = args.mimimo_control_plane_path
                 if getattr(args, "theseus_draft_path", None) is not None and _callable_accepts_kwarg(
                     load_local_hf_model_and_tokenizer, "theseus_draft_path"
                 ):
@@ -2004,6 +2018,10 @@ def main() -> None:
                         LocalInklingGenerator, "theseus_draft_k"
                     ):
                         local_gen_extra["theseus_draft_k"] = args.theseus_draft_k
+                if getattr(args, "mimimo_control_plane_path", None) is not None and _callable_accepts_kwarg(
+                    LocalInklingGenerator, "mimimo_control_plane_path"
+                ):
+                    local_gen_extra["mimimo_control_plane_path"] = args.mimimo_control_plane_path
                 local_gen = LocalInklingGenerator(
                     hf_model_obj,
                     hf_tokenizer,
@@ -2049,6 +2067,11 @@ def main() -> None:
                 **(
                     {"expert_lora_path": args.expert_lora_path}
                     if getattr(args, "expert_lora_path", None) is not None
+                    else {}
+                ),
+                **(
+                    {"mimimo_control_plane_path": args.mimimo_control_plane_path}
+                    if getattr(args, "mimimo_control_plane_path", None) is not None
                     else {}
                 ),
                 **(

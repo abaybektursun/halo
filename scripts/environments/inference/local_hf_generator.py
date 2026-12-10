@@ -110,6 +110,7 @@ def load_local_hf_model_and_tokenizer(
     loop_cd_alpha: float = 0.0,
     theseus_draft_path: str | None = None,
     theseus_draft_k: int | None = None,
+    mimimo_control_plane_path: str | None = None,
 ) -> tuple[Any, Any]:
     """Load base or PEFT-adapted HF CausalLM via Halo's verified loader with Inkling-2-Mini patches."""
     from peft import PeftConfig  # noqa: PLC0415
@@ -243,6 +244,18 @@ def load_local_hf_model_and_tokenizer(
             theseus_draft_path,
             theseus_adapter.variant,
             theseus_draft_k,
+        )
+
+    if mimimo_control_plane_path:
+        from halo.environments.tasks.kernelforge.mimimo_control_plane import (  # noqa: PLC0415
+            load_mimimo_control_plane,
+        )
+
+        mimimo_ctrl = load_mimimo_control_plane(model, mimimo_control_plane_path, attach_to_model=True)
+        logger.info(
+            "Attached Wave 5.2-MiMiMo pass-untied control plane from %s (telemetry=%s)",
+            mimimo_control_plane_path,
+            mimimo_ctrl.get_control_telemetry(),
         )
 
     tok_rev = None if (adapter_path or Path(tok_source).is_dir()) else cfg_rev
@@ -834,6 +847,7 @@ class LocalInklingGenerator:
         mask_eos_in_unclosed_fence: bool = False,
         theseus_draft_path: str | None = None,
         theseus_draft_k: int | None = None,
+        mimimo_control_plane_path: str | None = None,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -889,6 +903,20 @@ class LocalInklingGenerator:
             )
             self.model._theseus_draft_adapter = self._theseus_adapter
         self._theseus_stats: dict[str, int] = {"rounds": 0, "proposed": 0, "accepted": 0, "tested": 0}
+        self.mimimo_control_plane_path: str | None = (
+            str(mimimo_control_plane_path) if mimimo_control_plane_path else None
+        )
+        self._mimimo_control_plane: Any = getattr(model, "_mimimo_control_plane", None)
+        if self.mimimo_control_plane_path and self._mimimo_control_plane is None:
+            from halo.environments.tasks.kernelforge.mimimo_control_plane import (  # noqa: PLC0415
+                load_mimimo_control_plane,
+            )
+
+            self._mimimo_control_plane = load_mimimo_control_plane(
+                self.model,
+                self.mimimo_control_plane_path,
+                attach_to_model=True,
+            )
         self.raw_history: dict[tuple[str, str], tuple[str, str, str, dict[str, Any]]] = {}
         self.last_batch_raw_records: list[tuple[str, str, str, dict[str, Any]]] = []
         self._role_stats: dict[str, dict[str, Any]] = {}

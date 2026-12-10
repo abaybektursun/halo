@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from transformers import StaticCache
+from transformers import DynamicCache, StaticCache
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,119 @@ def expand_looped_cache(cache: Any, model_config: Any) -> Any:
         loop_cache_layers = cache.layers[int(loop_start) : int(loop_end)]
         cache.layers += [copy.deepcopy(layer) for layer in loop_cache_layers * (loop_passes - 1)]
     return cache
+
+
+@torch.no_grad()
+def merge_single_row_hybrid_caches_left_padded(
+    caches: Sequence[Any],
+    seq_lens: Sequence[int],
+    model_config: Any,
+    device: torch.device | str | None = None,
+) -> tuple[Any, int]:
+    """Merge single-row hybrid KV + ShortConv ``DynamicCache`` instances into one left-padded batched cache.
+
+    Preserves all ``LinearAttentionCacheLayerMixin`` metadata (``is_conv_states_initialized``,
+    ``is_recurrent_states_initialized``, ``has_previous_state``, ``conv_kernel_size``,
+    ``cumulative_length_linear``, ``dtype``) so decode step 0 never re-runs ``lazy_initialization()``
+    and zeroes prefilled ShortConv ring buffers.
+    """
+    if not caches:
+        raise ValueError("merge_single_row_hybrid_caches_left_padded requires at least one cache.")
+    if len(caches) != len(seq_lens):
+        raise ValueError(f"caches ({len(caches)}) and seq_lens ({len(seq_lens)}) must have equal length.")
+
+    l_max = max(int(s) for s in seq_lens)
+    if len(caches) == 1:
+        return caches[0], l_max
+
+    if device is not None:
+        target_dev = torch.device(device)
+    else:
+        inferred_dev: torch.device | None = None
+        for layer in getattr(caches[0], "layers", None) or []:
+            keys = getattr(layer, "keys", None)
+            if torch.is_tensor(keys):
+                inferred_dev = keys.device
+                break
+        target_dev = inferred_dev if inferred_dev is not None else torch.device("cpu")
+
+    merged = expand_looped_cache(DynamicCache(config=model_config), model_config)
+    for l_idx, m_layer in enumerate(merged.layers):
+        peers = [c.layers[l_idx] for c in caches]
+        ref = peers[0]
+        m_layer.device = target_dev
+        for attr in ("is_initialized", "sliding_window", "record_past", "dtype"):
+            if hasattr(ref, attr):
+                setattr(m_layer, attr, getattr(ref, attr))
+        for dict_attr in (
+            "is_conv_states_initialized",
+            "is_recurrent_states_initialized",
+            "has_previous_state",
+            "conv_kernel_size",
+        ):
+            val = getattr(ref, dict_attr, None)
+            if isinstance(val, dict):
+                setattr(m_layer, dict_attr, dict(val))
+            elif val is not None:
+                setattr(m_layer, dict_attr, copy.deepcopy(val))
+        cum_lin = getattr(ref, "cumulative_length_linear", None)
+        if torch.is_tensor(cum_lin):
+            m_layer.cumulative_length_linear = torch.tensor(l_max, dtype=cum_lin.dtype, device=target_dev)
+        elif isinstance(cum_lin, int):
+            m_layer.cumulative_length_linear = l_max
+        sw_tensor = getattr(ref, "_sliding_window_tensor", None)
+        if torch.is_tensor(sw_tensor):
+            m_layer._sliding_window_tensor = sw_tensor.to(device=target_dev, copy=True)
+
+        is_sliding = bool(getattr(ref, "is_sliding", False))
+        if is_sliding:
+            w = int(getattr(ref, "sliding_window", 1024))
+            m_layer.cumulative_length = l_max
+            target_kv_len = min(l_max, w - 1)
+        else:
+            target_kv_len = l_max
+
+        for kv_attr in ("keys", "values"):
+            t0 = getattr(ref, kv_attr, None)
+            if torch.is_tensor(t0) and t0.numel() > 0:
+                padded_list = []
+                for peer in peers:
+                    tp = getattr(peer, kv_attr).to(device=target_dev)
+                    cur_len = int(tp.shape[-2])
+                    if cur_len < target_kv_len:
+                        zeros = torch.zeros(
+                            (tp.shape[0], tp.shape[1], target_kv_len - cur_len, tp.shape[3]),
+                            dtype=tp.dtype,
+                            device=target_dev,
+                        )
+                        tp = torch.cat([zeros, tp], dim=-2)
+                    elif cur_len > target_kv_len:
+                        tp = tp[:, :, -target_kv_len:, :]
+                    padded_list.append(tp)
+                setattr(m_layer, kv_attr, torch.cat(padded_list, dim=0).contiguous())
+
+        for st_attr in ("conv_states", "recurrent_states"):
+            s0 = getattr(ref, st_attr, None)
+            if s0 is None:
+                continue
+            if isinstance(s0, dict):
+                out_d: dict[Any, Any] = {}
+                for k, v0 in s0.items():
+                    if torch.is_tensor(v0) and v0.numel() > 0:
+                        out_d[k] = torch.cat(
+                            [getattr(peer, st_attr)[k].to(device=target_dev) for peer in peers],
+                            dim=0,
+                        ).contiguous()
+                    else:
+                        out_d[k] = v0
+                setattr(m_layer, st_attr, out_d)
+            elif torch.is_tensor(s0) and s0.numel() > 0:
+                setattr(
+                    m_layer,
+                    st_attr,
+                    torch.cat([getattr(peer, st_attr).to(device=target_dev) for peer in peers], dim=0).contiguous(),
+                )
+    return merged, l_max
 
 
 def get_static_cache_full_capacity(cache: Any) -> int | None:

@@ -14,9 +14,8 @@
 
 """Sparse MoE Expert LoRA wrapper, BF16 RTN folder, SHA-256 drift guard, and K-FAC nullspace utilities.
 
-Supports both 48-expert (``Iter 2c C1``, 6 looped-core layers x 8 experts = 24 safetensors keys)
-and 72-expert (``Wave 5.1a/b``, 9 layers x 8 experts = 36 safetensors keys) checkpoints in the
-``TargetedExpertLoRA`` format (``expert_lora_model.safetensors`` + ``expert_lora_config.json``).
+Supports 48-expert (``Iter 2c C1``), 72-expert (``Wave 5.1a/b``), and 96-expert (``Wave 5.2-MiMiMo``)
+checkpoints in the ``TargetedExpertLoRA`` format (``expert_lora_model.safetensors`` + config JSON).
 """
 
 from __future__ import annotations
@@ -188,14 +187,26 @@ def resolve_expert_lora_files(
         cfg_path = Path(config_path).resolve()
     else:
         cfg_path = parent_dir / "expert_lora_config.json"
+        if not cfg_path.is_file() and (parent_dir / "w52_config.json").is_file():
+            cfg_path = parent_dir / "w52_config.json"
         if not cfg_path.is_file():
             alt_configs = sorted(parent_dir.glob("target_experts*.json"))
             if len(alt_configs) == 1:
                 cfg_path = alt_configs[0]
+        if not cfg_path.is_file():
+            for cand in sorted(parent_dir.glob("*config*.json")):
+                try:
+                    raw_cand = json.loads(cand.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if isinstance(raw_cand, Mapping) and ("layer_to_experts" in raw_cand or "per_layer" in raw_cand):
+                    cfg_path = cand
+                    break
 
     if not cfg_path.is_file():
         raise FileNotFoundError(
-            f"Expected expert_lora_config.json alongside {weights_path} (or pass explicit config_path)."
+            f"Expected expert_lora_config.json (or w52_config.json) alongside {weights_path} "
+            "(or pass explicit config_path)."
         )
     return weights_path, cfg_path
 
