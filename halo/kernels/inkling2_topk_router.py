@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
+from halo.kernels.fused_profile import fused_kernel_enabled
 
 try:
     import triton
@@ -31,6 +32,12 @@ _BIAS_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 def fused_topk_router_enabled() -> bool:
     """``HALO_FUSED_TOPK_ROUTER=0`` forces the eager post-GEMM router tail on CUDA too."""
     return env_flag("HALO_FUSED_TOPK_ROUTER", True)
+
+
+def fused_elastic_gglr_router_enabled() -> bool:
+    """``HALO_FUSED_ELASTIC_GGLR_ROUTER=1`` (or ``HALO_FUSED_ALL_PROMOTED=1``) enables
+    :class:`FusedElasticGGLRTopKRouter` in Inkling-2 eval/inference routing (opt-in)."""
+    return fused_kernel_enabled("HALO_FUSED_ELASTIC_GGLR_ROUTER", False)
 
 
 def _router_block_config(num_rows: int, num_experts: int) -> tuple[int, int, int]:
@@ -849,7 +856,7 @@ def _launch_elastic_gglr_fwd_direct(
         all_gains = torch.cat([base_scores, bank_gains], dim=-1)
         sel_g = all_gains.gather(1, indices)
     denom = sel_g.sum(dim=-1) + float(eps)
-    weights = sel_g * (float(routed_scaling_factor) / denom.unsqueeze(-1))
+    weights = (sel_g / denom.unsqueeze(-1)) * float(routed_scaling_factor)
     wsum_out = denom if save_wsum else logits.new_empty((0,), dtype=torch.float32)
     return weights, indices, wsum_out
 
@@ -1248,6 +1255,55 @@ class FusedElasticGGLRTopKRouter(nn.Module):
         self.register_buffer("gain_scale", gain_scale.detach().float().contiguous())
         self.register_buffer("gain_bias", gain_bias.detach().float().contiguous())
 
+    @classmethod
+    def from_topk_router(
+        cls,
+        router: nn.Module,
+        *,
+        eps: float = _TOPK_WEIGHT_NORM_EPS,
+    ) -> FusedElasticGGLRTopKRouter:
+        """Build a base-only (``E_tot == E_base``) :class:`FusedElasticGGLRTopKRouter` from an Inkling-2 TopKRouter."""
+        weight = router.weight.detach().float()
+        num_experts = int(weight.shape[0])
+        dev = weight.device
+        bias = router.e_score_correction_bias.detach().float().to(device=dev)
+        zeros = torch.zeros(num_experts, device=dev, dtype=torch.float32)
+        ones = torch.ones(num_experts, device=dev, dtype=torch.float32)
+        return cls(
+            weight,
+            zeros,
+            ones,
+            bias,
+            zeros.clone(),
+            zeros.clone(),
+            base_n_experts=num_experts,
+            top_k=int(router.top_k),
+            routed_scaling_factor=float(router.routed_scaling_factor),
+            eps=eps,
+        )
+
+    @classmethod
+    def from_elastic_router(
+        cls,
+        router: Any,
+        *,
+        eps: float = _TOPK_WEIGHT_NORM_EPS,
+    ) -> FusedElasticGGLRTopKRouter:
+        """Build a :class:`FusedElasticGGLRTopKRouter` from an ``ElasticGGLRTopKRouter`` instance."""
+        packed = build_stacked_elastic_tensors_from_router(router)
+        return cls(
+            packed["w_all"],
+            packed["ema_mean"],
+            packed["ema_inv_std"],
+            packed["sel_bias"],
+            packed["gain_scale"],
+            packed["gain_bias"],
+            base_n_experts=int(router.base_n_experts),
+            top_k=int(router.top_k),
+            routed_scaling_factor=float(router.routed_scaling_factor),
+            eps=eps,
+        )
+
     def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         flat_raw = hidden_states.reshape(-1, self.hidden_dim)
         flat_f32 = flat_raw.float()
@@ -1353,65 +1409,37 @@ def build_elastic_gglr_router_methods(router_cls: type) -> tuple[Any, Any, Any]:
         self._fused_sel_bias = None
         self._fused_gain_scale = None
         self._fused_gain_bias = None
+        self.__dict__["_fused_elastic_router"] = None
 
     @torch.no_grad()
     def patched_prepare(self) -> None:
         orig_prepare(self)
         if not self._eval_active_banks:
             self._fused_w_all = None
+            self.__dict__["_fused_elastic_router"] = None
             return
-        packed = build_stacked_elastic_tensors_from_router(self)
-        self._fused_w_all = packed["w_all"]
-        self._fused_ema_mean = packed["ema_mean"]
-        self._fused_ema_inv_std = packed["ema_inv_std"]
-        self._fused_sel_bias = packed["sel_bias"]
-        self._fused_gain_scale = packed["gain_scale"]
-        self._fused_gain_bias = packed["gain_bias"]
+        fused_router = FusedElasticGGLRTopKRouter.from_elastic_router(self, eps=_TOPK_WEIGHT_NORM_EPS)
+        self.__dict__["_fused_elastic_router"] = fused_router
+        self._fused_w_all = fused_router.w_all
+        self._fused_ema_mean = fused_router.ema_mean
+        self._fused_ema_inv_std = fused_router.ema_inv_std
+        self._fused_sel_bias = fused_router.sel_bias
+        self._fused_gain_scale = fused_router.gain_scale
+        self._fused_gain_bias = fused_router.gain_bias
 
     def patched_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        fused_router = self.__dict__.get("_fused_elastic_router")
         if (
-            getattr(self, "use_fused_triton", True)
+            getattr(self, "use_fused_triton", fused_elastic_gglr_router_enabled())
             and self._eval_cache_valid
             and self._eval_active_banks
-            and getattr(self, "_fused_w_all", None) is not None
+            and fused_router is not None
             and (not self.training)
             and (not self.capture_for_ds)
             and (not self.track_stats)
             and (self._r3_ctrl is None or self._r3_ctrl.mode == "off")
         ):
-            flat_f32 = hidden_states.float().reshape(-1, self.hidden_dim)
-            logits = F.linear(flat_f32, self._fused_w_all)
-            if not torch.compiler.is_compiling() and not torch.is_grad_enabled():
-                weights, indices = fused_elastic_gglr_topk_renormalize(
-                    logits,
-                    None,
-                    self._fused_ema_mean,
-                    self._fused_ema_inv_std,
-                    self._fused_sel_bias,
-                    self._fused_gain_scale,
-                    self._fused_gain_bias,
-                    self.base_n_experts,
-                    self.top_k,
-                    self.routed_scaling_factor,
-                    eps=_TOPK_WEIGHT_NORM_EPS,
-                    flat_x=flat_f32,
-                )
-                return logits, weights, indices
-            inv_x_norm = fused_inv_l2_norm(flat_f32, 1e-6)
-            weights, indices = fused_elastic_gglr_topk_renormalize(
-                logits,
-                inv_x_norm,
-                self._fused_ema_mean,
-                self._fused_ema_inv_std,
-                self._fused_sel_bias,
-                self._fused_gain_scale,
-                self._fused_gain_bias,
-                self.base_n_experts,
-                self.top_k,
-                self.routed_scaling_factor,
-                eps=_TOPK_WEIGHT_NORM_EPS,
-            )
-            return logits, weights, indices
+            return fused_router(hidden_states)
         return orig_forward(self, hidden_states)
 
     return patched_invalidate, patched_prepare, patched_forward

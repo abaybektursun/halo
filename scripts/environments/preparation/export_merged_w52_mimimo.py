@@ -68,10 +68,20 @@ from scripts.environments.preparation.merge_m8_fast import (
     derive_h10_key,
     keyed_stochastic_round_fp32_to_bf16,
     map_adapter_module_to_base_tensor_key,
+    stochastic_round_fp32_to_bf16,
     verify_m8_fast_checkpoint_dir,
 )
 
 logger = logging.getLogger(__name__)
+
+VALID_SR_RNG_MODES = ("cpu", "cuda_philox")
+_OPTION_A_LOAD_HELPER_NOTE = (
+    "Upstream Inkling2LoopPreTrainedModel._keep_in_fp32_modules_strict preserves message_gate_proj and "
+    "forget_gate_proj in FP32, but casts *_message_gate.down_proj to BF16 when loaded with "
+    "AutoModelForCausalLM.from_pretrained(..., dtype=torch.bfloat16). Call "
+    "restore_option_a_fp32_down_proj(model, checkpoint_dir) after from_pretrained to preserve "
+    "bit-exact FP32 down_proj tensors."
+)
 
 _EXPERT_WEIGHT_KEY_RE = re.compile(r"layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj|w13_weight|w2_weight)$")
 
@@ -121,6 +131,65 @@ def _copy_writable_file(src: Path, dst: Path) -> None:
     shutil.copyfile(src, dst)
 
 
+def _validate_sr_rng(sr_rng: str) -> str:
+    if sr_rng not in VALID_SR_RNG_MODES:
+        raise ValueError(f"Unsupported sr_rng={sr_rng!r}; expected one of {VALID_SR_RNG_MODES}")
+    if sr_rng == "cuda_philox" and not torch.cuda.is_available():
+        raise RuntimeError(
+            "--sr-rng cuda_philox requires a CUDA GPU to reproduce Philox RNG; "
+            "pass --sr-rng cpu for deterministic CPU/cross-CUDA THM-H10 splitmix1 rounding."
+        )
+    return sr_rng
+
+
+@torch.no_grad()
+def restore_option_a_fp32_down_proj(model: torch.nn.Module, checkpoint_dir: str | Path) -> dict[str, Any]:
+    """Restore any FP32 ``*_message_gate.down_proj`` weights from an Option-A checkpoint after ``from_pretrained``.
+
+    ``Inkling2LoopPreTrainedModel._keep_in_fp32_modules_strict`` omits ``*_message_gate.down_proj``,
+    so calling ``from_pretrained(..., dtype=torch.bfloat16)`` downcasts them to BF16. This helper
+    reads the native FP32 tensors directly from the checkpoint's safetensors shards and re-binds
+    them in FP32 on the corresponding modules' devices.
+    """
+    ckpt_dir = Path(checkpoint_dir)
+    weight_map, _ = _iter_checkpoint_weight_map(ckpt_dir)
+    target_keys = sorted(k for k in weight_map if classify_lora_module_name(k) == "message_gate_down")
+    if not target_keys:
+        return {"restored": 0, "skipped_non_fp32": 0, "missing_modules": []}
+
+    mod_map = dict(model.named_modules())
+    by_shard: dict[Path, list[str]] = {}
+    for k in target_keys:
+        by_shard.setdefault(weight_map[k], []).append(k)
+
+    restored = 0
+    skipped_non_fp32 = 0
+    missing_modules: list[str] = []
+    for shard_path, keys in by_shard.items():
+        with safe_open(str(shard_path), framework="pt") as reader:
+            for k in keys:
+                t = reader.get_tensor(k)
+                if t.dtype != torch.float32:
+                    skipped_non_fp32 += 1
+                    continue
+                mod_name = k[: -len(".weight")] if k.endswith(".weight") else k
+                mod = mod_map.get(mod_name)
+                if mod is None and mod_name.startswith("model."):
+                    mod = mod_map.get(mod_name[len("model.") :])
+                if mod is None or not hasattr(mod, "weight"):
+                    missing_modules.append(k)
+                    continue
+                dev = mod.weight.device
+                req_grad = bool(mod.weight.requires_grad)
+                mod.weight = torch.nn.Parameter(t.to(device=dev, dtype=torch.float32), requires_grad=req_grad)
+                restored += 1
+    return {
+        "restored": restored,
+        "skipped_non_fp32": skipped_non_fp32,
+        "missing_modules": missing_modules,
+    }
+
+
 @torch.no_grad()
 def export_merged_w52_mimimo_streaming(
     base_model: str | Path,
@@ -133,6 +202,7 @@ def export_merged_w52_mimimo_streaming(
     mode: str = "m8_fast",
     expert_lora_merge_mode: str = "bf16_rtn",
     sr_seed: int = 42,
+    sr_rng: str = "cpu",
     max_shard_bytes: int = 4_500_000_000,
 ) -> dict[str, Any]:
     """Stream-export a stock ``from_pretrained``-compatible Wave 5.2-MiMiMo checkpoint with sidecars."""
@@ -142,6 +212,7 @@ def export_merged_w52_mimimo_streaming(
         raise ValueError(
             f"Unsupported expert_lora_merge_mode={expert_lora_merge_mode!r}; expected one of {VALID_EXPERT_MERGE_MODES}"
         )
+    sr_rng = _validate_sr_rng(sr_rng)
 
     base_dir = _resolve_base_model_dir(str(base_model))
     out_dir = Path(output_dir)
@@ -164,6 +235,7 @@ def export_merged_w52_mimimo_streaming(
             mode=mode,
             expert_lora_merge_mode=expert_lora_merge_mode,
             sr_seed=sr_seed,
+            sr_rng=sr_rng,
             max_shard_bytes=max_shard_bytes,
         )
 
@@ -206,6 +278,11 @@ def export_merged_w52_mimimo_streaming(
 
     use_sr_on_bf16 = mode in ("m8_fast", "sr")
     upcast_down_proj = mode in ("m8_fast", "m8_fast_rtn")
+    cuda_philox_gen = (
+        torch.Generator(device="cuda").manual_seed(int(sr_seed))
+        if (sr_rng == "cuda_philox" and use_sr_on_bf16)
+        else None
+    )
 
     keys_by_shard: dict[Path, list[str]] = {}
     for k in sorted(weight_map.keys()):
@@ -272,13 +349,20 @@ def export_merged_w52_mimimo_streaming(
                             loop_gate_fp32_keys.append(key)
                             loop_gate_fp32_params += int(out_t.numel())
                     elif use_sr_on_bf16:
-                        depth, stream = derive_h10_key(key)
-                        out_t = keyed_stochastic_round_fp32_to_bf16(
-                            merged_f32,
-                            seed=int(sr_seed),
-                            depth=depth,
-                            stream=stream,
-                        )
+                        if sr_rng == "cuda_philox":
+                            assert cuda_philox_gen is not None
+                            out_t = stochastic_round_fp32_to_bf16(
+                                merged_f32.to(device="cuda"),
+                                generator=cuda_philox_gen,
+                            ).cpu()
+                        else:
+                            depth, stream = derive_h10_key(key)
+                            out_t = keyed_stochastic_round_fp32_to_bf16(
+                                merged_f32,
+                                seed=int(sr_seed),
+                                depth=depth,
+                                stream=stream,
+                            )
                         if bucket == "message_gate_down":
                             down_proj_sr_count += 1
                         else:
@@ -316,8 +400,9 @@ def export_merged_w52_mimimo_streaming(
                             b_key = "lora_B_gu" if proj_kind == "gate_up_proj" else "lora_B_dn"
                             a_t = slots[a_key].float()
                             b_t = slots[b_key].float()
+                            sr_dev = "cuda" if sr_rng == "cuda_philox" else "cpu"
                             gen_sr = (
-                                torch.Generator(device="cpu").manual_seed(
+                                torch.Generator(device=sr_dev).manual_seed(
                                     int(sr_seed)
                                     + li * 1009
                                     + ckpt_idx * 100003
@@ -335,7 +420,16 @@ def export_merged_w52_mimimo_streaming(
                                 if expert_lora_merge_mode == "bf16_rtn":
                                     out_e = merged_e.to(torch.bfloat16).to(orig_dtype)
                                 elif expert_lora_merge_mode == "bf16_sr":
-                                    out_e = _stochastic_round_fp32_to_bf16(merged_e, generator=gen_sr).to(orig_dtype)
+                                    if sr_rng == "cuda_philox":
+                                        out_e = (
+                                            _stochastic_round_fp32_to_bf16(merged_e.cuda(), generator=gen_sr)
+                                            .cpu()
+                                            .to(orig_dtype)
+                                        )
+                                    else:
+                                        out_e = _stochastic_round_fp32_to_bf16(merged_e, generator=gen_sr).to(
+                                            orig_dtype
+                                        )
                                 else:
                                     out_e = merged_e.to(orig_dtype)
                                 work[e_id].copy_(out_e)
@@ -438,11 +532,14 @@ def export_merged_w52_mimimo_streaming(
     down_proj_delta_bytes = down_proj_fp32_params * 2
     meta: dict[str, Any] = {
         "export_recipe": "Option-A-W52-MiMiMo",
-        "merge_recipe": "M8-Fast-H10",
-        "sr_backend": "h10_splitmix1",
+        "merge_recipe": "M8-Fast-H10" if sr_rng == "cpu" else "M8-Fast-CUDA-Philox",
+        "sr_rng": sr_rng,
+        "sr_backend": "h10_splitmix1" if sr_rng == "cpu" else "cuda_philox",
         "mode": mode,
         "expert_lora_merge_mode": expert_lora_merge_mode,
         "sr_seed": int(sr_seed),
+        "fp32_down_proj_keys": list(down_proj_fp32_keys),
+        "option_a_load_helper_note": _OPTION_A_LOAD_HELPER_NOTE,
         "base_model": str(base_model),
         "arm1a_adapter": str(ad_dir) if ad_dir is not None else None,
         "expert_lora_checkpoints": [
@@ -497,6 +594,7 @@ def _export_quantized_base_via_transformers(
     mode: str,
     expert_lora_merge_mode: str,
     sr_seed: int,
+    sr_rng: str,
     max_shard_bytes: int,
 ) -> dict[str, Any]:
     """Dequantize packed NVFP4/MXFP8 Inkling-2-Mini experts via Transformers, fold Arm 1A + Expert LoRAs, and save."""
@@ -560,11 +658,13 @@ def _export_quantized_base_via_transformers(
 
     meta: dict[str, Any] = {
         "export_recipe": "Option-A-W52-MiMiMo-Dequantized",
-        "merge_recipe": "M8-Fast-H10",
-        "sr_backend": "h10_splitmix1",
+        "merge_recipe": "M8-Fast-H10" if sr_rng == "cpu" else "M8-Fast-CUDA-Philox",
+        "sr_rng": sr_rng,
+        "sr_backend": "h10_splitmix1" if sr_rng == "cpu" else "cuda_philox",
         "mode": mode,
         "expert_lora_merge_mode": expert_lora_merge_mode,
         "sr_seed": int(sr_seed),
+        "option_a_load_helper_note": _OPTION_A_LOAD_HELPER_NOTE,
         "base_model": base_model_label,
         "arm1a_adapter": str(arm1a_adapter) if arm1a_adapter is not None else None,
         "arm1a_merge_stats": arm1a_stats,
@@ -656,6 +756,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Deterministic SR seed (default: 42).",
     )
     parser.add_argument(
+        "--sr-rng",
+        "--sr_rng",
+        dest="sr_rng",
+        default="cpu",
+        choices=list(VALID_SR_RNG_MODES),
+        help=(
+            "Stochastic rounding RNG backend: 'cpu' (default, deterministic cross-CUDA THM-H10 splitmix1) "
+            "or 'cuda_philox' (requires CUDA GPU; reproduces legacy CUDA Philox 537de81f rounding)."
+        ),
+    )
+    parser.add_argument(
         "--max-shard-gb",
         "--max_shard_gb",
         dest="max_shard_gb",
@@ -685,6 +796,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         mode=args.mode,
         expert_lora_merge_mode=args.expert_lora_merge_mode,
         sr_seed=args.sr_seed,
+        sr_rng=args.sr_rng,
         max_shard_bytes=int(float(args.max_shard_gb) * 1e9),
     )
     logger.info("Option-A Wave 5.2-MiMiMo export complete: %s", json.dumps(meta, indent=2))

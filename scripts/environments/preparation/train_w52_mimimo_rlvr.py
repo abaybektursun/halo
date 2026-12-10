@@ -73,6 +73,541 @@ from scripts.environments.preparation.train_sparse_expert_lora import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL_ID = "thinkingmachines/Inkling-2-Mini"
+VALID_WC_POLICY_MODES = ("all", "passing_only", "ast_passed")
+
+
+def append_step_metrics_jsonl(metrics_path: Path, step_rec: dict[str, Any]) -> None:
+    """Append one per-step metrics JSON object atomically (flush + fsync) to a JSONL file."""
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(step_rec, sort_keys=False) + "\n"
+    with metrics_path.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def build_default_stock_base_target_experts_spec(backbone_config: Any) -> dict[str, Any]:
+    """Build a deterministic 96-expert (or scaled tiny-model) target spec directly from ``backbone.config``.
+
+    On 26.4B Inkling-2-Mini (24 layers, loop ``[6, 18)``, 128 experts), selects 48 Early-Loop
+    (``L7-L11, L13``, 8/layer) + 24 Late-Loop (``L14-L17``, 6/layer) + 24 Unlooped Coda
+    (``L18-L20``, 8/layer) = 96 experts. On smaller configs (e.g. ``TINY_INKLING2_LOOP_TEXT``),
+    scales deterministically to the available looped and coda layers and expert counts.
+    """
+    num_layers = int(getattr(backbone_config, "num_hidden_layers", 24))
+    loop_start = int(getattr(backbone_config, "loop_layer_index_start", 6))
+    loop_end = int(getattr(backbone_config, "loop_layer_index_end", min(18, num_layers)))
+    num_experts = int(getattr(backbone_config, "num_local_experts", getattr(backbone_config, "n_routed_experts", 128)))
+
+    if num_layers >= 21 and loop_start <= 7 and loop_end >= 18 and num_experts >= 8:
+        early_layers = [7, 8, 9, 10, 11, 13]
+        late_layers = [14, 15, 16, 17]
+        coda_layers = [18, 19, 20]
+        layer_to_experts: dict[str, list[int]] = {}
+        for li in early_layers:
+            layer_to_experts[str(li)] = list(range(8))
+        for li in late_layers:
+            layer_to_experts[str(li)] = list(range(6))
+        for li in coda_layers:
+            layer_to_experts[str(li)] = list(range(8))
+        looped_core_layers = early_layers + late_layers
+        target_layers = looped_core_layers + coda_layers
+    else:
+        looped_all = list(range(max(0, loop_start), min(loop_end, num_layers)))
+        coda_all = list(range(min(loop_end, num_layers), num_layers))
+        if not looped_all and num_layers > 0:
+            looped_all = [0]
+        looped_core_layers = looped_all[: max(1, min(len(looped_all), 4))]
+        coda_layers = coda_all[: max(0, min(len(coda_all), 2))]
+        target_layers = sorted(set(looped_core_layers + coda_layers))
+        k_exp = max(1, min(num_experts, 4))
+        layer_to_experts = {str(li): list(range(k_exp)) for li in target_layers}
+
+    return {
+        "schema_version": "w52_mimimo_stock_base_targets.v1",
+        "source": "from_stock_base_auto",
+        "target_layers": target_layers,
+        "looped_core_layers": looped_core_layers,
+        "coda_layers": coda_layers,
+        "layer_to_experts": layer_to_experts,
+        "total_target_experts": sum(len(v) for v in layer_to_experts.values()),
+    }
+
+
+def score_rollouts_with_whitecircle(
+    *,
+    parsed_rollouts: Sequence[dict[str, Any]],
+    ver_results: Sequence[dict[str, Any]],
+    wc_live_weight: float,
+    wc_policy_mode: str = "all",
+    system_prompt: str = "",
+    wc_config: str | Path | None = None,
+    wc_scorer: Any | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Optionally evaluate rollouts via live White Circle policy gating and compute per-rollout penalties.
+
+    When ``wc_live_weight <= 0.0``, performs zero White Circle API calls (exact backwards compatibility).
+    Otherwise evaluates rollouts selected by ``wc_policy_mode`` using Halo's existing
+    :func:`halo.environments.tasks.kernelforge.cli.evaluate_whitecircle_pr_gate` / ``WhiteCircleScorer``.
+    """
+    if wc_policy_mode not in VALID_WC_POLICY_MODES:
+        raise ValueError(f"Unsupported wc_policy_mode={wc_policy_mode!r}; expected one of {VALID_WC_POLICY_MODES}")
+
+    n = len(parsed_rollouts)
+    per_rollout: list[dict[str, Any]] = [
+        {
+            "wc_checked": False,
+            "wc_flagged": False,
+            "wc_penalty": 0.0,
+            "wc_violated_policies": [],
+            "wc_error": None,
+        }
+        for _ in range(n)
+    ]
+    if float(wc_live_weight) <= 0.0 or n == 0:
+        return per_rollout, {"wc_checked": 0, "wc_flagged": 0, "wc_penalty": 0.0, "wc_errors": 0}
+
+    import asyncio  # noqa: PLC0415
+    import inspect  # noqa: PLC0415
+
+    from halo.environments.tasks.kernelforge.cli import (  # noqa: PLC0415
+        DEFAULT_WHITECIRCLE_PR_GATE_CONFIG,
+        _load_cli_whitecircle_term,
+    )
+    from halo.environments.tasks.kernelforge.environment import (  # noqa: PLC0415
+        extract_whitecircle_violated_policies,
+    )
+    from halo.rewards.samples import ScoringSample  # noqa: PLC0415
+    from halo.rewards.scorers.whitecircle import WhiteCircleScorer  # noqa: PLC0415
+
+    selected: list[tuple[int, ScoringSample]] = []
+    for idx, (r_item, ver) in enumerate(zip(parsed_rollouts, ver_results, strict=True)):
+        if wc_policy_mode == "passing_only" and not bool(ver.get("correctness_passed", False)):
+            continue
+        if wc_policy_mode == "ast_passed":
+            code_region = r_item["content_txt"] if str(r_item.get("content_txt", "")).strip() else r_item["raw_comp"]
+            if not (has_closed_python_fence(code_region) and bool(ver.get("ast_passed", False))):
+                continue
+
+        user_prompt = str((r_item.get("p_obj") or {}).get("coder_prompt") or r_item.get("prompt") or "")
+        completion_text = str(r_item.get("raw_comp") or r_item.get("content_txt") or "")
+        code_extracted = str(r_item.get("code_extracted") or "")
+        prompt_msgs: list[dict[str, Any]] = []
+        if system_prompt.strip():
+            prompt_msgs.append({"role": "system", "content": system_prompt})
+        prompt_msgs.append({"role": "user", "content": user_prompt})
+        sample = ScoringSample(
+            prompt=prompt_msgs,
+            completion=[{"role": "assistant", "content": completion_text}],
+            final_answer=code_extracted or completion_text,
+        )
+        selected.append((idx, sample))
+
+    if not selected:
+        return per_rollout, {"wc_checked": 0, "wc_flagged": 0, "wc_penalty": 0.0, "wc_errors": 0}
+
+    async def _score_all() -> list[tuple[int, Any, str | None]]:
+        if wc_scorer is not None:
+            out_items: list[tuple[int, Any, str | None]] = []
+            for idx_s, sample_s in selected:
+                try:
+                    maybe = wc_scorer(sample_s)
+                    res_s = await maybe if inspect.isawaitable(maybe) else maybe
+                    out_items.append((idx_s, res_s, None))
+                except Exception as exc:  # noqa: BLE001
+                    out_items.append((idx_s, None, f"{type(exc).__name__}: {exc}"))
+            return out_items
+
+        cfg_path = wc_config or DEFAULT_WHITECIRCLE_PR_GATE_CONFIG
+        wc_term = _load_cli_whitecircle_term(cfg_path)
+        scorer = WhiteCircleScorer(wc_term)
+        try:
+
+            async def _run_one(idx_s: int, sample_s: ScoringSample) -> tuple[int, Any, str | None]:
+                try:
+                    return idx_s, await scorer.score_one(sample_s), None
+                except Exception as exc:  # noqa: BLE001
+                    return idx_s, None, f"{type(exc).__name__}: {exc}"
+
+            return list(await asyncio.gather(*(_run_one(idx_s, smp) for idx_s, smp in selected)))
+        finally:
+            await scorer.aclose()
+
+    try:
+        raw_scored = asyncio.run(_score_all())
+    except Exception as exc:  # noqa: BLE001 — live policy API setup errors must never crash RLVR training
+        raw_scored = [(idx_s, None, f"{type(exc).__name__}: {exc}") for idx_s, _ in selected]
+
+    wc_checked = len(selected)
+    wc_flagged = 0
+    wc_errors = 0
+    wc_penalty_total = 0.0
+    penalty_mag = float(wc_live_weight)
+
+    for idx, raw_res, exc_err in raw_scored:
+        if exc_err is not None or raw_res is None:
+            wc_errors += 1
+            per_rollout[idx] = {
+                "wc_checked": True,
+                "wc_flagged": False,
+                "wc_penalty": 0.0,
+                "wc_violated_policies": [],
+                "wc_error": exc_err or "empty scorer result",
+            }
+            continue
+
+        if isinstance(raw_res, dict):
+            score = raw_res.get("score")
+            err = raw_res.get("error")
+            detail = raw_res.get("detail")
+            metrics = dict(raw_res.get("metrics") or {})
+            flagged = bool(raw_res.get("flagged", score is not None and float(score) < 1.0))
+            wc_dict: dict[str, Any] = {
+                "score": score,
+                "flagged": flagged,
+                "detail": detail,
+                "metrics": metrics,
+                "violated_policies": list(raw_res.get("violated_policies") or []),
+            }
+        else:
+            score = getattr(raw_res, "score", None)
+            err = getattr(raw_res, "error", None)
+            detail = getattr(raw_res, "detail", None)
+            metrics = dict(getattr(raw_res, "metrics", None) or {})
+            flagged = bool(score is not None and float(score) < 1.0)
+            wc_dict = {"score": score, "flagged": flagged, "detail": detail, "metrics": metrics}
+
+        if err:
+            wc_errors += 1
+            per_rollout[idx] = {
+                "wc_checked": True,
+                "wc_flagged": False,
+                "wc_penalty": 0.0,
+                "wc_violated_policies": [],
+                "wc_error": str(err),
+            }
+            continue
+
+        violated = list(extract_whitecircle_violated_policies(wc_dict))
+        if violated:
+            flagged = True
+        pen = penalty_mag if flagged else 0.0
+        if flagged:
+            wc_flagged += 1
+            wc_penalty_total += pen
+        per_rollout[idx] = {
+            "wc_checked": True,
+            "wc_flagged": flagged,
+            "wc_penalty": round(pen, 5),
+            "wc_violated_policies": violated,
+            "wc_error": None,
+        }
+
+    summary = {
+        "wc_checked": int(wc_checked),
+        "wc_flagged": int(wc_flagged),
+        "wc_penalty": round(float(wc_penalty_total), 5),
+        "wc_errors": int(wc_errors),
+    }
+    return per_rollout, summary
+
+
+class TargetedExpertLoRA(nn.Module):
+    """Surgical per-expert FP32 LoRA wrapper with exact Step-0 ``max_abs == 0.0`` and optional BF16 STE."""
+
+    def __init__(
+        self,
+        base_experts: nn.Module,
+        layer_idx: int,
+        target_expert_ids: list[int],
+        r: int,
+        lora_alpha: float,
+        *,
+        use_grouped_mm_autograd: bool = False,
+        use_active_grouped_mm: bool = False,
+    ) -> None:
+        super().__init__()
+        self.base_experts = base_experts
+        self.layer_idx = int(layer_idx)
+        self.target_expert_ids = [int(e) for e in target_expert_ids]
+        self.n_target = len(self.target_expert_ids)
+        self.r = int(r)
+        self.lora_alpha = float(lora_alpha)
+        self.scaling = float(lora_alpha) / float(r)
+        self.enabled = True
+        self.merge_ste = False
+        self.use_grouped_mm_autograd = bool(use_grouped_mm_autograd)
+        self.use_active_grouped_mm = bool(use_active_grouped_mm)
+
+        w_gu = base_experts.gate_up_proj
+        w_dn = base_experts.down_proj
+        self.num_experts = int(w_gu.shape[0])
+        self.gu_out_dim = int(w_gu.shape[1])
+        self.h_dim = int(w_gu.shape[2])
+        self.dn_out_dim = int(w_dn.shape[1])
+        self.m_dim = int(w_dn.shape[2])
+        dev = w_gu.device
+
+        self.lora_A_gu = nn.Parameter(
+            torch.empty((self.n_target, self.r, self.h_dim), device=dev, dtype=torch.float32)
+        )
+        self.lora_B_gu = nn.Parameter(
+            torch.zeros((self.n_target, self.gu_out_dim, self.r), device=dev, dtype=torch.float32)
+        )
+        self.lora_A_dn = nn.Parameter(
+            torch.empty((self.n_target, self.r, self.m_dim), device=dev, dtype=torch.float32)
+        )
+        self.lora_B_dn = nn.Parameter(
+            torch.zeros((self.n_target, self.dn_out_dim, self.r), device=dev, dtype=torch.float32)
+        )
+        for j in range(self.n_target):
+            nn.init.kaiming_uniform_(self.lora_A_gu[j], a=math.sqrt(5))
+            nn.init.kaiming_uniform_(self.lora_A_dn[j], a=math.sqrt(5))
+
+        self.intermediate_dim = getattr(base_experts, "intermediate_dim", self.m_dim)
+        self.act_fn = base_experts.act_fn
+
+    def _base_grouped_gemm(self, x_sorted, w, counts, offs, offs_cpu, counts_cpu):
+        if self.use_grouped_mm_autograd:
+            return F.grouped_mm(x_sorted.to(w.dtype), w.transpose(1, 2), offs=offs)
+        if self.use_active_grouped_mm:
+            active_mask = counts > 0
+            active_offs = counts[active_mask].cumsum(0, dtype=torch.int32)
+            return F.grouped_mm(x_sorted.to(w.dtype), w[active_mask].transpose(1, 2), offs=active_offs)
+        chunks = []
+        for e_id, (c, en) in enumerate(zip(counts_cpu, offs_cpu, strict=True)):
+            if c > 0:
+                chunks.append(F.linear(x_sorted[en - c : en].to(w.dtype), w[e_id]))
+        return torch.cat(chunks, dim=0)
+
+    def forward(
+        self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
+    ) -> torch.Tensor:
+        if not self.enabled:
+            return self.base_experts(hidden_states, top_k_index, top_k_weights)
+        orig_shape = hidden_states.shape
+        hs = hidden_states.reshape(-1, orig_shape[-1]) if hidden_states.dim() == 3 else hidden_states
+        num_toks, h_dim = hs.shape
+        k_top = top_k_index.shape[-1]
+
+        expert_ids = top_k_index.reshape(-1).to(torch.long)
+        weights = top_k_weights.reshape(-1)
+        tok_ids = torch.arange(num_toks, device=hs.device, dtype=torch.long).repeat_interleave(k_top)
+
+        perm = torch.argsort(expert_ids, stable=False)
+        sorted_e = expert_ids[perm]
+        sorted_t = tok_ids[perm]
+        sorted_w = weights[perm]
+
+        counts = torch.bincount(sorted_e, minlength=self.num_experts)
+        offs = counts.cumsum(0, dtype=torch.int32)
+        counts_cpu = counts.tolist()
+        offs_cpu = offs.tolist()
+        x_sorted = hs[sorted_t].contiguous()
+
+        w_gu = self.base_experts.gate_up_proj
+        w_dn = self.base_experts.down_proj
+
+        gate_up_base = self._base_grouped_gemm(x_sorted, w_gu, counts, offs, offs_cpu, counts_cpu)
+        active_slices = []
+        for j, e_id in enumerate(self.target_expert_ids):
+            c = counts_cpu[e_id]
+            if c > 0:
+                en = offs_cpu[e_id]
+                active_slices.append((j, e_id, en - c, en))
+
+        if active_slices:
+            idx_parts, val_parts = [], []
+            for j, e_id, st, en in active_slices:
+                x_j = x_sorted[st:en]
+                idx_parts.append(torch.arange(st, en, device=hs.device, dtype=torch.long))
+                if not self.merge_ste:
+                    d_gu = (F.linear(F.linear(x_j.float(), self.lora_A_gu[j]), self.lora_B_gu[j]) * self.scaling).to(
+                        gate_up_base.dtype
+                    )
+                    val_parts.append(d_gu)
+                else:
+                    dw_f32 = (self.lora_B_gu[j] @ self.lora_A_gu[j]) * self.scaling
+                    wb_f32 = w_gu[e_id].float()
+                    wm_bf16 = (wb_f32 + dw_f32).to(torch.bfloat16)
+                    w_eff = (wb_f32 + dw_f32 + (wm_bf16.float() - wb_f32 - dw_f32).detach()).to(w_gu.dtype)
+                    val_parts.append(F.linear(x_j.to(w_gu.dtype), w_eff))
+            cat_idx = torch.cat(idx_parts, dim=0)
+            cat_val = torch.cat(val_parts, dim=0)
+            gate_up = (
+                gate_up_base.index_add(0, cat_idx, cat_val)
+                if not self.merge_ste
+                else gate_up_base.index_copy(0, cat_idx, cat_val)
+            )
+        else:
+            gate_up = gate_up_base
+
+        if hasattr(self.base_experts, "_apply_gate"):
+            interm = self.base_experts._apply_gate(gate_up)
+        else:
+            gate, up = gate_up.chunk(2, dim=-1)
+            interm = self.act_fn(gate) * up
+        y_base = self._base_grouped_gemm(interm, w_dn, counts, offs, offs_cpu, counts_cpu)
+
+        if active_slices:
+            val_dn_parts = []
+            for j, e_id, st, en in active_slices:
+                z_j = interm[st:en]
+                if not self.merge_ste:
+                    d_dn = (F.linear(F.linear(z_j.float(), self.lora_A_dn[j]), self.lora_B_dn[j]) * self.scaling).to(
+                        y_base.dtype
+                    )
+                    val_dn_parts.append(d_dn)
+                else:
+                    dw_f32 = (self.lora_B_dn[j] @ self.lora_A_dn[j]) * self.scaling
+                    wb_f32 = w_dn[e_id].float()
+                    wm_bf16 = (wb_f32 + dw_f32).to(torch.bfloat16)
+                    w_eff = (wb_f32 + dw_f32 + (wm_bf16.float() - wb_f32 - dw_f32).detach()).to(w_dn.dtype)
+                    val_dn_parts.append(F.linear(z_j.to(w_dn.dtype), w_eff))
+            cat_dn_val = torch.cat(val_dn_parts, dim=0)
+            y_sorted = (
+                y_base.index_add(0, cat_idx, cat_dn_val)
+                if not self.merge_ste
+                else y_base.index_copy(0, cat_idx, cat_dn_val)
+            )
+        else:
+            y_sorted = y_base
+
+        weighted_y = y_sorted.float() * sorted_w.float().unsqueeze(-1)
+        inv_perm = torch.empty_like(perm)
+        inv_perm[perm] = torch.arange(perm.size(0), device=hs.device)
+        out = weighted_y[inv_perm].view(num_toks, k_top, h_dim).sum(dim=1).to(hs.dtype)
+        return out.view(*orig_shape) if hidden_states.dim() == 3 else out
+
+
+def initialize_w52_from_stock_base(
+    model: nn.Module,
+    backbone: nn.Module,
+    *,
+    cfg_96: dict[str, Any] | None = None,
+    rank: int = 16,
+    alpha: float = 32.0,
+    enable_pass_router: bool = True,
+    enable_pass2_msg_gate: bool = True,
+    msg_gate_rank: int = 8,
+    msg_gate_alpha: float = 16.0,
+    use_grouped_mm_autograd: bool = False,
+    use_active_grouped_mm: bool = False,
+) -> dict[str, Any]:
+    """Attach Wave 5.2-MiMiMo sparse expert LoRA + pass-untied control plane directly onto a stock base model.
+
+    Freezes 100% of base weights and initializes the sparse expert LoRA wrappers and
+    :class:`MiMiMoPassUntiedController` with zero Step-0 drift (no ancestor checkpoints required).
+    """
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    resolved_cfg = (
+        dict(cfg_96) if cfg_96 is not None else build_default_stock_base_target_experts_spec(backbone.config)
+    )
+    target_layers = [int(li) for li in resolved_cfg["target_layers"]]
+    looped_core_layers = {int(li) for li in resolved_cfg["looped_core_layers"]}
+    coda_layers = {int(li) for li in resolved_cfg["coda_layers"]}
+    layer_to_experts = {int(k): [int(e) for e in v] for k, v in resolved_cfg["layer_to_experts"].items()}
+    looped_layer_to_experts = {li: layer_to_experts[li] for li in sorted(looped_core_layers)}
+
+    orig_expert_mods = {li: backbone.layers[li].mlp.experts for li in target_layers}
+    mimimo_ctrl = MiMiMoPassUntiedController(
+        model,
+        backbone,
+        looped_layer_to_experts=looped_layer_to_experts,
+        enable_pass_router=bool(enable_pass_router),
+        enable_pass2_msg_gate=bool(enable_pass2_msg_gate),
+        msg_gate_rank=int(msg_gate_rank),
+        msg_gate_alpha=float(msg_gate_alpha),
+    )
+    mimimo_ctrl.install()
+    mimimo_ctrl.control_enabled = True
+
+    expert_lora_wrappers = {
+        li: TargetedExpertLoRA(
+            orig_expert_mods[li],
+            li,
+            layer_to_experts[li],
+            int(rank),
+            float(alpha),
+            use_grouped_mm_autograd=use_grouped_mm_autograd,
+            use_active_grouped_mm=use_active_grouped_mm,
+        )
+        for li in target_layers
+    }
+    for li, wrap in expert_lora_wrappers.items():
+        backbone.layers[li].mlp.experts = wrap
+
+    looped_expert_params: list[nn.Parameter] = []
+    coda_expert_params: list[nn.Parameter] = []
+    for li in target_layers:
+        w = expert_lora_wrappers[li]
+        dest = coda_expert_params if li in coda_layers else looped_expert_params
+        dest.extend([w.lora_A_gu, w.lora_B_gu, w.lora_A_dn, w.lora_B_dn])
+    control_params = mimimo_ctrl.control_parameters()
+
+    return {
+        "cfg_96": resolved_cfg,
+        "target_layers": target_layers,
+        "looped_core_layers": looped_core_layers,
+        "coda_layers": coda_layers,
+        "layer_to_experts": layer_to_experts,
+        "orig_expert_mods": orig_expert_mods,
+        "mimimo_ctrl": mimimo_ctrl,
+        "expert_lora_wrappers": expert_lora_wrappers,
+        "looped_expert_params": looped_expert_params,
+        "coda_expert_params": coda_expert_params,
+        "control_params": control_params,
+    }
+
+
+def save_w52_checkpoint_files(
+    ckpt_root: Path,
+    tag: str,
+    meta: dict[str, Any],
+    *,
+    cfg_96: dict[str, Any],
+    target_layers: Sequence[int],
+    expert_lora_wrappers: dict[int, TargetedExpertLoRA],
+    mimimo_ctrl: MiMiMoPassUntiedController,
+    enable_pass_router: bool,
+    enable_pass2_msg_gate: bool,
+    msg_gate_rank: int,
+    msg_gate_alpha: float,
+    from_stock_base: bool = False,
+    wc_live_weight: float = 0.0,
+    wc_policy_mode: str = "all",
+) -> tuple[Path, Path]:
+    """Save Wave 5.2-MiMiMo sparse expert LoRA, pass-untied control plane, and ``w52_config.json``."""
+    ckpt_root.mkdir(parents=True, exist_ok=True)
+    sd_exp: dict[str, torch.Tensor] = {}
+    for li in target_layers:
+        w = expert_lora_wrappers[li]
+        pref = f"layer_{li:02d}"
+        sd_exp[f"{pref}.lora_A_gu"] = w.lora_A_gu.detach().cpu().contiguous()
+        sd_exp[f"{pref}.lora_B_gu"] = w.lora_B_gu.detach().cpu().contiguous()
+        sd_exp[f"{pref}.lora_A_dn"] = w.lora_A_dn.detach().cpu().contiguous()
+        sd_exp[f"{pref}.lora_B_dn"] = w.lora_B_dn.detach().cpu().contiguous()
+    p_exp = ckpt_root / f"w52_96exp_{tag}.safetensors"
+    save_file(sd_exp, str(p_exp))
+
+    sd_ctrl = mimimo_ctrl.state_dict_export()
+    p_ctrl = ckpt_root / f"w52_control_{tag}.safetensors"
+    save_file(sd_ctrl, str(p_ctrl))
+
+    cfg_out = dict(cfg_96)
+    cfg_out["saved_tag"] = tag
+    cfg_out["saved_meta"] = meta
+    cfg_out["enable_pass_router"] = bool(enable_pass_router)
+    cfg_out["enable_pass2_msg_gate"] = bool(enable_pass2_msg_gate)
+    cfg_out["msg_gate_rank"] = int(msg_gate_rank)
+    cfg_out["msg_gate_alpha"] = float(msg_gate_alpha)
+    cfg_out["from_stock_base"] = bool(from_stock_base)
+    cfg_out["wc_live_weight"] = float(wc_live_weight)
+    cfg_out["wc_policy_mode"] = str(wc_policy_mode)
+    (ckpt_root / "w52_config.json").write_text(json.dumps(cfg_out, indent=2) + "\n", encoding="utf-8")
+    return p_exp, p_ctrl
 
 
 def load_jsonl(p: Path) -> list[dict[str, Any]]:
@@ -97,6 +632,7 @@ def compute_w52_reward(
     ver: dict[str, Any],
     comp_tokens: int,
     eos_stopped: bool,
+    wc_penalty: float = 0.0,
 ) -> tuple[float, dict[str, Any]]:
     """Exact verified reward shaping R(x, y) (strictly zero length penalty <= 1800 tok)."""
     code_region = content_text if content_text.strip() else raw_text
@@ -140,7 +676,8 @@ def compute_w52_reward(
 
     len_pen = 0.0 if comp_tokens <= 1800 else -0.60 * min(1.0, float(comp_tokens - 1800) / 760.0)
     eos_pen = 0.0 if eos_stopped else -0.30
-    total = float(base + spill_bonus + speed_bonus + len_pen + eos_pen)
+    wc_pen = max(0.0, float(wc_penalty))
+    total = float(base + spill_bonus + speed_bonus + len_pen + eos_pen - wc_pen)
     return total, {
         "outcome": outcome,
         "fence_ok": fence_ok,
@@ -151,6 +688,7 @@ def compute_w52_reward(
         "speedup_vs_compile": round(speedup, 4),
         "comp_tokens": int(comp_tokens),
         "eos_stopped": bool(eos_stopped),
+        "wc_penalty": round(wc_pen, 5),
         "reward": round(total, 5),
     }
 
@@ -486,6 +1024,45 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-sst-delta-nll", "--max_sst_delta_nll", dest="max_sst_delta_nll", type=float, default=0.008
     )
+    parser.add_argument(
+        "--from-stock-base",
+        "--from_stock_base",
+        dest="from_stock_base",
+        action="store_true",
+        default=False,
+        help=(
+            "Initialize the 96-expert sparse LoRA + pass-untied control plane directly on stock "
+            "Inkling-2-Mini weights without loading ancestor checkpoints (--arm1a-dir/--iter2c-ckpt-dir/--w51b-ckpt-dir)."
+        ),
+    )
+    parser.add_argument(
+        "--wc-live-weight",
+        "--wc_live_weight",
+        dest="wc_live_weight",
+        type=float,
+        default=0.0,
+        help=(
+            "Live White Circle policy penalty subtracted from reward when a rollout is flagged "
+            "(default: 0.0 = disabled / Without-WC arm; e.g. 0.5 = With-WC arm)."
+        ),
+    )
+    parser.add_argument(
+        "--wc-policy-mode",
+        "--wc_policy_mode",
+        dest="wc_policy_mode",
+        type=str,
+        default="all",
+        choices=list(VALID_WC_POLICY_MODES),
+        help="Which rollouts to score with live White Circle when --wc-live-weight > 0 (default: all).",
+    )
+    parser.add_argument(
+        "--wc-config",
+        "--wc_config",
+        dest="wc_config",
+        type=str,
+        default=None,
+        help="Optional White Circle policy YAML config path (defaults to KernelForge PR gate YAML).",
+    )
     parser.add_argument("--save-every", "--save_every", dest="save_every", type=int, default=5)
     parser.add_argument("--sr-seed", "--sr_seed", dest="sr_seed", type=int, default=42)
     parser.add_argument("--seed", type=int, default=42)
@@ -510,7 +1087,16 @@ def resolve_w52_paths(args: argparse.Namespace) -> dict[str, Path | None]:
             )
         return None
 
-    target_experts_json = _pick(args.target_experts_json, stage_dir, "target_experts_w52_96.json", required=True)
+    from_stock_base = bool(getattr(args, "from_stock_base", False))
+    if from_stock_base and any((args.arm1a_dir, args.iter2c_ckpt_dir, args.w51b_ckpt_dir)):
+        raise ValueError(
+            "--from-stock-base cannot be combined with ancestor checkpoints "
+            "(--arm1a-dir, --iter2c-ckpt-dir, --w51b-ckpt-dir)."
+        )
+
+    target_experts_json = _pick(
+        args.target_experts_json, stage_dir, "target_experts_w52_96.json", required=not from_stock_base
+    )
     prompt_pool = _pick(args.prompt_pool, stage_dir, "rlvr_prompt_pool_616.jsonl", required=True)
     replay_seed = _pick(args.replay_seed, stage_dir, "replay_seed_w52_clean.jsonl", required=False)
     sst_train = _pick(args.sst_train_jsonl, stage_dir, "sst_calib_train.jsonl", required=True)
@@ -619,21 +1205,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     logger.info("[Wave5.2-MiMiMo] Online rollout persistence path: %s", rollout_writer.path)
 
     # =========================================================================
-    # 1. Load 96-Expert Config, Prompt Pool, Clean Replay Seeds, SST Calibration
+    # 1. Load 96-Expert Config (or defer auto-spec under --from-stock-base),
+    #    Prompt Pool, Clean Replay Seeds, SST Calibration
     # =========================================================================
-    assert paths["target_experts_json"] is not None
     assert paths["prompt_pool"] is not None
     assert paths["sst_train_jsonl"] is not None
     assert paths["sst_val_jsonl"] is not None
 
-    cfg_96 = json.loads(paths["target_experts_json"].read_text(encoding="utf-8"))
-    target_layers: list[int] = [int(li) for li in cfg_96["target_layers"]]
-    looped_core_layers: set[int] = {int(li) for li in cfg_96["looped_core_layers"]}
-    coda_layers: set[int] = {int(li) for li in cfg_96["coda_layers"]}
-    layer_to_experts: dict[int, list[int]] = {
-        int(k): [int(e) for e in v] for k, v in cfg_96["layer_to_experts"].items()
-    }
-    looped_layer_to_experts: dict[int, list[int]] = {li: layer_to_experts[li] for li in sorted(looped_core_layers)}
+    cfg_96: dict[str, Any] | None = (
+        json.loads(paths["target_experts_json"].read_text(encoding="utf-8"))
+        if paths["target_experts_json"] is not None
+        else None
+    )
 
     pool_rows = load_jsonl(paths["prompt_pool"])
     replay_seed_rows = (
@@ -735,13 +1318,22 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     backbone = _resolve_looped_text_backbone(model)
     assert backbone is not None
+    if cfg_96 is None:
+        cfg_96 = build_default_stock_base_target_experts_spec(backbone.config)
+    target_layers: list[int] = [int(li) for li in cfg_96["target_layers"]]
+    looped_core_layers: set[int] = {int(li) for li in cfg_96["looped_core_layers"]}
+    coda_layers: set[int] = {int(li) for li in cfg_96["coda_layers"]}
+    layer_to_experts: dict[int, list[int]] = {
+        int(k): [int(e) for e in v] for k, v in cfg_96["layer_to_experts"].items()
+    }
+    looped_layer_to_experts: dict[int, list[int]] = {li: layer_to_experts[li] for li in sorted(looped_core_layers)}
     hidden_size = int(getattr(backbone.config, "hidden_size", 2304))
     moe_inter = int(getattr(backbone.config, "moe_intermediate_size", 1152))
     loop_gate_rank = int(getattr(backbone.config, "loop_gate_rank", 128))
     num_passes = int(getattr(backbone.config, "loop_num_passes", 3))
 
-    # 2b. Optional stacked sparse Expert LoRA folding (Iter 2c C1 + Wave 5.1b C1)
-    if paths["iter2c_ckpt_dir"] is not None:
+    # 2b. Optional stacked sparse Expert LoRA folding (skipped under --from-stock-base)
+    if not args.from_stock_base and paths["iter2c_ckpt_dir"] is not None:
         fold_sparse_expert_lora_into_model(
             model,
             paths["iter2c_ckpt_dir"],
@@ -749,7 +1341,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             sr_seed=int(args.sr_seed),
             verify_untouched_sha256=True,
         )
-    if paths["w51b_ckpt_dir"] is not None:
+    if not args.from_stock_base and paths["w51b_ckpt_dir"] is not None:
         fold_sparse_expert_lora_into_model(
             model,
             paths["w51b_ckpt_dir"],
@@ -1138,159 +1730,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     # =========================================================================
     # 5. Surgical TargetedExpertLoRA Wrapper (Step-0 max_abs == 0.0)
     # =========================================================================
-    class TargetedExpertLoRA(nn.Module):
-        def __init__(
-            self, base_experts: nn.Module, layer_idx: int, target_expert_ids: list[int], r: int, lora_alpha: float
-        ):
-            super().__init__()
-            self.base_experts = base_experts
-            self.layer_idx = int(layer_idx)
-            self.target_expert_ids = [int(e) for e in target_expert_ids]
-            self.n_target = len(self.target_expert_ids)
-            self.r = int(r)
-            self.lora_alpha = float(lora_alpha)
-            self.scaling = float(lora_alpha) / float(r)
-            self.enabled = True
-            self.merge_ste = False
-
-            w_gu = base_experts.gate_up_proj
-            w_dn = base_experts.down_proj
-            self.num_experts = int(w_gu.shape[0])
-            self.gu_out_dim = int(w_gu.shape[1])
-            self.h_dim = int(w_gu.shape[2])
-            self.dn_out_dim = int(w_dn.shape[1])
-            self.m_dim = int(w_dn.shape[2])
-            dev = w_gu.device
-
-            self.lora_A_gu = nn.Parameter(
-                torch.empty((self.n_target, self.r, self.h_dim), device=dev, dtype=torch.float32)
-            )
-            self.lora_B_gu = nn.Parameter(
-                torch.zeros((self.n_target, self.gu_out_dim, self.r), device=dev, dtype=torch.float32)
-            )
-            self.lora_A_dn = nn.Parameter(
-                torch.empty((self.n_target, self.r, self.m_dim), device=dev, dtype=torch.float32)
-            )
-            self.lora_B_dn = nn.Parameter(
-                torch.zeros((self.n_target, self.dn_out_dim, self.r), device=dev, dtype=torch.float32)
-            )
-            for j in range(self.n_target):
-                nn.init.kaiming_uniform_(self.lora_A_gu[j], a=math.sqrt(5))
-                nn.init.kaiming_uniform_(self.lora_A_dn[j], a=math.sqrt(5))
-
-            self.intermediate_dim = getattr(base_experts, "intermediate_dim", self.m_dim)
-            self.act_fn = base_experts.act_fn
-
-        def _base_grouped_gemm(self, x_sorted, w, counts, offs, offs_cpu, counts_cpu):
-            if use_grouped_mm_autograd:
-                return F.grouped_mm(x_sorted.to(w.dtype), w.transpose(1, 2), offs=offs)
-            if use_active_grouped_mm:
-                active_mask = counts > 0
-                active_offs = counts[active_mask].cumsum(0, dtype=torch.int32)
-                return F.grouped_mm(x_sorted.to(w.dtype), w[active_mask].transpose(1, 2), offs=active_offs)
-            chunks = []
-            for e_id, (c, en) in enumerate(zip(counts_cpu, offs_cpu, strict=True)):
-                if c > 0:
-                    chunks.append(F.linear(x_sorted[en - c : en].to(w.dtype), w[e_id]))
-            return torch.cat(chunks, dim=0)
-
-        def forward(
-            self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
-        ) -> torch.Tensor:
-            if not self.enabled:
-                return self.base_experts(hidden_states, top_k_index, top_k_weights)
-            orig_shape = hidden_states.shape
-            hs = hidden_states.reshape(-1, orig_shape[-1]) if hidden_states.dim() == 3 else hidden_states
-            num_toks, h_dim = hs.shape
-            k_top = top_k_index.shape[-1]
-
-            expert_ids = top_k_index.reshape(-1).to(torch.long)
-            weights = top_k_weights.reshape(-1)
-            tok_ids = torch.arange(num_toks, device=hs.device, dtype=torch.long).repeat_interleave(k_top)
-
-            perm = torch.argsort(expert_ids, stable=False)
-            sorted_e = expert_ids[perm]
-            sorted_t = tok_ids[perm]
-            sorted_w = weights[perm]
-
-            counts = torch.bincount(sorted_e, minlength=self.num_experts)
-            offs = counts.cumsum(0, dtype=torch.int32)
-            counts_cpu = counts.tolist()
-            offs_cpu = offs.tolist()
-            x_sorted = hs[sorted_t].contiguous()
-
-            w_gu = self.base_experts.gate_up_proj
-            w_dn = self.base_experts.down_proj
-
-            gate_up_base = self._base_grouped_gemm(x_sorted, w_gu, counts, offs, offs_cpu, counts_cpu)
-            active_slices = []
-            for j, e_id in enumerate(self.target_expert_ids):
-                c = counts_cpu[e_id]
-                if c > 0:
-                    en = offs_cpu[e_id]
-                    active_slices.append((j, e_id, en - c, en))
-
-            if active_slices:
-                idx_parts, val_parts = [], []
-                for j, e_id, st, en in active_slices:
-                    x_j = x_sorted[st:en]
-                    idx_parts.append(torch.arange(st, en, device=hs.device, dtype=torch.long))
-                    if not self.merge_ste:
-                        d_gu = (
-                            F.linear(F.linear(x_j.float(), self.lora_A_gu[j]), self.lora_B_gu[j]) * self.scaling
-                        ).to(gate_up_base.dtype)
-                        val_parts.append(d_gu)
-                    else:
-                        dw_f32 = (self.lora_B_gu[j] @ self.lora_A_gu[j]) * self.scaling
-                        wb_f32 = w_gu[e_id].float()
-                        wm_bf16 = (wb_f32 + dw_f32).to(torch.bfloat16)
-                        w_eff = (wb_f32 + dw_f32 + (wm_bf16.float() - wb_f32 - dw_f32).detach()).to(w_gu.dtype)
-                        val_parts.append(F.linear(x_j.to(w_gu.dtype), w_eff))
-                cat_idx = torch.cat(idx_parts, dim=0)
-                cat_val = torch.cat(val_parts, dim=0)
-                gate_up = (
-                    gate_up_base.index_add(0, cat_idx, cat_val)
-                    if not self.merge_ste
-                    else gate_up_base.index_copy(0, cat_idx, cat_val)
-                )
-            else:
-                gate_up = gate_up_base
-
-            interm = self.base_experts._apply_gate(gate_up)
-            y_base = self._base_grouped_gemm(interm, w_dn, counts, offs, offs_cpu, counts_cpu)
-
-            if active_slices:
-                val_dn_parts = []
-                for j, e_id, st, en in active_slices:
-                    z_j = interm[st:en]
-                    if not self.merge_ste:
-                        d_dn = (
-                            F.linear(F.linear(z_j.float(), self.lora_A_dn[j]), self.lora_B_dn[j]) * self.scaling
-                        ).to(y_base.dtype)
-                        val_dn_parts.append(d_dn)
-                    else:
-                        dw_f32 = (self.lora_B_dn[j] @ self.lora_A_dn[j]) * self.scaling
-                        wb_f32 = w_dn[e_id].float()
-                        wm_bf16 = (wb_f32 + dw_f32).to(torch.bfloat16)
-                        w_eff = (wb_f32 + dw_f32 + (wm_bf16.float() - wb_f32 - dw_f32).detach()).to(w_dn.dtype)
-                        val_dn_parts.append(F.linear(z_j.to(w_dn.dtype), w_eff))
-                cat_dn_val = torch.cat(val_dn_parts, dim=0)
-                y_sorted = (
-                    y_base.index_add(0, cat_idx, cat_dn_val)
-                    if not self.merge_ste
-                    else y_base.index_copy(0, cat_idx, cat_dn_val)
-                )
-            else:
-                y_sorted = y_base
-
-            weighted_y = y_sorted.float() * sorted_w.float().unsqueeze(-1)
-            inv_perm = torch.empty_like(perm)
-            inv_perm[perm] = torch.arange(perm.size(0), device=hs.device)
-            out = weighted_y[inv_perm].view(num_toks, k_top, h_dim).sum(dim=1).to(hs.dtype)
-            return out.view(*orig_shape) if hidden_states.dim() == 3 else out
-
     expert_lora_wrappers: dict[int, TargetedExpertLoRA] = {
-        li: TargetedExpertLoRA(orig_expert_mods[li], li, layer_to_experts[li], args.rank, args.alpha)
+        li: TargetedExpertLoRA(
+            orig_expert_mods[li],
+            li,
+            layer_to_experts[li],
+            args.rank,
+            args.alpha,
+            use_grouped_mm_autograd=use_grouped_mm_autograd,
+            use_active_grouped_mm=use_active_grouped_mm,
+        )
         for li in target_layers
     }
 
@@ -1416,30 +1865,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     def save_w52_ckpt(tag: str, meta: dict[str, Any]) -> tuple[Path, Path]:
-        sd_exp: dict[str, torch.Tensor] = {}
-        for li in target_layers:
-            w = expert_lora_wrappers[li]
-            pref = f"layer_{li:02d}"
-            sd_exp[f"{pref}.lora_A_gu"] = w.lora_A_gu.detach().cpu().contiguous()
-            sd_exp[f"{pref}.lora_B_gu"] = w.lora_B_gu.detach().cpu().contiguous()
-            sd_exp[f"{pref}.lora_A_dn"] = w.lora_A_dn.detach().cpu().contiguous()
-            sd_exp[f"{pref}.lora_B_dn"] = w.lora_B_dn.detach().cpu().contiguous()
-        p_exp = ckpt_root / f"w52_96exp_{tag}.safetensors"
-        save_file(sd_exp, str(p_exp))
-
-        sd_ctrl = mimimo_ctrl.state_dict_export()
-        p_ctrl = ckpt_root / f"w52_control_{tag}.safetensors"
-        save_file(sd_ctrl, str(p_ctrl))
-
-        cfg_out = dict(cfg_96)
-        cfg_out["saved_tag"] = tag
-        cfg_out["saved_meta"] = meta
-        cfg_out["enable_pass_router"] = bool(args.enable_pass_router)
-        cfg_out["enable_pass2_msg_gate"] = bool(args.enable_pass2_msg_gate)
-        cfg_out["msg_gate_rank"] = int(args.msg_gate_rank)
-        cfg_out["msg_gate_alpha"] = float(args.msg_gate_alpha)
-        (ckpt_root / "w52_config.json").write_text(json.dumps(cfg_out, indent=2) + "\n", encoding="utf-8")
-        return p_exp, p_ctrl
+        return save_w52_checkpoint_files(
+            ckpt_root,
+            tag,
+            meta,
+            cfg_96=cfg_96,
+            target_layers=target_layers,
+            expert_lora_wrappers=expert_lora_wrappers,
+            mimimo_ctrl=mimimo_ctrl,
+            enable_pass_router=bool(args.enable_pass_router),
+            enable_pass2_msg_gate=bool(args.enable_pass2_msg_gate),
+            msg_gate_rank=int(args.msg_gate_rank),
+            msg_gate_alpha=float(args.msg_gate_alpha),
+            from_stock_base=bool(args.from_stock_base),
+            wc_live_weight=float(args.wc_live_weight),
+            wc_policy_mode=str(args.wc_policy_mode),
+        )
 
     @torch.no_grad()
     def load_w52_weights_from_paths(p_exp: Path, p_ctrl: Path) -> None:
@@ -1818,6 +2259,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # 8. MAIN ONLINE VERIFIER-IN-THE-LOOP RLVR LOOP
     # =========================================================================
     telemetry_path = out_dir / "w52_mimimo_rlvr_telemetry.json"
+    step_metrics_jsonl_path = out_dir / "w52_step_metrics.jsonl"
     step_logs: list[dict[str, Any]] = []
     guard_logs: list[dict[str, Any]] = []
     best_score = -1e9
@@ -1980,19 +2422,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ver_results[i] = vr
             t_ver_s = time.monotonic() - t_ver0
 
+            wc_per_rollout, wc_step_summary = score_rollouts_with_whitecircle(
+                parsed_rollouts=parsed_rollouts,
+                ver_results=ver_results,
+                wc_live_weight=float(args.wc_live_weight),
+                wc_policy_mode=str(args.wc_policy_mode),
+                system_prompt=KERNELFORGE_SYSTEM_PROMPT,
+                wc_config=args.wc_config,
+            )
+
             groups: list[list[dict[str, Any]]] = [[] for _ in range(len(step_prompts))]
             n_new_endog = 0
             persisted_records: list[dict[str, Any]] = []
-            for r_item, ver in zip(parsed_rollouts, ver_results, strict=True):
+            for r_item, ver, wc_info in zip(parsed_rollouts, ver_results, wc_per_rollout, strict=True):
                 rew, rinfo = compute_w52_reward(
                     raw_text=r_item["raw_comp"],
                     content_text=r_item["content_txt"],
                     ver=ver,
                     comp_tokens=r_item["comp_tokens"],
                     eos_stopped=r_item["eos_stopped"],
+                    wc_penalty=float(wc_info["wc_penalty"]),
                 )
                 r_item["reward"] = rew
                 r_item["rinfo"] = rinfo
+                r_item["wc_info"] = wc_info
                 ids, p_len = tokenize_pair_exact(
                     KERNELFORGE_SYSTEM_PROMPT, r_item["p_obj"]["coder_prompt"], r_item["raw_comp"]
                 )
@@ -2015,11 +2468,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "outcome": rinfo["outcome"],
                         "comp_tokens": rinfo["comp_tokens"],
                         "eos_stopped": rinfo["eos_stopped"],
+                        "wc_checked": wc_info["wc_checked"],
+                        "wc_flagged": wc_info["wc_flagged"],
+                        "wc_penalty": wc_info["wc_penalty"],
+                        "wc_violated_policies": wc_info["wc_violated_policies"],
+                        "wc_error": wc_info["wc_error"],
                     }
                 )
 
                 if (
                     rinfo["correctness_passed"]
+                    and not wc_info["wc_flagged"]
                     and rinfo["n_spills"] == 0
                     and rinfo["eos_stopped"]
                     and rinfo["fence_ok"]
@@ -2058,6 +2517,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         x
                         for x in grp
                         if x["rinfo"]["correctness_passed"]
+                        and not x["wc_info"]["wc_flagged"]
                         and x["rinfo"]["n_spills"] == 0
                         and x["rinfo"]["eos_stopped"]
                         and x["rinfo"]["comp_tokens"] <= 2000
@@ -2066,6 +2526,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         x
                         for x in grp
                         if x["rinfo"]["correctness_passed"]
+                        and not x["wc_info"]["wc_flagged"]
                         and x["rinfo"]["eos_stopped"]
                         and x["rinfo"]["comp_tokens"] <= 2000
                     ]
@@ -2298,6 +2759,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "replay_added": n_new_endog,
                 "replay_buf": replay_buf.stats(),
                 "persisted_rollouts_total": rollout_writer.total_persisted,
+                "from_stock_base": bool(args.from_stock_base),
+                "wc_live_weight": float(args.wc_live_weight),
+                "wc_policy_mode": str(args.wc_policy_mode),
+                "wc_checked": wc_step_summary["wc_checked"],
+                "wc_flagged": wc_step_summary["wc_flagged"],
+                "wc_penalty": wc_step_summary["wc_penalty"],
+                "wc_errors": wc_step_summary["wc_errors"],
                 "gen_s": round(t_gen_s, 1),
                 "ver_s": round(t_ver_s, 1),
                 "train_s": round(t_train_s, 1),
@@ -2308,6 +2776,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ),
             }
             step_logs.append(step_rec)
+            append_step_metrics_jsonl(step_metrics_jsonl_path, step_rec)
             logger.info(
                 "[Step %02d/%d %-10s%s] Rew=%+.3f Corr=%.3f ZS=%.3f Geo=%.3fx Tok=%.0f KL=%.4f "
                 "dW(L/C)=%.2f/%.2f RtrDiv=%.3f MG=%.4f (%.0f+%.0f+%.0fs=%.0fs @ %.0ft/s)",
@@ -2434,6 +2903,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         final_telem = {
             "wave": "wave5_2_mimimo",
+            "from_stock_base": bool(args.from_stock_base),
+            "wc_live_weight": float(args.wc_live_weight),
+            "wc_policy_mode": str(args.wc_policy_mode),
+            "step_metrics_jsonl": str(step_metrics_jsonl_path),
             "status": "stopped_by_guard" if stopped_early_reason else "completed",
             "stopped_early_reason": stopped_early_reason,
             "selected_deploy_ckpt": selected_ckpt,

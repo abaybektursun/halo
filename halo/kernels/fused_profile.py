@@ -43,6 +43,7 @@ FUSED_KERNEL_SPECS: tuple[FusedKernelFlagSpec, ...] = (
     FusedKernelFlagSpec(
         "HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", "halo.kernels.cohere2_topk_sigmoid_router", default_on=False
     ),
+    FusedKernelFlagSpec("HALO_FUSED_ELASTIC_GGLR_ROUTER", "halo.kernels.inkling2_topk_router", default_on=False),
 )
 
 DEFAULT_ON_FUSED_KERNEL_FLAGS: tuple[str, ...] = tuple(spec.env_var for spec in FUSED_KERNEL_SPECS if spec.default_on)

@@ -618,6 +618,10 @@ def test_fused_profile_registry_and_all_promoted_switch(monkeypatch: pytest.Monk
     assert fused_block_fp8_quant_enabled() is False
 
     # apply_all_promoted_fused_profile respects explicit 0 unless overwrite=True.
+    # Pin keys via monkeypatch first so direct os.environ writes are restored cleanly on test teardown.
+    for flag in (ALL_PROMOTED_ENV_VAR, *PROMOTED_FUSED_KERNEL_FLAGS):
+        monkeypatch.setenv(flag, "")
+        monkeypatch.delenv(flag, raising=False)
     monkeypatch.setenv("HALO_FUSED_QSA_BLOCK_SCORES", "0")
     applied = apply_all_promoted_fused_profile(overwrite=False)
     assert applied["HALO_FUSED_QSA_BLOCK_SCORES"] is False

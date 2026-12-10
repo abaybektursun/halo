@@ -11,16 +11,20 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
+from transformers.models.inkling2.modeling_inkling2 import Inkling2TopKRouter
 
+from halo.kernels.fused_profile import ALL_PROMOTED_ENV_VAR, fused_profile_status, get_fused_kernel_spec
 from halo.kernels.inkling2_topk_router import (
     FusedElasticGGLRTopKRouter,
     build_stacked_elastic_tensors_from_router,
     eager_elastic_gglr_topk_renormalize,
     eager_sigmoid_topk_renormalize,
+    fused_elastic_gglr_router_enabled,
     fused_elastic_gglr_topk_renormalize,
     fused_inv_l2_norm,
 )
-from halo.models.families.inkling2 import patch_elastic_gglr_router_class
+from halo.models.families.inkling2 import apply_inkling2_patches, patch_elastic_gglr_router_class
 
 
 def _make_inputs(
@@ -348,6 +352,84 @@ for num_rows, base_e, total_e, top_k, scale in [
     env = {**os.environ, "TRITON_INTERPRET": "1"}
     result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
     assert result.returncode == 0, f"Triton interpreter failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+
+
+def test_production_inkling2_router_wires_fused_elastic_gglr_with_exact_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify HALO_FUSED_ELASTIC_GGLR_ROUTER and HALO_FUSED_ALL_PROMOTED dispatch Inkling2TopKRouter
+    through FusedElasticGGLRTopKRouter with exact CPU parity, clean state_dict, and live weight invalidation."""
+    spec = get_fused_kernel_spec("HALO_FUSED_ELASTIC_GGLR_ROUTER")
+    assert spec.default_on is False
+    assert spec.module == "halo.kernels.inkling2_topk_router"
+
+    monkeypatch.delenv("HALO_FUSED_ELASTIC_GGLR_ROUTER", raising=False)
+    monkeypatch.delenv(ALL_PROMOTED_ENV_VAR, raising=False)
+    assert fused_elastic_gglr_router_enabled() is False
+    assert fused_profile_status()["HALO_FUSED_ELASTIC_GGLR_ROUTER"] is False
+
+    apply_inkling2_patches()
+    torch.manual_seed(123)
+    cfg = Inkling2TextConfig(
+        hidden_size=32,
+        num_local_experts=16,
+        num_experts_per_tok=4,
+        routed_scaling_factor=8.0,
+    )
+    router_ref = Inkling2TopKRouter(cfg).eval()
+    router_dut = Inkling2TopKRouter(cfg).eval()
+    nn.init.normal_(router_ref.weight, std=0.2)
+    nn.init.normal_(router_ref.e_score_correction_bias, std=0.3)
+    router_dut.load_state_dict(router_ref.state_dict())
+    expected_state_keys = set(router_ref.state_dict().keys())
+
+    h = torch.randn((2, 7, 32), generator=torch.Generator().manual_seed(456), dtype=torch.bfloat16)
+    with torch.no_grad():
+        ref_logits, ref_weights, ref_indices = router_ref(h)
+
+    # Enable via HALO_FUSED_ELASTIC_GGLR_ROUTER=1 and confirm FusedElasticGGLRTopKRouter actually executes.
+    call_count = 0
+    orig_fused_fwd = FusedElasticGGLRTopKRouter.forward
+
+    def _counting_forward(self, hidden_states):
+        nonlocal call_count
+        call_count += 1
+        return orig_fused_fwd(self, hidden_states)
+
+    monkeypatch.setattr(FusedElasticGGLRTopKRouter, "forward", _counting_forward)
+    monkeypatch.setenv("HALO_FUSED_ELASTIC_GGLR_ROUTER", "1")
+    assert fused_elastic_gglr_router_enabled() is True
+
+    with torch.no_grad():
+        dut_logits, dut_weights, dut_indices = router_dut(h)
+
+    assert call_count == 1
+    assert set(router_dut.state_dict().keys()) == expected_state_keys
+    torch.testing.assert_close(dut_logits, ref_logits, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(dut_weights, ref_weights, atol=1e-6, rtol=1e-6)
+    assert torch.equal(dut_indices, ref_indices)
+
+    # Enable via HALO_FUSED_ALL_PROMOTED=1 (with individual flag unset) and verify cache invalidates on weight update.
+    monkeypatch.delenv("HALO_FUSED_ELASTIC_GGLR_ROUTER", raising=False)
+    monkeypatch.setenv(ALL_PROMOTED_ENV_VAR, "1")
+    assert fused_elastic_gglr_router_enabled() is True
+    assert fused_profile_status()["HALO_FUSED_ELASTIC_GGLR_ROUTER"] is True
+
+    with torch.no_grad():
+        delta_w = torch.randn_like(router_dut.weight) * 0.1
+        router_ref.weight.add_(delta_w)
+        router_dut.weight.add_(delta_w)
+        ref_l2, ref_w2, ref_i2 = router_ref(h)
+        dut_l2, dut_w2, dut_i2 = router_dut(h)
+
+    assert call_count == 3  # 1 on router_ref + 1 on router_dut after mutation
+    torch.testing.assert_close(dut_l2, ref_l2, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(dut_w2, ref_w2, atol=1e-6, rtol=1e-6)
+    assert torch.equal(dut_i2, ref_i2)
+
+    # Explicit 0 overrides HALO_FUSED_ALL_PROMOTED=1.
+    monkeypatch.setenv("HALO_FUSED_ELASTIC_GGLR_ROUTER", "0")
+    assert fused_elastic_gglr_router_enabled() is False
 
 
 if __name__ == "__main__":

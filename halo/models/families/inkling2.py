@@ -17,7 +17,9 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from halo.kernels.block_attn_residual import fused_block_attention_residual
 from halo.kernels.fused_glu import SoftcappedSwiGLUCombine, fused_glu_enabled
 from halo.kernels.inkling2_topk_router import (
+    FusedElasticGGLRTopKRouter,
     build_elastic_gglr_router_methods,
+    fused_elastic_gglr_router_enabled,
     fused_sigmoid_topk_renormalize,
 )
 from halo.kernels.message_gate import fused_dual_rmsnorm_cat, fused_message_gate_enabled, fused_tanh_gate_mix
@@ -49,9 +51,42 @@ def _is_sigmoid_score_fn(score_fn: object) -> bool:
     return score_fn is torch.sigmoid or score_fn is F.sigmoid or type(score_fn) is nn.Sigmoid
 
 
+_FUSED_ELASTIC_ROUTER_CACHE_ATTR = "_halo_fused_elastic_router_cache"
+
+
+def _get_or_build_fused_elastic_router(router: nn.Module) -> FusedElasticGGLRTopKRouter:
+    """Build or reuse a version-validated :class:`FusedElasticGGLRTopKRouter` without polluting ``state_dict``."""
+    weight = router.weight
+    bias = router.e_score_correction_bias
+    cache_key = (
+        id(weight),
+        int(weight._version),
+        weight.device,
+        tuple(weight.shape),
+        id(bias),
+        int(bias._version),
+        bias.device,
+        int(router.top_k),
+        float(router.routed_scaling_factor),
+    )
+    cached = router.__dict__.get(_FUSED_ELASTIC_ROUTER_CACHE_ATTR)
+    if cached is not None and cached[0] == cache_key:
+        return cached[1]
+    fused_router = FusedElasticGGLRTopKRouter.from_topk_router(router, eps=_TOPK_WEIGHT_NORM_EPS).eval()
+    router.__dict__[_FUSED_ELASTIC_ROUTER_CACHE_ATTR] = (cache_key, fused_router)
+    return fused_router
+
+
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The upstream router matmuls fp32 hidden states against a weight transformers pins to fp32; the toolkit trains
     that weight at the run dtype (FSDP2 takes one dtype per shard group), so it is upcast at use."""
+    if (
+        fused_elastic_gglr_router_enabled()
+        and _is_sigmoid_score_fn(self.score_fn)
+        and not self.training
+        and not torch.is_grad_enabled()
+    ):
+        return _get_or_build_fused_elastic_router(self)(hidden_states)
     flat = hidden_states.float().reshape(-1, self.hidden_dim)
     logits = F.linear(flat, self.weight.float())
     if _is_sigmoid_score_fn(self.score_fn) and logits.is_cuda:
