@@ -108,6 +108,8 @@ def load_local_hf_model_and_tokenizer(
     device: str = "cuda",
     fast_decode: str = "triton_gather_mm",
     loop_cd_alpha: float = 0.0,
+    theseus_draft_path: str | None = None,
+    theseus_draft_k: int | None = None,
 ) -> tuple[Any, Any]:
     """Load base or PEFT-adapted HF CausalLM via Halo's verified loader with Inkling-2-Mini patches."""
     from peft import PeftConfig  # noqa: PLC0415
@@ -226,6 +228,22 @@ def load_local_hf_model_and_tokenizer(
                 enable_loop_cd_hidden(model, alpha=loop_cd_alpha)
     finalize_loaded_model(model)
     model.eval()
+
+    if theseus_draft_path:
+        from halo.environments.tasks.kernelforge.theseus_spec_decode import (  # noqa: PLC0415
+            load_theseus_draft_adapter,
+        )
+
+        theseus_adapter = load_theseus_draft_adapter(model, theseus_draft_path, dtype=torch_dtype)
+        model._theseus_draft_adapter = theseus_adapter
+        if theseus_draft_k is not None:
+            model._theseus_draft_k = int(theseus_draft_k)
+        logger.info(
+            "Attached Theseus 2.0 lossless draft adapter from %s (variant=%s, k=%s)",
+            theseus_draft_path,
+            theseus_adapter.variant,
+            theseus_draft_k,
+        )
 
     tok_rev = None if (adapter_path or Path(tok_source).is_dir()) else cfg_rev
     tokenizer = AutoTokenizer.from_pretrained(tok_source, revision=tok_rev)
@@ -814,6 +832,8 @@ class LocalInklingGenerator:
         suppress_tool_calls: bool = False,
         force_python_code_fence: bool = False,
         mask_eos_in_unclosed_fence: bool = False,
+        theseus_draft_path: str | None = None,
+        theseus_draft_k: int | None = None,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -851,6 +871,24 @@ class LocalInklingGenerator:
         self.suppress_tool_calls = bool(suppress_tool_calls)
         self.force_python_code_fence = bool(force_python_code_fence)
         self.mask_eos_in_unclosed_fence = bool(mask_eos_in_unclosed_fence)
+        self.theseus_draft_path: str | None = str(theseus_draft_path) if theseus_draft_path else None
+        raw_theseus_k = theseus_draft_k if theseus_draft_k is not None else getattr(model, "_theseus_draft_k", None)
+        self.theseus_draft_k: int | None = int(raw_theseus_k) if raw_theseus_k is not None else None
+        self._theseus_adapter: Any = getattr(model, "_theseus_draft_adapter", None)
+        if self.theseus_draft_path and self._theseus_adapter is None:
+            from halo.environments.tasks.kernelforge.theseus_spec_decode import (  # noqa: PLC0415
+                load_theseus_draft_adapter,
+            )
+
+            try:
+                adapter_dtype = next(self.model.parameters()).dtype
+            except StopIteration:
+                adapter_dtype = torch.bfloat16
+            self._theseus_adapter = load_theseus_draft_adapter(
+                self.model, self.theseus_draft_path, dtype=adapter_dtype
+            )
+            self.model._theseus_draft_adapter = self._theseus_adapter
+        self._theseus_stats: dict[str, int] = {"rounds": 0, "proposed": 0, "accepted": 0, "tested": 0}
         self.raw_history: dict[tuple[str, str], tuple[str, str, str, dict[str, Any]]] = {}
         self.last_batch_raw_records: list[tuple[str, str, str, dict[str, Any]]] = []
         self._role_stats: dict[str, dict[str, Any]] = {}
@@ -1256,6 +1294,7 @@ class LocalInklingGenerator:
             }
             for role in ("prescriber", "coder")
         }
+        self._theseus_stats = {"rounds": 0, "proposed": 0, "accepted": 0, "tested": 0}
 
     def get_generation_summary(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -1315,6 +1354,18 @@ class LocalInklingGenerator:
             "num_chunks": tot_chunks,
             "peak_vram_gb": round(max_vram_gb, 3),
         }
+        if self._theseus_adapter is not None:
+            ts = self._theseus_stats
+            out["theseus_speculative"] = {
+                "variant": getattr(self._theseus_adapter, "variant", "unknown"),
+                "draft_k": self.theseus_draft_k,
+                "rounds": int(ts["rounds"]),
+                "total_draft_proposed": int(ts["proposed"]),
+                "total_draft_accepted": int(ts["accepted"]),
+                "total_draft_tested": int(ts["tested"]),
+                "realized_alpha": round(ts["accepted"] / max(1, ts["tested"]), 5),
+                "mean_accepted_per_round": round(ts["accepted"] / max(1, ts["rounds"]), 4),
+            }
         return out
 
     def _role_params(self, prompt: str) -> tuple[str, str, int]:
@@ -1567,8 +1618,11 @@ class LocalInklingGenerator:
 
                         # Check StaticCache capacity BEFORE applying prompt-width or batch-size compile-bucket padding
                         # so oversized prompts falling back to eager decode never pay dummy padded rows.
+                        use_theseus_spec = self._theseus_adapter is not None
                         can_use_static_compile = bool(
-                            compile_cfg is not None and raw_prompt_w + eff_max_new <= self.max_cache_len
+                            not use_theseus_spec
+                            and compile_cfg is not None
+                            and raw_prompt_w + eff_max_new <= self.max_cache_len
                         )
 
                         # When torch.compile is enabled with fixed prompt-width buckets, left-pad prompts up to the
@@ -1697,7 +1751,8 @@ class LocalInklingGenerator:
                         per_row_gen_ids: list[tuple[list[int], bool]] = []
 
                         use_compacting_decode = bool(
-                            self.compact_finished
+                            not use_theseus_spec
+                            and self.compact_finished
                             and not can_use_static_compile
                             and real_bs > 1
                             and eos_id is not None
@@ -1705,7 +1760,33 @@ class LocalInklingGenerator:
                             and _model_supports_compacting_decode(self.model)
                         )
 
-                        if self.training_think_cap and not use_single_pass_think_cap:
+                        theseus_prefill_s: float | None = None
+                        if use_theseus_spec:
+                            from halo.environments.tasks.kernelforge.theseus_spec_decode import (  # noqa: PLC0415
+                                theseus_speculative_generate,
+                            )
+
+                            theseus_prefill_ms = 0.0
+                            for b_i in range(real_bs):
+                                row_ids = input_ids[b_i][attention_mask[b_i].bool()].unsqueeze(0)
+                                spec_res = theseus_speculative_generate(
+                                    self._theseus_adapter,
+                                    row_ids,
+                                    draft_k=self.theseus_draft_k,
+                                    max_new_tokens=eff_max_new,
+                                    temperature=self.temperature if do_sample else 0.0,
+                                    top_p=self.top_p,
+                                    eos_token_id=eos_id,
+                                    seed=self.seed + gen_step * 997 + b_i,
+                                )
+                                theseus_prefill_ms += float(spec_res.prefill_ms)
+                                self._theseus_stats["rounds"] += int(spec_res.n_rounds)
+                                self._theseus_stats["proposed"] += int(spec_res.total_draft_proposed)
+                                self._theseus_stats["accepted"] += int(spec_res.total_draft_accepted)
+                                self._theseus_stats["tested"] += int(spec_res.total_draft_tested)
+                                per_row_gen_ids.append(_trim_gen(list(spec_res.tokens)))
+                            theseus_prefill_s = theseus_prefill_ms / 1000.0
+                        elif self.training_think_cap and not use_single_pass_think_cap:
                             per_row_gen_ids, chunk_forced, gen_step = self._run_two_phase_fallback(
                                 seq_1=None,
                                 input_ids=input_ids[:real_bs],
@@ -1779,9 +1860,13 @@ class LocalInklingGenerator:
                             torch.cuda.synchronize()
                         dt_gen = time.perf_counter() - t_gen
                         dt_prefill = (
-                            max(0.0, min(dt_gen, timer_proc.t_first_token - t_gen))
-                            if timer_proc.t_first_token is not None
-                            else 0.0
+                            min(dt_gen, theseus_prefill_s)
+                            if theseus_prefill_s is not None
+                            else (
+                                max(0.0, min(dt_gen, timer_proc.t_first_token - t_gen))
+                                if timer_proc.t_first_token is not None
+                                else 0.0
+                            )
                         )
                         peak_vram_gb = (
                             max(

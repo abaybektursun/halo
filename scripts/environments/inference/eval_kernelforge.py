@@ -1602,6 +1602,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0.0,
         help="Optional zero-extra-FLOP LoopCD-Hidden extrapolation weight at Inkling-2-Mini loop exit (default: 0.0 = off).",
     )
+    p.add_argument(
+        "--theseus-draft-path",
+        "--theseus_draft_path",
+        dest="theseus_draft_path",
+        default=None,
+        help=(
+            "Opt-in Theseus 2.0 1-pass (+ Quiet-9 SWA) draft checkpoint (.safetensors or directory) "
+            "for mathematically lossless self-speculative decoding (default: None = disabled)."
+        ),
+    )
+    p.add_argument(
+        "--theseus-draft-k",
+        "--theseus_draft_k",
+        dest="theseus_draft_k",
+        type=int,
+        default=None,
+        help=(
+            "Speculative draft lookahead k/gamma when --theseus-draft-path is set "
+            "(default: None = adapter default of 5)."
+        ),
+    )
     p.add_argument("--prescriber_effort", default=None, help="Override reasoning_effort for [ROLE: PRESCRIBER].")
     p.add_argument("--coder_effort", default=None, help="Override reasoning_effort for [ROLE: CODER].")
     p.add_argument("--prescriber_max_tokens", type=int, default=None, help="Max new tokens for [ROLE: PRESCRIBER].")
@@ -1920,6 +1941,14 @@ def main() -> None:
                     load_local_hf_model_and_tokenizer, "expert_lora_path"
                 ):
                     load_hf_kwargs["expert_lora_path"] = args.expert_lora_path
+                if getattr(args, "theseus_draft_path", None) is not None and _callable_accepts_kwarg(
+                    load_local_hf_model_and_tokenizer, "theseus_draft_path"
+                ):
+                    load_hf_kwargs["theseus_draft_path"] = args.theseus_draft_path
+                    if getattr(args, "theseus_draft_k", None) is not None and _callable_accepts_kwarg(
+                        load_local_hf_model_and_tokenizer, "theseus_draft_k"
+                    ):
+                        load_hf_kwargs["theseus_draft_k"] = args.theseus_draft_k
                 hf_model_obj, hf_tokenizer = load_local_hf_model_and_tokenizer(
                     args.local_hf_model,
                     **load_hf_kwargs,
@@ -1928,6 +1957,15 @@ def main() -> None:
                 logger.info("Loaded local HF model %s in %.2fs", args.local_hf_model, model_load_s)
                 compile_bucket_sizes = _parse_int_csv(args.compile_buckets)
                 compile_prompt_bucket_sizes = _parse_int_csv(args.compile_prompt_buckets)
+                local_gen_extra: dict[str, Any] = {}
+                if getattr(args, "theseus_draft_path", None) is not None and _callable_accepts_kwarg(
+                    LocalInklingGenerator, "theseus_draft_path"
+                ):
+                    local_gen_extra["theseus_draft_path"] = args.theseus_draft_path
+                    if getattr(args, "theseus_draft_k", None) is not None and _callable_accepts_kwarg(
+                        LocalInklingGenerator, "theseus_draft_k"
+                    ):
+                        local_gen_extra["theseus_draft_k"] = args.theseus_draft_k
                 local_gen = LocalInklingGenerator(
                     hf_model_obj,
                     hf_tokenizer,
@@ -1946,6 +1984,7 @@ def main() -> None:
                     compile_prompt_bucket_sizes=compile_prompt_bucket_sizes,
                     tail_absorb_ratio=1.0 if compile_bucket_sizes else 1.25,
                     mask_eos_in_unclosed_fence=bool(getattr(args, "unclosed_fence_eos_mask", False)),
+                    **local_gen_extra,
                 )
                 gen_fn = local_gen
             else:
@@ -1972,6 +2011,14 @@ def main() -> None:
                 **(
                     {"expert_lora_path": args.expert_lora_path}
                     if getattr(args, "expert_lora_path", None) is not None
+                    else {}
+                ),
+                **(
+                    {
+                        "theseus_draft_path": args.theseus_draft_path,
+                        "theseus_draft_k": getattr(args, "theseus_draft_k", None),
+                    }
+                    if getattr(args, "theseus_draft_path", None) is not None
                     else {}
                 ),
                 "unclosed_fence_eos_mask": bool(getattr(args, "unclosed_fence_eos_mask", False)),
