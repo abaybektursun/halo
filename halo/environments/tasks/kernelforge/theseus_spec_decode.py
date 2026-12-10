@@ -1327,10 +1327,12 @@ class TheseusDraftAdapter(nn.Module):
             h_l17_p0 = hidden_states
             bs_p0 = block_states
 
-            for _loop_idx in range(1, self.base_loop_passes):
+            num_loop_layers = self.loop_end - self.loop_start
+            for loop_idx in range(1, self.base_loop_passes):
                 prev_bs = block_states[..., num_pre_loop_blocks + 1 :, :]
                 prev_h = hidden_states
                 hidden_states, block_states = pre_loop_h, pre_loop_bs
+                cache_offset = self.num_hidden_layers + (loop_idx - 1) * num_loop_layers - self.loop_start
                 for loop_layer_idx, decoder_layer in enumerate(backbone.layers[self.loop_start : self.loop_end]):
                     messages = backbone.message_input(prev_bs, prev_h, loop_layer_idx)
                     new_hidden_states = decoder_layer(
@@ -1341,6 +1343,7 @@ class TheseusDraftAdapter(nn.Module):
                         relative_distance=relative_distance_mapping[decoder_layer.attention_type],
                         conv_mask=causal_mask_mapping["linear_attention"],
                         cache=None,
+                        cache_offset=cache_offset,
                         position_ids=position_ids,
                     )
                     if decoder_layer.is_block_boundary:

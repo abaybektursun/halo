@@ -27,6 +27,7 @@ from safetensors.torch import save_file
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForCausalLM
 
+from halo.environments.tasks.kernelforge.mimimo_control_plane import MiMiMoPassUntiedController
 from halo.environments.tasks.kernelforge.theseus_spec_decode import (
     QUIET9_CODA_SWA_LAYERS,
     QUIET9_PRE_CODA_SWA_LAYERS,
@@ -53,6 +54,7 @@ from halo.environments.tasks.kernelforge.theseus_spec_decode import (
     verify_draft_tokens_exact,
     verify_frozen_target_hashes,
 )
+from halo.models.families.inkling2 import _static_conv_w_lag
 from scripts.environments.inference import eval_kernelforge, local_hf_generator
 from scripts.environments.preparation import train_theseus_draft
 
@@ -770,6 +772,90 @@ def test_cli_and_local_hf_generator_opt_in_plumbing(tmp_path: Path) -> None:
     assert spec_summary["theseus_speculative"]["rounds"] > 0
     assert gen_spec._theseus_adapter.mode == "target"
     gen_spec._theseus_adapter.detach_lora_from_model()
+
+
+def test_extract_teacher_3pass_states_mimimo_cache_offset_parity() -> None:
+    """``extract_teacher_3pass_states`` must pass exact ``cache_offset`` so MiMiMo control matches target 0.0."""
+    model = _make_mini_inkling24(seed=303, sliding_window_size=16)
+    looped_l2e = {li: [0, 1] for li in (7, 8, 9, 10, 11, 13, 14, 15, 16, 17)}
+    ctrl = MiMiMoPassUntiedController(
+        model,
+        looped_layer_to_experts=looped_l2e,
+        enable_pass_router=True,
+        enable_pass2_msg_gate=True,
+        msg_gate_rank=4,
+        msg_gate_alpha=8.0,
+    )
+    torch.manual_seed(304)
+    with torch.no_grad():
+        for mod in ctrl.router_deltas.values():
+            mod.delta_w.normal_(0.0, 0.25)
+            mod.delta_b.uniform_(-0.1, 0.0)
+        assert ctrl.pass2_msg_gate is not None
+        for mod in ctrl.pass2_msg_gate.deltas.values():
+            mod.lora_A.normal_(0.0, 0.25)
+            mod.lora_B.normal_(0.0, 0.25)
+    for p in ctrl.control_parameters():
+        p.requires_grad_(False)
+    ctrl.install()
+    ctrl.control_enabled = True
+
+    try:
+        inp = torch.randint(3, 120, (1, 18), dtype=torch.long)
+        with torch.no_grad():
+            ref_logits = model(input_ids=inp, use_cache=False).logits.detach().float()
+
+        adapter = TheseusDraftAdapter(
+            model,
+            quiet_pre_coda_layers=QUIET9_PRE_CODA_SWA_LAYERS,
+            quiet_coda_layers=QUIET9_CODA_SWA_LAYERS,
+            bridge_h_rank=8,
+            bridge_h_mlp_rank=8,
+            bridge_b12_rank=8,
+            bridge_b12_mlp_rank=8,
+            coda_lora_r=4,
+            quiet_mixer_rank=8,
+            exit_adapter_rank=8,
+        )
+        try:
+            with torch.no_grad():
+                ts = adapter.extract_teacher_3pass_states(inp)
+                ext_logits = adapter.logit_softcap(adapter.lm_head(ts["h_final_p2"]).float())
+            max_abs = float((ext_logits - ref_logits).abs().max().item())
+            assert max_abs == 0.0, f"Expected bit-exact 0.0 teacher extraction parity with MiMiMo, got {max_abs}"
+        finally:
+            adapter.detach_lora_from_model()
+    finally:
+        ctrl.uninstall()
+
+
+def test_static_conv_w_lag_inference_mode_cache_safe_for_autograd() -> None:
+    """Caching ``_static_conv_w_lag`` under ``torch.inference_mode()`` must remain safe for later autograd."""
+
+    class _SaveForBackwardCheck(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx: Any, x: torch.Tensor, w_lag: torch.Tensor) -> torch.Tensor:
+            ctx.save_for_backward(w_lag)
+            return x * w_lag[0, 0]
+
+        @staticmethod
+        def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor, None]:
+            (w_lag,) = ctx.saved_tensors
+            return grad_out * w_lag[0, 0], None
+
+    conv = torch.nn.Conv1d(8, 8, kernel_size=4, groups=8, bias=False)
+    conv.weight.requires_grad_(False)
+
+    with torch.inference_mode():
+        w_inf = _static_conv_w_lag(conv, conv.weight)
+        assert not w_inf.is_inference()
+
+    w_grad_ctx = _static_conv_w_lag(conv, conv.weight)
+    assert not w_grad_ctx.is_inference()
+    x = torch.randn(2, 8, requires_grad=True)
+    out = _SaveForBackwardCheck.apply(x, w_grad_ctx)
+    out.sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
 
 
 if __name__ == "__main__":

@@ -124,9 +124,11 @@ def _static_conv_w_lag(module: nn.Module, weight: torch.Tensor) -> torch.Tensor:
         return weight.squeeze(1).flip(-1).t().contiguous()
     key = (weight._version, weight.data_ptr(), weight.dtype, weight.device, weight.shape)
     cached = getattr(module, _SHORT_CONV_WLAG_CACHE_ATTR, None)
-    if cached is not None and cached[0] == key:
+    if cached is not None and cached[0] == key and (torch.is_inference_mode_enabled() or not cached[1].is_inference()):
         return cached[1]
-    w_lag = weight.squeeze(1).flip(-1).t().contiguous().detach()
+    with torch.inference_mode(False), torch.no_grad():
+        src_w = weight.clone() if weight.is_inference() else weight
+        w_lag = src_w.squeeze(1).flip(-1).t().contiguous().detach()
     setattr(module, _SHORT_CONV_WLAG_CACHE_ATTR, (key, w_lag))
     return w_lag
 
