@@ -580,61 +580,6 @@ def _short_convolution_forward(upstream):
             out[:, :km1, :].copy_(bnd_out[:, km1:, :])
             return out
 
-        if (
-            cache is not None
-            and conv_mask is None
-            and hidden_states.shape[1] > 1
-            and hidden_states.is_cuda
-            and not torch.compiler.is_compiling()
-            and fused_short_conv_enabled()
-            and hidden_states.dtype in _TRITON_DTYPES
-            and self.conv_kernel_size in (3, 4, 5)
-            and kwargs.get("seq_idx") is None
-            and type(self.static_weight.data) is torch.Tensor
-            and hasattr(cache, "layers")
-            and not getattr(cache.layers[self.layer_idx + cache_offset], "record_past", False)
-        ):
-            b, s, _ = hidden_states.shape
-            k = self.conv_kernel_size
-            km1 = k - 1
-            prev_km1 = _cached_triton_short_conv_state_update(
-                hidden_states, cache, self.layer_idx + cache_offset, self.conv_idx, k
-            )
-            dyn_w = self.weight_proj(dynamic_input).view(b, s, self.num_heads, k)
-            scale = 1.0 / math.sqrt(2 * k + 1)
-            if prev_km1 is None or s <= km1:
-                x_in = hidden_states if prev_km1 is None else torch.cat([prev_km1, hidden_states], dim=1)
-                dw_in = dyn_w if prev_km1 is None else F.pad(dyn_w, (0, 0, 0, 0, km1, 0))
-                out = triton_short_conv(
-                    x_in,
-                    w_static=self.static_weight,
-                    dyn_weight=dw_in,
-                    kernel_size=k,
-                    residual_add=True,
-                    out_scale=scale,
-                )
-                return out[:, km1:, :] if prev_km1 is not None else out
-            out = triton_short_conv(
-                hidden_states,
-                w_static=self.static_weight,
-                dyn_weight=dyn_w,
-                kernel_size=k,
-                residual_add=True,
-                out_scale=scale,
-            )
-            x_bnd = torch.cat([prev_km1, hidden_states[:, :km1, :]], dim=1)
-            dw_bnd = F.pad(dyn_w[:, :km1, :, :], (0, 0, 0, 0, km1, 0))
-            bnd_out = triton_short_conv(
-                x_bnd,
-                w_static=self.static_weight,
-                dyn_weight=dw_bnd,
-                kernel_size=k,
-                residual_add=True,
-                out_scale=scale,
-            )
-            out[:, :km1, :].copy_(bnd_out[:, km1:, :])
-            return out
-
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
             return upstream(
@@ -694,6 +639,61 @@ def _dynamic_short_convolution_forward(upstream):
                 out_scale=1.0,
             )
             return ((conv_out.float() + hidden_states.float()) * scale).to(hidden_states.dtype)
+
+        if (
+            cache is not None
+            and conv_mask is None
+            and hidden_states.shape[1] > 1
+            and hidden_states.is_cuda
+            and not torch.compiler.is_compiling()
+            and fused_short_conv_enabled()
+            and hidden_states.dtype in _TRITON_DTYPES
+            and self.conv_kernel_size in (3, 4, 5)
+            and kwargs.get("seq_idx") is None
+            and type(self.static_weight.data) is torch.Tensor
+            and hasattr(cache, "layers")
+            and not getattr(cache.layers[self.layer_idx + cache_offset], "record_past", False)
+        ):
+            b, s, _ = hidden_states.shape
+            k = self.conv_kernel_size
+            km1 = k - 1
+            prev_km1 = _cached_triton_short_conv_state_update(
+                hidden_states, cache, self.layer_idx + cache_offset, self.conv_idx, k
+            )
+            dyn_w = self.weight_proj(dynamic_input).view(b, s, self.num_heads, k)
+            scale = 1.0 / math.sqrt(2 * k + 1)
+            if prev_km1 is None or s <= km1:
+                x_in = hidden_states if prev_km1 is None else torch.cat([prev_km1, hidden_states], dim=1)
+                dw_in = dyn_w if prev_km1 is None else F.pad(dyn_w, (0, 0, 0, 0, km1, 0))
+                out = triton_short_conv(
+                    x_in,
+                    w_static=self.static_weight,
+                    dyn_weight=dw_in,
+                    kernel_size=k,
+                    residual_add=True,
+                    out_scale=scale,
+                )
+                return out[:, km1:, :] if prev_km1 is not None else out
+            out = triton_short_conv(
+                hidden_states,
+                w_static=self.static_weight,
+                dyn_weight=dyn_w,
+                kernel_size=k,
+                residual_add=True,
+                out_scale=scale,
+            )
+            x_bnd = torch.cat([prev_km1, hidden_states[:, :km1, :]], dim=1)
+            dw_bnd = F.pad(dyn_w[:, :km1, :, :], (0, 0, 0, 0, km1, 0))
+            bnd_out = triton_short_conv(
+                x_bnd,
+                w_static=self.static_weight,
+                dyn_weight=dw_bnd,
+                kernel_size=k,
+                residual_add=True,
+                out_scale=scale,
+            )
+            out[:, :km1, :].copy_(bnd_out[:, km1:, :])
+            return out
 
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:

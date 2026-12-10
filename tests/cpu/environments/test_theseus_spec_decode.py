@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -54,7 +55,12 @@ from halo.environments.tasks.kernelforge.theseus_spec_decode import (
     verify_draft_tokens_exact,
     verify_frozen_target_hashes,
 )
-from halo.models.families.inkling2 import _static_conv_w_lag
+from halo.models.families import inkling2 as inkling2_mod
+from halo.models.families.inkling2 import (
+    _dynamic_short_convolution_forward,
+    _short_convolution_forward,
+    _static_conv_w_lag,
+)
 from scripts.environments.inference import eval_kernelforge, local_hf_generator
 from scripts.environments.preparation import train_theseus_draft
 
@@ -856,6 +862,51 @@ def test_static_conv_w_lag_inference_mode_cache_safe_for_autograd() -> None:
     out = _SaveForBackwardCheck.apply(x, w_grad_ctx)
     out.sum().backward()
     assert x.grad is not None and torch.isfinite(x.grad).all()
+
+
+def test_short_and_dynamic_conv_record_past_cuda_guard_no_attr_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``record_past=True`` on CUDA must bypass Triton cached-prefill cleanly for both ShortConv & DynamicShortConv."""
+    monkeypatch.setattr(inkling2_mod, "fused_short_conv_enabled", lambda: True)
+
+    fake_x = SimpleNamespace(shape=(1, 8, 16), is_cuda=True, dtype=torch.bfloat16)
+    fake_cache = SimpleNamespace(layers=[SimpleNamespace(record_past=True)])
+
+    # 1. Static ShortConvolution (has conv1d, NO static_weight): must fall through to upstream without AttributeError.
+    upstream_calls: list[str] = []
+
+    def _fake_upstream_static(self_mod: Any, hs: Any, dyn: Any, **kw: Any) -> str:
+        del self_mod, hs, dyn, kw
+        upstream_calls.append("static")
+        return "static_ok"
+
+    static_mod = SimpleNamespace(
+        conv1d=torch.nn.Conv1d(16, 16, kernel_size=4, groups=16, bias=False),
+        conv_kernel_size=4,
+        layer_idx=0,
+        conv_idx=0,
+    )
+    wrapped_static = _short_convolution_forward(_fake_upstream_static)
+    assert wrapped_static(static_mod, fake_x, None, cache=fake_cache, conv_mask=None, cache_offset=0) == "static_ok"
+
+    # 2. DynamicShortConvolution (has static_weight + weight_proj, NO conv1d): must fall through to upstream cleanly.
+    def _fake_upstream_dynamic(self_mod: Any, hs: Any, dyn: Any, **kw: Any) -> str:
+        del self_mod, hs, dyn, kw
+        upstream_calls.append("dynamic")
+        return "dynamic_ok"
+
+    dynamic_mod = SimpleNamespace(
+        static_weight=torch.nn.Parameter(torch.zeros(4, 16, dtype=torch.bfloat16), requires_grad=False),
+        weight_proj=torch.nn.Linear(16, 8, bias=False),
+        conv_kernel_size=4,
+        num_heads=2,
+        layer_idx=0,
+        conv_idx=0,
+    )
+    wrapped_dynamic = _dynamic_short_convolution_forward(_fake_upstream_dynamic)
+    assert (
+        wrapped_dynamic(dynamic_mod, fake_x, fake_x, cache=fake_cache, conv_mask=None, cache_offset=0) == "dynamic_ok"
+    )
+    assert upstream_calls == ["static", "dynamic"]
 
 
 if __name__ == "__main__":
