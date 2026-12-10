@@ -94,6 +94,52 @@ def maybe_merge_peft_adapter(model: Any, *, merge_adapter: bool = True) -> Any:
     return model
 
 
+def _resolve_m8_fast_checkpoint_dir(model_id: str | None, revision: str | None = None) -> Path | None:
+    """Resolve a local dir or HF Hub cached snapshot directory containing ``m8_fast_merge_meta.json``."""
+    if not model_id:
+        return None
+    local_dir = Path(model_id)
+    if local_dir.is_dir():
+        return local_dir if (local_dir / "m8_fast_merge_meta.json").is_file() else None
+    raw = str(model_id).strip()
+    if raw.startswith(("/", "./", "../", "~")) or "/" not in raw:
+        return None
+    try:
+        from huggingface_hub import hf_hub_download, snapshot_download  # noqa: PLC0415
+
+        try:
+            snap_dir = Path(snapshot_download(repo_id=raw, revision=revision, local_files_only=True))
+            if (snap_dir / "m8_fast_merge_meta.json").is_file():
+                return snap_dir
+        except Exception:
+            pass
+        try:
+            meta_local = Path(
+                hf_hub_download(
+                    repo_id=raw,
+                    filename="m8_fast_merge_meta.json",
+                    revision=revision,
+                    local_files_only=True,
+                )
+            )
+            if meta_local.is_file():
+                return meta_local.parent
+        except Exception:
+            pass
+        meta_remote = Path(
+            hf_hub_download(
+                repo_id=raw,
+                filename="m8_fast_merge_meta.json",
+                revision=revision,
+            )
+        )
+        if meta_remote.is_file():
+            return meta_remote.parent
+    except Exception:
+        return None
+    return None
+
+
 def load_local_hf_model_and_tokenizer(
     model_id: str,
     *,
@@ -186,16 +232,18 @@ def load_local_hf_model_and_tokenizer(
             device_map=device,
             **load_extra,
         )
-        if model_id and (Path(model_id) / "m8_fast_merge_meta.json").is_file():
+        m8_ckpt_dir = _resolve_m8_fast_checkpoint_dir(model_id, revision=cfg_rev)
+        if m8_ckpt_dir is not None:
             from scripts.environments.preparation.merge_m8_fast import (  # noqa: PLC0415
                 restore_m8_fast_fp32_down_proj_from_checkpoint,
             )
 
-            n_restored = restore_m8_fast_fp32_down_proj_from_checkpoint(model, Path(model_id))
+            n_restored = restore_m8_fast_fp32_down_proj_from_checkpoint(model, m8_ckpt_dir)
             logger.info(
-                "Preserved %d M8-Fast float32 *_message_gate.down_proj tensors from %s",
+                "Preserved %d M8-Fast float32 *_message_gate.down_proj tensors from %s (resolved=%s)",
                 n_restored,
                 model_id,
+                m8_ckpt_dir,
             )
         tok_source = model_id
 
@@ -903,6 +951,15 @@ class LocalInklingGenerator:
             )
             self.model._theseus_draft_adapter = self._theseus_adapter
         self._theseus_stats: dict[str, int] = {"rounds": 0, "proposed": 0, "accepted": 0, "tested": 0}
+        if self._theseus_adapter is not None and (self.batch_size > 1 or self.compile_decode_mode is not None):
+            logger.warning(
+                "Theseus 2.0 speculative decoding (--theseus-draft-path) executes eager bs=1 (DynamicCache) "
+                "sequentially per prompt and does NOT use batched StaticCache or torch.compile "
+                "(got batch_size=%d, compile_decode_mode=%r). Use --batch_size 1 without --compile_decode "
+                "for interactive single-prompt latency, or omit --theseus-draft-path for batched throughput.",
+                self.batch_size,
+                self.compile_decode_mode,
+            )
         self.mimimo_control_plane_path: str | None = (
             str(mimimo_control_plane_path) if mimimo_control_plane_path else None
         )

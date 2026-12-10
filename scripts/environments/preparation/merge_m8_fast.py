@@ -345,6 +345,13 @@ def keyed_stochastic_round_fp32_to_bf16(
     return out.reshape(orig_shape)
 
 
+def make_cpu_sr_generator(seed: int) -> torch.Generator:
+    """Return a deterministic CPU ``torch.Generator`` for cross-CUDA bit-exact stochastic rounding."""
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(int(seed))
+    return gen
+
+
 @torch.no_grad()
 def stochastic_round_fp32_to_bf16(
     x: torch.Tensor,
@@ -362,8 +369,10 @@ def stochastic_round_fp32_to_bf16(
 
     - When ``seed`` is provided (or ``generator is None``): uses THM-H10 ``splitmix1`` keyed SR
       (sharding-invariant, CPU/CUDA bit-exact).
-    - When a legacy ``torch.Generator`` is explicitly passed without ``seed``: preserves stateful
-      generator Fair Cast SR behavior for backwards compatibility with callers and tests.
+    - When a ``torch.Generator`` is explicitly passed without ``seed``: draws the 16-bit uniform
+      noise on ``generator.device`` (e.g. deterministic CPU ``torch.Generator(device="cpu")`` to avoid
+      cross-CUDA Philox divergence between Hopper CUDA 12.x and Blackwell CUDA 13.0) and moves it
+      to ``x.device`` before rounding.
     """
     if seed is not None or generator is None:
         return keyed_stochastic_round_fp32_to_bf16(
@@ -378,7 +387,10 @@ def stochastic_round_fp32_to_bf16(
         )
 
     x_f32 = x.to(torch.float32).contiguous()
-    r = torch.randint(0, 65536, x_f32.shape, generator=generator, device=x_f32.device, dtype=torch.int32)
+    gen_device = getattr(generator, "device", torch.device("cpu"))
+    r = torch.randint(0, 65536, x_f32.shape, generator=generator, device=gen_device, dtype=torch.int32)
+    if r.device != x_f32.device:
+        r = r.to(device=x_f32.device)
     return _round_fp32_tile_with_noise_bf16(x_f32, r, clamp_max_bf16=clamp_max_bf16)
 
 

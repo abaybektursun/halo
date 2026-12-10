@@ -614,5 +614,239 @@ def test_opt_in_mimimo_control_plane_cli_and_generator_plumbing(tmp_path: Path) 
     gen_on._mimimo_control_plane.uninstall()
 
 
+def test_train_w52_mimimo_rlvr_cli_resolution_and_zero_hardcoded_paths(tmp_path: Path) -> None:
+    from scripts.environments.preparation import train_w52_mimimo_rlvr  # noqa: PLC0415
+
+    # 1. Explicit CLI flags + default save_rollouts_jsonl resolution (<output_dir>/online_rollouts.jsonl).
+    out_dir = tmp_path / "w52_out"
+    args = train_w52_mimimo_rlvr.build_arg_parser().parse_args(
+        [
+            "--prompt-pool",
+            str(tmp_path / "pool.jsonl"),
+            "--replay-seed",
+            str(tmp_path / "replay.jsonl"),
+            "--target-experts-json",
+            str(tmp_path / "targets.json"),
+            "--sst-train-jsonl",
+            str(tmp_path / "sst_tr.jsonl"),
+            "--sst-val-jsonl",
+            str(tmp_path / "sst_va.jsonl"),
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert args.model_id == "thinkingmachines/Inkling-2-Mini"
+    assert args.save_rollouts_jsonl is None
+    resolved = train_w52_mimimo_rlvr.resolve_w52_paths(args)
+    assert resolved["prompt_pool"] == tmp_path / "pool.jsonl"
+    assert resolved["replay_seed"] == tmp_path / "replay.jsonl"
+    assert resolved["target_experts_json"] == tmp_path / "targets.json"
+    assert resolved["rollouts_jsonl"] == out_dir / "online_rollouts.jsonl"
+
+    # 2. --stage-dir fallback + explicit --save-rollouts-jsonl override.
+    stage_dir = tmp_path / "stage"
+    custom_rollouts = tmp_path / "custom_rollouts.jsonl"
+    args_stage = train_w52_mimimo_rlvr.build_arg_parser().parse_args(
+        [
+            "--stage-dir",
+            str(stage_dir),
+            "--suites-dir",
+            str(tmp_path / "suites"),
+            "--output-dir",
+            str(out_dir),
+            "--save-rollouts-jsonl",
+            str(custom_rollouts),
+            "--no-pass-router",
+        ]
+    )
+    assert args_stage.enable_pass_router is False
+    resolved_stage = train_w52_mimimo_rlvr.resolve_w52_paths(args_stage)
+    assert resolved_stage["prompt_pool"] == stage_dir / "rlvr_prompt_pool_616.jsonl"
+    assert resolved_stage["replay_seed"] == stage_dir / "replay_seed_w52_clean.jsonl"
+    assert resolved_stage["target_experts_json"] == stage_dir / "target_experts_w52_96.json"
+    assert resolved_stage["strat20_jsonl"] == tmp_path / "suites" / "ring2_v4_strat20_s42.jsonl"
+    assert resolved_stage["rollouts_jsonl"] == custom_rollouts
+
+    # 3. Zero hardcoded machine-local or Modal paths anywhere in the trainer source.
+    src_text = Path(train_w52_mimimo_rlvr.__file__).read_text(encoding="utf-8")
+    for forbidden in ("/home/" + "ubuntu", ".ge" + "mini", "/vol/", "/models/"):
+        assert forbidden not in src_text, f"Found forbidden hardcoded path {forbidden!r} in train_w52_mimimo_rlvr.py"
+
+
+def test_export_merged_w52_mimimo_option_a_tiny_inkling2_cpu_roundtrip(tmp_path: Path) -> None:
+    from transformers import AutoModelForCausalLM  # noqa: PLC0415
+
+    from halo.environments.tasks.kernelforge.theseus_spec_decode import (  # noqa: PLC0415
+        TheseusDraftAdapter,
+        load_theseus_draft_adapter,
+        save_theseus_draft_adapter,
+    )
+    from scripts.environments.preparation import export_merged_w52_mimimo  # noqa: PLC0415
+    from scripts.environments.preparation.merge_m8_fast import (  # noqa: PLC0415
+        classify_lora_module_name,
+        restore_m8_fast_fp32_down_proj_from_checkpoint,
+    )
+
+    # 1. Build synthetic TINY_INKLING2 base model (BF16 base + native FP32 forget/message gates) and save.
+    base_model = _make_tiny_inkling2(seed=41).to(dtype=torch.bfloat16)
+    for name, mod in base_model.named_modules():
+        if classify_lora_module_name(name) in ("forget_gate_proj", "message_gate_proj") and hasattr(mod, "weight"):
+            mod.weight = nn.Parameter(mod.weight.detach().float(), requires_grad=False)
+    base_dir = tmp_path / "base_tiny"
+    base_model.save_pretrained(base_dir)
+    (base_dir / "tokenizer_config.json").write_text('{"model_max_length": 128}\n', encoding="utf-8")
+
+    # 2. Synthetic Arm 1A PEFT adapter (self_attn + message_gate.{down,forget,message}).
+    arm1a_dir = tmp_path / "arm1a"
+    arm1a_dir.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(7)
+    ad_tensors: dict[str, torch.Tensor] = {}
+    rank = 4
+    for key, tensor in base_model.state_dict().items():
+        if not key.endswith(".weight"):
+            continue
+        mod_path = key[: -len(".weight")]
+        bucket = classify_lora_module_name(mod_path)
+        if bucket in ("message_gate_down", "forget_gate_proj", "message_gate_proj") or (
+            ".self_attn." in mod_path and (mod_path.endswith(".linear") or mod_path.endswith(".gate_proj"))
+        ):
+            out_f, in_f = tensor.shape
+            ad_tensors[f"base_model.model.{mod_path}.lora_A.weight"] = (
+                torch.randn(rank, in_f, dtype=torch.bfloat16) * 0.04
+            )
+            ad_tensors[f"base_model.model.{mod_path}.lora_B.weight"] = (
+                torch.randn(out_f, rank, dtype=torch.bfloat16) * 0.04
+            )
+    save_file(ad_tensors, str(arm1a_dir / "adapter_model.safetensors"))
+    (arm1a_dir / "adapter_config.json").write_text(
+        json.dumps({"r": rank, "lora_alpha": 8, "fan_in_fan_out": False, "use_rslora": False}),
+        encoding="utf-8",
+    )
+
+    # 3. Two stacked synthetic sparse MoE Expert LoRA checkpoints (L2 + L3).
+    exp_dirs: list[Path] = []
+    for ckpt_idx, targets in enumerate(({2: [0, 1]}, {2: [1, 3], 3: [2, 5]})):
+        edir = tmp_path / f"expert_lora_{ckpt_idx}"
+        edir.mkdir(parents=True, exist_ok=True)
+        sd_exp: dict[str, torch.Tensor] = {}
+        for li, e_ids in targets.items():
+            exp_mod = base_model.model.layers[li].mlp.experts
+            gu_out, h_dim = exp_mod.gate_up_proj.shape[1], exp_mod.gate_up_proj.shape[2]
+            dn_out, m_dim = exp_mod.down_proj.shape[1], exp_mod.down_proj.shape[2]
+            pref = f"layer_{li:02d}"
+            sd_exp[f"{pref}.lora_A_gu"] = torch.randn(len(e_ids), 4, h_dim, dtype=torch.float32) * 0.03
+            sd_exp[f"{pref}.lora_B_gu"] = torch.randn(len(e_ids), gu_out, 4, dtype=torch.float32) * 0.03
+            sd_exp[f"{pref}.lora_A_dn"] = torch.randn(len(e_ids), 4, m_dim, dtype=torch.float32) * 0.03
+            sd_exp[f"{pref}.lora_B_dn"] = torch.randn(len(e_ids), dn_out, 4, dtype=torch.float32) * 0.03
+        save_file(sd_exp, str(edir / "expert_lora_model.safetensors"))
+        (edir / "expert_lora_config.json").write_text(
+            json.dumps(
+                {
+                    "rank": 4,
+                    "lora_alpha": 8.0,
+                    "scaling": 2.0,
+                    "target_layers": sorted(targets.keys()),
+                    "layer_to_experts": {str(k): v for k, v in targets.items()},
+                }
+            ),
+            encoding="utf-8",
+        )
+        exp_dirs.append(edir)
+
+    # 4. Synthetic MiMiMo control plane sidecar.
+    ctrl_src_dir = tmp_path / "mimimo_ctrl_src"
+    ctrl_ref = MiMiMoPassUntiedController(
+        base_model,
+        base_model.model,
+        looped_layer_to_experts={2: [1, 3], 3: [2, 5]},
+        enable_pass_router=True,
+        enable_pass2_msg_gate=True,
+        msg_gate_rank=4,
+        msg_gate_alpha=8.0,
+    )
+    with torch.no_grad():
+        ctrl_ref.router_deltas["2"].delta_w.data.normal_(0.0, 0.15)
+        ctrl_ref.router_deltas["2"].delta_b.data.fill_(-0.1)
+        assert ctrl_ref.pass2_msg_gate is not None
+        ctrl_ref.pass2_msg_gate.deltas["L02__mlp_message_gate__message_gate_proj"].lora_B.data.normal_(0.0, 0.15)
+    ctrl_ref.save_checkpoint(ctrl_src_dir, config_filename="w52_config.json")
+
+    # 5. Synthetic Theseus 2.0 draft sidecar.
+    theseus_src_path = tmp_path / "theseus_src" / "theseus2_w52_mimimo_quiet9_turbo.safetensors"
+    t_adapter = TheseusDraftAdapter(
+        base_model,
+        bridge_h_rank=8,
+        bridge_h_mlp_rank=8,
+        bridge_b12_rank=4,
+        bridge_b12_mlp_rank=4,
+        coda_lora_r=4,
+        exit_adapter_rank=4,
+        attach_coda_lora=False,
+    )
+    save_theseus_draft_adapter(t_adapter, theseus_src_path, dtype=torch.bfloat16)
+
+    # 6. Run Option-A CLI export into a single root directory.
+    out_dir = tmp_path / "option_a_w52_mimimo"
+    rc = export_merged_w52_mimimo.main(
+        [
+            "--base-model",
+            str(base_dir),
+            "--arm1a-adapter",
+            str(arm1a_dir),
+            "--expert-lora-paths",
+            ",".join(str(p) for p in exp_dirs),
+            "--mimimo-control-plane-path",
+            str(ctrl_src_dir),
+            "--theseus-draft-path",
+            str(theseus_src_path),
+            "--output-dir",
+            str(out_dir),
+            "--sr-seed",
+            "42",
+        ]
+    )
+    assert rc == 0
+    assert (out_dir / "config.json").is_file()
+    assert (out_dir / "tokenizer_config.json").is_file()
+    assert (out_dir / "m8_fast_merge_meta.json").is_file()
+    assert (out_dir / DEFAULT_CONTROL_WEIGHTS_FILENAME).is_file()
+    assert (out_dir / "w52_config.json").is_file()
+    assert (out_dir / "theseus2_w52_mimimo_quiet9_turbo.safetensors").is_file()
+
+    # 7. Reload via stock AutoModelForCausalLM.from_pretrained + M8-Fast FP32 down_proj restore!
+    reloaded = AutoModelForCausalLM.from_pretrained(out_dir, dtype=torch.bfloat16)
+    n_restored = restore_m8_fast_fp32_down_proj_from_checkpoint(reloaded, out_dir)
+    assert n_restored == 8  # 2 looped layers * 4 message gates
+    down_weights = [p for n, p in reloaded.named_parameters() if "_message_gate.down_proj.weight" in n]
+    assert len(down_weights) == 8 and all(p.dtype == torch.float32 for p in down_weights)
+
+    # Verify non-target experts are bit-exact untouched and target experts match in-memory fold_sparse_expert_lora_into_model!
+    ref_folded = copy.deepcopy(base_model)
+    fold_sparse_expert_lora_into_model(ref_folded, exp_dirs, merge_mode="bf16_rtn", verify_untouched_sha256=True)
+    for li in range(6):
+        assert torch.equal(
+            reloaded.model.layers[li].mlp.experts.gate_up_proj,
+            ref_folded.model.layers[li].mlp.experts.gate_up_proj,
+        )
+        assert torch.equal(
+            reloaded.model.layers[li].mlp.experts.down_proj,
+            ref_folded.model.layers[li].mlp.experts.down_proj,
+        )
+
+    # 8. Load BOTH MiMiMo control plane and Theseus draft directly from the exact same root dir!
+    ctrl_loaded = load_mimimo_control_plane(reloaded, out_dir, attach_to_model=True)
+    inp = torch.randint(1, 100, (1, 10))
+    with torch.no_grad():
+        logits_on = reloaded(input_ids=inp, use_cache=False).logits.float()
+        ctrl_loaded.control_enabled = False
+        logits_off = reloaded(input_ids=inp, use_cache=False).logits.float()
+    assert float((logits_on - logits_off).abs().max().item()) > 1e-4
+    ctrl_loaded.uninstall()
+
+    theseus_loaded = load_theseus_draft_adapter(reloaded, out_dir, dtype=torch.bfloat16)
+    assert theseus_loaded.mode == "target"
+    theseus_loaded.detach_lora_from_model()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

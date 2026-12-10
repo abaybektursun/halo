@@ -57,7 +57,10 @@ def _stochastic_round_fp32_to_bf16(
     u32 = x_f32.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
     sign = u32 & 0x80000000
     mag = u32 & 0x7FFFFFFF
-    r = torch.randint(0, 65536, x_f32.shape, generator=generator, device=x_f32.device, dtype=torch.int64)
+    gen_device = getattr(generator, "device", torch.device("cpu")) if generator is not None else torch.device("cpu")
+    r = torch.randint(0, 65536, x_f32.shape, generator=generator, device=gen_device, dtype=torch.int64)
+    if r.device != x_f32.device:
+        r = r.to(device=x_f32.device)
     rounded_mag = torch.clamp((mag + r) & 0x7FFF0000, max=_MAX_BF16_MAG_U32)
     out_u32 = sign | rounded_mag
     out_i32 = torch.where(out_u32 >= 0x80000000, out_u32 - 0x100000000, out_u32).to(torch.int32)
@@ -456,7 +459,9 @@ def fold_sparse_expert_lora_into_model(
                 )
 
             gen_sr = (
-                torch.Generator(device=dev).manual_seed(int(sr_seed) + li * 1009) if merge_mode == "bf16_sr" else None
+                torch.Generator(device="cpu").manual_seed(int(sr_seed) + li * 1009)
+                if merge_mode == "bf16_sr"
+                else None
             )
 
             for j, e_id in enumerate(e_ids):

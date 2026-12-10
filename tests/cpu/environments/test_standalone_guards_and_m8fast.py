@@ -840,5 +840,47 @@ def test_unclosed_fence_eos_mask_never_creates_all_neg_inf_row_after_forced_tran
     assert torch.isfinite(out[1, 3])
 
 
+def test_m8_fast_and_sparse_expert_sr_cpu_generator_determinism_and_device_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify bit-exact SR determinism across repeated calls and CPU-generator noise transfer."""
+    from halo.environments.tasks.kernelforge.sparse_expert_lora import (  # noqa: PLC0415
+        _stochastic_round_fp32_to_bf16 as sparse_sr,
+    )
+    from scripts.environments.preparation.merge_m8_fast import (  # noqa: PLC0415
+        keyed_stochastic_round_fp32_to_bf16,
+        make_cpu_sr_generator,
+    )
+
+    torch.manual_seed(99)
+    x = torch.randn(32, 64, dtype=torch.float32) * 0.25
+
+    # 1. Keyed THM-H10 splitmix1 SR is 100% bit-identical across calls.
+    k1 = keyed_stochastic_round_fp32_to_bf16(x, seed=42, depth=6, stream=0)
+    k2 = keyed_stochastic_round_fp32_to_bf16(x, seed=42, depth=6, stream=0)
+    assert torch.equal(k1, k2)
+
+    # 2. CPU-generator stateful SR is 100% bit-identical across calls and draws strictly on CPU generator.device.
+    seen_devices: list[torch.device] = []
+    real_randint = torch.randint
+
+    def _spy_randint(*args: Any, **kwargs: Any) -> torch.Tensor:
+        seen_devices.append(torch.device(kwargs["device"]))
+        return real_randint(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "randint", _spy_randint)
+    c1 = stochastic_round_fp32_to_bf16(x, generator=make_cpu_sr_generator(1234))
+    c2 = stochastic_round_fp32_to_bf16(x, generator=make_cpu_sr_generator(1234))
+    assert torch.equal(c1, c2)
+    assert len(seen_devices) == 2 and all(d.type == "cpu" for d in seen_devices)
+
+    # 3. Sparse Expert LoRA SR also draws deterministically on CPU generator.device.
+    seen_devices.clear()
+    s1 = sparse_sr(x, generator=make_cpu_sr_generator(5678))
+    s2 = sparse_sr(x, generator=make_cpu_sr_generator(5678))
+    assert torch.equal(s1, s2)
+    assert len(seen_devices) == 2 and all(d.type == "cpu" for d in seen_devices)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

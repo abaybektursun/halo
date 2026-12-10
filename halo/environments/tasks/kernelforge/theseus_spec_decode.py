@@ -1838,25 +1838,84 @@ class TheseusDraftAdapter(nn.Module):
             return logits, last_state
 
 
+def _resolve_checkpoint_in_dir(directory: Path) -> Path:
+    for name in (
+        "theseus2_w52_mimimo_quiet9_turbo.safetensors",
+        "theseus2_1p_quiet9_turbo.safetensors",
+        "theseus2_1p_fullswa.safetensors",
+        "theseus_draft.safetensors",
+    ):
+        cand = directory / name
+        if cand.is_file():
+            return cand
+    t2_files = sorted(directory.glob("theseus2_*.safetensors"))
+    if len(t2_files) == 1:
+        return t2_files[0]
+    if len(t2_files) > 1:
+        quiet_files = [p for p in t2_files if "quiet9" in p.name]
+        if len(quiet_files) == 1:
+            return quiet_files[0]
+    named_files = sorted(directory.glob("*theseus*.safetensors"))
+    if len(named_files) == 1:
+        return named_files[0]
+    st_files = sorted(directory.glob("*.safetensors"))
+    if len(st_files) == 1:
+        return st_files[0]
+    raise FileNotFoundError(
+        f"Could not unambiguously resolve a Theseus draft .safetensors file inside directory {directory}."
+    )
+
+
+def _is_probable_hf_hub_ref(raw: str) -> bool:
+    if not raw or raw.startswith(("/", "./", "../", "~")):
+        return False
+    if ":" in raw:
+        repo_part, file_part = raw.split(":", 1)
+        repo_segs = [s for s in repo_part.split("/") if s]
+        return len(repo_segs) == 2 and bool(file_part.strip())
+    segs = [s for s in raw.split("/") if s]
+    return len(segs) == 2 or (len(segs) >= 3 and raw.endswith(".safetensors"))
+
+
 def _resolve_checkpoint_file(checkpoint_path: str | Path) -> Path:
     path = Path(checkpoint_path)
     if path.is_file():
         return path
     if path.is_dir():
-        for name in (
-            "theseus2_1p_quiet9_turbo.safetensors",
-            "theseus2_1p_fullswa.safetensors",
-            "theseus_draft.safetensors",
-        ):
-            cand = path / name
-            if cand.is_file():
-                return cand
-        st_files = sorted(path.glob("*.safetensors"))
-        if len(st_files) == 1:
-            return st_files[0]
-        raise FileNotFoundError(
-            f"Could not unambiguously resolve a Theseus draft .safetensors file inside directory {path}."
-        )
+        return _resolve_checkpoint_in_dir(path)
+
+    raw = str(checkpoint_path).strip()
+    if _is_probable_hf_hub_ref(raw):
+        try:
+            from huggingface_hub import hf_hub_download, snapshot_download  # noqa: PLC0415
+
+            if ":" in raw:
+                repo_id, filename = raw.split(":", 1)
+                return Path(hf_hub_download(repo_id=repo_id.strip(), filename=filename.strip()))
+
+            parts = [p for p in raw.split("/") if p]
+            if len(parts) >= 3 and raw.endswith(".safetensors"):
+                repo_id = f"{parts[0]}/{parts[1]}"
+                filename = "/".join(parts[2:])
+                return Path(hf_hub_download(repo_id=repo_id, filename=filename))
+
+            repo_id = f"{parts[0]}/{parts[1]}"
+            snap_dir = Path(
+                snapshot_download(
+                    repo_id=repo_id,
+                    allow_patterns=["theseus*.safetensors", "*theseus*.safetensors"],
+                )
+            )
+            try:
+                return _resolve_checkpoint_in_dir(snap_dir)
+            except FileNotFoundError:
+                full_snap = Path(snapshot_download(repo_id=repo_id))
+                return _resolve_checkpoint_in_dir(full_snap)
+        except Exception as exc:
+            raise FileNotFoundError(
+                f"Theseus draft checkpoint not found locally or on HuggingFace Hub: {checkpoint_path!r}"
+            ) from exc
+
     raise FileNotFoundError(f"Theseus draft checkpoint not found: {path}")
 
 

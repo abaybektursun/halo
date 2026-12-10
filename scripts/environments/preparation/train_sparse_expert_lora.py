@@ -541,10 +541,11 @@ def _apply_looped_core_m8_fast_inplace(
     *,
     sr_seed: int = 42,
 ) -> list[tuple[str, nn.Module]]:
-    """Apply a looped-core PEFT adapter in-place using M8-Fast (FP32 loop gates + SR BF16 self_attn)."""
+    """Apply a looped-core PEFT adapter in-place using M8-Fast (FP32 loop gates + keyed SR BF16 self_attn)."""
     from scripts.environments.preparation.merge_m8_fast import (  # noqa: PLC0415
         classify_lora_module_name,
-        stochastic_round_fp32_to_bf16,
+        derive_h10_key,
+        keyed_stochastic_round_fp32_to_bf16,
     )
 
     device = next(model.parameters()).device
@@ -553,7 +554,6 @@ def _apply_looped_core_m8_fast_inplace(
     st = load_file(str(adapter_dir / "adapter_model.safetensors"))
     base_mod_map = dict(model.named_modules())
 
-    gen_sr = torch.Generator(device=device).manual_seed(int(sr_seed))
     down_proj_mods: list[tuple[str, nn.Module]] = []
     with torch.no_grad():
         for k_a in sorted(k for k in st if ".lora_A." in k):
@@ -571,7 +571,15 @@ def _apply_looped_core_m8_fast_inplace(
             elif bucket in ("forget_gate_proj", "message_gate_proj"):
                 mod.weight.data.copy_(merged_f32)
             else:
-                mod.weight.data.copy_(stochastic_round_fp32_to_bf16(merged_f32, generator=gen_sr))
+                depth, stream = derive_h10_key(mod_path)
+                mod.weight.data.copy_(
+                    keyed_stochastic_round_fp32_to_bf16(
+                        merged_f32,
+                        seed=int(sr_seed),
+                        depth=depth,
+                        stream=stream,
+                    )
+                )
     return down_proj_mods
 
 

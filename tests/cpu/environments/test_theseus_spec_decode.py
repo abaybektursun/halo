@@ -909,5 +909,173 @@ def test_short_and_dynamic_conv_record_past_cuda_guard_no_attr_error(monkeypatch
     assert upstream_calls == ["static", "dynamic"]
 
 
+def test_train_theseus_draft_cli_accepts_model_id_mimimo_and_stacked_expert_loras(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``train_theseus_draft.py`` CLI accepts --model-id alias, --mimimo-control-plane-path, and stacked --expert-lora-path."""
+    train_jsonl = tmp_path / "train.jsonl"
+    train_jsonl.write_text('{"id": "row0", "text": "hello world"}\n', encoding="utf-8")
+    out_dir = tmp_path / "theseus_out"
+
+    args = train_theseus_draft.parse_args(
+        [
+            "--model-id",
+            "thinkingmachines/Inkling-2-Mini",
+            "--adapter-path",
+            "/tmp/arm1a",
+            "--expert-lora-path",
+            "/tmp/iter2c,/tmp/w51b,/tmp/w52",
+            "--mimimo-control-plane-path",
+            "/tmp/w52_ctrl",
+            "--train-jsonl",
+            str(train_jsonl),
+            "--output-dir",
+            str(out_dir),
+            "--variant",
+            "quiet9_turbo",
+            "--device",
+            "cpu",
+        ]
+    )
+    assert args.model == "thinkingmachines/Inkling-2-Mini"
+    assert args.expert_lora_path == "/tmp/iter2c,/tmp/w51b,/tmp/w52"
+    assert args.mimimo_control_plane_path == "/tmp/w52_ctrl"
+    assert args.expert_lora_merge_mode == "bf16_rtn"
+
+    captured_load_kwargs: dict[str, Any] = {}
+
+    def _fake_load(**kwargs: Any) -> tuple[Any, Any]:
+        captured_load_kwargs.update(kwargs)
+        return _make_mini_inkling24(seed=5), _MinimalTokenizer()
+
+    def _fake_train(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"total_wall_s": 0.01}
+
+    monkeypatch.setattr(train_theseus_draft, "_load_target_model_and_tokenizer", _fake_load)
+    monkeypatch.setattr(train_theseus_draft, "train_theseus_draft_from_model", _fake_train)
+
+    rc = train_theseus_draft.main(
+        [
+            "--model-id",
+            "thinkingmachines/Inkling-2-Mini",
+            "--expert-lora-path",
+            "/tmp/iter2c,/tmp/w51b,/tmp/w52",
+            "--mimimo-control-plane-path",
+            "/tmp/w52_ctrl",
+            "--train-jsonl",
+            str(train_jsonl),
+            "--output-dir",
+            str(out_dir),
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc == 0
+    assert captured_load_kwargs["model_id"] == "thinkingmachines/Inkling-2-Mini"
+    assert captured_load_kwargs["expert_lora_path"] == "/tmp/iter2c,/tmp/w51b,/tmp/w52"
+    assert captured_load_kwargs["mimimo_control_plane_path"] == "/tmp/w52_ctrl"
+
+
+def test_theseus_resolve_checkpoint_file_supports_hf_repo_id_and_multi_safetensors_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import huggingface_hub  # noqa: PLC0415
+
+    from halo.environments.tasks.kernelforge.theseus_spec_decode import _resolve_checkpoint_file  # noqa: PLC0415
+
+    # 1. Option-A directory containing base model shards + MiMiMo sidecar + Theseus sidecar resolves cleanly.
+    opt_a_dir = tmp_path / "option_a_repo"
+    opt_a_dir.mkdir(parents=True, exist_ok=True)
+    save_file({"w": torch.zeros(2)}, str(opt_a_dir / "model-00001-of-00002.safetensors"))
+    save_file({"c": torch.zeros(2)}, str(opt_a_dir / "mimimo_control_model.safetensors"))
+    theseus_file = opt_a_dir / "theseus2_w52_mimimo_quiet9_turbo.safetensors"
+    save_file({"t": torch.zeros(2)}, str(theseus_file))
+    assert _resolve_checkpoint_file(opt_a_dir) == theseus_file
+
+    # 2. HF repo ID (`org/repo`) delegates to huggingface_hub.snapshot_download.
+    snap_calls: list[dict[str, Any]] = []
+
+    def _fake_snapshot_download(**kwargs: Any) -> str:
+        snap_calls.append(dict(kwargs))
+        return str(opt_a_dir)
+
+    hub_calls: list[dict[str, Any]] = []
+
+    def _fake_hf_hub_download(**kwargs: Any) -> str:
+        hub_calls.append(dict(kwargs))
+        return str(theseus_file)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", _fake_snapshot_download)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _fake_hf_hub_download)
+
+    assert _resolve_checkpoint_file("abayb/inkling2-mini-kernelforge-w52-mimimo") == theseus_file
+    assert snap_calls and snap_calls[0]["repo_id"] == "abayb/inkling2-mini-kernelforge-w52-mimimo"
+
+    # 3. Direct repo/filename reference delegates to hf_hub_download.
+    assert (
+        _resolve_checkpoint_file(
+            "abayb/inkling2-mini-kernelforge-w52-mimimo/theseus2_w52_mimimo_quiet9_turbo.safetensors"
+        )
+        == theseus_file
+    )
+    assert hub_calls and hub_calls[0]["repo_id"] == "abayb/inkling2-mini-kernelforge-w52-mimimo"
+    assert hub_calls[0]["filename"] == "theseus2_w52_mimimo_quiet9_turbo.safetensors"
+
+
+def test_local_hf_generator_hf_m8_fast_snapshot_resolve_and_theseus_batch_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging  # noqa: PLC0415
+
+    import huggingface_hub  # noqa: PLC0415
+
+    # 1. _resolve_m8_fast_checkpoint_dir resolves HF repo ID from local HF cache.
+    snap_dir = tmp_path / "hf_snap"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    (snap_dir / "m8_fast_merge_meta.json").write_text('{"mode": "m8_fast"}\n', encoding="utf-8")
+
+    monkeypatch.setattr(
+        huggingface_hub,
+        "snapshot_download",
+        lambda repo_id, revision=None, local_files_only=False: str(snap_dir),
+    )
+    resolved = local_hf_generator._resolve_m8_fast_checkpoint_dir("abayb/w52-mimimo-merged")
+    assert resolved == snap_dir
+
+    # 2. LocalInklingGenerator emits a clear warning when Theseus 2.0 is combined with batch_size > 1 or compile_decode.
+    model = _make_mini_inkling24(seed=29)
+    tok = _MinimalTokenizer()
+    adapter = TheseusDraftAdapter(
+        model,
+        bridge_h_rank=8,
+        bridge_h_mlp_rank=8,
+        bridge_b12_rank=4,
+        bridge_b12_mlp_rank=4,
+        coda_lora_r=4,
+        exit_adapter_rank=4,
+        attach_coda_lora=False,
+    )
+    model._theseus_draft_adapter = adapter
+
+    with caplog.at_level(logging.WARNING, logger=local_hf_generator.logger.name):
+        _gen_warn = local_hf_generator.LocalInklingGenerator(
+            model,
+            tok,
+            batch_size=16,
+            compile_decode_mode="default",
+        )
+    assert any("eager bs=1 (DynamicCache)" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=local_hf_generator.logger.name):
+        _gen_clean = local_hf_generator.LocalInklingGenerator(
+            model,
+            tok,
+            batch_size=1,
+            compile_decode_mode=None,
+        )
+    assert not any("eager bs=1 (DynamicCache)" in rec.message for rec in caplog.records)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

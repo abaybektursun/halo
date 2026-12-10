@@ -878,7 +878,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Train Theseus 2.0 lossless 1-pass (+ Quiet-9 SWA) draft checkpoints on Inkling-2-Mini."
     )
-    p.add_argument("--model", required=True, help="Local directory or HF model ID for the frozen 3-pass target model.")
+    p.add_argument(
+        "--model",
+        "--model-id",
+        "--model_id",
+        dest="model",
+        required=True,
+        help="Local directory or HF model ID for the frozen 3-pass target model.",
+    )
     p.add_argument("--revision", default=None, help="Optional HF model revision.")
     p.add_argument(
         "--adapter-path", "--adapter_path", dest="adapter_path", default=None, help="Optional PEFT LoRA adapter."
@@ -888,7 +895,28 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--expert_lora_path",
         dest="expert_lora_path",
         default=None,
-        help="Optional sparse MoE Expert LoRA checkpoint(s) to fold onto the frozen target.",
+        help=(
+            "Optional sparse MoE Expert LoRA checkpoint(s) (single path or comma-separated stack, "
+            "e.g. iter2c_c1,wave5_1b,wave5_2_mimimo) to fold onto the frozen target."
+        ),
+    )
+    p.add_argument(
+        "--expert-lora-merge-mode",
+        "--expert_lora_merge_mode",
+        dest="expert_lora_merge_mode",
+        default="bf16_rtn",
+        choices=["bf16_rtn", "bf16_sr", "native_rtn"],
+        help="Precision mode when folding --expert-lora-path checkpoints (default: bf16_rtn).",
+    )
+    p.add_argument(
+        "--mimimo-control-plane-path",
+        "--mimimo_control_plane_path",
+        dest="mimimo_control_plane_path",
+        default=None,
+        help=(
+            "Optional Wave 5.2-MiMiMo pass-untied control-plane checkpoint directory, .safetensors file, "
+            "or HF repo ID to attach cleanly onto the frozen target model."
+        ),
     )
     p.add_argument(
         "--merge-mode",
@@ -951,6 +979,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _load_target_model_and_tokenizer(**kwargs: Any) -> tuple[Any, Any]:
+    from scripts.environments.inference.local_hf_generator import load_local_hf_model_and_tokenizer  # noqa: PLC0415
+
+    return load_local_hf_model_and_tokenizer(**kwargs)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args = parse_args(argv)
@@ -961,19 +995,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.allow_tf32:
         torch.set_float32_matmul_precision("highest")
 
-    from scripts.environments.inference.local_hf_generator import load_local_hf_model_and_tokenizer  # noqa: PLC0415
-
-    model, tokenizer = load_local_hf_model_and_tokenizer(
+    model, tokenizer = _load_target_model_and_tokenizer(
         model_id=args.model,
         revision=args.revision,
         adapter_path=args.adapter_path,
         expert_lora_path=args.expert_lora_path,
+        expert_lora_merge_mode=args.expert_lora_merge_mode,
         merge_adapter=bool(args.adapter_path),
         merge_mode=args.merge_mode,
         sr_seed=args.seed,
         dtype_name=args.dtype,
         device=args.device,
         fast_decode=args.fast_decode,
+        mimimo_control_plane_path=args.mimimo_control_plane_path,
     )
     save_dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float32
     train_rows = load_jsonl(args.train_jsonl)
