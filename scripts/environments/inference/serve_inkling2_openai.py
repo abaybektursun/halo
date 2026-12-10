@@ -72,6 +72,10 @@ _TOOL_CALL_BLOCK_RE = re.compile(
 )
 
 
+class CompileFallbackError(RuntimeError):
+    """Raised when compiled StaticCache decode would silently fall back to uncompiled eager execution."""
+
+
 @dataclass
 class ParsedInkling2Turn:
     """Structured representation of a parsed Inkling-2-Mini assistant turn."""
@@ -883,6 +887,7 @@ class InProcessInkling2ToolBackend:
         default_reasoning_effort: str | float | None = "low",
         served_model_name: str | None = None,
         compile_decode_mode: str = "none",
+        fail_on_compile_fallback: bool = False,
         max_cache_len: int = 8192,
         max_batch_size: int = 1,
         batch_wait_ms: float = 25.0,
@@ -894,6 +899,7 @@ class InProcessInkling2ToolBackend:
         tokenizer: Any = None,
     ) -> None:
         self.compile_decode_mode = _normalize_compile_decode_mode(compile_decode_mode)
+        self.fail_on_compile_fallback = bool(fail_on_compile_fallback)
         if int(max_cache_len) <= 0:
             raise ValueError(f"max_cache_len must be >= 1, got {max_cache_len}")
         if int(max_batch_size) <= 0:
@@ -995,6 +1001,7 @@ class InProcessInkling2ToolBackend:
                 "prefix_cache_sessions": int(cache_stats["sessions"]),
                 "prefix_cache_evictions": int(cache_stats["evictions"]),
                 "compile_decode_mode": self.compile_decode_mode,
+                "fail_on_compile_fallback": self.fail_on_compile_fallback,
                 "compile_fallbacks": self._compile_fallbacks,
                 "active_adapter": self.active_adapter,
                 "adapter_switches": self._adapter_switches,
@@ -1711,6 +1718,17 @@ class InProcessInkling2ToolBackend:
                     using_static_compile = True
                     effective_compile_mode = self.compile_decode_mode
                 else:
+                    if self.compile_decode_mode != "none":
+                        batch_compile_fallbacks += 1
+                        if self.fail_on_compile_fallback:
+                            with self._stats_lock:
+                                self._compile_fallbacks += batch_compile_fallbacks
+                            raise CompileFallbackError(
+                                f"Compiled prefix-reuse decode fallback blocked (fail_on_compile_fallback=True): "
+                                f"compile_decode_mode={self.compile_decode_mode!r}, device={exec_device}, "
+                                f"batch_size={batch_size}, prompt_width={prompt_width}, "
+                                f"max_new_tokens={batch_max_tokens}, max_cache_len={self.max_cache_len}."
+                            )
                     gen_kwargs[cache_kw_used] = cached_pkv
             elif self.compile_decode_mode != "none":
                 if self._can_use_compiled_decode(exec_device, prompt_width, batch_max_tokens):
@@ -1722,10 +1740,27 @@ class InProcessInkling2ToolBackend:
                         using_static_compile = True
                         effective_compile_mode = self.compile_decode_mode
                     else:
+                        batch_compile_fallbacks += 1
+                        if self.fail_on_compile_fallback:
+                            with self._stats_lock:
+                                self._compile_fallbacks += batch_compile_fallbacks
+                            raise CompileFallbackError(
+                                f"Compiled decode config unavailable (fail_on_compile_fallback=True): "
+                                f"compile_decode_mode={self.compile_decode_mode!r}, batch_size={batch_size}."
+                            )
                         gen_kwargs["cache_implementation"] = "dynamic"
                 else:
-                    gen_kwargs["cache_implementation"] = "dynamic"
                     batch_compile_fallbacks += 1
+                    if self.fail_on_compile_fallback:
+                        with self._stats_lock:
+                            self._compile_fallbacks += batch_compile_fallbacks
+                        raise CompileFallbackError(
+                            f"Compiled StaticCache decode fallback blocked (fail_on_compile_fallback=True): "
+                            f"compile_decode_mode={self.compile_decode_mode!r}, device={exec_device}, "
+                            f"batch_size={batch_size}, prompt_width={prompt_width}, "
+                            f"max_new_tokens={batch_max_tokens}, max_cache_len={self.max_cache_len}."
+                        )
+                    gen_kwargs["cache_implementation"] = "dynamic"
             else:
                 gen_kwargs["cache_implementation"] = "dynamic"
 
@@ -1742,13 +1777,21 @@ class InProcessInkling2ToolBackend:
                         out = model.generate(**call_kwargs)
                 except Exception as exc:
                     if using_static_compile and prefix_cache_hit and cache_kw_used is not None:
+                        batch_compile_fallbacks += 1
+                        if self.fail_on_compile_fallback:
+                            with self._stats_lock:
+                                self._compile_fallbacks += batch_compile_fallbacks
+                            raise CompileFallbackError(
+                                f"Compiled StaticCache prefix-reuse decode ({self.compile_decode_mode!r}) failed "
+                                f"with fail_on_compile_fallback=True (batch_size={batch_size}): "
+                                f"{type(exc).__name__}: {exc}"
+                            ) from exc
                         logger.warning(
                             "Compiled StaticCache prefix-reuse decode (%s) failed (%s: %s); retrying eager prefix cache.",
                             self.compile_decode_mode,
                             type(exc).__name__,
                             exc,
                         )
-                        batch_compile_fallbacks += 1
                         effective_compile_mode = "none"
                         fallback_kwargs = dict(gen_kwargs)
                         fallback_kwargs.pop("compile_config", None)
@@ -1776,13 +1819,21 @@ class InProcessInkling2ToolBackend:
                             t0 = time.perf_counter()
                             out = model.generate(**_filter_generate_kwargs(model.generate, fallback_kwargs))
                     elif using_static_compile:
+                        batch_compile_fallbacks += 1
+                        if self.fail_on_compile_fallback:
+                            with self._stats_lock:
+                                self._compile_fallbacks += batch_compile_fallbacks
+                            raise CompileFallbackError(
+                                f"Compiled StaticCache decode ({self.compile_decode_mode!r}) failed "
+                                f"with fail_on_compile_fallback=True (batch_size={batch_size}): "
+                                f"{type(exc).__name__}: {exc}"
+                            ) from exc
                         logger.warning(
                             "Compiled StaticCache decode (%s) failed (%s: %s); falling back to eager DynamicCache.",
                             self.compile_decode_mode,
                             type(exc).__name__,
                             exc,
                         )
-                        batch_compile_fallbacks += 1
                         effective_compile_mode = "none"
                         fallback_kwargs = dict(gen_kwargs)
                         fallback_kwargs.pop("compile_config", None)
@@ -2021,6 +2072,79 @@ class InProcessInkling2ToolBackend:
             repetition_penalty=repetition_penalty,
             stop_token_ids=stop_token_ids,
             capture_token_ids=capture_token_ids,
+            session_id=session_id,
+        )
+
+    def create_chat_completion(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        model: str | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        reasoning_effort: str | float | None = None,
+        max_tokens: int = 2048,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int | None = None,
+        min_p: float | None = None,
+        repetition_penalty: float | None = None,
+        stop_token_ids: Sequence[int] | None = None,
+        include_token_ids: bool = False,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a synchronous turn and return an OpenAI ``/v1/chat/completions`` JSON-compatible dict."""
+        parsed, meta = self.generate_turn(
+            messages,
+            tools=tools,
+            reasoning_effort=reasoning_effort,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            stop_token_ids=stop_token_ids,
+            capture_token_ids=include_token_ids,
+            session_id=session_id,
+        )
+        return _build_chat_completion_response(
+            parsed,
+            meta,
+            model_name=str(model or self.served_model_name),
+            include_token_ids=include_token_ids,
+        )
+
+    def chat_completion(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        model: str | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        reasoning_effort: str | float | None = None,
+        max_tokens: int = 2048,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int | None = None,
+        min_p: float | None = None,
+        repetition_penalty: float | None = None,
+        stop_token_ids: Sequence[int] | None = None,
+        include_token_ids: bool = False,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Compatibility alias for :meth:`create_chat_completion` returning an OpenAI chat completion dict."""
+        return self.create_chat_completion(
+            messages,
+            model=model,
+            tools=tools,
+            reasoning_effort=reasoning_effort,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            stop_token_ids=stop_token_ids,
+            include_token_ids=include_token_ids,
             session_id=session_id,
         )
 
@@ -2379,6 +2503,14 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional torch.compile StaticCache decode mode on CUDA (default: none).",
     )
     parser.add_argument(
+        "--fail-on-compile-fallback",
+        "--fail_on_compile_fallback",
+        dest="fail_on_compile_fallback",
+        action="store_true",
+        default=False,
+        help="Raise CompileFallbackError instead of silently falling back to uncompiled eager decode.",
+    )
+    parser.add_argument(
         "--max-cache-len",
         "--max_cache_len",
         dest="max_cache_len",
@@ -2445,6 +2577,7 @@ def main() -> None:
         default_reasoning_effort=args.reasoning_effort,
         served_model_name=args.served_model_name,
         compile_decode_mode=args.compile_decode_mode,
+        fail_on_compile_fallback=bool(args.fail_on_compile_fallback),
         max_cache_len=args.max_cache_len,
         max_batch_size=args.max_batch_size,
         batch_wait_ms=args.batch_wait_ms,

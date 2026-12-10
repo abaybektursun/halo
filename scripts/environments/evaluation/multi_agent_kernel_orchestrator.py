@@ -22,6 +22,7 @@ Implements:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -29,7 +30,7 @@ import random
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
@@ -456,7 +457,12 @@ LONG_HORIZON_BUDGET = BudgetSpec(wall_clock_cap_s=900.0, usd_cap=2.00, profile_c
 
 
 class BudgetTracker:
-    """Thread-safe / async-safe tracker enforcing simultaneous wall-clock, USD, and profile hard caps."""
+    """Thread-safe / async-safe tracker enforcing simultaneous wall-clock, USD, and profile hard caps.
+
+    Bills shared-GPU USD against deduplicated wall-clock GPU occupancy (union of active local-decode and
+    verification intervals) rather than summing overlapping concurrent island durations, while retaining
+    ``summed_island_decode_s`` and ``summed_verify_s`` for throughput telemetry.
+    """
 
     def __init__(
         self,
@@ -472,11 +478,55 @@ class BudgetTracker:
         self.frontier_in_cached_tokens: int = 0
         self.frontier_out_tokens: int = 0
         self.local_decode_s: float = 0.0
+        self.summed_island_decode_s: float = 0.0
         self.verify_s: float = 0.0
+        self.summed_verify_s: float = 0.0
+        self.peak_concurrent_gpu_ops: int = 0
+        self._active_gpu_ops: int = 0
+        self._active_decode_ops: int = 0
+        self._active_verify_ops: int = 0
+        self._gpu_span_start: float | None = None
+        self._decode_span_start: float | None = None
+        self._verify_span_start: float | None = None
+        self._completed_gpu_wall_s: float = 0.0
+        self._completed_decode_wall_s: float = 0.0
+        self._completed_verify_wall_s: float = 0.0
+        self._manual_gpu_s: float = 0.0
+        self._manual_decode_s: float = 0.0
+        self._manual_verify_s: float = 0.0
         self.profiles_used: int = 0
         self.architect_calls: int = 0
         self.anytime_events: list[dict[str, Any]] = []
         self._best_speedup_so_far: float = 0.0
+
+    def _shared_decode_wall_s_unlocked(self, now: float) -> float:
+        in_flight = (
+            max(0.0, now - self._decode_span_start)
+            if self._active_decode_ops > 0 and self._decode_span_start is not None
+            else 0.0
+        )
+        return self._completed_decode_wall_s + in_flight + self._manual_decode_s
+
+    def _shared_verify_wall_s_unlocked(self, now: float) -> float:
+        in_flight = (
+            max(0.0, now - self._verify_span_start)
+            if self._active_verify_ops > 0 and self._verify_span_start is not None
+            else 0.0
+        )
+        return self._completed_verify_wall_s + in_flight + self._manual_verify_s
+
+    def _shared_gpu_wall_s_unlocked(self, now: float) -> float:
+        in_flight = (
+            max(0.0, now - self._gpu_span_start)
+            if self._active_gpu_ops > 0 and self._gpu_span_start is not None
+            else 0.0
+        )
+        return self._completed_gpu_wall_s + in_flight + self._manual_gpu_s
+
+    def shared_gpu_wall_s(self) -> float:
+        """Return deduplicated shared-GPU wall-clock seconds billed toward ``gpu_usd``."""
+        with self._lock:
+            return self._shared_gpu_wall_s_unlocked(float(self._clock()))
 
     def elapsed_wall_s(self) -> float:
         return max(0.0, float(self._clock()) - self._start_time)
@@ -491,16 +541,18 @@ class BudgetTracker:
 
     def gpu_usd(self) -> float:
         with self._lock:
-            return self.spec.compute_gpu_usd(self.local_decode_s + self.verify_s)
+            now = float(self._clock())
+            return self.spec.compute_gpu_usd(self._shared_gpu_wall_s_unlocked(now))
 
     def total_usd(self) -> float:
         with self._lock:
+            now = float(self._clock())
             api = self.spec.compute_api_usd(
                 in_uncached=self.frontier_in_uncached_tokens,
                 in_cached=self.frontier_in_cached_tokens,
                 out_tokens=self.frontier_out_tokens,
             )
-            gpu = self.spec.compute_gpu_usd(self.local_decode_s + self.verify_s)
+            gpu = self.spec.compute_gpu_usd(self._shared_gpu_wall_s_unlocked(now))
             return api + gpu
 
     def profiles_remaining(self) -> int:
@@ -508,7 +560,8 @@ class BudgetTracker:
             return max(0, int(self.spec.profile_cap) - int(self.profiles_used))
 
     def _exhaustion_reason_unlocked(self) -> str | None:
-        elapsed = max(0.0, float(self._clock()) - self._start_time)
+        now = float(self._clock())
+        elapsed = max(0.0, now - self._start_time)
         if elapsed >= self.spec.wall_clock_cap_s:
             return "wall_clock_cap"
         api = self.spec.compute_api_usd(
@@ -516,7 +569,7 @@ class BudgetTracker:
             in_cached=self.frontier_in_cached_tokens,
             out_tokens=self.frontier_out_tokens,
         )
-        gpu = self.spec.compute_gpu_usd(self.local_decode_s + self.verify_s)
+        gpu = self.spec.compute_gpu_usd(self._shared_gpu_wall_s_unlocked(now))
         if (api + gpu) >= self.spec.usd_cap:
             return "usd_cap"
         if self.profiles_used >= self.spec.profile_cap:
@@ -542,10 +595,92 @@ class BudgetTracker:
             self.frontier_in_cached_tokens += max(0, int(in_cached))
             self.frontier_out_tokens += max(0, int(out_tokens))
 
-    def record_gpu_time(self, *, local_decode_s: float = 0.0, verify_s: float = 0.0) -> None:
+    @contextlib.contextmanager
+    def track_local_decode(self) -> Iterator[None]:
+        """Track a local-GPU decode call, deduplicating overlapping concurrent island spans."""
         with self._lock:
-            self.local_decode_s += max(0.0, float(local_decode_s))
-            self.verify_s += max(0.0, float(verify_s))
+            start = float(self._clock())
+            if self._active_gpu_ops == 0:
+                self._gpu_span_start = start
+            self._active_gpu_ops += 1
+            if self._active_gpu_ops > self.peak_concurrent_gpu_ops:
+                self.peak_concurrent_gpu_ops = self._active_gpu_ops
+            if self._active_decode_ops == 0:
+                self._decode_span_start = start
+            self._active_decode_ops += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                end = float(self._clock())
+                self.summed_island_decode_s += max(0.0, end - start)
+                self._active_decode_ops = max(0, self._active_decode_ops - 1)
+                if self._active_decode_ops == 0 and self._decode_span_start is not None:
+                    self._completed_decode_wall_s += max(0.0, end - self._decode_span_start)
+                    self._decode_span_start = None
+                self._active_gpu_ops = max(0, self._active_gpu_ops - 1)
+                if self._active_gpu_ops == 0 and self._gpu_span_start is not None:
+                    self._completed_gpu_wall_s += max(0.0, end - self._gpu_span_start)
+                    self._gpu_span_start = None
+                self.local_decode_s = self._shared_decode_wall_s_unlocked(end)
+
+    @contextlib.contextmanager
+    def track_verify(self) -> Iterator[None]:
+        """Track a local-GPU verification/profiling call, deduplicating overlapping GPU spans."""
+        with self._lock:
+            start = float(self._clock())
+            if self._active_gpu_ops == 0:
+                self._gpu_span_start = start
+            self._active_gpu_ops += 1
+            if self._active_gpu_ops > self.peak_concurrent_gpu_ops:
+                self.peak_concurrent_gpu_ops = self._active_gpu_ops
+            if self._active_verify_ops == 0:
+                self._verify_span_start = start
+            self._active_verify_ops += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                end = float(self._clock())
+                self.summed_verify_s += max(0.0, end - start)
+                self._active_verify_ops = max(0, self._active_verify_ops - 1)
+                if self._active_verify_ops == 0 and self._verify_span_start is not None:
+                    self._completed_verify_wall_s += max(0.0, end - self._verify_span_start)
+                    self._verify_span_start = None
+                self._active_gpu_ops = max(0, self._active_gpu_ops - 1)
+                if self._active_gpu_ops == 0 and self._gpu_span_start is not None:
+                    self._completed_gpu_wall_s += max(0.0, end - self._gpu_span_start)
+                    self._gpu_span_start = None
+                self.verify_s = self._shared_verify_wall_s_unlocked(end)
+
+    def record_gpu_time(
+        self,
+        *,
+        local_decode_s: float = 0.0,
+        verify_s: float = 0.0,
+        active_concurrent_islands: int | None = None,
+    ) -> None:
+        raw_decode = max(0.0, float(local_decode_s))
+        raw_verify = max(0.0, float(verify_s))
+        with self._lock:
+            self.summed_island_decode_s += raw_decode
+            self.summed_verify_s += raw_verify
+            if active_concurrent_islands is not None:
+                denom = max(1, int(active_concurrent_islands))
+                if denom > self.peak_concurrent_gpu_ops:
+                    self.peak_concurrent_gpu_ops = denom
+            elif self._active_gpu_ops > 0:
+                denom = self._active_gpu_ops + 1
+            else:
+                denom = 1
+            billed_decode = raw_decode / denom
+            billed_verify = raw_verify / denom
+            self._manual_decode_s += billed_decode
+            self._manual_verify_s += billed_verify
+            self._manual_gpu_s += billed_decode + billed_verify
+            now = float(self._clock())
+            self.local_decode_s = self._shared_decode_wall_s_unlocked(now)
+            self.verify_s = self._shared_verify_wall_s_unlocked(now)
 
     def record_architect_call(self) -> None:
         with self._lock:
@@ -569,13 +704,14 @@ class BudgetTracker:
         hbm_bytes_saved: int = 0,
     ) -> dict[str, Any]:
         with self._lock:
-            elapsed = max(0.0, float(self._clock()) - self._start_time)
+            now = float(self._clock())
+            elapsed = max(0.0, now - self._start_time)
             api = self.spec.compute_api_usd(
                 in_uncached=self.frontier_in_uncached_tokens,
                 in_cached=self.frontier_in_cached_tokens,
                 out_tokens=self.frontier_out_tokens,
             )
-            gpu = self.spec.compute_gpu_usd(self.local_decode_s + self.verify_s)
+            gpu = self.spec.compute_gpu_usd(self._shared_gpu_wall_s_unlocked(now))
             if passed and float(speedup) > self._best_speedup_so_far:
                 self._best_speedup_so_far = float(speedup)
             ev = {
@@ -595,13 +731,17 @@ class BudgetTracker:
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            elapsed = max(0.0, float(self._clock()) - self._start_time)
+            now = float(self._clock())
+            elapsed = max(0.0, now - self._start_time)
             api = self.spec.compute_api_usd(
                 in_uncached=self.frontier_in_uncached_tokens,
                 in_cached=self.frontier_in_cached_tokens,
                 out_tokens=self.frontier_out_tokens,
             )
-            gpu = self.spec.compute_gpu_usd(self.local_decode_s + self.verify_s)
+            shared_decode_s = self._shared_decode_wall_s_unlocked(now)
+            shared_verify_s = self._shared_verify_wall_s_unlocked(now)
+            shared_gpu_s = self._shared_gpu_wall_s_unlocked(now)
+            gpu = self.spec.compute_gpu_usd(shared_gpu_s)
             return {
                 "elapsed_wall_s": round(elapsed, 4),
                 "wall_clock_cap_s": self.spec.wall_clock_cap_s,
@@ -615,8 +755,12 @@ class BudgetTracker:
                 "frontier_in_uncached_tokens": int(self.frontier_in_uncached_tokens),
                 "frontier_in_cached_tokens": int(self.frontier_in_cached_tokens),
                 "frontier_out_tokens": int(self.frontier_out_tokens),
-                "local_decode_s": round(self.local_decode_s, 4),
-                "verify_s": round(self.verify_s, 4),
+                "local_decode_s": round(shared_decode_s, 4),
+                "summed_island_decode_s": round(self.summed_island_decode_s, 4),
+                "shared_gpu_wall_s": round(shared_gpu_s, 4),
+                "verify_s": round(shared_verify_s, 4),
+                "summed_verify_s": round(self.summed_verify_s, 4),
+                "peak_concurrent_gpu_ops": int(self.peak_concurrent_gpu_ops),
                 "exhaustion_reason": self._exhaustion_reason_unlocked(),
             }
 
@@ -1001,10 +1145,8 @@ def _wrap_verifier_with_budget_and_ledger(
                     f"<privileged_compiler_feedback>\nbudget_exhausted: {reason}\n</privileged_compiler_feedback>"
                 ),
             }
-        t0 = time.perf_counter()
-        res = dict(base_verifier_fn(payload))
-        verify_s = time.perf_counter() - t0
-        budget_tracker.record_gpu_time(verify_s=verify_s)
+        with budget_tracker.track_verify():
+            res = dict(base_verifier_fn(payload))
 
         tel = _extract_telemetry_from_ver(res)
         passed = bool(tel["ast_passed"] and tel["correctness_passed"])
@@ -1062,10 +1204,8 @@ def _wrap_request_turn_with_budget(
     ) -> TurnGeneration:
         if budget_tracker.is_exhausted():
             raise _BudgetExhaustedStop(budget_tracker.exhaustion_reason() or "budget_exhausted")
-        t0 = time.perf_counter()
-        gen = await request_turn(messages, config, effort)
-        elapsed = time.perf_counter() - t0
         if bill_as_frontier:
+            gen = await request_turn(messages, config, effort)
             if frontier_usage_hook is not None:
                 in_u, in_c, out_t = frontier_usage_hook(gen)
             else:
@@ -1073,7 +1213,8 @@ def _wrap_request_turn_with_budget(
                 in_u, in_c, out_t = est_in, 0, int(gen.tokens or 0)
             budget_tracker.record_frontier_usage(in_uncached=in_u, in_cached=in_c, out_tokens=out_t)
         else:
-            budget_tracker.record_gpu_time(local_decode_s=elapsed)
+            with budget_tracker.track_local_decode():
+                gen = await request_turn(messages, config, effort)
         return gen
 
     return _guarded

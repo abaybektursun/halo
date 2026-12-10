@@ -1,14 +1,6 @@
 """GPU-aware local subprocess sandbox with exclusive GPU slot pooling and external compiler caches.
 
-Subclasses :class:`LocalSubprocessSandbox` for CUDA/Triton workloads:
-  - Forces ``RLIMIT_AS`` off (``memory_limit_mb=0``, ``compile_memory_limit_mb=0``) so CUDA UVA never aborts.
-  - Defaults to generous wall-clock timeout (120 s) and 512 MiB ``RLIMIT_FSIZE``, relying on wall-clock timeout
-    + ``killpg`` instead of ``RLIMIT_CPU`` (avoiding multi-threaded ``ptxas``/``nvcc`` ``SIGXCPU`` kills) and
-    leaving ``RLIMIT_NPROC`` unset on shared non-root hosts.
-  - Passes through a strict GPU toolchain env allowlist with ``CUDA_VISIBLE_DEVICES`` pinned to an exclusively
-    acquired :class:`GpuSlotPool` slot.
-  - Places ``TRITON_CACHE_DIR``, ``TORCHINDUCTOR_CACHE_DIR``, and ``TORCH_EXTENSIONS_DIR`` in a per-session temp
-    directory outside ``workdir`` so workspace file listings and diffs stay clean, removing it on ``close()``.
+Owns :class:`GpuSlotPool`, :class:`GpuLocalSession`, and :class:`GpuLocalSubprocessSandbox` for CUDA/Triton workloads.
 """
 
 from __future__ import annotations

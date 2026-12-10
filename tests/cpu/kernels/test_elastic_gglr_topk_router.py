@@ -19,8 +19,8 @@ from halo.kernels.inkling2_topk_router import (
     eager_sigmoid_topk_renormalize,
     fused_elastic_gglr_topk_renormalize,
     fused_inv_l2_norm,
-    patch_elastic_gglr_router_class,
 )
+from halo.models.families.inkling2 import patch_elastic_gglr_router_class
 
 
 def _make_inputs(

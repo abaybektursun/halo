@@ -1339,11 +1339,8 @@ def build_stacked_elastic_tensors_from_router(router: Any) -> dict[str, torch.Te
     }
 
 
-def patch_elastic_gglr_router_class(router_cls: type) -> None:
-    """Upgrade ``ElasticGGLRTopKRouter`` in-place to use the 3-op fused Triton path when ``use_fused_triton=True``."""
-    if getattr(router_cls, "_w51c_fused_patched", False):
-        return
-
+def build_elastic_gglr_router_methods(router_cls: type) -> tuple[Any, Any, Any]:
+    """Build ``(patched_invalidate, patched_prepare, patched_forward)`` callables for ``ElasticGGLRTopKRouter``."""
     orig_prepare = router_cls.prepare_eval_cache
     orig_invalidate = router_cls.invalidate_eval_cache
     orig_forward = router_cls.forward
@@ -1417,7 +1414,4 @@ def patch_elastic_gglr_router_class(router_cls: type) -> None:
             return logits, weights, indices
         return orig_forward(self, hidden_states)
 
-    router_cls.invalidate_eval_cache = patched_invalidate
-    router_cls.prepare_eval_cache = patched_prepare
-    router_cls.forward = patched_forward
-    router_cls._w51c_fused_patched = True
+    return patched_invalidate, patched_prepare, patched_forward

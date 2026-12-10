@@ -72,6 +72,11 @@ from scripts.environments.inference.local_hf_generator import (
 logger = logging.getLogger(__name__)
 
 
+def _emit_eval_heartbeat(message: str) -> None:
+    """Emit a single-line unbuffered progress heartbeat so watchdogs distinguish live GPU work from hangs."""
+    print(f"[HEARTBEAT][eval_kernelforge] {message}", flush=True)
+
+
 def _load_jsonl(path: Path, limit: int = 0) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -746,6 +751,11 @@ def evaluate_predictions_offline(
                 "speedup_vs_compile": float(rb.get("speedup_vs_compile", 0.0)),
             }
             records.append(rec)
+            _emit_eval_heartbeat(
+                f"stage=offline episode={idx + 1}/{len(dataset_rows)} pid={pid} "
+                f"passed={rec['correctness_passed']} speedup={rec['speedup_vs_compile']:.3f}x "
+                f"elapsed_s={time.perf_counter() - t_start:.2f}s"
+            )
             if capture_store is not None:
                 prompt_str = prompt if isinstance(prompt, str) else json.dumps(prompt, ensure_ascii=False)
                 extracted = extract_python_source(code) or (code if code.strip() else None)
@@ -950,13 +960,19 @@ def evaluate_prescriber_coder_mode(
         prefix = build_prescriber_coder_prefix(raw_spec)
         prepared.append((idx, row, pid, parsed_spec, prefix))
 
-    def _batched_gen_with_raw(prompts: list[str]) -> tuple[list[str], list[tuple[str, str, str, dict[str, Any]]]]:
+    def _batched_gen_with_raw(
+        prompts: list[str],
+        *,
+        stage: str = "gen",
+    ) -> tuple[list[str], list[tuple[str, str, str, dict[str, Any]]]]:
         if not prompts:
             return [], []
         outs_all: list[str] = []
         raw_all: list[tuple[str, str, str, dict[str, Any]]] = []
         step = len(prompts) if batch_sz >= len(prompts) else batch_sz
-        for s in range(0, len(prompts), step):
+        total_prompts = len(prompts)
+        for s in range(0, total_prompts, step):
+            t_batch = time.perf_counter()
             sub_prompts = prompts[s : s + step]
             sub_outs = list(generate_fn(sub_prompts))
             last_recs = getattr(generate_fn, "last_batch_raw_records", None)
@@ -970,6 +986,11 @@ def evaluate_prescriber_coder_mode(
                     raw_item = raw_hist.get((p_txt, out_txt))
                 raw_all.append(_extract_raw_record_tuple(raw_item, out_txt, p_txt))
             outs_all.extend(sub_outs)
+            done_prompts = min(total_prompts, s + len(sub_prompts))
+            _emit_eval_heartbeat(
+                f"mode={mode} seed={seed} stage={stage} batch={done_prompts}/{total_prompts} "
+                f"batch_s={time.perf_counter() - t_batch:.2f}s elapsed_s={time.perf_counter() - t_eval_start:.2f}s"
+            )
         return outs_all, raw_all
 
     # Phase 1: Batch Prescriber calls (skipped in single_agent / num_plans=0).
@@ -979,7 +1000,7 @@ def evaluate_prescriber_coder_mode(
     if not direct_single_agent:
         pr_prompts = [format_prescriber_turn0_prompt(prefix, num_plans=k_port) for _, _, _, _, prefix in prepared]
         t_pg = time.perf_counter()
-        pr_replies, pr_raw_recs = _batched_gen_with_raw(pr_prompts)
+        pr_replies, pr_raw_recs = _batched_gen_with_raw(pr_prompts, stage="prescriber_t0")
         prescriber_gen_s += time.perf_counter() - t_pg
         for (idx, _, pid, parsed_spec, _), pr_prompt, pr_reply, pr_raw in zip(
             prepared, pr_prompts, pr_replies, pr_raw_recs, strict=True
@@ -1053,7 +1074,7 @@ def evaluate_prescriber_coder_mode(
         prompt_slices[idx] = (start_c, len(coder_prompts), mode)
 
     t_cg = time.perf_counter()
-    coder_replies, coder_raw_recs = _batched_gen_with_raw(coder_prompts)
+    coder_replies, coder_raw_recs = _batched_gen_with_raw(coder_prompts, stage="coder_t0")
     coder_gen_s += time.perf_counter() - t_cg
 
     ast_stub_retry_stats: dict[str, Any] | None = None
@@ -1066,7 +1087,7 @@ def evaluate_prescriber_coder_mode(
                 set_seed_fn(int(seed) + 1009)
             try:
                 t_r = time.perf_counter()
-                r_outs, r_raws = _batched_gen_with_raw(sub_prompts)
+                r_outs, r_raws = _batched_gen_with_raw(sub_prompts, stage="coder_t0_retry")
                 nonlocal coder_gen_s
                 coder_gen_s += time.perf_counter() - t_r
                 retry_raw_holder.append(r_raws)
@@ -1119,6 +1140,10 @@ def evaluate_prescriber_coder_mode(
             }
             fail_ver = {"ast_passed": False, "correctness_passed": False, "error": "prescriber_parse_failed"}
             records.append(fail_rec)
+            _emit_eval_heartbeat(
+                f"mode={mode} seed={seed} stage=verify_t0 episode={pos + 1}/{len(prepared)} pid={pid} "
+                f"passed=False speedup=0.000x elapsed_s={time.perf_counter() - t_eval_start:.2f}s"
+            )
             if capture_store is not None:
                 capture_store.record_kernel_candidate(
                     record_type="coder_candidate",
@@ -1203,6 +1228,12 @@ def evaluate_prescriber_coder_mode(
         zygote_eval_s += time.perf_counter() - t_zev
         best["eval_mode"] = tag_mode
         records.append(best)
+        _emit_eval_heartbeat(
+            f"mode={mode} seed={seed} stage=verify_t0 episode={pos + 1}/{len(prepared)} pid={pid} "
+            f"passed={bool(best.get('correctness_passed', False))} "
+            f"speedup={float(best.get('speedup_vs_compile', 0.0)):.3f}x "
+            f"elapsed_s={time.perf_counter() - t_eval_start:.2f}s"
+        )
         if capture_store is not None:
             for c_i, ((rec_i, ver_i, code_i, rep_tags_i), c_p, c_raw, c_slot) in enumerate(
                 zip(evals, c_prompts_i, c_raw_i, c_slots_i, strict=True)
@@ -1283,7 +1314,7 @@ def evaluate_prescriber_coder_mode(
                     for st, d0 in zip(repair_states, diags, strict=True)
                 ]
                 t_pg1 = time.perf_counter()
-                t1_pr_replies, t1_pr_raw_recs = _batched_gen_with_raw(t1_pr_prompts)
+                t1_pr_replies, t1_pr_raw_recs = _batched_gen_with_raw(t1_pr_prompts, stage="prescriber_t1")
                 prescriber_gen_s += time.perf_counter() - t_pg1
                 for k_i, (st, t1_pr_p, rep, pr1_raw, d0) in enumerate(
                     zip(repair_states, t1_pr_prompts, t1_pr_replies, t1_pr_raw_recs, diags, strict=True)
@@ -1326,10 +1357,13 @@ def evaluate_prescriber_coder_mode(
                 for st, pl1, d0 in zip(repair_states, t1_plans, diags, strict=True)
             ]
             t_cg1 = time.perf_counter()
-            t1_c_replies, t1_c_raw_recs = _batched_gen_with_raw(t1_c_prompts)
+            t1_c_replies, t1_c_raw_recs = _batched_gen_with_raw(t1_c_prompts, stage="coder_t1")
             coder_gen_s += time.perf_counter() - t_cg1
 
-            for st, c_p1, c_r1, c_raw1 in zip(repair_states, t1_c_prompts, t1_c_replies, t1_c_raw_recs, strict=True):
+            for r_pos, (st, c_p1, c_r1, c_raw1) in enumerate(
+                zip(repair_states, t1_c_prompts, t1_c_replies, t1_c_raw_recs, strict=True),
+                start=1,
+            ):
                 t1_ns = time.perf_counter_ns()
                 t_zev1 = time.perf_counter()
                 code_1 = extract_python_source(c_r1) or c_r1
@@ -1383,6 +1417,10 @@ def evaluate_prescriber_coder_mode(
                     st["best_code"] = code_1
                     st["best_prompt"] = c_p1
                     st["best_reply"] = c_r1
+                _emit_eval_heartbeat(
+                    f"mode={mode} seed={seed} stage=verify_t1 episode={r_pos}/{len(repair_states)} pid={st['pid']} "
+                    f"improved={did_improve} elapsed_s={time.perf_counter() - t_eval_start:.2f}s"
+                )
 
     if trajectories_out is not None:
         for st in best_state_by_pos:
@@ -2176,7 +2214,8 @@ def main() -> None:
                 for i, row in enumerate(dataset_rows)
             }
             sys_prompt = getattr(env, "system_prompt", None) or KERNELFORGE_SYSTEM_PROMPT
-            for seed in args.seeds:
+            for seed_idx, seed in enumerate(args.seeds, start=1):
+                t_seed = time.perf_counter()
                 results = asyncio.run(
                     collect_results(
                         env,
@@ -2330,6 +2369,11 @@ def main() -> None:
                 seed_summary["dual_ring1"] = summarize_dual_ring1(seed_records)
                 per_seed[seed] = seed_summary
                 seed_records_by_seed[int(seed)] = seed_records
+                _emit_eval_heartbeat(
+                    f"stage=endpoint_rollouts completed={seed_idx}/{len(args.seeds)} seed={seed} "
+                    f"episodes={len(seed_records)} seed_s={time.perf_counter() - t_seed:.2f}s "
+                    f"elapsed_s={time.perf_counter() - t_main_start:.2f}s"
+                )
 
                 if traj_path and all_endpoint_traj_results:
                     traj_meta = {

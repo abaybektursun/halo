@@ -16,7 +16,10 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.kernels.block_attn_residual import fused_block_attention_residual
 from halo.kernels.fused_glu import SoftcappedSwiGLUCombine, fused_glu_enabled
-from halo.kernels.inkling2_topk_router import fused_sigmoid_topk_renormalize
+from halo.kernels.inkling2_topk_router import (
+    build_elastic_gglr_router_methods,
+    fused_sigmoid_topk_renormalize,
+)
 from halo.kernels.message_gate import fused_dual_rmsnorm_cat, fused_message_gate_enabled, fused_tanh_gate_mix
 from halo.kernels.short_conv import fused_short_conv_enabled, triton_short_conv
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
@@ -831,3 +834,14 @@ def apply_inkling2_patches() -> None:
             and hybrid_sliding.get("sliding_attention") is masking_utils.create_causal_mask
         ):
             hybrid_sliding["sliding_attention"] = masking_utils.create_sliding_window_causal_mask
+
+
+def patch_elastic_gglr_router_class(router_cls: type) -> None:
+    """Upgrade ``ElasticGGLRTopKRouter`` in-place to use the 3-op fused Triton path when ``use_fused_triton=True``."""
+    if getattr(router_cls, "_w51c_fused_patched", False):
+        return
+    patched_invalidate, patched_prepare, patched_forward = build_elastic_gglr_router_methods(router_cls)
+    router_cls.invalidate_eval_cache = patched_invalidate
+    router_cls.prepare_eval_cache = patched_prepare
+    patch_layer_forward(router_cls, patched_forward)
+    router_cls._w51c_fused_patched = True

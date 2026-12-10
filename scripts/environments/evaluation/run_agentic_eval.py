@@ -120,6 +120,68 @@ def _load_inprocess_backend_cls() -> Any:
     return mod.InProcessInkling2ToolBackend
 
 
+def _should_fail_on_compile_fallback(args: argparse.Namespace) -> bool:
+    """Return True when compiled StaticCache decode fallback should fail fast instead of degrading to eager."""
+    if bool(getattr(args, "allow_uncompiled_fallback", False)):
+        return False
+    explicit = getattr(args, "fail_on_compile_fallback", None)
+    if explicit is not None:
+        return bool(explicit)
+    mode = str(getattr(args, "compile_decode_mode", "none") or "none").strip().lower()
+    return mode != "none"
+
+
+def _is_compile_fallback_error(exc: BaseException) -> bool:
+    """Return True if ``exc`` (or its cause) is a compile-fallback fail-fast error."""
+    cur: BaseException | None = exc
+    while cur is not None:
+        if type(cur).__name__ == "CompileFallbackError":
+            return True
+        cur = cur.__cause__
+    return False
+
+
+def _assert_no_compile_fallback(
+    serving_stats: Mapping[str, Any] | None,
+    *,
+    requested_mode: str,
+    fail_on_compile_fallback: bool,
+) -> None:
+    """Raise ``RuntimeError`` loudly if compiled decode fell back to uncompiled eager execution."""
+    if not fail_on_compile_fallback or not isinstance(serving_stats, Mapping):
+        return
+    fallbacks = int(serving_stats.get("compile_fallbacks", 0) or 0)
+    actual_mode = str(serving_stats.get("compile_decode_mode", "none") or "none").strip().lower()
+    req_mode = str(requested_mode or "none").strip().lower()
+    if fallbacks > 0 or (req_mode != "none" and actual_mode == "none"):
+        raise RuntimeError(
+            "Compiled decode fallback detected with fail-on-compile-fallback enabled "
+            f"(requested_mode={requested_mode!r}, actual_mode={actual_mode!r}, compile_fallbacks={fallbacks}). "
+            "Fix StaticCache/compile compatibility or pass --allow-uncompiled-fallback for debug/CPU runs."
+        )
+
+
+def _check_inprocess_compile_guard(inprocess_backend: Any | None, args: argparse.Namespace) -> None:
+    """Inspect live ``inprocess_backend.get_stats()`` and fail fast on any uncompiled decode fallback."""
+    if inprocess_backend is None or not _should_fail_on_compile_fallback(args):
+        return
+    get_stats = getattr(inprocess_backend, "get_stats", None)
+    if not callable(get_stats):
+        return
+    raw_stats = get_stats()
+    if isinstance(raw_stats, Mapping):
+        _assert_no_compile_fallback(
+            raw_stats,
+            requested_mode=str(getattr(args, "compile_decode_mode", "none") or "none"),
+            fail_on_compile_fallback=True,
+        )
+
+
+def _emit_heartbeat(message: str) -> None:
+    """Emit a single-line unbuffered progress heartbeat so external watchdogs detect liveness immediately."""
+    print(f"[HEARTBEAT][agentic_eval] {message}", flush=True)
+
+
 # ---------------------------------------------------------------------------
 # Pure stdlib math & statistics helpers
 # ---------------------------------------------------------------------------
@@ -592,7 +654,11 @@ def _wrap_request_turn_recorder(
     inner: Callable[[list[dict[str, Any]], RolloutConfig, EpisodeEffort], Awaitable[TurnGeneration]],
     turns_meta: list[dict[str, Any]],
     prompt_tokens_sideband: list[int] | None = None,
+    *,
+    heartbeat_label: str | None = None,
 ) -> Callable[[list[dict[str, Any]], RolloutConfig, EpisodeEffort], Awaitable[TurnGeneration]]:
+    ep_t0 = time.perf_counter()
+
     async def _recorded(
         messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort
     ) -> TurnGeneration:
@@ -613,6 +679,11 @@ def _wrap_request_turn_recorder(
                 "elapsed_s": elapsed_s,
             }
         )
+        if heartbeat_label:
+            _emit_heartbeat(
+                f"{heartbeat_label} turn={len(turns_meta)} tokens={int(gen.tokens or 0)} "
+                f"turn_s={elapsed_s:.2f}s ep_elapsed_s={time.perf_counter() - ep_t0:.2f}s"
+            )
         return gen
 
     return _recorded
@@ -624,7 +695,10 @@ def _wrap_lh_request_turn_recorder(
     prompt_tokens_sideband: list[int] | None = None,
     *,
     island_id: str = "single",
+    heartbeat_label: str | None = None,
 ) -> Callable[[list[dict[str, Any]], RolloutConfig, EpisodeEffort], Awaitable[TurnGeneration]]:
+    ep_t0 = time.perf_counter()
+
     async def _recorded(
         messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort
     ) -> TurnGeneration:
@@ -650,6 +724,11 @@ def _wrap_lh_request_turn_recorder(
                 "empty": not (gen.text or "").strip() and not (gen.tool_calls or ()),
             }
         )
+        if heartbeat_label:
+            _emit_heartbeat(
+                f"{heartbeat_label} island={island_id} turn={len(turns_meta)} tokens={int(gen.tokens or 0)} "
+                f"turn_s={elapsed_s:.2f}s ep_elapsed_s={time.perf_counter() - ep_t0:.2f}s"
+            )
         return gen
 
     return _recorded
@@ -1504,8 +1583,10 @@ async def _run_swe_track(
         reasoning_effort=reasoning_effort,
     )
     records: list[dict[str, Any]] = []
+    track_t0 = time.perf_counter()
+    total_tasks = len(tasks)
     try:
-        for task in tasks:
+        for task_idx, task in enumerate(tasks, start=1):
             task_id = str(_extract_swe_task_attr(task, "task_id", "id", default="swe_task"))
             bucket = str(_extract_swe_task_attr(task, "bucket", "category", default="swe"))
             prompt = _extract_swe_task_attr(task, "prompt", "user_prompt", default="")
@@ -1546,7 +1627,12 @@ async def _run_swe_track(
                     session_id=session_id,
                 )
 
-            recorded_req = _wrap_request_turn_recorder(raw_req, turns_meta, prompt_tokens_sideband)
+            recorded_req = _wrap_request_turn_recorder(
+                raw_req,
+                turns_meta,
+                prompt_tokens_sideband,
+                heartbeat_label=f"track=swe episode={task_idx}/{total_tasks} task={task_id}",
+            )
             t0 = time.perf_counter()
             played = await play_episode(
                 env,
@@ -1556,8 +1642,9 @@ async def _run_swe_track(
                 recorded_req,
                 rollout_config,
                 log_prefix=f"agentic_swe/{task_id}",
-                keep_lost=lambda _exc: True,
+                keep_lost=lambda exc: not _is_compile_fallback_error(exc),
             )
+            _check_inprocess_compile_guard(inprocess_backend, args)
             elapsed_s = time.perf_counter() - t0
             traj = played.trajectory
             info = traj.info or {}
@@ -1606,6 +1693,10 @@ async def _run_swe_track(
             }
             _append_jsonl_record(traj_path, record)
             records.append(record)
+            _emit_heartbeat(
+                f"track=swe completed={task_idx}/{total_tasks} task={task_id} passed={passed} "
+                f"turns={record['num_turns']} ep_s={elapsed_s:.2f}s elapsed_s={time.perf_counter() - track_t0:.2f}s"
+            )
             logger.info(
                 "[SWE] %s (%s): passed=%s reward=%.3f turns=%d tools=%d self_repaired=%s (%.2fs)",
                 task_id,
@@ -1712,8 +1803,10 @@ async def _run_kernelforge_track(
     )
 
     records: list[dict[str, Any]] = []
+    track_t0 = time.perf_counter()
+    total_tasks = len(tasks)
     try:
-        for task in tasks:
+        for task_idx, task in enumerate(tasks, start=1):
             task_id, bucket, family, prompt, context = _extract_kf_task_fields(task, args.target_arch)
             if reasoning_effort is not None:
                 context["reasoning_effort"] = reasoning_effort
@@ -1734,7 +1827,12 @@ async def _run_kernelforge_track(
                     session_id=session_id,
                 )
 
-            recorded_req = _wrap_request_turn_recorder(raw_req, turns_meta, prompt_tokens_sideband)
+            recorded_req = _wrap_request_turn_recorder(
+                raw_req,
+                turns_meta,
+                prompt_tokens_sideband,
+                heartbeat_label=f"track=kernelforge episode={task_idx}/{total_tasks} task={task_id}",
+            )
             t0 = time.perf_counter()
             played = await play_episode(
                 env,
@@ -1744,8 +1842,9 @@ async def _run_kernelforge_track(
                 recorded_req,
                 rollout_config,
                 log_prefix=f"agentic_kf/{task_id}",
-                keep_lost=lambda _exc: True,
+                keep_lost=lambda exc: not _is_compile_fallback_error(exc),
             )
+            _check_inprocess_compile_guard(inprocess_backend, args)
             elapsed_s = time.perf_counter() - t0
             traj = played.trajectory
             info = traj.info or {}
@@ -1790,6 +1889,11 @@ async def _run_kernelforge_track(
             }
             _append_jsonl_record(traj_path, record)
             records.append(record)
+            _emit_heartbeat(
+                f"track=kernelforge completed={task_idx}/{total_tasks} task={task_id} "
+                f"passed={record['passed']} speedup={record['submitted_speedup_vs_compile']:.3f}x "
+                f"turns={record['num_turns']} ep_s={elapsed_s:.2f}s elapsed_s={time.perf_counter() - track_t0:.2f}s"
+            )
             logger.info(
                 "[KF] %s (%s): passed=%s speedup=%.3fx best_prof=%s(%.3fx) turns=%d self_repaired=%s (%.2fs)",
                 task_id,
@@ -2030,7 +2134,9 @@ async def _run_kernelforge_lh_track(
         }
 
         records: list[dict[str, Any]] = []
-        for task in tasks:
+        track_t0 = time.perf_counter()
+        total_tasks = len(tasks)
+        for task_idx, task in enumerate(tasks, start=1):
             task_id = str(task.get("task_id") or task.get("id") or "kf_lh_task")
             family = str(task.get("family") or task.get("bucket") or "kernelforge_lh")
             bucket = str(task.get("bucket") or task.get("source_suite") or family)
@@ -2048,6 +2154,7 @@ async def _run_kernelforge_lh_track(
                 island_id: str,
                 island_idx: int,
                 *,
+                _task_idx: int = task_idx,
                 _task_id: str = task_id,
                 _turns_meta: list[dict[str, Any]] = turns_meta,
                 _prompt_tokens_sideband: list[int] = prompt_tokens_sideband,
@@ -2078,6 +2185,7 @@ async def _run_kernelforge_lh_track(
                     _turns_meta,
                     _prompt_tokens_sideband,
                     island_id=island_id,
+                    heartbeat_label=f"track=kernelforge_lh episode={_task_idx}/{total_tasks} task={_task_id}",
                 )
 
             t0 = time.perf_counter()
@@ -2128,6 +2236,7 @@ async def _run_kernelforge_lh_track(
                     env_kwargs=env_kwargs,
                 )
             elapsed_s = time.perf_counter() - t0
+            _check_inprocess_compile_guard(inprocess_backend, args)
 
             if (
                 inprocess_backend is not None
@@ -2208,6 +2317,11 @@ async def _run_kernelforge_lh_track(
             }
             _append_jsonl_record(traj_path, record)
             records.append(record)
+            _emit_heartbeat(
+                f"track=kernelforge_lh topology={ep_res.topology} completed={task_idx}/{total_tasks} "
+                f"task={task_id} passed={passed} best={best_spd:.3f}x turns={record['num_turns']} "
+                f"ep_s={elapsed_s:.2f}s elapsed_s={time.perf_counter() - track_t0:.2f}s"
+            )
             logger.info(
                 "[KF-LH:%s] %s (%s): passed=%s first=%.3fx best=%.3fx gain=%+.3fx auc=%.3f turns=%d (%.2fs)",
                 ep_res.topology,
@@ -2262,8 +2376,10 @@ async def _run_gpu_repo_track(
         include_architect_tool=True,
     )
     records: list[dict[str, Any]] = []
+    track_t0 = time.perf_counter()
+    total_tasks = len(tasks)
     try:
-        for task in tasks:
+        for task_idx, task in enumerate(tasks, start=1):
             context = dict(task.to_reset_context())
             if reasoning_effort is not None:
                 context["reasoning_effort"] = reasoning_effort
@@ -2284,7 +2400,12 @@ async def _run_gpu_repo_track(
                     session_id=session_id,
                 )
 
-            recorded_req = _wrap_request_turn_recorder(raw_req, turns_meta, prompt_tokens_sideband)
+            recorded_req = _wrap_request_turn_recorder(
+                raw_req,
+                turns_meta,
+                prompt_tokens_sideband,
+                heartbeat_label=f"track=gpu_repo episode={task_idx}/{total_tasks} task={task.task_id}",
+            )
             t0 = time.perf_counter()
             played = await play_episode(
                 env,
@@ -2294,8 +2415,9 @@ async def _run_gpu_repo_track(
                 recorded_req,
                 rollout_config,
                 log_prefix=f"agentic_gpu_repo/{task.task_id}",
-                keep_lost=lambda _exc: True,
+                keep_lost=lambda exc: not _is_compile_fallback_error(exc),
             )
+            _check_inprocess_compile_guard(inprocess_backend, args)
             elapsed_s = time.perf_counter() - t0
             if (
                 inprocess_backend is not None
@@ -2365,6 +2487,11 @@ async def _run_gpu_repo_track(
             }
             _append_jsonl_record(traj_path, record)
             records.append(record)
+            _emit_heartbeat(
+                f"track=gpu_repo completed={task_idx}/{total_tasks} task={task.task_id} "
+                f"passed={passed} turns={record['num_turns']} ep_s={elapsed_s:.2f}s "
+                f"elapsed_s={time.perf_counter() - track_t0:.2f}s"
+            )
             logger.info(
                 "[GPU-REPO] %s (%s): passed=%s tier0=%s tier1=%s tier2=%s antimemo=%s turns=%d (%.2fs)",
                 task.task_id,
@@ -3243,6 +3370,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="none",
         help="Optional torch.compile StaticCache decode mode on CUDA (default: none).",
     )
+    parser.add_argument(
+        "--fail-on-compile-fallback",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Fail fast if compiled StaticCache decode falls back to uncompiled eager decode. "
+            "Defaults to True whenever --compile-decode-mode != 'none' unless --allow-uncompiled-fallback is passed."
+        ),
+    )
+    parser.add_argument(
+        "--allow-uncompiled-fallback",
+        action="store_true",
+        default=False,
+        help="Explicitly allow uncompiled eager fallback when --compile-decode-mode != 'none' (debug/CPU only).",
+    )
     parser.add_argument("--max-cache-len", type=int, default=8192)
     parser.add_argument("--max-batch-size", type=int, default=1)
     parser.add_argument("--batch-wait-ms", type=float, default=25.0)
@@ -3483,24 +3625,32 @@ async def run_agentic_eval_async(args: argparse.Namespace) -> dict[str, Any]:
     inprocess_backend: Any | None = None
     openai_client: Any | None = None
     serving_stats: dict[str, Any] | None = None
+    fail_on_compile_fallback = _should_fail_on_compile_fallback(args)
 
     try:
         if args.backend == "inprocess":
             backend_cls = _load_inprocess_backend_cls()
-            inprocess_backend = backend_cls(
-                args.model_id,
-                revision=args.model_revision,
-                adapter_path=args.adapter_path,
-                merge_adapter=not args.no_merge_adapter,
-                fast_decode=args.fast_decode,
-                device=args.device,
-                compile_decode_mode=args.compile_decode_mode,
-                max_cache_len=int(args.max_cache_len),
-                max_batch_size=int(args.max_batch_size),
-                batch_wait_ms=float(args.batch_wait_ms),
-                enable_prefix_cache=bool(args.enable_prefix_cache),
-                think_cap_tokens=args.think_cap_tokens,
-            )
+            backend_kwargs: dict[str, Any] = {
+                "revision": args.model_revision,
+                "adapter_path": args.adapter_path,
+                "merge_adapter": not args.no_merge_adapter,
+                "fast_decode": args.fast_decode,
+                "device": args.device,
+                "compile_decode_mode": args.compile_decode_mode,
+                "max_cache_len": int(args.max_cache_len),
+                "max_batch_size": int(args.max_batch_size),
+                "batch_wait_ms": float(args.batch_wait_ms),
+                "enable_prefix_cache": bool(args.enable_prefix_cache),
+                "think_cap_tokens": args.think_cap_tokens,
+            }
+            try:
+                init_sig = inspect.signature(backend_cls.__init__)
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in init_sig.parameters.values())
+                if has_var_kw or "fail_on_compile_fallback" in init_sig.parameters:
+                    backend_kwargs["fail_on_compile_fallback"] = fail_on_compile_fallback
+            except (TypeError, ValueError):
+                backend_kwargs["fail_on_compile_fallback"] = fail_on_compile_fallback
+            inprocess_backend = backend_cls(args.model_id, **backend_kwargs)
         elif args.backend == "openai":
             api_key = args.api_key or os.environ.get("OPENAI_API_KEY") or "EMPTY"
             openai_client = build_openai_client(base_url=args.base_url, api_key_override=api_key)
@@ -3560,6 +3710,11 @@ async def run_agentic_eval_async(args: argparse.Namespace) -> dict[str, Any]:
                 raw_stats = inprocess_backend.get_stats()
                 if isinstance(raw_stats, Mapping):
                     serving_stats = dict(raw_stats)
+        _assert_no_compile_fallback(
+            serving_stats,
+            requested_mode=str(args.compile_decode_mode),
+            fail_on_compile_fallback=fail_on_compile_fallback,
+        )
     finally:
         if openai_client is not None:
             with contextlib.suppress(Exception):
@@ -3577,6 +3732,8 @@ async def run_agentic_eval_async(args: argparse.Namespace) -> dict[str, Any]:
         "merge_adapter": not args.no_merge_adapter,
         "fast_decode": args.fast_decode,
         "compile_decode_mode": args.compile_decode_mode,
+        "fail_on_compile_fallback": fail_on_compile_fallback,
+        "allow_uncompiled_fallback": bool(getattr(args, "allow_uncompiled_fallback", False)),
         "max_cache_len": int(args.max_cache_len),
         "max_batch_size": int(args.max_batch_size),
         "batch_wait_ms": float(args.batch_wait_ms),
