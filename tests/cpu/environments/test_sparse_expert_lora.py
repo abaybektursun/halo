@@ -370,5 +370,158 @@ def test_train_sparse_expert_lora_cli_and_loss_helpers(tmp_path: Path) -> None:
     assert g_coeff < 0.0
 
 
+def test_online_rollout_jsonl_persistence_default_override_and_atomic_steps(tmp_path: Path) -> None:
+    out_dir = tmp_path / "run_out"
+    args_default = train_sparse_expert_lora.build_arg_parser().parse_args(
+        [
+            "--target-experts-json",
+            "targets.json",
+            "--dataset-path",
+            str(tmp_path),
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert args_default.save_rollouts_jsonl is None
+    assert train_sparse_expert_lora.resolve_rollouts_jsonl_path(out_dir, args_default.save_rollouts_jsonl) == (
+        out_dir / "online_rollouts.jsonl"
+    )
+
+    custom_path = tmp_path / "custom" / "my_rollouts.jsonl"
+    args_custom = train_sparse_expert_lora.build_arg_parser().parse_args(
+        [
+            "--target-experts-json",
+            "targets.json",
+            "--dataset-path",
+            str(tmp_path),
+            "--output-dir",
+            str(out_dir),
+            "--save-rollouts-jsonl",
+            str(custom_path),
+        ]
+    )
+    assert args_custom.save_rollouts_jsonl == str(custom_path)
+    assert (
+        train_sparse_expert_lora.resolve_rollouts_jsonl_path(out_dir, args_custom.save_rollouts_jsonl) == custom_path
+    )
+
+    # Verify atomic per-step appending to default <output_dir>/online_rollouts.jsonl
+    writer = train_sparse_expert_lora.OnlineRolloutPersistenceWriter(out_dir)
+    assert writer.path == out_dir / "online_rollouts.jsonl"
+    assert writer.append_step_rollouts(0, []) == 0
+    assert not writer.path.exists()
+
+    n_step0 = writer.append_step_rollouts(
+        0,
+        [
+            {
+                "prompt_id": "dag_dual_proj_swiglu_epilogue_s204005",
+                "code": "class ModelNew(nn.Module): pass",
+                "correctness": True,
+                "spills": 0,
+                "speedup": 1.42,
+                "reward": 1.85,
+            },
+            {
+                "problem_id": "oom_train_d1_jsd_b20_s730001",
+                "candidate_code": "@triton.jit\ndef _k(): pass",
+                "passed_parity": False,
+                "n_spills": 2,
+                "speedup_vs_compile": 0.0,
+                "reward": -0.5,
+            },
+        ],
+    )
+    assert n_step0 == 2
+    assert writer.total_persisted == 2
+    assert writer.steps_persisted == 1
+
+    n_step1 = writer.append_step_rollouts(
+        1,
+        [
+            {
+                "target_id": "halotrain_mhc_sinkhorn_knopp",
+                "extracted_code": "class ModelNew(nn.Module):\n    def forward(self, x): return x",
+                "correctness_passed": True,
+                "n_spills": 0,
+                "speedup_vs_compile": 2.15,
+                "reward": 2.40,
+            }
+        ],
+    )
+    assert n_step1 == 1
+    assert writer.total_persisted == 3
+    assert writer.steps_persisted == 2
+
+    rows = [json.loads(line) for line in writer.path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 3
+    for row in rows:
+        for required_key in ("prompt_id", "code", "correctness", "spills", "speedup", "reward", "step"):
+            assert required_key in row
+    assert rows[0]["prompt_id"] == "dag_dual_proj_swiglu_epilogue_s204005"
+    assert rows[0]["correctness"] is True and rows[0]["spills"] == 0 and rows[0]["speedup"] == pytest.approx(1.42)
+    assert rows[0]["reward"] == pytest.approx(1.85) and rows[0]["step"] == 0
+    assert rows[1]["prompt_id"] == "oom_train_d1_jsd_b20_s730001"
+    assert rows[1]["correctness"] is False and rows[1]["spills"] == 2 and rows[1]["step"] == 0
+    assert rows[2]["prompt_id"] == "halotrain_mhc_sinkhorn_knopp"
+    assert rows[2]["correctness"] is True and rows[2]["speedup"] == pytest.approx(2.15) and rows[2]["step"] == 1
+    # No leftover temporary files after atomic replace.
+    assert [p.name for p in out_dir.iterdir() if ".tmp." in p.name] == []
+
+    # Also verify kernelforge_sdpg_bakeoff CLI + flush_pretrain_rollout_telemetry persists online_rollouts.jsonl
+    from scripts.environments.preparation import kernelforge_sdpg_bakeoff  # noqa: PLC0415
+
+    bake_out = tmp_path / "bakeoff_out"
+    bake_args = kernelforge_sdpg_bakeoff.parse_args(
+        [
+            "--train_dataset",
+            "dummy.jsonl",
+            "--num_plans",
+            "3",
+            "--output_dir",
+            str(bake_out),
+            "--save-rollouts-jsonl",
+            str(custom_path),
+        ]
+    )
+    assert bake_args.save_rollouts_jsonl == str(custom_path)
+    kernelforge_sdpg_bakeoff.flush_pretrain_rollout_telemetry(
+        bake_out,
+        round_idx=3,
+        round_rows=[
+            {
+                "problem_id": "p1",
+                "candidate_code": "code1",
+                "passed_parity": True,
+                "n_spills": 0,
+                "speedup_vs_compile": 1.3,
+                "reward": 1.2,
+            }
+        ],
+        all_trajectories=[
+            {
+                "problem_id": "p1",
+                "candidate_code": "code1",
+                "passed_parity": True,
+                "n_spills": 0,
+                "speedup_vs_compile": 1.3,
+                "reward": 1.2,
+            }
+        ],
+        r_stats={"pass_rate": 1.0},
+        round_tok_eff={},
+        save_rollouts_jsonl=custom_path,
+    )
+    persisted = [json.loads(line) for line in custom_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(persisted) == 1
+    assert persisted[0]["prompt_id"] == "p1"
+    assert persisted[0]["code"] == "code1"
+    assert persisted[0]["correctness"] is True
+    assert persisted[0]["spills"] == 0
+    assert persisted[0]["speedup"] == pytest.approx(1.3)
+    assert persisted[0]["reward"] == pytest.approx(1.2)
+    assert persisted[0]["step"] == 3
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

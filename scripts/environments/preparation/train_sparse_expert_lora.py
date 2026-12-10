@@ -31,7 +31,7 @@ import re
 import sys
 import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -56,9 +56,98 @@ from halo.environments.tasks.kernelforge.sparse_expert_lora import (
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_ONLINE_ROLLOUTS_FILENAME = "online_rollouts.jsonl"
+
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def resolve_rollouts_jsonl_path(
+    output_dir: str | Path,
+    save_rollouts_jsonl: str | Path | None = None,
+) -> Path:
+    """Resolve the online rollout persistence JSONL path (defaults to ``<output_dir>/online_rollouts.jsonl``)."""
+    if save_rollouts_jsonl is not None and str(save_rollouts_jsonl).strip():
+        return Path(save_rollouts_jsonl)
+    return Path(output_dir) / DEFAULT_ONLINE_ROLLOUTS_FILENAME
+
+
+def normalize_verified_rollout_record(
+    rollout: Mapping[str, Any],
+    *,
+    step: int,
+) -> dict[str, Any]:
+    """Normalize a verified online rollout dict into the mandatory persistent JSONL record schema."""
+    rec = dict(rollout)
+    prompt_id = str(rec.get("prompt_id") or rec.get("problem_id") or rec.get("target_id") or rec.get("id") or "")
+    code = str(rec.get("code") or rec.get("candidate_code") or rec.get("extracted_code") or "")
+    raw_correct = rec.get(
+        "correctness",
+        rec.get(
+            "correctness_passed",
+            rec.get("passed_parity", rec.get("passed", False)),
+        ),
+    )
+    raw_spills = rec.get("spills", rec.get("n_spills", 0))
+    raw_speedup = rec.get("speedup", rec.get("speedup_vs_compile", 0.0))
+    raw_reward = rec.get("reward", 0.0)
+    raw_step = rec.get("step", step)
+
+    rec["prompt_id"] = prompt_id
+    rec["code"] = code
+    rec["correctness"] = bool(raw_correct)
+    rec["spills"] = int(raw_spills or 0)
+    rec["speedup"] = float(raw_speedup or 0.0)
+    rec["reward"] = float(raw_reward or 0.0)
+    rec["step"] = int(step if raw_step is None else raw_step)
+    return rec
+
+
+class OnlineRolloutPersistenceWriter:
+    """Atomic per-step JSONL writer ensuring zero verified online RLVR rollouts are lost across steps."""
+
+    def __init__(
+        self,
+        output_dir: str | Path,
+        save_rollouts_jsonl: str | Path | None = None,
+    ) -> None:
+        self.path: Path = resolve_rollouts_jsonl_path(output_dir, save_rollouts_jsonl)
+        self.total_persisted: int = 0
+        self.steps_persisted: int = 0
+
+    def append_step_rollouts(
+        self,
+        step: int,
+        rollouts: Sequence[Mapping[str, Any]],
+    ) -> int:
+        """Atomically append all verified rollouts for ``step`` via temp-file + fsync + ``os.replace``."""
+        if not rollouts:
+            return 0
+        normalized = [normalize_verified_rollout_record(r, step=step) for r in rollouts]
+        new_payload = "".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in normalized).encode("utf-8")
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        existing = self.path.read_bytes() if self.path.is_file() else b""
+        if existing and not existing.endswith(b"\n"):
+            existing += b"\n"
+
+        tmp_path = self.path.with_name(f".{self.path.name}.tmp.{os.getpid()}.{int(step)}")
+        try:
+            with tmp_path.open("wb") as fh:
+                fh.write(existing)
+                fh.write(new_payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, self.path)
+        except BaseException:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+        self.total_persisted += len(normalized)
+        self.steps_persisted += 1
+        return len(normalized)
 
 
 def compute_eaft_weights(
@@ -213,6 +302,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sst-train-jsonl", "--sst_train_jsonl", dest="sst_train_jsonl", default=None)
     parser.add_argument("--sst-val-jsonl", "--sst_val_jsonl", dest="sst_val_jsonl", default=None)
     parser.add_argument("--output-dir", "--output_dir", "--out_dir", dest="output_dir", required=True)
+    parser.add_argument(
+        "--save-rollouts-jsonl",
+        "--save_rollouts_jsonl",
+        dest="save_rollouts_jsonl",
+        default=None,
+        help=(
+            "Path to JSONL file for atomic per-step persistence of verified online rollouts "
+            "(defaults to <output_dir>/online_rollouts.jsonl whenever online rollouts run)."
+        ),
+    )
     parser.add_argument("--rank", type=int, default=16)
     parser.add_argument("--lora-alpha", "--lora_alpha", "--alpha", dest="lora_alpha", type=float, default=32.0)
     parser.add_argument("--lr", type=float, default=1.5e-4)
@@ -330,7 +429,11 @@ def _apply_looped_core_m8_fast_inplace(
     return down_proj_mods
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    online_rollout_callback: Callable[[int, int], Sequence[Mapping[str, Any]]] | None = None,
+) -> int:
     args = build_arg_parser().parse_args(argv)
     logging.basicConfig(
         level=logging.INFO,
@@ -352,6 +455,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ckpt_dir = out_dir / "checkpoint_sparse_expert_lora"
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+    rollout_persister = OnlineRolloutPersistenceWriter(out_dir, args.save_rollouts_jsonl)
 
     raw_target_spec = json.loads(Path(args.target_experts_json).read_text(encoding="utf-8"))
     raw_target_spec["rank"] = args.rank
@@ -795,6 +899,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
                 is_step = ((micro_i + 1) % max(1, args.grad_accum) == 0) or (micro_i == steps_per_epoch - 1)
                 if is_step:
+                    if online_rollout_callback is not None:
+                        step_rollouts = online_rollout_callback(global_opt_step, epoch)
+                        if step_rollouts:
+                            rollout_persister.append_step_rollouts(global_opt_step, step_rollouts)
                     _project_grads_kfac()
                     torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
                     cur_lr = _get_lr(global_opt_step)
@@ -852,6 +960,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "drift_audit": drift_audit,
         "epoch_telemetry": epoch_telemetry,
         "checkpoint_dir": str(ckpt_dir),
+        "save_rollouts_jsonl": str(rollout_persister.path),
+        "online_rollouts_persisted": rollout_persister.total_persisted,
+        "online_rollout_steps_persisted": rollout_persister.steps_persisted,
         "total_train_wall_s": round(time.monotonic() - t_all0, 2),
     }
     (out_dir / "sparse_expert_train_telemetry.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

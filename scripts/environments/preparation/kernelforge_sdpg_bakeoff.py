@@ -4556,6 +4556,22 @@ def _summarize_prescriber_lengths(records: list[tuple[int, int, bool, bool]]) ->
     }
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text to ``path`` via sibling temp file + fsync + ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        with tmp_path.open("wb") as fh:
+            fh.write(text.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def flush_pretrain_rollout_telemetry(
     out_dir: Path,
     round_idx: int,
@@ -4565,17 +4581,46 @@ def flush_pretrain_rollout_telemetry(
     r_stats: dict[str, Any],
     round_tok_eff: dict[str, Any],
     encoded_rows: int | None = None,
+    save_rollouts_jsonl: str | Path | None = None,
 ) -> Path:
     """Flush round rows, cumulative trajectories, and pre-train rollout summary BEFORE ``trainer.train()``."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / f"round_{round_idx}_train.jsonl").write_text(
+    _atomic_write_text(
+        out_dir / f"round_{round_idx}_train.jsonl",
         "\n".join(json.dumps(x, ensure_ascii=False) for x in round_rows) + ("\n" if round_rows else ""),
-        encoding="utf-8",
     )
-    (out_dir / "all_train_trajectories.jsonl").write_text(
+    _atomic_write_text(
+        out_dir / "all_train_trajectories.jsonl",
         "\n".join(json.dumps(x, ensure_ascii=False) for x in all_trajectories) + ("\n" if all_trajectories else ""),
-        encoding="utf-8",
     )
+    rollouts_path = (
+        Path(save_rollouts_jsonl)
+        if (save_rollouts_jsonl is not None and str(save_rollouts_jsonl).strip())
+        else (out_dir / "online_rollouts.jsonl")
+    )
+    if all_trajectories:
+        normalized_rollouts: list[dict[str, Any]] = []
+        for row in all_trajectories:
+            rec = dict(row)
+            rec["prompt_id"] = str(
+                rec.get("prompt_id") or rec.get("problem_id") or rec.get("target_id") or rec.get("id") or ""
+            )
+            rec["code"] = str(rec.get("code") or rec.get("candidate_code") or rec.get("extracted_code") or "")
+            rec["correctness"] = bool(
+                rec.get(
+                    "correctness",
+                    rec.get("correctness_passed", rec.get("passed_parity", rec.get("passed", False))),
+                )
+            )
+            rec["spills"] = int(rec.get("spills", rec.get("n_spills", 0)) or 0)
+            rec["speedup"] = float(rec.get("speedup", rec.get("speedup_vs_compile", 0.0)) or 0.0)
+            rec["reward"] = float(rec.get("reward", 0.0) or 0.0)
+            rec["step"] = int(rec.get("step", rec.get("round", round_idx)) or 0)
+            normalized_rollouts.append(rec)
+        _atomic_write_text(
+            rollouts_path,
+            "\n".join(json.dumps(x, ensure_ascii=False) for x in normalized_rollouts) + "\n",
+        )
     payload: dict[str, Any] = {
         **r_stats,
         "round": int(round_idx),
@@ -4584,6 +4629,7 @@ def flush_pretrain_rollout_telemetry(
         "prescriber_parse_rate": r_stats.get("prescriber_parse_rate", 0.0),
         "per_slot_coder_pass_rates": r_stats.get("per_slot_coder_pass_rates", {}),
         "prescriber_output_length_stats": r_stats.get("prescriber_output_length_stats", {}),
+        "save_rollouts_jsonl": str(rollouts_path),
     }
     if encoded_rows is not None:
         payload["encoded_rows"] = int(encoded_rows)
@@ -5404,6 +5450,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional harvested Mode A (Seed-to-Speed) seed bank JSONL for V7.0-MVP mixed Mode A + Mode C training.",
     )
     p.add_argument(
+        "--save-rollouts-jsonl",
+        "--save_rollouts_jsonl",
+        dest="save_rollouts_jsonl",
+        default=None,
+        help="Path to JSONL file for atomic per-round persistence of verified online rollouts (defaults to <output_dir>/online_rollouts.jsonl).",
+    )
+    p.add_argument(
         "--mode_a_ratio",
         type=float,
         default=0.65,
@@ -6073,6 +6126,7 @@ def main() -> None:
                 all_trajectories=all_trajectories,
                 r_stats=r_stats,
                 round_tok_eff=round_tok_eff,
+                save_rollouts_jsonl=args.save_rollouts_jsonl,
             )
 
             skipped_update = False
@@ -6096,6 +6150,7 @@ def main() -> None:
                 r_stats=r_stats,
                 round_tok_eff=round_tok_eff,
                 encoded_rows=encoded_rows_cnt,
+                save_rollouts_jsonl=args.save_rollouts_jsonl,
             )
             logger.info(
                 "Round %d pre-train rollout telemetry flushed to %s (encoded_rows=%d): %s",
