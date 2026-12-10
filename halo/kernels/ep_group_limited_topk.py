@@ -9,7 +9,7 @@ from functools import lru_cache
 import torch
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag
+from halo.kernels.fused_profile import fused_kernel_enabled
 
 try:
     import triton
@@ -27,7 +27,7 @@ _MAX_EXPERTS = 512
 
 def fused_ep_group_limited_topk_enabled() -> bool:
     """Return whether the fused Triton EP group-limited top-k router kernel is enabled (opt-in)."""
-    return env_flag("HALO_FUSED_EP_GROUP_LIMITED_TOPK", False)
+    return fused_kernel_enabled("HALO_FUSED_EP_GROUP_LIMITED_TOPK", False)
 
 
 def _next_pow2(n: int) -> int:

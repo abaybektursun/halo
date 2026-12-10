@@ -8,7 +8,7 @@ import math
 import torch
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag
+from halo.kernels.fused_profile import fused_kernel_enabled
 
 try:
     import triton
@@ -26,7 +26,7 @@ _MAX_EXPERTS = 512
 
 def fused_cohere2_topk_sigmoid_router_enabled() -> bool:
     """Return whether the fused Triton Cohere2 top-k sigmoid router kernel is enabled (opt-in)."""
-    return env_flag("HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", False)
+    return fused_kernel_enabled("HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", False)
 
 
 def _next_pow2(n: int) -> int:

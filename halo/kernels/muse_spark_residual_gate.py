@@ -9,7 +9,7 @@ import math
 import torch
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag
+from halo.kernels.fused_profile import fused_kernel_enabled
 
 try:
     import triton
@@ -27,7 +27,7 @@ _FWD_ROWS = 16
 
 def fused_muse_spark_residual_gate_enabled() -> bool:
     """Return whether the fused Triton Muse Spark residual gate kernel is enabled (opt-in)."""
-    return env_flag("HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE", False)
+    return fused_kernel_enabled("HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE", False)
 
 
 def eager_muse_spark_residual_gate(

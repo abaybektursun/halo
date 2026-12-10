@@ -53,6 +53,12 @@ from halo.environments.tasks.kernelforge.sparse_expert_lora import (
     tensor_sha256,
     verify_non_target_expert_hashes,
 )
+from halo.kernels.distillation_divergences import (
+    fused_forward_kl_vocab_sum,
+    fused_generalized_jsd_vocab_sum,
+    fused_reverse_kl_vocab_sum,
+)
+from halo.kernels.logprobs import logit_chunk_rows, selective_logprobs
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +154,138 @@ class OnlineRolloutPersistenceWriter:
         self.total_persisted += len(normalized)
         self.steps_persisted += 1
         return len(normalized)
+
+
+def compute_target_logprobs(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    use_chunked: bool = True,
+) -> torch.Tensor:
+    """Compute exact fp32 next-token target log-probs via chunked ``selective_logprobs`` (with eager fallback).
+
+    Eliminates materializing a full ``[T, V]`` fp32 ``log_softmax`` plane (e.g. ``V = 200,058``) for backward.
+    Accepts ``[T, V]`` + ``[T]`` or ``[B, T, V]`` + ``[B, T]``.
+    """
+    squeeze_batch = logits.dim() == 2
+    logits_3d = logits.unsqueeze(0) if squeeze_batch else logits
+    targets_2d = targets.unsqueeze(0) if squeeze_batch else targets
+    if use_chunked:
+        try:
+            lp = selective_logprobs(logits_3d, targets_2d)
+            return lp.squeeze(0) if squeeze_batch else lp
+        except Exception as exc:
+            logger.warning(
+                "Chunked selective_logprobs failed (%s: %s); falling back to eager log_softmax.",
+                type(exc).__name__,
+                exc,
+            )
+    lp_eager = F.log_softmax(logits_3d.float(), dim=-1).gather(-1, targets_2d.unsqueeze(-1)).squeeze(-1)
+    return lp_eager.squeeze(0) if squeeze_batch else lp_eager
+
+
+@torch.no_grad()
+def compute_target_logprobs_and_entropy(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    use_chunked: bool = True,
+    chunk_rows: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute exact fp32 target log-probs and token Shannon entropy in row chunks without a full ``[T, V]`` fp32 copy."""
+    if logits.dim() != 2 or targets.dim() != 1 or logits.shape[0] != targets.shape[0]:
+        raise ValueError(
+            f"Expected 2D logits [T, V] and 1D targets [T], got logits={tuple(logits.shape)}, targets={tuple(targets.shape)}"
+        )
+    seq_len, vocab = logits.shape
+    if seq_len == 0:
+        empty = torch.empty(0, dtype=torch.float32, device=logits.device)
+        return empty, empty
+    if not use_chunked:
+        log_probs = F.log_softmax(logits.float(), dim=-1)
+        ref_lp = log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+        ent = -(log_probs.exp() * log_probs).sum(dim=-1)
+        return ref_lp, ent
+
+    rows_per_chunk = max(1, int(chunk_rows) if chunk_rows is not None else min(256, logit_chunk_rows(vocab)))
+    lp_parts: list[torch.Tensor] = []
+    ent_parts: list[torch.Tensor] = []
+    for start in range(0, seq_len, rows_per_chunk):
+        end = min(seq_len, start + rows_per_chunk)
+        chunk_lp = F.log_softmax(logits[start:end].float(), dim=-1)
+        chunk_tgt = targets[start:end]
+        lp_parts.append(chunk_lp.gather(-1, chunk_tgt.unsqueeze(-1)).squeeze(-1))
+        ent_parts.append(-(chunk_lp.exp() * chunk_lp).sum(dim=-1))
+    return torch.cat(lp_parts, dim=0), torch.cat(ent_parts, dim=0)
+
+
+def compute_vocab_kl_divergence(
+    student_logits: torch.Tensor,
+    *,
+    teacher_logits: torch.Tensor | None = None,
+    ref_logprobs: torch.Tensor | None = None,
+    targets: torch.Tensor | None = None,
+    mode: str = "k3",
+    temperature: float = 1.0,
+    jsd_beta: float = 0.5,
+    use_fused: bool = True,
+) -> torch.Tensor:
+    """Compute scalar KL/divergence using Halo's promoted fused ``distillation_divergences`` or chunked log-probs.
+
+    Modes:
+    - ``"k3"``: exact token-level K3 KL ``mean(exp(clamp(ref_lp - lp)) - 1 - clamp(ref_lp - lp))`` using chunked
+      ``selective_logprobs`` (no full ``[T, V]`` fp32 allocation).
+    - ``"reverse_kl"`` / ``"forward_kl"`` / ``"jsd"``: full-vocab distillation divergence against ``teacher_logits``,
+      routed through ``halo.kernels.distillation_divergences`` when ``use_fused=True`` (with exact eager fallback).
+    """
+    norm_mode = str(mode).strip().lower()
+    if norm_mode == "k3":
+        if ref_logprobs is None or targets is None:
+            raise ValueError("mode='k3' requires both ref_logprobs and targets")
+        lp = compute_target_logprobs(student_logits, targets, use_chunked=use_fused)
+        log_ratio = (ref_logprobs.to(device=lp.device, dtype=torch.float32) - lp).clamp(-5.0, 5.0)
+        return (torch.exp(log_ratio) - 1.0 - log_ratio).mean()
+
+    if teacher_logits is None:
+        raise ValueError(f"mode={mode!r} requires teacher_logits")
+
+    temp = float(temperature)
+    if use_fused:
+        try:
+            if norm_mode == "reverse_kl":
+                return fused_reverse_kl_vocab_sum(student_logits, teacher_logits, temperature=temp).mean()
+            if norm_mode == "forward_kl":
+                return fused_forward_kl_vocab_sum(student_logits, teacher_logits, temperature=temp).mean()
+            if norm_mode == "jsd":
+                return fused_generalized_jsd_vocab_sum(
+                    student_logits, teacher_logits, temperature=temp, beta=float(jsd_beta)
+                ).mean()
+        except Exception as exc:
+            logger.warning(
+                "Fused distillation divergence (%s) failed (%s: %s); falling back to eager fp32.",
+                norm_mode,
+                type(exc).__name__,
+                exc,
+            )
+
+    s_lp = F.log_softmax(student_logits.float() / temp, dim=-1)
+    t_lp = F.log_softmax(teacher_logits.detach().float() / temp, dim=-1)
+    scale = temp * temp
+    if norm_mode == "reverse_kl":
+        return (s_lp.exp() * (s_lp - t_lp) * scale).sum(dim=-1).mean()
+    if norm_mode == "forward_kl":
+        return (t_lp.exp() * (t_lp - s_lp) * scale).sum(dim=-1).mean()
+    if norm_mode == "jsd":
+        beta = float(jsd_beta)
+        if beta == 1.0:
+            return (s_lp.exp() * (s_lp - t_lp) * scale).sum(dim=-1).mean()
+        if beta == 0.0:
+            return (t_lp.exp() * (t_lp - s_lp) * scale).sum(dim=-1).mean()
+        mix_lp = torch.logaddexp(t_lp + math.log(beta), s_lp + math.log1p(-beta))
+        t_term = t_lp.exp() * (t_lp - mix_lp)
+        s_term = s_lp.exp() * (s_lp - mix_lp)
+        return ((beta * t_term + (1.0 - beta) * s_term) * scale).sum(dim=-1).mean()
+    raise ValueError(f"Unsupported KL mode {mode!r}; expected one of ('k3', 'reverse_kl', 'forward_kl', 'jsd')")
 
 
 def compute_eaft_weights(
@@ -347,6 +485,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--dpo-chosen-nll-coef", "--dpo_chosen_nll_coef", dest="dpo_chosen_nll_coef", type=float, default=0.08
     )
     parser.add_argument("--lambda-kl", "--lambda_kl", dest="lambda_kl", type=float, default=0.08)
+    parser.add_argument(
+        "--use-fused-kl",
+        "--use_fused_kl",
+        dest="use_fused_kl",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use chunked selective_logprobs and fused distillation_divergences instead of eager fp32 log_softmax.",
+    )
     parser.add_argument("--grad-accum", "--grad_accum", dest="grad_accum", type=int, default=4)
     parser.add_argument("--max-seq-len", "--max_seq_len", dest="max_seq_len", type=int, default=4096)
     parser.add_argument(
@@ -767,12 +913,10 @@ def main(
         out = model(input_ids=inp, use_cache=False)
         masks = r3_ctrl.stop_record_and_extract()[0]
         comp_start = max(0, p_len - 1)
-        c_logits = out.logits[0, comp_start:-1].float()
+        c_logits = out.logits[0, comp_start:-1]
         c_targets = inp[0, 1:][comp_start:]
-        log_probs = F.log_softmax(c_logits, dim=-1)
-        ref_lp = log_probs.gather(-1, c_targets.unsqueeze(-1)).squeeze(-1).cpu().to(torch.float32)
-        ent = -(log_probs.exp() * log_probs).sum(dim=-1).cpu().to(torch.float32)
-        return ref_lp, ent, masks
+        ref_lp, ent = compute_target_logprobs_and_entropy(c_logits, c_targets, use_chunked=bool(args.use_fused_kl))
+        return ref_lp.cpu().to(torch.float32), ent.cpu().to(torch.float32), masks
 
     for w in wrappers.values():
         w.enabled = False
@@ -830,9 +974,9 @@ def main(
                 with r3_ctrl.replay_batch([sft_item["r3_masks"]], max_len=len(sft_item["input_ids"])):
                     out_s = model(input_ids=inp_s, use_cache=False)
                     comp_start = max(0, sft_item["prompt_len"] - 1)
-                    c_logits = out_s.logits[0, comp_start:-1].float()
+                    c_logits = out_s.logits[0, comp_start:-1]
                     c_targets = inp_s[0, 1:][comp_start:]
-                    lp_s = F.log_softmax(c_logits, dim=-1).gather(-1, c_targets.unsqueeze(-1)).squeeze(-1)
+                    lp_s = compute_target_logprobs(c_logits, c_targets, use_chunked=bool(args.use_fused_kl))
                     nll_eaft = -(eaft_w * lp_s).mean()
                     log_ratio = (ref_lp_s - lp_s).clamp(-5.0, 5.0)
                     k3_kl = (torch.exp(log_ratio) - 1.0 - log_ratio).mean()
@@ -855,20 +999,20 @@ def main(
                     ):
                         out_l_ng = model(input_ids=inp_l, use_cache=False)
                         l_cs = max(0, dpo_item["l_plen"] - 1)
-                        l_lp_ng = (
-                            F.log_softmax(out_l_ng.logits[0, l_cs:-1].float(), dim=-1)
-                            .gather(-1, inp_l[0, 1:][l_cs:].unsqueeze(-1))
-                            .squeeze(-1)
+                        l_lp_ng = compute_target_logprobs(
+                            out_l_ng.logits[0, l_cs:-1],
+                            inp_l[0, 1:][l_cs:],
+                            use_chunked=bool(args.use_fused_kl),
                         )
                         delta_l_val = float((l_lp_ng - l_ref_lp).mean().item())
 
                     with r3_ctrl.replay_batch([dpo_item["w_r3_masks"]], max_len=len(dpo_item["w_ids"])):
                         out_w = model(input_ids=inp_w, use_cache=False)
                         w_cs = max(0, dpo_item["w_plen"] - 1)
-                        w_lp = (
-                            F.log_softmax(out_w.logits[0, w_cs:-1].float(), dim=-1)
-                            .gather(-1, inp_w[0, 1:][w_cs:].unsqueeze(-1))
-                            .squeeze(-1)
+                        w_lp = compute_target_logprobs(
+                            out_w.logits[0, w_cs:-1],
+                            inp_w[0, 1:][w_cs:],
+                            use_chunked=bool(args.use_fused_kl),
                         )
                         delta_w = (w_lp - w_ref_lp).mean()
                         raw_margin_val, dpo_loss_val, g_coeff = compute_dpo_step_coeffs(
@@ -886,10 +1030,10 @@ def main(
                         with r3_ctrl.replay_batch([dpo_item["l_r3_masks"]], max_len=len(dpo_item["l_ids"])):
                             out_l = model(input_ids=inp_l, use_cache=False)
                             l_cs = max(0, dpo_item["l_plen"] - 1)
-                            l_lp = (
-                                F.log_softmax(out_l.logits[0, l_cs:-1].float(), dim=-1)
-                                .gather(-1, inp_l[0, 1:][l_cs:].unsqueeze(-1))
-                                .squeeze(-1)
+                            l_lp = compute_target_logprobs(
+                                out_l.logits[0, l_cs:-1],
+                                inp_l[0, 1:][l_cs:],
+                                use_chunked=bool(args.use_fused_kl),
                             )
                             delta_l = (l_lp - l_ref_lp).mean()
                             (scale_dpo * (-g_coeff * delta_l)).backward()

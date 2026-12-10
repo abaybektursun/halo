@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import torch
 
-from halo.env import env_flag
+from halo.kernels.fused_profile import fused_kernel_enabled
 
 try:
     import triton
@@ -22,7 +22,7 @@ _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 def fused_block_fp8_quant_enabled() -> bool:
     """Return whether the fused Triton block-FP8 weight quantizer is enabled (opt-in)."""
-    return env_flag("HALO_FUSED_BLOCK_FP8_QUANT", False)
+    return fused_kernel_enabled("HALO_FUSED_BLOCK_FP8_QUANT", False)
 
 
 def _pow2_ge(x: int) -> int:

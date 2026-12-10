@@ -8,7 +8,7 @@ import math
 
 import torch
 
-from halo.env import env_flag
+from halo.kernels.fused_profile import fused_kernel_enabled
 
 try:
     import triton
@@ -26,7 +26,7 @@ _INT_DTYPES = (torch.int16, torch.int32, torch.int64)
 
 def fused_qsa_block_scores_enabled() -> bool:
     """Return whether the fused Triton QSA block-scoring and selection kernel is enabled (opt-in)."""
-    return env_flag("HALO_FUSED_QSA_BLOCK_SCORES", False)
+    return fused_kernel_enabled("HALO_FUSED_QSA_BLOCK_SCORES", False)
 
 
 def _next_pow2(x: int) -> int:

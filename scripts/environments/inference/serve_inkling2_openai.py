@@ -26,15 +26,17 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import torch
-from transformers import LogitsProcessor, LogitsProcessorList
+from transformers import Cache, LogitsProcessor, LogitsProcessorList
 
 from halo.data.conversation import parse_tool_call_arguments
 from halo.environments.episodes.reasoning_effort import EpisodeEffort
 from halo.environments.rollout_config import RolloutConfig
 from halo.environments.rollouts.episode_loop import TurnGeneration
+from halo.models.inkling2_prefix_cache import ZeroCopyPrefixStaticCache, get_static_cache_full_capacity
 from scripts.environments.inference.fast_inkling2_decode import (
     _resolve_single_special_token_id,
     build_compile_decode_config,
+    build_unclosed_fence_eos_processor,
     enable_fast_inkling2_decode,
     validate_compile_decode_mode,
 )
@@ -457,23 +459,8 @@ def _get_cache_seq_length(cache: Any) -> int | None:
 
 
 def _get_static_cache_max_len(cache: Any) -> int | None:
-    """Return static capacity limit when ``cache`` is a fixed-capacity ``StaticCache``, else ``None``."""
-    if cache is None:
-        return None
-    is_compileable = getattr(cache, "is_compileable", False)
-    layers = getattr(cache, "layers", None)
-    if is_compileable and isinstance(layers, Sequence) and layers:
-        max_lens = [
-            int(getattr(layer, "max_cache_len", -1))
-            for layer in layers
-            if isinstance(getattr(layer, "max_cache_len", None), int) and int(getattr(layer, "max_cache_len", -1)) > 0
-        ]
-        if max_lens:
-            return min(max_lens)
-    max_len = getattr(cache, "max_cache_len", None)
-    if isinstance(max_len, int) and max_len > 0:
-        return max_len
-    return None
+    """Return full-attention static capacity when ``cache`` is a ``StaticCache`` (ignoring sliding-window caps)."""
+    return get_static_cache_full_capacity(cache)
 
 
 def _clone_state_container(val: Any) -> Any:
@@ -902,6 +889,7 @@ class InProcessInkling2ToolBackend:
         enable_prefix_cache: bool = False,
         max_prefix_sessions: int = 32,
         think_cap_tokens: int | None = None,
+        guard_unclosed_fence: bool = False,
         model: Any = None,
         tokenizer: Any = None,
     ) -> None:
@@ -935,13 +923,16 @@ class InProcessInkling2ToolBackend:
         self.batch_wait_ms = float(batch_wait_ms)
         self.enable_prefix_cache = bool(enable_prefix_cache)
         self.think_cap_tokens: int | None = int(think_cap_tokens) if think_cap_tokens is not None else None
+        self.guard_unclosed_fence: bool = bool(guard_unclosed_fence)
 
         self.model = model
         self.tokenizer = tokenizer
         self._lock = threading.Lock()
         self._stats_lock = threading.Lock()
         self._prefix_cache = SessionPrefixCache(max_sessions=max_prefix_sessions)
+        self._static_prefix_caches: dict[str, tuple[tuple[int, ...], ZeroCopyPrefixStaticCache]] = {}
         self._adapter_switcher: Any | None = None
+        self._weight_switcher: Any | None = None
         self._adapter_name_by_path: dict[str, str] = {}
         self._scheduler: MicroBatchScheduler | None = (
             MicroBatchScheduler(
@@ -1008,10 +999,18 @@ class InProcessInkling2ToolBackend:
                 "active_adapter": self.active_adapter,
                 "adapter_switches": self._adapter_switches,
                 "think_cap_tokens": self.think_cap_tokens,
+                "guard_unclosed_fence": self.guard_unclosed_fence,
+                "weight_switcher_policies": (
+                    list(self._weight_switcher.policy_names) if self._weight_switcher is not None else []
+                ),
             }
 
     def clear_session_cache(self, session_id: str | None = None) -> int:
         """Clear one session (or all sessions when ``session_id is None``) from the incremental prefix cache."""
+        if session_id is None:
+            self._static_prefix_caches.clear()
+        else:
+            self._static_prefix_caches.pop(session_id, None)
         return self._prefix_cache.clear(session_id)
 
     def _get_or_init_adapter_switcher_locked(self) -> Any | None:
@@ -1070,12 +1069,87 @@ class InProcessInkling2ToolBackend:
         self._adapter_name_by_path[target] = safe_name
         return safe_name, False
 
+    def _current_policy_key(self) -> str:
+        return self.active_adapter if self.active_adapter else "base"
+
+    def _get_or_init_weight_switcher_locked(self) -> Any | None:
+        if self._weight_switcher is not None:
+            return self._weight_switcher
+        if self.model is None or not isinstance(self.model, torch.nn.Module):
+            return None
+        try:
+            from halo.environments.tasks.kernelforge.r3_sspo_switcher import (  # noqa: PLC0415
+                UnloadedFastWeightSwitcher,
+            )
+
+            self._weight_switcher = UnloadedFastWeightSwitcher.from_model(
+                self.model,
+                initial_policy=self._current_policy_key(),
+                snap_device="cpu",
+                pin_memory=True,
+            )
+            return self._weight_switcher
+        except Exception as exc:
+            logger.warning("UnloadedFastWeightSwitcher initialization skipped: %s", exc)
+            return None
+
+    def register_policy(
+        self,
+        policy_name: str,
+        state_dict_or_path: Mapping[str, torch.Tensor] | str | Path,
+        *,
+        merge_mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Register a named policy snapshot for ~11 ms in-place switching with 0 extra GPU VRAM."""
+        self.ensure_loaded()
+        with self._lock:
+            switcher = self._get_or_init_weight_switcher_locked()
+            if switcher is None:
+                raise RuntimeError("UnloadedFastWeightSwitcher requires a loaded torch.nn.Module")
+            if isinstance(state_dict_or_path, Mapping):
+                return switcher.register_policy(policy_name, state_dict_or_path)
+            target_path = Path(state_dict_or_path)
+            if target_path.is_dir() and (target_path / "adapter_config.json").is_file():
+                eff_merge = merge_mode or (
+                    self.merge_mode if self.merge_mode in ("m8_fast", "faircast_sr", "rtn") else "m8_fast"
+                )
+                base_policy = "base" if "base" in switcher.policy_names else switcher.current_mode
+                return switcher.register_lora_policy(
+                    policy_name,
+                    target_path,
+                    base_policy=base_policy,
+                    merge_mode=eff_merge,
+                    sr_seed=self.sr_seed,
+                )
+            return switcher.register_checkpoint_policy(policy_name, target_path)
+
+    def _try_register_local_policy_locked(self, switcher: Any, target: str) -> bool:
+        target_path = Path(target)
+        if not target_path.exists():
+            return False
+        if target_path.is_dir() and (target_path / "adapter_config.json").is_file():
+            eff_merge = self.merge_mode if self.merge_mode in ("m8_fast", "faircast_sr", "rtn") else "m8_fast"
+            base_policy = "base" if "base" in switcher.policy_names else switcher.current_mode
+            switcher.register_lora_policy(
+                target,
+                target_path,
+                base_policy=base_policy,
+                merge_mode=eff_merge,
+                sr_seed=self.sr_seed,
+            )
+            return True
+        if target_path.is_file() or target_path.is_dir():
+            switcher.register_checkpoint_policy(target, target_path, only_changed=True)
+            return True
+        return False
+
     def switch_adapter(self, adapter_path: str | None) -> dict[str, Any]:
-        """Hot-switch the active LoRA adapter (or restore base weights when ``None``) and clear session KV cache."""
+        """Hot-switch the active LoRA adapter / merged policy (or restore base weights when ``None``)."""
         target = str(adapter_path).strip() if adapter_path else None
         t0 = time.perf_counter()
         with self._lock:
             prev_adapter = self.active_adapter
+            self._static_prefix_caches.clear()
             cleared_sessions = self._prefix_cache.clear()
             method = "metadata_only"
 
@@ -1084,8 +1158,18 @@ class InProcessInkling2ToolBackend:
             else:
                 switcher = self._get_or_init_adapter_switcher_locked()
                 peft_cfg = getattr(self.model, "peft_config", None)
+                has_peft_api = (
+                    callable(getattr(self.model, "load_adapter", None))
+                    or callable(getattr(self.model, "set_adapter", None))
+                    or callable(getattr(self.model, "disable_adapter_layers", None))
+                    or callable(getattr(self.model, "unmerge_adapter", None))
+                )
+
                 if target is None:
-                    if switcher is not None:
+                    if self._weight_switcher is not None and "base" in self._weight_switcher.policy_names:
+                        self._weight_switcher.switch_to("base")
+                        method = "unloaded_fast_weight_switcher_base"
+                    elif switcher is not None:
                         switcher.activate_base_for_compiled_decode()
                         method = "fast_adapter_switcher_base"
                     elif callable(getattr(self.model, "unmerge_adapter", None)) or callable(
@@ -1113,10 +1197,14 @@ class InProcessInkling2ToolBackend:
                             loop_cd_alpha=self.loop_cd_alpha,
                         )
                         self._adapter_switcher = None
+                        self._weight_switcher = None
                         self._adapter_name_by_path.clear()
                         method = "reload_base"
                 else:
-                    if switcher is not None:
+                    if self._weight_switcher is not None and target in self._weight_switcher.policy_names:
+                        self._weight_switcher.switch_to(target)
+                        method = "unloaded_fast_weight_switcher"
+                    elif switcher is not None:
                         switcher.restore_trainable_lora()
                         adapter_name, already_loaded = self._resolve_peft_adapter_name(target, peft_cfg)
                         if already_loaded and callable(getattr(self.model, "set_adapter", None)):
@@ -1154,6 +1242,39 @@ class InProcessInkling2ToolBackend:
                         if self.merge_adapter and callable(getattr(self.model, "merge_adapter", None)):
                             self.model.merge_adapter()
                         method = "peft_adapter_swap"
+                    elif (not has_peft_api) and isinstance(self.model, torch.nn.Module) and Path(target).exists():
+                        # Fast ~11 ms in-place CPU-pinned swap for unloaded/merged checkpoints instead of 192s reload!
+                        w_switcher = self._get_or_init_weight_switcher_locked()
+                        registered = False
+                        if w_switcher is not None:
+                            try:
+                                registered = self._try_register_local_policy_locked(w_switcher, target)
+                            except Exception as exc:
+                                logger.warning(
+                                    "In-place policy registration failed for %r (%s); falling back to reload.",
+                                    target,
+                                    exc,
+                                )
+                        if registered and w_switcher is not None:
+                            w_switcher.switch_to(target)
+                            method = "unloaded_fast_weight_switcher"
+                        elif self.model_id:
+                            self.model, self.tokenizer = load_local_hf_model_and_tokenizer(
+                                self.model_id,
+                                revision=self.revision,
+                                adapter_path=target,
+                                merge_adapter=self.merge_adapter,
+                                merge_mode=self.merge_mode,
+                                sr_seed=self.sr_seed,
+                                dtype_name=self.dtype_name,
+                                device=self.device,
+                                fast_decode=self.fast_decode,
+                                loop_cd_alpha=self.loop_cd_alpha,
+                            )
+                            self._adapter_switcher = None
+                            self._weight_switcher = None
+                            self._adapter_name_by_path.clear()
+                            method = "reload_adapter"
                     elif self.model_id and Path(target).exists():
                         self.model, self.tokenizer = load_local_hf_model_and_tokenizer(
                             self.model_id,
@@ -1168,6 +1289,7 @@ class InProcessInkling2ToolBackend:
                             loop_cd_alpha=self.loop_cd_alpha,
                         )
                         self._adapter_switcher = None
+                        self._weight_switcher = None
                         self._adapter_name_by_path.clear()
                         method = "reload_adapter"
 
@@ -1357,6 +1479,7 @@ class InProcessInkling2ToolBackend:
             tuple(eos_ids),
             pad_id_int,
             self.think_cap_tokens,
+            self.guard_unclosed_fence,
         )
         return _PendingBatchRequest(
             prompt=prompt,
@@ -1399,6 +1522,75 @@ class InProcessInkling2ToolBackend:
             batched_ids[idx, pad_len:] = req.input_ids[0]
             batched_mask[idx, pad_len:] = req.attention_mask[0]
         return batched_ids, batched_mask, pad_lens, max_prompt_len
+
+    def _seed_zero_copy_static_prefix_locked(
+        self,
+        *,
+        session_id: str | None,
+        prefix_token_ids: tuple[int, ...],
+        cached_pkv: Any,
+        model: Any,
+        exec_device: torch.device,
+    ) -> Any | None:
+        """Seed a reusable ``ZeroCopyPrefixStaticCache`` for compiled StaticCache decode with prefix reuse."""
+        if not isinstance(cached_pkv, Cache):
+            return None
+        model_cfg = getattr(model, "config", None)
+        if model_cfg is None or not getattr(cached_pkv, "layers", None):
+            return None
+        prefix_len = len(prefix_token_ids)
+        if prefix_len <= 0 or prefix_len > self.max_cache_len:
+            return None
+
+        if session_id is not None:
+            existing = self._static_prefix_caches.get(session_id)
+            if (
+                existing is not None
+                and existing[0] == prefix_token_ids
+                and existing[1].max_cache_len == self.max_cache_len
+            ):
+                return existing[1].seed_in_place(active_batch_size=1)
+
+        try:
+            zcp = ZeroCopyPrefixStaticCache.from_cache(
+                model_cfg,
+                cached_pkv,
+                prefix_len=prefix_len,
+                prefix_ids=prefix_token_ids,
+                batch_size=1,
+                max_cache_len=self.max_cache_len,
+                device=exec_device,
+                decode_compatible=True,
+            )
+            if session_id is not None:
+                if len(self._static_prefix_caches) >= self._prefix_cache.max_sessions:
+                    oldest_key = next(iter(self._static_prefix_caches))
+                    self._static_prefix_caches.pop(oldest_key, None)
+                self._static_prefix_caches[session_id] = (prefix_token_ids, zcp)
+            return zcp.seed_in_place(active_batch_size=1)
+        except Exception as exc:
+            logger.debug("ZeroCopyPrefixStaticCache seeding skipped (%s: %s)", type(exc).__name__, exc)
+            return None
+
+    def _build_fence_guard_processor(
+        self,
+        tokenizer: Any,
+        *,
+        prompt_len: int,
+        max_new_tokens: int,
+        eos_ids: Sequence[int],
+    ) -> LogitsProcessor | None:
+        if not self.guard_unclosed_fence:
+            return None
+        ct_id = _resolve_single_special_token_id(tokenizer, "<|content_text|>")
+        return build_unclosed_fence_eos_processor(
+            prompt_len=prompt_len,
+            mask_eos_in_unclosed_fence=True,
+            tokenizer=tokenizer,
+            eos_token_ids=eos_ids,
+            content_text_id=ct_id,
+            max_new_tokens=max_new_tokens,
+        )
 
     def _execute_batch(self, batch: list[_PendingBatchRequest]) -> None:
         """Execute a coalesced micro-batch (size 1..max_batch_size) and resolve every request Future."""
@@ -1476,13 +1668,50 @@ class InProcessInkling2ToolBackend:
             )
             if think_proc is not None:
                 processors.append(think_proc)
+            fence_proc = self._build_fence_guard_processor(
+                tokenizer,
+                prompt_len=prompt_width,
+                max_new_tokens=batch_max_tokens,
+                eos_ids=eos_ids,
+            )
+            if fence_proc is not None:
+                processors.append(fence_proc)
             gen_kwargs["logits_processor"] = LogitsProcessorList(processors)
 
             using_static_compile = False
             cache_kw_used: str | None = None
             if prefix_cache_hit and cached_pkv is not None:
                 cache_kw_used = _resolve_generate_cache_kwarg(model)
-                gen_kwargs[cache_kw_used] = cached_pkv
+                can_compile_with_prefix = self.compile_decode_mode != "none" and self._can_use_compiled_decode(
+                    exec_device, prompt_width, batch_max_tokens
+                )
+                compile_cfg = (
+                    build_compile_decode_config(self.compile_decode_mode, fullgraph=False)
+                    if can_compile_with_prefix
+                    else None
+                )
+                seeded_static: Any | None = None
+                if compile_cfg is not None:
+                    prefix_tok_tuple = tuple(int(t) for t in head.prompt_token_ids[:prefix_tokens_reused])
+                    seeded_static = self._seed_zero_copy_static_prefix_locked(
+                        session_id=head.session_id,
+                        prefix_token_ids=prefix_tok_tuple,
+                        cached_pkv=cached_pkv,
+                        model=model,
+                        exec_device=exec_device,
+                    )
+                if seeded_static is not None and compile_cfg is not None:
+                    gen_kwargs[cache_kw_used] = seeded_static
+                    gen_kwargs["compile_config"] = compile_cfg
+                    using_static_compile = True
+                    effective_compile_mode = self.compile_decode_mode
+                elif bool(getattr(cached_pkv, "is_compileable", False)) and compile_cfg is not None:
+                    gen_kwargs[cache_kw_used] = cached_pkv
+                    gen_kwargs["compile_config"] = compile_cfg
+                    using_static_compile = True
+                    effective_compile_mode = self.compile_decode_mode
+                else:
+                    gen_kwargs[cache_kw_used] = cached_pkv
             elif self.compile_decode_mode != "none":
                 if self._can_use_compiled_decode(exec_device, prompt_width, batch_max_tokens):
                     compile_cfg = build_compile_decode_config(self.compile_decode_mode, fullgraph=False)
@@ -1512,7 +1741,41 @@ class InProcessInkling2ToolBackend:
                     with prefill_ctx:
                         out = model.generate(**call_kwargs)
                 except Exception as exc:
-                    if using_static_compile:
+                    if using_static_compile and prefix_cache_hit and cache_kw_used is not None:
+                        logger.warning(
+                            "Compiled StaticCache prefix-reuse decode (%s) failed (%s: %s); retrying eager prefix cache.",
+                            self.compile_decode_mode,
+                            type(exc).__name__,
+                            exc,
+                        )
+                        batch_compile_fallbacks += 1
+                        effective_compile_mode = "none"
+                        fallback_kwargs = dict(gen_kwargs)
+                        fallback_kwargs.pop("compile_config", None)
+                        fallback_kwargs.pop("max_cache_len", None)
+                        fallback_kwargs[cache_kw_used] = cached_pkv
+                        timer_proc.t_first_token = None
+                        t0 = time.perf_counter()
+                        try:
+                            out = model.generate(**_filter_generate_kwargs(model.generate, fallback_kwargs))
+                        except Exception as prefix_exc:
+                            logger.warning(
+                                "Eager prefix cache retry failed (%s: %s); falling back to full prefill.",
+                                type(prefix_exc).__name__,
+                                prefix_exc,
+                            )
+                            if head.session_id is not None:
+                                self._static_prefix_caches.pop(head.session_id, None)
+                                self._prefix_cache.clear(head.session_id)
+                            prefix_cache_hit = False
+                            prefix_tokens_reused = 0
+                            prefix_miss_recorded = True
+                            fallback_kwargs.pop(cache_kw_used, None)
+                            fallback_kwargs["cache_implementation"] = "dynamic"
+                            timer_proc.t_first_token = None
+                            t0 = time.perf_counter()
+                            out = model.generate(**_filter_generate_kwargs(model.generate, fallback_kwargs))
+                    elif using_static_compile:
                         logger.warning(
                             "Compiled StaticCache decode (%s) failed (%s: %s); falling back to eager DynamicCache.",
                             self.compile_decode_mode,
@@ -1535,6 +1798,7 @@ class InProcessInkling2ToolBackend:
                             exc,
                         )
                         if head.session_id is not None:
+                            self._static_prefix_caches.pop(head.session_id, None)
                             self._prefix_cache.clear(head.session_id)
                         prefix_cache_hit = False
                         prefix_tokens_reused = 0
@@ -1806,9 +2070,11 @@ class InProcessInkling2ToolBackend:
         """Stop micro-batch scheduler, clear session caches, release model references, and free CUDA memory."""
         if self._scheduler is not None:
             self._scheduler.close()
+        self._static_prefix_caches.clear()
         self._prefix_cache.clear()
         with self._lock:
             self._adapter_switcher = None
+            self._weight_switcher = None
             model = self.model
             self.model = None
             del model
@@ -2151,6 +2417,14 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional thinking token cap enforced via ThinkCapTransitionProcessor.",
     )
+    parser.add_argument(
+        "--guard-unclosed-fence",
+        "--guard_unclosed_fence",
+        dest="guard_unclosed_fence",
+        action="store_true",
+        default=False,
+        help="Opt-in UnclosedFenceEOSMaskProcessor to prevent premature EOS inside open code fences (default: False).",
+    )
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     parser.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000).")
     return parser.parse_args(argv)
@@ -2176,6 +2450,7 @@ def main() -> None:
         batch_wait_ms=args.batch_wait_ms,
         enable_prefix_cache=args.enable_prefix_cache,
         think_cap_tokens=args.think_cap_tokens,
+        guard_unclosed_fence=args.guard_unclosed_fence,
     )
     try:
         serve_http(backend, host=args.host, port=args.port)

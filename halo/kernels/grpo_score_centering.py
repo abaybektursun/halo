@@ -9,7 +9,7 @@ from functools import lru_cache
 import torch
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag
+from halo.kernels.fused_profile import fused_kernel_enabled
 
 try:
     import triton
@@ -27,7 +27,7 @@ _MAX_HEAD_K = 1024
 
 def fused_grpo_score_centering_enabled() -> bool:
     """Return whether the fused Triton GRPO TIS score-centering kernel is enabled (opt-in)."""
-    return env_flag("HALO_FUSED_GRPO_SCORE_CENTERING", False)
+    return fused_kernel_enabled("HALO_FUSED_GRPO_SCORE_CENTERING", False)
 
 
 @lru_cache(maxsize=64)
