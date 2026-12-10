@@ -10,8 +10,9 @@ from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo import hardware as _hardware
 from halo.env import env_flag
-from halo.hardware import is_blackwell_gpu
+from halo.hardware import is_blackwell_gpu, is_consumer_blackwell_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -192,8 +193,16 @@ def _block_sparse_attention(
     if records_grad:
         # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
         query, key, value = (t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value))
+    # _SM100_SLIDING_KERNEL_OPTIONS targets SM100's 227 KiB SMEM and overflows SM120/SM121's 99 KiB SMEM budget.
+    check_consumer = (
+        is_blackwell_gpu is _hardware.is_blackwell_gpu
+        or is_consumer_blackwell_gpu is not _hardware.is_consumer_blackwell_gpu
+    )
     tuned = (
-        query.dtype in (torch.bfloat16, torch.float16) and query.shape[-1] == _TUNED_HEAD_DIM and is_blackwell_gpu()
+        query.dtype in (torch.bfloat16, torch.float16)
+        and query.shape[-1] == _TUNED_HEAD_DIM
+        and is_blackwell_gpu()
+        and not (check_consumer and is_consumer_blackwell_gpu())
     )
     kernel_options = _SM100_SLIDING_KERNEL_OPTIONS if tuned else None
     rows = zip(_padded_rows(query), _padded_rows(key), _padded_rows(value), block_masks, strict=True)

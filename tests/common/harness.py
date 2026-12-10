@@ -15,7 +15,7 @@ import torch.distributed as dist
 from accelerate import PartialState
 
 from halo.callbacks.efficiency import EfficiencyCallback
-from halo.hardware import is_blackwell_gpu
+from halo.hardware import has_tcgen05_gpu
 from halo.log import configure_training_logging
 from tests.common.distributed import (
     cleanup_dirs,
@@ -153,10 +153,10 @@ def skip_unless_local_checkpoint(path: str, env_var: str) -> None:
 
 
 def skip_unless_blackwell(what: str) -> None:
-    """Decline to run on a GPU older than Blackwell, for a suite using FA4; the launcher reads exit 0 with a ``SKIP:``
-    line as a skip."""
-    if not is_blackwell_gpu():
-        log(f"SKIP: {what} runs FlashAttention 4, which needs a Blackwell GPU")
+    """Decline to run on a GPU without FA4/tcgen05 support (pre-Blackwell or consumer SM120/SM121); the launcher reads
+    exit 0 with a ``SKIP:`` line as a skip."""
+    if not has_tcgen05_gpu():
+        log(f"SKIP: {what} runs FlashAttention 4, which needs a datacenter Blackwell (SM100/SM103/SM110) GPU")
         sys.exit(0)
 
 

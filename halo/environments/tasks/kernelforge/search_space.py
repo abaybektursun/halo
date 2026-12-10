@@ -612,8 +612,11 @@ _BANNED_TORCH_TOP_OPS = frozenset(
         "mean",
         "clamp",
         "clamp_",
+        "compile",
     }
 )
+
+_BANNED_TORCH_COMPILER_ATTRS = frozenset({"compile", "_dynamo", "_inductor"})
 
 _BANNED_TENSOR_FALLBACK_METHODS = frozenset(
     {
@@ -1510,6 +1513,18 @@ def _check_triton_jit_fn(
                 mod_name = cur.module if isinstance(cur, ast.ImportFrom) and cur.module else alias.name
                 if mod_name.split(".")[0] in _BANNED_MODULES:
                     violations.append(f"Sandbox violation: banned import '{mod_name}'")
+                if (
+                    mod_name in ("torch._dynamo", "torch._inductor")
+                    or mod_name.startswith(("torch._dynamo.", "torch._inductor."))
+                    or (
+                        isinstance(cur, ast.ImportFrom)
+                        and cur.module == "torch"
+                        and alias.name in _BANNED_TORCH_COMPILER_ATTRS
+                    )
+                ):
+                    msg = f"Banned PyTorch compiler bypass import: '{mod_name}'"
+                    if msg not in violations:
+                        violations.append(msg)
                 if isinstance(cur, ast.Import) and alias.name == "triton.language" and alias.asname:
                     local_tl_aliases.add(alias.asname)
                 if isinstance(cur, ast.ImportFrom) and cur.module == "triton" and alias.name == "language":
@@ -1936,6 +1951,7 @@ def validate_kernel_ast(
     torch_aliases: set[str] = {"torch"}
     linalg_aliases: set[str] = set()
     banned_torch_op_aliases: set[str] = set()
+    banned_torch_compiler_aliases: set[str] = set()
     triton_aliases: set[str] = {"triton"}
     tl_aliases: set[str] = {"tl"}
     tl_math_aliases: set[str] = set()
@@ -1966,6 +1982,14 @@ def validate_kernel_ast(
                     ("torch.ops.aten.", "torch.ops.prims.", "torch._C._nn.")
                 ):
                     violations.append(f"Banned PyTorch eager fallback import: '{alias.name}'")
+                elif alias.name in ("torch._dynamo", "torch._inductor") or alias.name.startswith(
+                    ("torch._dynamo.", "torch._inductor.")
+                ):
+                    if alias.asname:
+                        banned_torch_compiler_aliases.add(alias.asname)
+                    msg = f"Banned PyTorch compiler bypass import: '{alias.name}'"
+                    if msg not in violations:
+                        violations.append(msg)
                 elif alias.name == "triton" and alias.asname:
                     triton_aliases.add(alias.asname)
                 elif alias.name == "triton.language" and alias.asname:
@@ -1982,6 +2006,14 @@ def validate_kernel_ast(
             return
         if mod == "torch._C._nn" or mod.startswith("torch._C._nn."):
             violations.append(f"Banned PyTorch eager fallback import from '{mod}'")
+            return
+        if mod in ("torch._dynamo", "torch._inductor") or mod.startswith(("torch._dynamo.", "torch._inductor.")):
+            for alias in node.names:
+                if alias.name != "*":
+                    banned_torch_compiler_aliases.add(alias.asname or alias.name)
+            msg = f"Banned PyTorch compiler bypass import from '{mod}'"
+            if msg not in violations:
+                violations.append(msg)
             return
         if mod == "torch.ops":
             for alias in node.names:
@@ -2019,6 +2051,12 @@ def validate_kernel_ast(
                     nn_aliases.add(alias.asname or "nn")
                 elif alias.name == "linalg":
                     linalg_aliases.add(alias.asname or "linalg")
+                elif alias.name in _BANNED_TORCH_COMPILER_ATTRS:
+                    bound = alias.asname or alias.name
+                    banned_torch_compiler_aliases.add(bound)
+                    msg = f"Banned PyTorch compiler bypass import: 'torch.{alias.name}'"
+                    if msg not in violations:
+                        violations.append(msg)
                 elif alias.name in _BANNED_TORCH_TOP_OPS:
                     bound = alias.asname or alias.name
                     if allow_hybrid_cublas_triton and alias.name in _HYBRID_CUBLAS_TORCH_OPS:
@@ -2098,9 +2136,60 @@ def validate_kernel_ast(
             parts[0] in linalg_aliases and len(parts) == 2 and parts[1] == "matmul"
         )
 
+    def _check_banned_torch_compiler_parts(parts: list[str]) -> str | None:
+        if not parts:
+            return None
+        if parts[0] in torch_aliases and len(parts) >= 2 and parts[1] in _BANNED_TORCH_COMPILER_ATTRS:
+            return f"Banned PyTorch compiler bypass: '{'.'.join(parts)}'"
+        if parts[0] in banned_torch_compiler_aliases:
+            return f"Banned PyTorch compiler bypass: '{'.'.join(parts)}'"
+        return None
+
+    def _audit_compiler_bypass_node(sub: ast.AST) -> None:
+        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for dec in sub.decorator_list:
+                dec_parts = _call_root_parts(dec.func) if isinstance(dec, ast.Call) else _call_root_parts(dec)
+                viol = _check_banned_torch_compiler_parts(dec_parts)
+                if viol is not None:
+                    msg = f"{viol} (decorator)"
+                    if msg not in violations:
+                        violations.append(msg)
+            return
+        if isinstance(sub, ast.Call):
+            parts = _call_root_parts(sub.func)
+            viol = _check_banned_torch_compiler_parts(parts)
+            if viol is not None:
+                msg = f"{viol}()"
+                if msg not in violations:
+                    violations.append(msg)
+            elif (
+                parts == ["getattr"]
+                and len(sub.args) >= 2
+                and isinstance(sub.args[0], ast.Name)
+                and sub.args[0].id in torch_aliases
+                and isinstance(sub.args[1], ast.Constant)
+                and isinstance(sub.args[1].value, str)
+                and sub.args[1].value in _BANNED_TORCH_COMPILER_ATTRS
+            ):
+                msg = f"Banned PyTorch compiler bypass: 'getattr({sub.args[0].id}, {sub.args[1].value!r})'"
+                if msg not in violations:
+                    violations.append(msg)
+            return
+        if isinstance(sub, ast.Attribute):
+            parts = _call_root_parts(sub)
+            if (len(parts) == 2 and parts[0] in torch_aliases and parts[1] in _BANNED_TORCH_COMPILER_ATTRS) or (
+                parts and parts[0] in banned_torch_compiler_aliases
+            ):
+                viol = _check_banned_torch_compiler_parts(parts)
+                if viol is not None and viol not in violations:
+                    violations.append(viol)
+
     def _check_banned_torch_call(parts: list[str]) -> str | None:
         if not parts:
             return None
+        compiler_viol = _check_banned_torch_compiler_parts(parts)
+        if compiler_viol is not None:
+            return f"{compiler_viol}()"
         if len(parts) == 1 and (parts[0] in banned_torch_op_aliases or parts[0] in hybrid_cublas_op_aliases):
             return f"Banned PyTorch eager fallback: '{parts[0]}()'"
         if parts[0] in f_aliases and len(parts) >= 2 and parts[1] in _BANNED_TORCH_FUNCTIONAL:
@@ -2357,10 +2446,15 @@ def validate_kernel_ast(
     def _audit_nonjit_fn(fn_node: ast.FunctionDef) -> None:
         is_init = fn_node.name == "__init__"
         partial_buffers = {} if is_init else _collect_triton_partial_buffers(fn_node)
-        for sub in _iter_ast_nodes(fn_node):
+        fn_nodes = list(_iter_ast_nodes(fn_node))
+        for sub in fn_nodes:
             if isinstance(sub, (ast.Import, ast.ImportFrom)):
                 _audit_import(sub)
-            elif is_init and isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Call):
+        for sub in fn_nodes:
+            if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                continue
+            _audit_compiler_bypass_node(sub)
+            if is_init and isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Call):
                 parts = _call_root_parts(sub.value.func)
                 if _is_banned_nn_module_ctor(parts):
                     for tgt in sub.targets:
@@ -2430,7 +2524,7 @@ def validate_kernel_ast(
                             if torch_viol is not None and not _is_exempt_splitk_sum_call(sub, partial_buffers):
                                 if allow_hybrid_cublas_triton and _is_hybrid_cublas_torch_call(parts):
                                     deferred_cublas_violations.append(torch_viol)
-                                else:
+                                elif torch_viol not in violations:
                                     violations.append(torch_viol)
                             elif parts[:2] == ["torch", "cuda"] and "synchronize" in parts:
                                 violations.append(f"Banned host-CPU sync: '{'.'.join(parts)}()'")
@@ -2484,11 +2578,20 @@ def validate_kernel_ast(
         elif isinstance(stmt, ast.FunctionDef):
             fn_queue.append((stmt, False))
         elif isinstance(stmt, ast.ClassDef):
+            _audit_compiler_bypass_node(stmt)
             if stmt.name == "ModelNew":
                 model_new_classes.append(stmt)
             for item in stmt.body:
                 if isinstance(item, ast.FunctionDef):
                     fn_queue.append((item, True))
+                elif isinstance(item, (ast.Import, ast.ImportFrom)):
+                    _audit_import(item)
+                else:
+                    for sub in _iter_ast_nodes(item):
+                        if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                            _audit_import(sub)
+                        else:
+                            _audit_compiler_bypass_node(sub)
         else:
             if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
                 gname = stmt.target.id
@@ -2514,6 +2617,10 @@ def validate_kernel_ast(
                     elif gname not in constexpr_module_globals:
                         non_constexpr_module_globals.add(gname)
             for sub in _iter_ast_nodes(stmt):
+                if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                    _audit_import(sub)
+                else:
+                    _audit_compiler_bypass_node(sub)
                 if isinstance(sub, ast.Call):
                     parts = _call_root_parts(sub.func)
                     if parts and parts[0] in _BANNED_BUILTIN_CALLS and len(parts) == 1:
@@ -2525,12 +2632,13 @@ def validate_kernel_ast(
                         if torch_viol is not None:
                             if allow_hybrid_cublas_triton and _is_hybrid_cublas_torch_call(parts):
                                 deferred_cublas_violations.append(torch_viol)
-                            else:
+                            elif torch_viol not in violations:
                                 violations.append(torch_viol)
 
     non_jit_fns: list[ast.FunctionDef] = []
     kernel_infos: dict[str, _TritonKernelInfo] = {}
     for fn_node, in_class in fn_queue:
+        _audit_compiler_bypass_node(fn_node)
         is_jit = any(_is_triton_jit_decorator(d) for d in fn_node.decorator_list)
         is_autotune = any(_is_triton_autotune_decorator(d) for d in fn_node.decorator_list)
         if is_jit or is_autotune:

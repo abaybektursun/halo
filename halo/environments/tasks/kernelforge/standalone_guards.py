@@ -795,25 +795,59 @@ def _repair_ssa_scalar_to_tensor_in_block(
 # ---------------------------------------------------------------------------
 
 
+def _contains_name(node: ast.AST, var_name: str) -> bool:
+    """Return True if ``var_name`` appears anywhere as an ``ast.Name`` inside ``node``."""
+    return any(isinstance(sub, ast.Name) and sub.id == var_name for sub in ast.walk(node))
+
+
 def _is_pointer_arith_rhs(rhs: ast.AST, var_name: str, tl_aliases: set[str]) -> bool:
-    """Return True if ``rhs`` is pointer arithmetic on ``var_name`` (e.g. ``p + stride`` or ``tl.advance(p, ...)``)."""
-    if isinstance(rhs, ast.BinOp) and isinstance(rhs.op, (ast.Add, ast.Sub)):
-        if isinstance(rhs.left, ast.Name) and rhs.left.id == var_name:
+    """Return True if ``rhs`` is pointer arithmetic on ``var_name``.
+
+    Handles arbitrary nested/chained ``Add``/``Sub`` pointer offsets (e.g. ``p + a + b``,
+    ``(p + off1) - off2``, ``(p + a) + (b * stride)``, ``p + (-off)``, ``a + (b + p)``),
+    ``tl.advance(p, ...)`` (including nested pointer arithmetic), and conditional pointer
+    advances (``p + stride if cond else p``), while rejecting scalar expressions (``a + b``,
+    ``p * 2 + 1``, ``off - p``, ``-p``, ``p + p``, ``tl.load(p) + 1``).
+    """
+
+    def _is_ptr_term(node: ast.AST) -> bool:
+        if isinstance(node, ast.Name) and node.id == var_name:
             return True
-        if isinstance(rhs.right, ast.Name) and rhs.right.id == var_name and isinstance(rhs.op, ast.Add):
-            return True
-    if isinstance(rhs, ast.Call):
-        parts = _attr_chain(rhs.func)
-        if (
-            len(parts) == 2
-            and parts[0] in tl_aliases
-            and parts[1] == "advance"
-            and rhs.args
-            and isinstance(rhs.args[0], ast.Name)
-            and rhs.args[0].id == var_name
-        ):
-            return True
-    return False
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+            return _is_ptr_term(node.operand)
+        return _is_ptr_arith(node)
+
+    def _is_ptr_arith(node: ast.AST) -> bool:
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+            return _is_ptr_arith(node.operand)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
+            if _is_ptr_term(node.left) and not _contains_name(node.right, var_name):
+                return True
+            return (
+                isinstance(node.op, ast.Add) and _is_ptr_term(node.right) and not _contains_name(node.left, var_name)
+            )
+        if isinstance(node, ast.Call):
+            parts = _attr_chain(node.func)
+            if len(parts) == 2 and parts[0] in tl_aliases and parts[1] == "advance":
+                ptr_arg: ast.AST | None = None
+                if node.args:
+                    ptr_arg = node.args[0]
+                else:
+                    for kw in node.keywords:
+                        if kw.arg == "base":
+                            ptr_arg = kw.value
+                            break
+                if ptr_arg is not None and _is_ptr_term(ptr_arg):
+                    return True
+        if isinstance(node, ast.IfExp):
+            return (
+                _is_ptr_term(node.body)
+                and _is_ptr_term(node.orelse)
+                and (_is_ptr_arith(node.body) or _is_ptr_arith(node.orelse))
+            )
+        return False
+
+    return _is_ptr_arith(rhs)
 
 
 def _is_tl_ptr_call(node: ast.Call, tl_aliases: set[str]) -> bool:
@@ -1020,6 +1054,27 @@ def _repair_pointer_param_shadowing(
 
     def _rewrite_block_for_param(stmts: list[ast.stmt], old: str, new: str, shadowed: bool) -> bool:
         for st in stmts:
+            if (
+                not shadowed
+                and isinstance(st, ast.Assign)
+                and len(st.targets) == 1
+                and isinstance(st.targets[0], ast.Name)
+                and st.targets[0].id == old
+                and _is_pointer_arith_rhs(st.value, old, tl_aliases)
+            ):
+                st.targets[0].id = new
+                st.value = _ReplaceAllLoads(old, new).visit(st.value)
+                continue
+            if (
+                not shadowed
+                and isinstance(st, ast.AugAssign)
+                and isinstance(st.target, ast.Name)
+                and st.target.id == old
+                and isinstance(st.op, (ast.Add, ast.Sub))
+            ):
+                st.target.id = new
+                st.value = _ReplaceAllLoads(old, new).visit(st.value)
+                continue
             if (
                 isinstance(st, ast.Assign)
                 and len(st.targets) == 1

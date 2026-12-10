@@ -32,8 +32,33 @@ def device_total_bytes(device: str) -> int | None:
 
 
 def is_blackwell_gpu() -> bool:
-    """Data-center Blackwell (SM100+), the FA4 architecture; open-ended so a later SM keeps FA4."""
+    """Any Blackwell-generation or newer GPU (SM100+, including datacenter SM100/SM103, SM110, and consumer/workstation
+    SM120/SM121). Callers requiring 227 KiB SMEM or ``tcgen05``/TMEM should gate on :func:`has_tcgen05_gpu` or
+    :func:`is_datacenter_blackwell_gpu` instead."""
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
+
+
+def is_datacenter_blackwell_gpu() -> bool:
+    """Datacenter Blackwell (SM100/SM103, e.g. B200/GB200/B300): 227 KiB SMEM per SM and ``tcgen05``/TMEM.
+
+    Excludes consumer/workstation Blackwell (SM120/SM121, 99 KiB SMEM, no ``tcgen05``).
+    """
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
+
+
+def is_consumer_blackwell_gpu() -> bool:
+    """Consumer/workstation Blackwell (SM120/SM121, e.g. RTX 5090 / RTX PRO 6000 / DGX Spark): 99 KiB SMEM per SM,
+    no ``tcgen05``/TMEM."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 12
+
+
+def has_tcgen05_gpu() -> bool:
+    """GPUs with 5th-gen ``tcgen05``/TMEM tensor cores and 227 KiB SMEM (SM100/SM103 datacenter Blackwell, SM110;
+    open-ended for later datacenter SMs while excluding consumer/workstation SM120/SM121)."""
+    if not torch.cuda.is_available():
+        return False
+    major = torch.cuda.get_device_capability()[0]
+    return major >= 10 and major != 12
 
 
 def is_hopper_gpu() -> bool:
