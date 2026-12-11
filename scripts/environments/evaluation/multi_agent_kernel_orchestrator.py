@@ -686,6 +686,11 @@ class BudgetTracker:
         with self._lock:
             self.architect_calls += 1
 
+    def can_profile(self) -> bool:
+        """Return True if another verification/profile slot is within all simultaneous budget caps."""
+        with self._lock:
+            return self._exhaustion_reason_unlocked() is None
+
     def try_consume_profile(self) -> bool:
         """Atomically check all caps and reserve 1 profile slot if still within budget."""
         with self._lock:
@@ -702,6 +707,7 @@ class BudgetTracker:
         candidate_id: str,
         island_id: str = "single",
         hbm_bytes_saved: int = 0,
+        turn_idx: int | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             now = float(self._clock())
@@ -715,6 +721,7 @@ class BudgetTracker:
             if passed and float(speedup) > self._best_speedup_so_far:
                 self._best_speedup_so_far = float(speedup)
             ev = {
+                "turn": int(turn_idx) if turn_idx is not None else 0,
                 "elapsed_wall_s": round(elapsed, 4),
                 "elapsed_wall_min": round(elapsed / 60.0, 5),
                 "total_usd": round(api + gpu, 6),
@@ -1121,17 +1128,24 @@ class MultiAgentEpisodeResult:
         return asdict(self)
 
 
-def _wrap_verifier_with_budget_and_ledger(
-    base_verifier_fn: Callable[[dict[str, Any]], dict[str, Any]] | None,
+def _build_verification_hooks(
     *,
     budget_tracker: BudgetTracker,
     ledger: ParetoKernelLedger | None = None,
     island_id: str = "single",
-) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
-    if base_verifier_fn is None:
-        return None
+) -> tuple[
+    Callable[[dict[str, Any]], dict[str, Any] | None],
+    Callable[[dict[str, Any], dict[str, Any]], None],
+    Callable[[], contextlib.AbstractContextManager[Any]],
+]:
+    """Build verification hooks enforcing budget caps, verify_s billing, anytime events, and live ledger sync.
 
-    def _wrapped(payload: dict[str, Any]) -> dict[str, Any]:
+    Works identically for both custom `verifier_fn` (dry-run / mock) AND live GPU mode (`verifier_fn=None`
+    dispatching to `CUDAZygotePool`), ensuring `ParetoKernelLedger` is populated mid-episode before crossover
+    barriers (`t = 3, 6, 9`).
+    """
+
+    def _pre_verification_hook(_hook_ctx: dict[str, Any]) -> dict[str, Any] | None:
         if not budget_tracker.try_consume_profile():
             reason = budget_tracker.exhaustion_reason() or "profile_cap"
             return {
@@ -1145,25 +1159,28 @@ def _wrap_verifier_with_budget_and_ledger(
                     f"<privileged_compiler_feedback>\nbudget_exhausted: {reason}\n</privileged_compiler_feedback>"
                 ),
             }
-        with budget_tracker.track_verify():
-            res = dict(base_verifier_fn(payload))
+        return None
 
+    def _on_verification_hook(hook_ctx: dict[str, Any], res: dict[str, Any]) -> None:
         tel = _extract_telemetry_from_ver(res)
         passed = bool(tel["ast_passed"] and tel["correctness_passed"])
         spd = float(tel["speedup_vs_compile"]) if passed else 0.0
-        code = str(payload.get("raw_candidate_code") or payload.get("candidate_code") or "")
+        code = str(hook_ctx.get("raw_candidate_code") or hook_ctx.get("candidate_code") or "")
+        turn_idx = int(hook_ctx.get("turn_idx") or 0)
+        cand_id = f"{island_id}_p{budget_tracker.profiles_used}"
         budget_tracker.record_anytime_event(
             speedup=spd,
             passed=passed,
-            candidate_id=f"{island_id}_p{budget_tracker.profiles_used}",
+            candidate_id=cand_id,
             island_id=island_id,
             hbm_bytes_saved=int(tel["hbm_bytes_saved"]),
+            turn_idx=turn_idx,
         )
         if ledger is not None:
             if passed and code:
                 ledger.add_candidate_sync(
                     island_id=island_id,
-                    candidate_id=f"{island_id}_p{budget_tracker.profiles_used}",
+                    candidate_id=cand_id,
                     code=code,
                     speedup_vs_compile=spd,
                     spills=int(tel["spills"]),
@@ -1177,14 +1194,41 @@ def _wrap_verifier_with_budget_and_ledger(
                     hbm_bytes_saved=int(tel["hbm_bytes_saved"]),
                     kernel_ms=tel["kernel_ms"],
                     ref_ms=tel["ref_ms"],
+                    turn_idx=turn_idx,
                     elapsed_wall_s=budget_tracker.elapsed_wall_s(),
                 )
             elif tel["error_summary"]:
                 ledger.add_failed_hypothesis_sync(
                     island_id=island_id,
                     error_summary=str(tel["error_summary"]),
-                    candidate_id=f"{island_id}_p{budget_tracker.profiles_used}",
+                    candidate_id=cand_id,
                 )
+
+    return _pre_verification_hook, _on_verification_hook, budget_tracker.track_verify
+
+
+def _wrap_verifier_with_budget_and_ledger(
+    base_verifier_fn: Callable[[dict[str, Any]], dict[str, Any]] | None,
+    *,
+    budget_tracker: BudgetTracker,
+    ledger: ParetoKernelLedger | None = None,
+    island_id: str = "single",
+) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
+    if base_verifier_fn is None:
+        return None
+    pre_hook, on_hook, ctx_factory = _build_verification_hooks(
+        budget_tracker=budget_tracker,
+        ledger=ledger,
+        island_id=island_id,
+    )
+
+    def _wrapped(payload: dict[str, Any]) -> dict[str, Any]:
+        blocked = pre_hook(payload)
+        if blocked is not None:
+            return blocked
+        with ctx_factory():
+            res = dict(base_verifier_fn(payload))
+        on_hook(payload, res)
         return res
 
     return _wrapped
@@ -1227,7 +1271,11 @@ def _make_architect_callback(
     async def _cb(req: dict[str, Any]) -> str:
         if budget_tracker.is_exhausted():
             return f"Architect consultation skipped: budget exhausted ({budget_tracker.exhaustion_reason()})."
-        resp = await architect.consult(req)
+        if isinstance(architect, LocalModelArchitect):
+            with budget_tracker.track_local_decode():
+                resp = await architect.consult(req)
+        else:
+            resp = await architect.consult(req)
         budget_tracker.record_architect_call()
         if resp.in_uncached_tokens or resp.in_cached_tokens or resp.out_tokens:
             budget_tracker.record_frontier_usage(
@@ -1235,7 +1283,7 @@ def _make_architect_callback(
                 in_cached=resp.in_cached_tokens,
                 out_tokens=resp.out_tokens,
             )
-        if resp.local_decode_s > 0.0:
+        if not isinstance(architect, LocalModelArchitect) and resp.local_decode_s > 0.0:
             budget_tracker.record_gpu_time(local_decode_s=resp.local_decode_s)
         return resp.advice
 
@@ -1251,6 +1299,7 @@ class _DynamicAsyncBarrier:
         self._arrivals: dict[int, set[str]] = {}
         self._events: dict[int, asyncio.Event] = {}
         self._round_results: dict[int, dict[str, str]] = {}
+        self._released_rounds: set[int] = set()
 
     async def arrive(
         self,
@@ -1265,18 +1314,20 @@ class _DynamicAsyncBarrier:
             ev = self._events.setdefault(round_idx, asyncio.Event())
             arr = self._arrivals.setdefault(round_idx, set())
             arr.add(island_id)
-            if self._active.issubset(arr):
+            if round_idx not in self._released_rounds and self._active.issubset(arr):
+                self._released_rounds.add(round_idx)
                 run_leader = True
 
         if run_leader:
+            res: dict[str, str] = {}
             try:
                 res = await on_release()
             except Exception as exc:
                 logger.warning("Crossover round %d supervisor failed: %s", round_idx, exc)
-                res = {}
-            async with self._lock:
-                self._round_results[round_idx] = res
-                self._events[round_idx].set()
+            finally:
+                async with self._lock:
+                    self._round_results[round_idx] = res
+                    self._events[round_idx].set()
             return res
 
         await ev.wait()
@@ -1288,23 +1339,27 @@ class _DynamicAsyncBarrier:
         async with self._lock:
             self._active.discard(island_id)
             for r_idx, ev in list(self._events.items()):
-                if not ev.is_set():
-                    arr = self._arrivals.get(r_idx, set())
-                    if self._active and self._active.issubset(arr):
-                        ready_rounds.append(r_idx)
-                    elif not self._active:
-                        self._round_results.setdefault(r_idx, {})
-                        ev.set()
+                if r_idx in self._released_rounds or ev.is_set():
+                    continue
+                arr = self._arrivals.get(r_idx, set())
+                if self._active and self._active.issubset(arr):
+                    self._released_rounds.add(r_idx)
+                    ready_rounds.append(r_idx)
+                elif not self._active:
+                    self._released_rounds.add(r_idx)
+                    self._round_results.setdefault(r_idx, {})
+                    ev.set()
 
         for r_idx in ready_rounds:
+            res: dict[str, str] = {}
             try:
                 res = await on_release_by_round(r_idx)
             except Exception as exc:
                 logger.warning("Crossover round %d release after leave failed: %s", r_idx, exc)
-                res = {}
-            async with self._lock:
-                self._round_results[r_idx] = res
-                self._events[r_idx].set()
+            finally:
+                async with self._lock:
+                    self._round_results[r_idx] = res
+                    self._events[r_idx].set()
 
 
 async def run_single_agent_episode(
@@ -1326,8 +1381,7 @@ async def run_single_agent_episode(
     """Run a single-agent long-horizon KernelForge episode (`M1`, `M2`, or `M3`) under matched budget caps."""
     tracker = budget_tracker or BudgetTracker(budget)
     ledger = ParetoKernelLedger()
-    wrapped_ver = _wrap_verifier_with_budget_and_ledger(
-        verifier_fn,
+    pre_hook, on_hook, ctx_factory = _build_verification_hooks(
         budget_tracker=tracker,
         ledger=ledger,
         island_id="single",
@@ -1339,7 +1393,10 @@ async def run_single_agent_episode(
         verify_mode=verify_mode,
         max_turns=max_turns,
         profile_budget=budget.profile_cap,
-        verifier_fn=wrapped_ver,
+        verifier_fn=verifier_fn,
+        pre_verification_hook=pre_hook,
+        on_verification_hook=on_hook,
+        verify_context_factory=ctx_factory,
         **extra_env,
     )
     rollout = rollout_config or RolloutConfig(max_tokens=4096)
@@ -1413,8 +1470,7 @@ async def run_team_episode(
     """Topology A: Engineer + budgeted `consult_architect` + deterministic Profiler Critic."""
     tracker = budget_tracker or BudgetTracker(budget)
     ledger = ParetoKernelLedger()
-    wrapped_ver = _wrap_verifier_with_budget_and_ledger(
-        verifier_fn,
+    pre_hook, on_hook, ctx_factory = _build_verification_hooks(
         budget_tracker=tracker,
         ledger=ledger,
         island_id="team_engineer",
@@ -1428,7 +1484,10 @@ async def run_team_episode(
         architect_callback=_make_architect_callback(architect, tracker),
         architect_budget=architect_budget,
         profile_budget=budget.profile_cap,
-        verifier_fn=wrapped_ver,
+        verifier_fn=verifier_fn,
+        pre_verification_hook=pre_hook,
+        on_verification_hook=on_hook,
+        verify_context_factory=ctx_factory,
         **extra_env,
     )
     rollout = rollout_config or RolloutConfig(max_tokens=4096)
@@ -1555,13 +1614,23 @@ async def run_parallel_islands_episode(
         directives: dict[str, str] = {}
         if architect is not None and stagnant and not tracker.is_exhausted():
             brief = ledger.format_crossover_brief("supervisor")
-            directives, resp = await architect.synthesize_crossover(
-                task_id=task_id,
-                target_arch=target_arch,
-                ledger_brief=brief,
-                stagnant_islands=stagnant,
-                island_summaries=summaries,
-            )
+            if isinstance(architect, LocalModelArchitect):
+                with tracker.track_local_decode():
+                    directives, resp = await architect.synthesize_crossover(
+                        task_id=task_id,
+                        target_arch=target_arch,
+                        ledger_brief=brief,
+                        stagnant_islands=stagnant,
+                        island_summaries=summaries,
+                    )
+            else:
+                directives, resp = await architect.synthesize_crossover(
+                    task_id=task_id,
+                    target_arch=target_arch,
+                    ledger_brief=brief,
+                    stagnant_islands=stagnant,
+                    island_summaries=summaries,
+                )
             tracker.record_architect_call()
             if resp.in_uncached_tokens or resp.in_cached_tokens or resp.out_tokens:
                 tracker.record_frontier_usage(
@@ -1569,7 +1638,7 @@ async def run_parallel_islands_episode(
                     in_cached=resp.in_cached_tokens,
                     out_tokens=resp.out_tokens,
                 )
-            if resp.local_decode_s > 0.0:
+            if not isinstance(architect, LocalModelArchitect) and resp.local_decode_s > 0.0:
                 tracker.record_gpu_time(local_decode_s=resp.local_decode_s)
         else:
             for iid in stagnant:
@@ -1583,6 +1652,10 @@ async def run_parallel_islands_episode(
                 "global_best_speedup": round(global_spd, 4),
                 "stagnant_islands": list(stagnant),
                 "directives": dict(directives),
+                "ledger_entries": len(ledger.all_entries()),
+                "ledger_pareto_size": len(ledger.pareto_frontier()),
+                "ledger_failed_hypotheses": len(ledger.failed_hypotheses(limit=100)),
+                "profiles_used_at_barrier": int(tracker.profiles_used),
                 "elapsed_wall_s": round(tracker.elapsed_wall_s(), 3),
             }
         )
@@ -1590,8 +1663,7 @@ async def run_parallel_islands_episode(
 
     async def _run_one_island(idx: int, spec: dict[str, str]) -> dict[str, Any]:
         iid = spec["island_id"]
-        wrapped_ver = _wrap_verifier_with_budget_and_ledger(
-            verifier_fn,
+        pre_hook, on_hook, ctx_factory = _build_verification_hooks(
             budget_tracker=tracker,
             ledger=ledger,
             island_id=iid,
@@ -1610,7 +1682,10 @@ async def run_parallel_islands_episode(
             architect_callback=arch_cb,
             architect_budget=architect_budget_per_island if arch_cb is not None else 0,
             profile_budget=budget.profile_cap,
-            verifier_fn=wrapped_ver,
+            verifier_fn=verifier_fn,
+            pre_verification_hook=pre_hook,
+            on_verification_hook=on_hook,
+            verify_context_factory=ctx_factory,
             **extra_env,
         )
         raw_req_fn = request_turn_factory(iid, idx)

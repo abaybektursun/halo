@@ -14,10 +14,14 @@ from halo.environments.episodes.reasoning_effort import EpisodeEffort
 from halo.environments.rollout_config import RolloutConfig
 from halo.environments.rollouts.episode_loop import TurnGeneration
 from scripts.environments.evaluation import run_agentic_eval as runner_mod
+from scripts.environments.evaluation.kernelforge_long_horizon import LongHorizonKernelForgeEnvironment
 from scripts.environments.evaluation.multi_agent_kernel_orchestrator import (
     BudgetSpec,
     BudgetTracker,
     DryRunArchitect,
+    LocalModelArchitect,
+    _DynamicAsyncBarrier,
+    _make_architect_callback,
     run_parallel_islands_episode,
 )
 from scripts.environments.inference import eval_kernelforge as eval_kf_mod
@@ -576,6 +580,262 @@ def test_unbuffered_progress_heartbeats_printed_per_episode_and_batch(
     assert "stage=verify_t0 episode=1/2" in kf_out
     assert "stage=verify_t0 episode=2/2" in kf_out
     assert "elapsed_s=" in kf_out
+
+
+# ---------------------------------------------------------------------------
+# 5. P0-1, P1-1, P1-2 Regression Tests (verifier_fn=None, Barrier Race, LocalModelArchitect)
+# ---------------------------------------------------------------------------
+
+
+def test_live_gpu_verifier_none_enforces_budget_and_populates_ledger_before_barrier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even when verifier_fn=None (live GPU mode), profiles_used, verify_s, anytime_events, and
+    mid-episode ParetoKernelLedger crossover BEFORE barrier t=3 must all execute cleanly."""
+    now = [0.0]
+    spec = BudgetSpec(wall_clock_cap_s=600.0, usd_cap=2.50, profile_cap=16, gpu_hourly_usd=4.54)
+    tracker = BudgetTracker(spec, clock_fn=lambda: now[0])
+    architect = DryRunArchitect(simulated_in_tokens=400, simulated_out_tokens=100, bill_as_frontier=False)
+
+    live_calls: list[str] = []
+
+    def _fake_live_verify(self: Any, prob_spec: dict[str, Any], code: str) -> dict[str, Any]:
+        del self, prob_spec
+        live_calls.append(code)
+        now[0] += 5.0
+        if "BLOCK_SIZE=128" in code:
+            return {
+                "ast_passed": True,
+                "correctness_passed": False,
+                "crashed": False,
+                "timed_out": False,
+                "error": "parity_fail: max_abs=0.42 on tile boundary",
+                "kernels_metadata": [],
+                "privileged_feedback": "<privileged_compiler_feedback>parity: FAIL max_abs=0.42</privileged_compiler_feedback>",
+            }
+        spd = 2.20 if "BLOCK_SIZE=256" in code else 1.25
+        return {
+            "ast_passed": True,
+            "correctness_passed": True,
+            "crashed": False,
+            "timed_out": False,
+            "candidate_timing": {"median_ms": 1.0 / spd},
+            "compile_timing": {"median_ms": 1.0},
+            "hbm_ref_bytes": 4_000_000,
+            "hbm_cand_bytes": 2_000_000,
+            "kernels_metadata": [{"name": "k", "n_regs": 32, "n_spills": 0, "ptx": {"vec4_load_ratio": 1.0}}],
+            "privileged_feedback": f"<privileged_compiler_feedback>parity: PASS speedup_vs_compile={spd:.3f}x</privileged_compiler_feedback>",
+        }
+
+    monkeypatch.setattr(LongHorizonKernelForgeEnvironment, "verify_source_for_spec", _fake_live_verify)
+
+    task = {
+        "task_id": "p0_1_live_gpu_verifier_none",
+        "target_arch": "SM90",
+        "prompt": "Optimize the reference PyTorch kernel into Triton.",
+        "context": {
+            "answer": _REF_CODE,
+            "reference_code": _REF_CODE,
+            "target_arch": "SM90",
+            "family": "test_family",
+            "bottleneck_class": "memory_bound_fusion",
+            "dataset_split": "eval_holdout",
+            "is_eval_holdout": True,
+        },
+    }
+
+    saw_leader_at_t3: dict[str, bool] = {}
+    saw_failed_hyp_at_t3: dict[str, bool] = {}
+
+    def _factory(island_id: str, idx: int):
+        state = {"t": 0}
+        init_bs = [128, 256, 512, 1024][idx]
+
+        async def _req(messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort) -> TurnGeneration:
+            del config, effort
+            t = state["t"]
+            state["t"] += 1
+            joined = "\n".join(str(m.get("content") or "") for m in messages)
+            if t == 0:
+                return TurnGeneration(
+                    text="",
+                    tool_calls=[
+                        _tc(f"{island_id}_w0", "write_kernel", {"code": _make_kernel(init_bs, f"live{idx}")})
+                    ],
+                    reasoning="Write initial kernel.",
+                    tokens=20,
+                    finish_reason="tool_calls",
+                )
+            if t == 1:
+                return TurnGeneration(
+                    text="",
+                    tool_calls=[_tc(f"{island_id}_p1", "profile_kernel", {"candidate_id": "cand_0"})],
+                    reasoning="Profile live GPU candidate.",
+                    tokens=20,
+                    finish_reason="tool_calls",
+                )
+            if t == 2:
+                return TurnGeneration(
+                    text="",
+                    tool_calls=[_tc(f"{island_id}_l2", "list_candidates", {})],
+                    reasoning="Inspect before barrier.",
+                    tokens=15,
+                    finish_reason="tool_calls",
+                )
+            # Turn 3: after crossover barrier round 1!
+            saw_leader_at_t3[island_id] = (
+                "island_1" in joined and "2.200x" in joined and "(no verified kernels across islands yet)" not in joined
+            )
+            saw_failed_hyp_at_t3[island_id] = "parity_fail" in joined
+            return TurnGeneration(
+                text="",
+                tool_calls=[_tc(f"{island_id}_sub", "submit_kernel", {"candidate_id": "cand_0"})],
+                reasoning="Submit after crossover.",
+                tokens=15,
+                finish_reason="tool_calls",
+            )
+
+        return _req
+
+    res = asyncio.run(
+        run_parallel_islands_episode(
+            task,
+            _factory,
+            architect=architect,
+            arm_id="M4_multi_ft_self",
+            num_islands=4,
+            sync_interval_turns=3,
+            max_turns_per_island=4,
+            budget=spec,
+            budget_tracker=tracker,
+            verifier_fn=None,
+        )
+    )
+    snap = res.budget_snapshot
+    assert len(live_calls) == 4
+    assert snap["profiles_used"] == 4
+    assert snap["verify_s"] > 0.0
+    assert snap["verify_s"] == pytest.approx(20.0, abs=1e-4)
+    assert len(res.anytime_events) == 4
+    assert all("turn" in ev and "profiles_used" in ev and "total_usd" in ev for ev in res.anytime_events)
+    assert len(res.crossover_rounds) == 1
+    assert res.crossover_rounds[0]["ledger_entries"] == 3
+    assert res.crossover_rounds[0]["ledger_failed_hypotheses"] >= 1
+    assert res.crossover_rounds[0]["profiles_used_at_barrier"] == 4
+    assert res.crossover_rounds[0]["global_best_speedup"] == pytest.approx(2.20, abs=1e-3)
+    assert all(saw_leader_at_t3.values()), f"Islands missed live leader at barrier t=3: {saw_leader_at_t3}"
+    assert all(saw_failed_hyp_at_t3.values()), f"Islands missed failed hypothesis at barrier t=3: {saw_failed_hyp_at_t3}"
+    assert res.winning_island_id == "island_1"
+    assert res.speedup_vs_compile == pytest.approx(2.20, abs=1e-3)
+
+    # Also enforce profile_cap=2 in verifier_fn=None mode: 3rd live GPU call must be blocked BEFORE launching!
+    live_calls.clear()
+    cap_spec = BudgetSpec(wall_clock_cap_s=600.0, usd_cap=2.50, profile_cap=2, gpu_hourly_usd=4.54)
+    cap_tracker = BudgetTracker(cap_spec, clock_fn=lambda: now[0])
+    assert cap_tracker.can_profile() is True
+    cap_res = asyncio.run(
+        run_parallel_islands_episode(
+            task,
+            _factory,
+            architect=architect,
+            arm_id="M4_multi_ft_self",
+            num_islands=4,
+            sync_interval_turns=3,
+            max_turns_per_island=3,
+            budget=cap_spec,
+            budget_tracker=cap_tracker,
+            verifier_fn=None,
+        )
+    )
+    assert cap_res.budget_snapshot["profiles_used"] == 2
+    assert len(live_calls) == 2
+    assert cap_tracker.can_profile() is False
+    assert cap_res.exhaustion_reason == "profile_cap"
+
+
+def test_dynamic_async_barrier_concurrent_leave_no_double_release() -> None:
+    """Concurrent leave() calls while on_release_by_round is awaiting must NEVER double-release the same round."""
+
+    async def _run() -> None:
+        barrier = _DynamicAsyncBarrier(["i0", "i1", "i2", "i3"])
+        release_calls: list[int] = []
+
+        async def _slow_supervisor(round_idx: int) -> dict[str, str]:
+            release_calls.append(round_idx)
+            await asyncio.sleep(0.03)
+            return {"i0": f"directive_r{round_idx}", "i1": f"directive_r{round_idx}"}
+
+        # i0 and i1 arrive at round 1 and wait for i2 and i3.
+        t_i0 = asyncio.create_task(barrier.arrive(1, "i0", lambda: _slow_supervisor(1)))
+        t_i1 = asyncio.create_task(barrier.arrive(1, "i1", lambda: _slow_supervisor(1)))
+        await asyncio.sleep(0.01)
+
+        # i2 and i3 leave concurrently; i2 still sees i3 active, i3 triggers round 1 release,
+        # and a racing duplicate/additional leave must never invoke _slow_supervisor(1) twice.
+        await asyncio.gather(
+            barrier.leave("i2", _slow_supervisor),
+            barrier.leave("i3", _slow_supervisor),
+            barrier.leave("i3", _slow_supervisor),
+        )
+        res0, res1 = await asyncio.gather(t_i0, t_i1)
+        assert release_calls == [1], f"Expected single supervisor release for round 1, got {release_calls}"
+        assert res0 == {"i0": "directive_r1", "i1": "directive_r1"}
+        assert res1 == {"i0": "directive_r1", "i1": "directive_r1"}
+
+        # Also test arrive-as-leader racing with concurrent leave on round 2:
+        release_calls.clear()
+        t2_i0 = asyncio.create_task(barrier.arrive(2, "i0", lambda: _slow_supervisor(2)))
+        await asyncio.sleep(0.01)
+        t2_i1 = asyncio.create_task(barrier.arrive(2, "i1", lambda: _slow_supervisor(2)))
+        await asyncio.sleep(0.005)
+        # While i1 is awaiting _slow_supervisor(2), i0 leaves concurrently -> must NOT double-fire round 2!
+        await barrier.leave("i0", _slow_supervisor)
+        r2_0, r2_1 = await asyncio.gather(t2_i0, t2_i1)
+        assert release_calls == [2], f"Expected single supervisor release for round 2, got {release_calls}"
+        assert r2_0 == {"i0": "directive_r2", "i1": "directive_r2"}
+        assert r2_1 == {"i0": "directive_r2", "i1": "directive_r2"}
+
+    asyncio.run(_run())
+
+
+def test_local_model_architect_uses_track_local_decode_no_overlap_overcount() -> None:
+    """LocalModelArchitect overlapping peer island decode must deduplicate GPU wall time via track_local_decode()."""
+    now = [0.0]
+    spec = BudgetSpec(wall_clock_cap_s=600.0, usd_cap=2.50, profile_cap=16, gpu_hourly_usd=4.54)
+    tracker = BudgetTracker(spec, clock_fn=lambda: now[0])
+
+    async def _local_backend(
+        messages: list[dict[str, Any]], config: RolloutConfig, effort: EpisodeEffort
+    ) -> TurnGeneration:
+        del messages, config, effort
+        now[0] += 40.0
+        return TurnGeneration(text="Use BLOCK_SIZE=256 and 2 stages.", tool_calls=[], reasoning="", tokens=24)
+
+    arch = LocalModelArchitect(_local_backend)
+    cb = _make_architect_callback(arch, tracker)
+
+    async def _run() -> None:
+        # Simulate 3 peer islands actively decoding across [0, 100] on the same GPU.
+        peer_ctxs = [tracker.track_local_decode() for _ in range(3)]
+        for c in peer_ctxs:
+            c.__enter__()
+        now[0] = 20.0
+        # LocalModelArchitect runs during [20, 60], fully overlapped with the 3 peer islands.
+        advice = await cb({"mode": "diagnose", "task_id": "op_x", "target_arch": "SM90", "question": "Spills?"})
+        assert "BLOCK_SIZE=256" in advice
+        now[0] = 100.0
+        for c in peer_ctxs:
+            c.__exit__(None, None, None)
+
+    asyncio.run(_run())
+    snap = tracker.snapshot()
+    # Deduplicated GPU wall-clock must be EXACTLY 100.0s (not 100 + 40/4 = 110.0s!).
+    assert snap["shared_gpu_wall_s"] == pytest.approx(100.0, abs=1e-4)
+    assert snap["local_decode_s"] == pytest.approx(100.0, abs=1e-4)
+    assert snap["summed_island_decode_s"] == pytest.approx(340.0, abs=1e-4)
+    assert snap["gpu_usd"] == pytest.approx(spec.compute_gpu_usd(100.0), abs=1e-5)
+    assert snap["frontier_api_usd"] == 0.0
+    assert snap["architect_calls"] == 1
 
 
 if __name__ == "__main__":

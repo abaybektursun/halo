@@ -19,6 +19,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import concurrent.futures
+import contextlib
 import copy
 import difflib
 import inspect
@@ -923,6 +924,9 @@ class LongHorizonKernelForgeEnvironment(KernelForgeEnvironment):
         architect_callback: Callable[[dict[str, Any]], Any] | None = None,
         architect_budget: int = 2,
         profile_budget: int | None = None,
+        pre_verification_hook: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+        on_verification_hook: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+        verify_context_factory: Callable[[], contextlib.AbstractContextManager[Any]] | None = None,
         max_turns: int = 12,
         system_prompt: str | None = None,
         **kwargs: Any,
@@ -951,6 +955,9 @@ class LongHorizonKernelForgeEnvironment(KernelForgeEnvironment):
         self.architect_callback = architect_callback
         self.architect_budget = int(architect_budget)
         self.profile_budget = int(profile_budget) if profile_budget is not None else None
+        self._pre_verification_hook = pre_verification_hook
+        self._on_verification_hook = on_verification_hook
+        self._verify_context_factory = verify_context_factory
         self.rewrites_history_in_view = toolset_profile == "v2_long_horizon"
 
         merged_budgets: dict[str, int] = dict(kwargs.pop("tool_budgets", None) or {})
@@ -1253,6 +1260,137 @@ class LongHorizonKernelForgeEnvironment(KernelForgeEnvironment):
     # Verification dispatch (strict AST + tiered/eval support)
     # ------------------------------------------------------------------
 
+    def _run_with_verification_hooks(
+        self,
+        *,
+        spec: dict[str, Any],
+        code: str,
+        verify_mode: str,
+        verify_call: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Run optional pre-verification budget gate, verify timing context, and post-verification ledger hook."""
+        traj = self.active_trajectory()
+        turn_idx = max(0, int(traj.num_turns) - 1) if traj is not None else 0
+        hook_ctx: dict[str, Any] = {
+            "spec": spec,
+            "raw_candidate_code": code,
+            "candidate_code": code,
+            "verify_mode": verify_mode,
+            "turn_idx": turn_idx,
+        }
+        if self._pre_verification_hook is not None:
+            blocked = self._pre_verification_hook(hook_ctx)
+            if blocked is not None:
+                return dict(blocked)
+        ctx_mgr = (
+            self._verify_context_factory()
+            if self._verify_context_factory is not None
+            else contextlib.nullcontext()
+        )
+        with ctx_mgr:
+            res = dict(verify_call())
+        if self._on_verification_hook is not None:
+            self._on_verification_hook(hook_ctx, res)
+        return res
+
+    def _verify_live_with_pool(
+        self,
+        spec: dict[str, Any],
+        code: str,
+        *,
+        use_tiered: bool,
+        seed_code: str | None,
+        ast_res_dict: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Execute live GPU verification via CUDAZygotePool (`verify_tiered` or `evaluate`)."""
+        ref_code = str(spec["reference_code"])
+        arch = str(spec["target_arch"])
+        eff_hybrid = bool(spec.get("allow_hybrid_cublas_triton", self.allow_hybrid_cublas_triton))
+        diff_mode = str(spec.get("diff_mode") or "differentiable_fb")
+        doc_boundary_arg = spec.get("doc_boundary_arg")
+        require_bwd = diff_mode in ("differentiable_fb", "bwd_kernel")
+        pool = self._get_pool()
+        if use_tiered:
+            tiered = pool.verify_tiered(
+                reference_code=ref_code,
+                candidate_code=code,
+                seed_code=seed_code,
+                seed=int(spec.get("seed") if spec.get("seed") is not None else 0),
+                max_tier=2,
+                max_autotune_configs=self.max_autotune_configs,
+                bypass_ast_gate=not self.strict_silicon_lessons,
+                allow_hybrid_cublas_triton=eff_hybrid,
+                doc_boundary_arg=doc_boundary_arg,
+                diff_mode=diff_mode,
+                warmup_iters=self.warmup_iters,
+                bench_iters=self.bench_iters,
+                allow_tf32=self.allow_tf32,
+                require_backward_in_tier2=require_bwd,
+                timeout_s=self.eval_timeout_s,
+            )
+            return self._adapt_tiered_verification_result(
+                tiered,
+                arch=arch,
+                ast_res_dict=ast_res_dict,
+                default_bench_iters=self.bench_iters,
+            )
+        return pool.evaluate(
+            reference_code=ref_code,
+            candidate_code=code,
+            seed=int(spec.get("seed") if spec.get("seed") is not None else 0),
+            min_bytes_moved=int(spec.get("min_bytes_moved") or 0),
+            flops=int(spec.get("flops") or 0),
+            warmup_iters=self.warmup_iters,
+            bench_iters=self.bench_iters,
+            max_autotune_configs=self.max_autotune_configs,
+            bypass_ast_gate=not self.strict_silicon_lessons,
+            allow_hybrid_cublas_triton=eff_hybrid,
+            allow_tf32=self.allow_tf32,
+            timeout_s=self.eval_timeout_s,
+        )
+
+    def verify_source_for_spec(self, spec: dict[str, Any], code: str) -> dict[str, Any]:
+        """Run AST vetting + verification hooks (`v1_core` / direct callers) without bypassing live budget/ledger."""
+        if (
+            self._pre_verification_hook is None
+            and self._on_verification_hook is None
+            and self._verify_context_factory is None
+        ):
+            return super().verify_source_for_spec(spec, code)
+
+        ref_code = spec.get("reference_code")
+        if not ref_code:
+            raise ValueError(
+                f"{type(self).__name__} has no reference_code in row context['answer'] or context['reference_code']"
+            )
+        arch = spec["target_arch"]
+        ast_res = validate_kernel_ast(
+            code,
+            target_arch=arch,
+            max_autotune_configs=self.max_autotune_configs,
+            reject_autotune_bombs=False,
+            strict_silicon_lessons=self.strict_silicon_lessons,
+            allow_hybrid_cublas_triton=self.allow_hybrid_cublas_triton,
+        )
+        if not ast_res.passed:
+            return {
+                "ast_passed": False,
+                "ast_result": ast_res.to_dict(),
+                "correctness_passed": False,
+                "crashed": False,
+                "privileged_feedback": (
+                    f"<privileged_compiler_feedback arch={arch!r}>\n"
+                    f"ast_gate: FAILED violations={ast_res.violations[:4]}\n"
+                    "</privileged_compiler_feedback>"
+                ),
+            }
+        return self._run_with_verification_hooks(
+            spec=spec,
+            code=code,
+            verify_mode="eval",
+            verify_call=lambda: super(LongHorizonKernelForgeEnvironment, self).verify_source_for_spec(spec, code),
+        )
+
     def verify_source_strict(
         self,
         spec: dict[str, Any],
@@ -1296,6 +1434,8 @@ class LongHorizonKernelForgeEnvironment(KernelForgeEnvironment):
             }
 
         use_tiered = force_full_tier2 or (self.verify_mode == "tiered")
+        mode_str = "tiered" if use_tiered else "eval"
+        ast_dict = ast_res.to_dict()
 
         if self._verifier_fn is not None:
             elem_bytes = _infer_elem_bytes(
@@ -1314,7 +1454,7 @@ class LongHorizonKernelForgeEnvironment(KernelForgeEnvironment):
                 "candidate_code": capped_code,
                 "raw_candidate_code": code,
                 "seed_code": seed_code,
-                "verify_mode": "tiered" if use_tiered else "eval",
+                "verify_mode": mode_str,
                 "max_tier": 2,
                 "force_full_tier2": bool(force_full_tier2),
                 "diff_mode": diff_mode,
@@ -1330,61 +1470,65 @@ class LongHorizonKernelForgeEnvironment(KernelForgeEnvironment):
                 "allow_tf32": self.allow_tf32,
                 "allow_hybrid_cublas_triton": eff_hybrid,
                 "timeout_s": self.eval_timeout_s,
-                "ast_result": ast_res.to_dict(),
+                "ast_result": ast_dict,
                 "autotune_report": at_report.to_dict(),
             }
-            res = dict(self._verifier_fn(payload))
-            res.setdefault("ast_passed", True)
-            res.setdefault("ast_result", ast_res.to_dict())
-            res.setdefault("autotune_report", at_report.to_dict())
-            if any(k in res for k in ("tier0", "tier1", "tier2", "tier3")):
-                return self._adapt_tiered_verification_result(
-                    res,
-                    arch=arch,
-                    ast_res_dict=ast_res.to_dict(),
-                    default_bench_iters=self.bench_iters,
-                )
-            return res
 
-        pool = self._get_pool()
-        if use_tiered:
-            tiered = pool.verify_tiered(
-                reference_code=ref_code,
-                candidate_code=code,
+            def _call_custom_verifier() -> dict[str, Any]:
+                assert self._verifier_fn is not None
+                res = dict(self._verifier_fn(payload))
+                res.setdefault("ast_passed", True)
+                res.setdefault("ast_result", ast_dict)
+                res.setdefault("autotune_report", at_report.to_dict())
+                if any(k in res for k in ("tier0", "tier1", "tier2", "tier3")):
+                    return self._adapt_tiered_verification_result(
+                        res,
+                        arch=arch,
+                        ast_res_dict=ast_dict,
+                        default_bench_iters=self.bench_iters,
+                    )
+                return res
+
+            return self._run_with_verification_hooks(
+                spec=spec,
+                code=code,
+                verify_mode=mode_str,
+                verify_call=_call_custom_verifier,
+            )
+
+        # Live GPU mode (`verifier_fn=None`): honor monkeypatched/overridden `verify_source_for_spec`
+        # if present (e.g. CPU tests simulating live GPU verification), otherwise dispatch to CUDAZygotePool.
+        has_custom_verify_for_spec = (
+            "verify_source_for_spec" in self.__dict__
+            or type(self).verify_source_for_spec is not _DEFAULT_LH_VERIFY_SOURCE_FOR_SPEC
+        )
+
+        def _call_live_verifier() -> dict[str, Any]:
+            if has_custom_verify_for_spec:
+                res = dict(self.verify_source_for_spec(spec, code))
+                res.setdefault("ast_passed", True)
+                res.setdefault("ast_result", ast_dict)
+                if any(k in res for k in ("tier0", "tier1", "tier2", "tier3")):
+                    return self._adapt_tiered_verification_result(
+                        res,
+                        arch=arch,
+                        ast_res_dict=ast_dict,
+                        default_bench_iters=self.bench_iters,
+                    )
+                return res
+            return self._verify_live_with_pool(
+                spec,
+                code,
+                use_tiered=use_tiered,
                 seed_code=seed_code,
-                seed=int(spec.get("seed") if spec.get("seed") is not None else 0),
-                max_tier=2,
-                max_autotune_configs=self.max_autotune_configs,
-                bypass_ast_gate=not self.strict_silicon_lessons,
-                allow_hybrid_cublas_triton=eff_hybrid,
-                doc_boundary_arg=doc_boundary_arg,
-                diff_mode=diff_mode,
-                warmup_iters=self.warmup_iters,
-                bench_iters=self.bench_iters,
-                allow_tf32=self.allow_tf32,
-                require_backward_in_tier2=require_bwd,
-                timeout_s=self.eval_timeout_s,
-            )
-            return self._adapt_tiered_verification_result(
-                tiered,
-                arch=arch,
-                ast_res_dict=ast_res.to_dict(),
-                default_bench_iters=self.bench_iters,
+                ast_res_dict=ast_dict,
             )
 
-        return pool.evaluate(
-            reference_code=ref_code,
-            candidate_code=code,
-            seed=int(spec.get("seed") if spec.get("seed") is not None else 0),
-            min_bytes_moved=int(spec.get("min_bytes_moved") or 0),
-            flops=int(spec.get("flops") or 0),
-            warmup_iters=self.warmup_iters,
-            bench_iters=self.bench_iters,
-            max_autotune_configs=self.max_autotune_configs,
-            bypass_ast_gate=not self.strict_silicon_lessons,
-            allow_hybrid_cublas_triton=eff_hybrid,
-            allow_tf32=self.allow_tf32,
-            timeout_s=self.eval_timeout_s,
+        return self._run_with_verification_hooks(
+            spec=spec,
+            code=code,
+            verify_mode=mode_str,
+            verify_call=_call_live_verifier,
         )
 
     # ------------------------------------------------------------------
@@ -2258,6 +2402,9 @@ class LongHorizonKernelForgeEnvironment(KernelForgeEnvironment):
         metrics["episode/unique_ast_candidates"] = float(lh["num_unique_ast_candidates"])
         metrics["episode/cosmetic_noop_count"] = float(lh["cosmetic_noop_count"])
         return metrics
+
+
+_DEFAULT_LH_VERIFY_SOURCE_FOR_SPEC = LongHorizonKernelForgeEnvironment.verify_source_for_spec
 
 
 # ---------------------------------------------------------------------------

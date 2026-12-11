@@ -1031,6 +1031,56 @@ def _is_cuda_only_guard(test: ast.AST) -> bool:
     return False
 
 
+def _is_pure_cuda_guard(test: ast.AST) -> bool:
+    """True when ``test`` checks ONLY CUDA placement (no extra non-CUDA conjuncts that could fail on CUDA).
+
+    Used to safely propagate CPU-fallback state to statements following an early-return/raise CUDA guard
+    (e.g. ``if stream.is_cuda: ... return out`` followed by CPU-only ``return eager_fn(...)``) without
+    opening a loophole for ``if x.is_cuda and False: return ...; return eager_fn(x)``.
+    """
+    if isinstance(test, ast.Attribute) and test.attr == "is_cuda":
+        return True
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
+        left_parts = _attr_parts(test.left)
+        comp = test.comparators[0]
+        if (
+            left_parts[-2:] == ["device", "type"]
+            and isinstance(test.ops[0], ast.Eq)
+            and isinstance(comp, ast.Constant)
+            and comp.value == "cuda"
+        ):
+            return True
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, (ast.And, ast.Or)):
+        return bool(test.values) and all(_is_pure_cuda_guard(v) for v in test.values)
+    return False
+
+
+def _stmt_always_exits(stmt: ast.stmt) -> bool:
+    """True if executing ``stmt`` unconditionally exits the enclosing block via ``return`` or ``raise``."""
+    if isinstance(stmt, (ast.Return, ast.Raise)):
+        return True
+    if isinstance(stmt, ast.If):
+        return (
+            bool(stmt.body)
+            and bool(stmt.orelse)
+            and _block_always_exits(stmt.body)
+            and _block_always_exits(stmt.orelse)
+        )
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        return _block_always_exits(stmt.body)
+    if isinstance(stmt, ast.Try):
+        if _block_always_exits(stmt.finalbody):
+            return True
+        body_or_else_exits = _block_always_exits(stmt.body) or _block_always_exits(stmt.orelse)
+        handlers_exit = all(_block_always_exits(h.body) for h in stmt.handlers) if stmt.handlers else True
+        return body_or_else_exits and handlers_exit
+    return False
+
+
+def _block_always_exits(stmts: Sequence[ast.stmt]) -> bool:
+    return any(_stmt_always_exits(s) for s in stmts)
+
+
 def _is_triton_jit_dec(dec: ast.AST) -> bool:
     parts = _attr_parts(dec.func) if isinstance(dec, ast.Call) else _attr_parts(dec)
     return parts in (["triton", "jit"], ["jit"])
@@ -1115,43 +1165,47 @@ def _scan_non_eager_file_body(
                 )
 
     def _scan_stmt_list(stmts: list[ast.stmt], *, in_cpu_fallback: bool) -> None:
+        cur_cpu_fallback = in_cpu_fallback
         for stmt in stmts:
             if isinstance(stmt, ast.FunctionDef) and stmt.name in jit_fn_names:
                 continue
             if isinstance(stmt, ast.If):
                 if _is_static_false(stmt.test):
-                    _scan_stmt_list(stmt.orelse, in_cpu_fallback=in_cpu_fallback)
+                    _scan_stmt_list(stmt.orelse, in_cpu_fallback=cur_cpu_fallback)
                     continue
                 if _is_cpu_only_guard(stmt.test):
                     _scan_stmt_list(stmt.body, in_cpu_fallback=True)
-                    _scan_stmt_list(stmt.orelse, in_cpu_fallback=in_cpu_fallback)
+                    _scan_stmt_list(stmt.orelse, in_cpu_fallback=cur_cpu_fallback)
                     continue
                 if _is_cuda_only_guard(stmt.test):
-                    _scan_stmt_list(stmt.body, in_cpu_fallback=False)
+                    _scan_stmt_list(stmt.body, in_cpu_fallback=cur_cpu_fallback)
                     _scan_stmt_list(stmt.orelse, in_cpu_fallback=True)
+                    if _is_pure_cuda_guard(stmt.test) and _block_always_exits(stmt.body):
+                        # Early-return/raise pure CUDA guard: all remaining statements in this block are CPU-only.
+                        cur_cpu_fallback = True
                     continue
-                _scan_expr_tree(stmt.test, in_cpu_fallback=in_cpu_fallback)
-                _scan_stmt_list(stmt.body, in_cpu_fallback=in_cpu_fallback)
-                _scan_stmt_list(stmt.orelse, in_cpu_fallback=in_cpu_fallback)
+                _scan_expr_tree(stmt.test, in_cpu_fallback=cur_cpu_fallback)
+                _scan_stmt_list(stmt.body, in_cpu_fallback=cur_cpu_fallback)
+                _scan_stmt_list(stmt.orelse, in_cpu_fallback=cur_cpu_fallback)
                 continue
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                _scan_stmt_list(stmt.body, in_cpu_fallback=in_cpu_fallback)
+                _scan_stmt_list(stmt.body, in_cpu_fallback=cur_cpu_fallback)
                 continue
             if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
-                _scan_stmt_list(stmt.body, in_cpu_fallback=in_cpu_fallback)
-                _scan_stmt_list(stmt.orelse, in_cpu_fallback=in_cpu_fallback)
+                _scan_stmt_list(stmt.body, in_cpu_fallback=cur_cpu_fallback)
+                _scan_stmt_list(stmt.orelse, in_cpu_fallback=cur_cpu_fallback)
                 continue
             if isinstance(stmt, (ast.With, ast.AsyncWith)):
-                _scan_stmt_list(stmt.body, in_cpu_fallback=in_cpu_fallback)
+                _scan_stmt_list(stmt.body, in_cpu_fallback=cur_cpu_fallback)
                 continue
             if isinstance(stmt, ast.Try):
-                _scan_stmt_list(stmt.body, in_cpu_fallback=in_cpu_fallback)
+                _scan_stmt_list(stmt.body, in_cpu_fallback=cur_cpu_fallback)
                 for h in stmt.handlers:
-                    _scan_stmt_list(h.body, in_cpu_fallback=in_cpu_fallback)
-                _scan_stmt_list(stmt.orelse, in_cpu_fallback=in_cpu_fallback)
-                _scan_stmt_list(stmt.finalbody, in_cpu_fallback=in_cpu_fallback)
+                    _scan_stmt_list(h.body, in_cpu_fallback=cur_cpu_fallback)
+                _scan_stmt_list(stmt.orelse, in_cpu_fallback=cur_cpu_fallback)
+                _scan_stmt_list(stmt.finalbody, in_cpu_fallback=cur_cpu_fallback)
                 continue
-            _scan_expr_tree(stmt, in_cpu_fallback=in_cpu_fallback)
+            _scan_expr_tree(stmt, in_cpu_fallback=cur_cpu_fallback)
 
     _scan_stmt_list(body, in_cpu_fallback=False)
     return has_launch
