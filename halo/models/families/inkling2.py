@@ -25,6 +25,7 @@ from halo.kernels.inkling2_topk_router import (
     fused_sigmoid_topk_renormalize,
 )
 from halo.kernels.message_gate import (
+    _K11_COMPILED_MAX_NATIVE_ROWS,
     fused_dual_rmsnorm_cat,
     fused_message_gate,
     fused_message_gate_enabled,
@@ -152,7 +153,6 @@ def _softcapped_swiglu_forward(self, gate: torch.Tensor, up: torch.Tensor) -> to
 
 
 _MOE_SWIGLU_MIN_INFER_TOKENS = 64
-_K11_COMPILED_MAX_NATIVE_ROWS = 8
 
 
 def _experts_forward(upstream):
@@ -306,7 +306,7 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. On CUDA when enabled, uses Kernel #11's
     2-kernel super-fused Triton forward+backward (and ``torch.compile(fullgraph=True)`` custom_op for inference
-    at ``M > 8``; ``M <= 8`` falls through to native PyTorch so TorchInductor fuses ``F.linear`` + ``tanh``),
+    at ``M > 16``; ``M <= 16`` falls through to native PyTorch so TorchInductor fuses ``F.linear`` + ``tanh``),
     falling back to fused norm+mix for LoRA/FSDP2 wrappers."""
     if (
         fused_message_gate_enabled()

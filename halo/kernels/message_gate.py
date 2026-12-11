@@ -38,10 +38,10 @@ _FUSED_MESSAGE_GATE_ENABLED = fused_kernel_enabled("HALO_FUSED_MESSAGE_GATE", Tr
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 _SUPERFUSED_WEIGHT_DTYPES = (torch.float32, torch.bfloat16)
 _SINGLE_TILE_MAX_H = 4096
-# Under torch.compile inference, M <= 8 falls through to native PyTorch (F.linear + tanh) so
-# TorchInductor fuses the gate instead of launching 192 opaque custom_ops/step (proven +18.5% on H200
-# at bs=1/8 while keeping K11-v3 Split-K active at bs>=16, eager decode, and training F+B).
-_K11_COMPILED_MAX_NATIVE_ROWS = 8
+# Under torch.compile inference, M <= 16 falls through to native PyTorch (F.linear + tanh) so
+# TorchInductor fuses the gate instead of launching 192 opaque custom_ops/step (H200-verified win
+# across bs=1/8/16 while keeping K11-v3 active for compiled M >= 17, eager decode, and training F+B).
+_K11_COMPILED_MAX_NATIVE_ROWS = 16
 
 _decode_scratch_cache: dict[tuple[str, int], torch.Tensor] = {}
 
@@ -652,8 +652,8 @@ def fused_message_gate(
     """Super-fused 2-kernel Inkling-2-Mini MessageGate forward + exact analytical backward.
 
     Computes ``(1 - tanh(W_fg @ (W_down @ [RMSNorm(h); RMSNorm(m)]))) * h + tanh(W_mg @ ...) * m`` in fp32.
-    Uses ``torch.library.custom_op`` for ``torch.compile(fullgraph=True)`` inference when ``M > 8``, falls
-    through to native PyTorch for compiled ``M <= 8`` so TorchInductor fuses the gate natively, and falls
+    Uses ``torch.library.custom_op`` for ``torch.compile(fullgraph=True)`` inference when ``M > 16``, falls
+    through to native PyTorch for compiled ``M <= 16`` so TorchInductor fuses the gate natively, and falls
     back cleanly to exact eager PyTorch on CPU, disabled flag, or unsupported weight dtypes.
     """
     if hidden.shape != message.shape:

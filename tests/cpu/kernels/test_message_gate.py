@@ -216,9 +216,11 @@ class _FakeCudaTensor(torch.Tensor):
 
 
 def test_inkling2_message_gate_compiled_threshold_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """In _message_gate_forward, compiled inference with M <= 8 falls through to native PyTorch
-    for TorchInductor fusion, while compiled M > 8 and eager decode route to fused_message_gate."""
+    """In _message_gate_forward, compiled inference with M <= 16 falls through to native PyTorch
+    for TorchInductor fusion, while compiled M >= 17, eager decode, and grad-enabled training route
+    to fused_message_gate (K11-v3)."""
     apply_inkling2_patches()
+    assert inkling2_mod._K11_COMPILED_MAX_NATIVE_ROWS == 16
     cfg = Inkling2LoopTextConfig(hidden_size=64, loop_gate_rank=16, rms_norm_eps=1e-6)
     torch.manual_seed(19)
     gate = Inkling2LoopMessageGate(cfg).eval()
@@ -232,10 +234,10 @@ def test_inkling2_message_gate_compiled_threshold_dispatch(monkeypatch: pytest.M
     monkeypatch.setattr(inkling2_mod, "fused_message_gate_enabled", lambda: True)
     monkeypatch.setattr(inkling2_mod, "fused_message_gate", spy_fused)
 
-    # Compiled inference: M <= 8 stays on native PyTorch path; M = 16 routes to fused_message_gate.
+    # Compiled inference: M <= 16 stays on native PyTorch path; M = 17 and M = 64 route to fused_message_gate.
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     with torch.no_grad():
-        for m_rows in (1, 5, 8):
+        for m_rows in (1, 5, 8, 16):
             h = torch.randn(1, m_rows, 64)
             m = torch.randn(1, m_rows, 64)
             out = gate(_FakeCudaTensor(h), _FakeCudaTensor(m))
@@ -245,23 +247,33 @@ def test_inkling2_message_gate_compiled_threshold_dispatch(monkeypatch: pytest.M
             torch.testing.assert_close(out.as_subclass(torch.Tensor), ref, rtol=1e-5, atol=1e-5)
         assert calls == []
 
-        h16 = torch.randn(1, 16, 64)
-        m16 = torch.randn(1, 16, 64)
-        out16 = gate(_FakeCudaTensor(h16), _FakeCudaTensor(m16))
-        ref16 = _ref_message_gate(
-            h16, m16, gate.down_proj.weight, gate.forget_gate_proj.weight, gate.message_gate_proj.weight, eps=1e-6
-        )
-        torch.testing.assert_close(out16, ref16, rtol=1e-5, atol=1e-5)
-        assert calls == [16]
+        for m_rows in (17, 64):
+            h = torch.randn(1, m_rows, 64)
+            m = torch.randn(1, m_rows, 64)
+            out = gate(_FakeCudaTensor(h), _FakeCudaTensor(m))
+            ref = _ref_message_gate(
+                h, m, gate.down_proj.weight, gate.forget_gate_proj.weight, gate.message_gate_proj.weight, eps=1e-6
+            )
+            torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+        assert calls == [17, 64]
 
-    # Eager decode: M = 1 and M = 5 route to fused_message_gate (Split-K).
+    # Eager decode: M = 1, 5, 16 route to fused_message_gate (Split-K).
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
     with torch.no_grad():
-        for m_rows in (1, 5):
+        for m_rows in (1, 5, 16):
             h = torch.randn(1, m_rows, 64)
             m = torch.randn(1, m_rows, 64)
             _ = gate(_FakeCudaTensor(h), _FakeCudaTensor(m))
-    assert calls == [16, 1, 5]
+    assert calls == [17, 64, 1, 5, 16]
+
+    # Eager training (grad_enabled): all M (including M <= 16) stay on K11-v3 zero-intermediate F+B.
+    calls.clear()
+    with torch.enable_grad():
+        for m_rows in (1, 8, 16, 17, 64):
+            h = torch.randn(1, m_rows, 64, requires_grad=True)
+            m = torch.randn(1, m_rows, 64, requires_grad=True)
+            _ = gate(_FakeCudaTensor(h), _FakeCudaTensor(m))
+    assert calls == [1, 8, 16, 17, 64]
 
 
 _TRITON_INTERPRET_SCRIPT = r"""
@@ -425,8 +437,8 @@ for mask in (
         assert rel_g < 1.5e-2, f"partial grad rel_l2={rel_g:.3e} for mask={mask}"
 
 # 4. Verify torch.compile(fullgraph=True) dispatch on fused_message_gate:
-#    - M <= 8 (M=1, 5, 8): native PyTorch path (0 custom_op nodes, 0 graph breaks, exact parity)
-#    - M = 16 and M = 40: _k11_custom_infer custom_op path (1 custom_op node, 0 graph breaks, exact parity)
+#    - M <= 16 (M=1, 5, 8, 16): native PyTorch path (0 custom_op nodes, 0 graph breaks, exact parity)
+#    - M = 17 (Split-K) and M = 64 (Hybrid prefill): _k11_custom_infer custom_op path (1 custom_op node, 0 graph breaks)
 orig_can_use = mg_mod._can_use_k11_triton
 mg_mod._can_use_k11_triton = lambda *args: True
 
@@ -447,28 +459,29 @@ compiled_gate = torch.compile(
 )
 
 with torch.no_grad():
-    # M <= 8: native Inductor-fusible path (no opaque custom_op launch)
+    # M <= 16: native Inductor-fusible path (no opaque custom_op launch)
     for wd_dt, up_dt in ((torch.float32, torch.bfloat16), (torch.bfloat16, torch.bfloat16)):
-        h8 = torch.randn(1, 8, H, dtype=up_dt)
-        m8 = torch.randn(1, 8, H, dtype=up_dt)
+        h16 = torch.randn(1, 16, H, dtype=up_dt)
+        m16 = torch.randn(1, 16, H, dtype=up_dt)
         wd1 = torch.randn(R, 2 * H, dtype=wd_dt) * 0.08
         wfg1 = torch.randn(H, R, dtype=up_dt) * 0.08
         wmg1 = torch.randn(H, R, dtype=up_dt) * 0.08
         outs_by_m = {}
-        for seq_len in (1, 5, 8):
+        for seq_len in (1, 5, 8, 16):
             executed_custom_op_counts.clear()
-            y_c = compiled_gate(h8[:, :seq_len, :], m8[:, :seq_len, :], wd1, wfg1, wmg1)
+            y_c = compiled_gate(h16[:, :seq_len, :], m16[:, :seq_len, :], wd1, wfg1, wmg1)
             assert executed_custom_op_counts == [0], (
                 f"Expected native PyTorch path (0 custom_op) for compiled M={seq_len}, got {executed_custom_op_counts}"
             )
-            y_r = ref(h8[:, :seq_len, :], m8[:, :seq_len, :], wd1, wfg1, wmg1, eps)
+            y_r = ref(h16[:, :seq_len, :], m16[:, :seq_len, :], wd1, wfg1, wmg1, eps)
             torch.testing.assert_close(y_c, y_r, rtol=0.0, atol=0.0)
             outs_by_m[seq_len] = y_c
         assert float((outs_by_m[1] - outs_by_m[5][:, :1, :]).abs().max().item()) == 0.0
+        assert float((outs_by_m[1] - outs_by_m[16][:, :1, :]).abs().max().item()) == 0.0
 
-    # M = 16 (Split-K) and M = 40 (Hybrid prefill): _k11_custom_infer custom_op path across all 4 weight combos
+    # M = 17 (Split-K) and M = 64 (Hybrid prefill): _k11_custom_infer custom_op path across all 4 weight combos
     for wd_dt, up_dt in WEIGHT_COMBOS:
-        for seq_len in (16, 40):
+        for seq_len in (17, 64):
             executed_custom_op_counts.clear()
             h1 = torch.randn(1, seq_len, H, dtype=up_dt)
             m1 = torch.randn(1, seq_len, H, dtype=up_dt)
