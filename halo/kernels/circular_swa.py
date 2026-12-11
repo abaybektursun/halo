@@ -14,7 +14,7 @@
 
 """Kernel #12 (``inkling2_circular_swa``): lossless ``O(1)`` circular ring-buffer SWA KV cache
 and fused Triton circular SWA decode attention for Inkling-2 / Inkling-2-Mini. Default-on for eager
-decode (``HALO_FUSED_CIRCULAR_SWA``); compiled decode requires explicit ``HALO_FUSED_CIRCULAR_SWA_COMPILED=1``."""
+(``HALO_FUSED_CIRCULAR_SWA``) and compiled decode (``HALO_FUSED_CIRCULAR_SWA_COMPILED``)."""
 
 from __future__ import annotations
 
@@ -31,7 +31,6 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as m_loop
 import triton
 import triton.language as tl
 
-from halo.env import env_flag
 from halo.kernels.fused_profile import fused_kernel_enabled
 
 __all__ = [
@@ -54,6 +53,7 @@ _PATCHED: bool = False
 
 _ORIG_STATIC_UPDATE = None
 _ORIG_STATIC_GET_SEQ_LEN = None
+_ORIG_STATIC_GET_MASK_SIZES = None
 _ORIG_STATIC_CROP = None
 _ORIG_STATIC_RESET = None
 _ORIG_DYNAMIC_UPDATE = None
@@ -66,7 +66,7 @@ _ORIG_CREATE_SWA_MASK_MU = None
 
 
 def circular_swa_compiled_enabled() -> bool:
-    """Return True iff circular SWA is explicitly enabled for ``torch.compile`` decode."""
+    """Return True iff circular SWA is enabled for ``torch.compile`` decode (default-on)."""
     if _CIRCULAR_SWA_OVERRIDE is False:
         return False
     base_on = True if _CIRCULAR_SWA_OVERRIDE is True else fused_kernel_enabled("HALO_FUSED_CIRCULAR_SWA", True)
@@ -74,7 +74,7 @@ def circular_swa_compiled_enabled() -> bool:
         return False
     if _CIRCULAR_SWA_COMPILED_OVERRIDE is not None:
         return _CIRCULAR_SWA_COMPILED_OVERRIDE
-    return env_flag("HALO_FUSED_CIRCULAR_SWA_COMPILED", False)
+    return fused_kernel_enabled("HALO_FUSED_CIRCULAR_SWA_COMPILED", True)
 
 
 def circular_swa_enabled() -> bool:
@@ -87,9 +87,15 @@ def circular_swa_enabled() -> bool:
 
 
 def circular_swa_triton_attn_enabled() -> bool:
-    """Return True iff fused Triton circular SWA decode attention is enabled."""
+    """Return True iff fused Triton circular SWA decode attention is enabled.
+
+    Under ``torch.compiler.is_compiling()``, fused Triton attention is strictly enforced whenever
+    compiled circular SWA is active (ring-only compiled decode regresses 0.56x at bs=16 under Inductor).
+    """
     if not circular_swa_enabled():
         return False
+    if torch.compiler.is_compiling():
+        return True
     if _CIRCULAR_SWA_TRITON_ATTN_OVERRIDE is not None:
         return _CIRCULAR_SWA_TRITON_ATTN_OVERRIDE
     return True
@@ -611,9 +617,15 @@ def _circular_static_swa_update(self, key_states: torch.Tensor, value_states: to
         full_k, full_v = key_states, value_states
     else:
         n_prev = min(start, W - 1)
-        prev_slots = torch.remainder(torch.arange(start - n_prev, start, device=self.device, dtype=torch.long), W)
-        prev_k = self.keys.index_select(2, prev_slots)
-        prev_v = self.values.index_select(2, prev_slots)
+        if getattr(self, "_circular_layout_active", False) or start < W:
+            prev_slots = torch.remainder(torch.arange(start - n_prev, start, device=self.device, dtype=torch.long), W)
+            prev_k = self.keys.index_select(2, prev_slots)
+            prev_v = self.values.index_select(2, prev_slots)
+        else:
+            # Stock linear layout with start >= W (e.g. ZeroCopyPrefixStaticCache seeded prefix_len >= W):
+            # active W - 1 prefix tokens sit at linear slots [1 : W].
+            prev_k = self.keys[:, :, 1:, :]
+            prev_v = self.values[:, :, 1:, :]
         full_k = torch.cat((prev_k, key_states), dim=-2)
         full_v = torch.cat((prev_v, value_states), dim=-2)
 
@@ -642,6 +654,20 @@ def _circular_static_get_seq_length(self):
         self.cumulative_length_int = val
         return val
     return _ORIG_STATIC_GET_SEQ_LEN(self)
+
+
+def _circular_static_get_mask_sizes(self, query_length: int) -> tuple[int, int]:
+    # Under torch.compile q_len=1 circular decode, sliding attention uses _circular_create_sliding_window_causal_mask
+    # and _circular_get_relative_distance directly; returning constant (W, 0) prevents Dynamo from guarding on
+    # self.cumulative_length_int when an all-sliding model falls back to layer 0 for unused full-attention metadata.
+    if (
+        query_length == 1
+        and torch.compiler.is_compiling()
+        and circular_swa_enabled()
+        and not getattr(self, "_disable_circular_swa", False)
+    ):
+        return self.max_cache_len, 0
+    return _ORIG_STATIC_GET_MASK_SIZES(self, query_length)
 
 
 def _circular_static_crop(self, tokens_to_remove: int) -> None:
@@ -891,7 +917,12 @@ def wrap_circular_sliding_attention_forward(upstream):
 def install_circular_swa_patches() -> None:
     """Install lossless ``O(1)`` circular SWA patches on transformers cache + Inkling-2 attention (idempotent)."""
     global _PATCHED
-    global _ORIG_STATIC_UPDATE, _ORIG_STATIC_GET_SEQ_LEN, _ORIG_STATIC_CROP, _ORIG_STATIC_RESET
+    global \
+        _ORIG_STATIC_UPDATE, \
+        _ORIG_STATIC_GET_SEQ_LEN, \
+        _ORIG_STATIC_GET_MASK_SIZES, \
+        _ORIG_STATIC_CROP, \
+        _ORIG_STATIC_RESET
     global _ORIG_DYNAMIC_UPDATE, _ORIG_DYNAMIC_RESET
     global _ORIG_GET_REL_DIST_LOOP, _ORIG_GET_REL_DIST_BASE
     global _ORIG_CREATE_SWA_MASK_LOOP, _ORIG_CREATE_SWA_MASK_BASE, _ORIG_CREATE_SWA_MASK_MU
@@ -901,10 +932,12 @@ def install_circular_swa_patches() -> None:
 
     _ORIG_STATIC_UPDATE = cu.StaticSlidingWindowLayer.update
     _ORIG_STATIC_GET_SEQ_LEN = cu.StaticSlidingWindowLayer.get_seq_length
+    _ORIG_STATIC_GET_MASK_SIZES = cu.StaticSlidingWindowLayer.get_mask_sizes
     _ORIG_STATIC_CROP = cu.StaticSlidingWindowLayer.crop
     _ORIG_STATIC_RESET = cu.StaticSlidingWindowLayer.reset
     cu.StaticSlidingWindowLayer.update = _circular_static_swa_update
     cu.StaticSlidingWindowLayer.get_seq_length = _circular_static_get_seq_length
+    cu.StaticSlidingWindowLayer.get_mask_sizes = _circular_static_get_mask_sizes
     cu.StaticSlidingWindowLayer.crop = _circular_static_crop
     cu.StaticSlidingWindowLayer.reset = _circular_static_reset
 

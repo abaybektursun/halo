@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fused Triton kernels for Inkling-2-Mini's :class:`Inkling2LoopMessageGate`: Kernel #11 2-kernel
-super-fused forward + exact analytical backward (``fused_message_gate``, ``torch.compile`` inference
-custom_op) and legacy norm+mix blocks (``fused_dual_rmsnorm_cat``, ``fused_tanh_gate_mix``)."""
+"""Fused Triton kernels for Inkling-2-Mini's :class:`Inkling2LoopMessageGate`: Kernel #11-v3 Split-K
+decode (all FP32/BF16 weight combos, ``torch.compile`` inference custom_op), zero-intermediate
+hybrid cuBLAS+Triton training F+B, and legacy norm+mix blocks."""
 
 from __future__ import annotations
 
@@ -270,497 +270,33 @@ def _k11_decode_reduce_up_mix(
     )
 
 
-@triton.jit(do_not_specialize=["M"])
-def _k11_train_norm_down_fwd(
+@triton.jit(do_not_specialize=["n_rows"])
+def _dual_scale_cat_kernel(
     h_ptr,
     m_ptr,
-    wd_ptr,
-    down_out_ptr,
-    rstd_h_ptr,
-    rstd_m_ptr,
-    M,
-    H,
-    R,
-    eps,
-    stride_hm,
-    stride_mm,
-    stride_wd_r,
-    USE_BF16_DOT: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    m_pid = tl.program_id(0)
-    m_offs = m_pid * BLOCK_M + tl.arange(0, BLOCK_M)
-    m_mask = m_offs < M
-    r_offs = tl.arange(0, BLOCK_R)
-    r_mask = r_offs < R
-
-    acc_h = tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32)
-    acc_m = tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32)
-    sq_h = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    sq_m = tl.zeros((BLOCK_M,), dtype=tl.float32)
-
-    for k0 in range(0, H, BLOCK_K):
-        k_offs = k0 + tl.arange(0, BLOCK_K)
-        k_mask = k_offs < H
-        h_f = tl.load(
-            h_ptr + m_offs[:, None] * stride_hm + k_offs[None, :],
-            mask=m_mask[:, None] & k_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        m_f = tl.load(
-            m_ptr + m_offs[:, None] * stride_mm + k_offs[None, :],
-            mask=m_mask[:, None] & k_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        sq_h += tl.sum(h_f * h_f, axis=1)
-        sq_m += tl.sum(m_f * m_f, axis=1)
-        wh_raw = tl.load(
-            wd_ptr + r_offs[:, None] * stride_wd_r + k_offs[None, :],
-            mask=r_mask[:, None] & k_mask[None, :],
-            other=0.0,
-        )
-        wm_raw = tl.load(
-            wd_ptr + r_offs[:, None] * stride_wd_r + (H + k_offs[None, :]),
-            mask=r_mask[:, None] & k_mask[None, :],
-            other=0.0,
-        )
-        if USE_BF16_DOT:
-            acc_h += tl.dot(h_f.to(tl.bfloat16), tl.trans(wh_raw.to(tl.bfloat16)), out_dtype=tl.float32)
-            acc_m += tl.dot(m_f.to(tl.bfloat16), tl.trans(wm_raw.to(tl.bfloat16)), out_dtype=tl.float32)
-        else:
-            acc_h += tl.dot(h_f, tl.trans(wh_raw.to(tl.float32)), input_precision="ieee")
-            acc_m += tl.dot(m_f, tl.trans(wm_raw.to(tl.float32)), input_precision="ieee")
-
-    rstd_h = tl.rsqrt(sq_h / H + eps)
-    rstd_m = tl.rsqrt(sq_m / H + eps)
-    down = acc_h * rstd_h[:, None] + acc_m * rstd_m[:, None]
-    tl.store(rstd_h_ptr + m_offs, rstd_h, mask=m_mask)
-    tl.store(rstd_m_ptr + m_offs, rstd_m, mask=m_mask)
-    tl.store(down_out_ptr + m_offs[:, None] * R + r_offs[None, :], down, mask=m_mask[:, None] & r_mask[None, :])
-
-
-@triton.jit(do_not_specialize=["M"])
-def _k11_train_up_mix_fwd(
-    h_ptr,
-    m_ptr,
-    down_ptr,
-    wfg_ptr,
-    wmg_ptr,
+    rh_ptr,
+    rm_ptr,
     out_ptr,
-    M,
+    n_rows,
     H,
-    R,
-    stride_hm,
-    stride_mm,
-    stride_wfg_n,
-    stride_wmg_n,
-    stride_om,
-    USE_BF16_DOT: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_R: tl.constexpr,
+    stride_hn,
+    stride_mn,
+    stride_on,
+    BLOCK_H: tl.constexpr,
 ):
-    m_pid = tl.program_id(0)
-    n_pid = tl.program_id(1)
-    m_offs = m_pid * BLOCK_M + tl.arange(0, BLOCK_M)
-    m_mask = m_offs < M
-    n_offs = n_pid * BLOCK_N + tl.arange(0, BLOCK_N)
-    n_mask = n_offs < H
-    r_offs = tl.arange(0, BLOCK_R)
-    r_mask = r_offs < R
-
-    down = tl.load(down_ptr + m_offs[:, None] * R + r_offs[None, :], mask=m_mask[:, None] & r_mask[None, :], other=0.0)
-    wfg = tl.load(
-        wfg_ptr + n_offs[:, None] * stride_wfg_n + r_offs[None, :],
-        mask=n_mask[:, None] & r_mask[None, :],
-        other=0.0,
-    )
-    wmg = tl.load(
-        wmg_ptr + n_offs[:, None] * stride_wmg_n + r_offs[None, :],
-        mask=n_mask[:, None] & r_mask[None, :],
-        other=0.0,
-    )
-
-    if USE_BF16_DOT:
-        d_bf = down.to(tl.bfloat16)
-        fg_raw = tl.dot(d_bf, tl.trans(wfg.to(tl.bfloat16)), out_dtype=tl.float32)
-        mg_raw = tl.dot(d_bf, tl.trans(wmg.to(tl.bfloat16)), out_dtype=tl.float32)
-    else:
-        d_f = down.to(tl.float32)
-        fg_raw = tl.dot(d_f, tl.trans(wfg.to(tl.float32)), input_precision="ieee")
-        mg_raw = tl.dot(d_f, tl.trans(wmg.to(tl.float32)), input_precision="ieee")
-
-    fg = _mg_tanh(fg_raw)
-    mg = _mg_tanh(mg_raw)
-
-    h_val = tl.load(
-        h_ptr + m_offs[:, None] * stride_hm + n_offs[None, :],
-        mask=m_mask[:, None] & n_mask[None, :],
-        other=0.0,
-    ).to(tl.float32)
-    m_val = tl.load(
-        m_ptr + m_offs[:, None] * stride_mm + n_offs[None, :],
-        mask=m_mask[:, None] & n_mask[None, :],
-        other=0.0,
-    ).to(tl.float32)
-    tl.store(
-        out_ptr + m_offs[:, None] * stride_om + n_offs[None, :],
-        (1.0 - fg) * h_val + mg * m_val,
-        mask=m_mask[:, None] & n_mask[None, :],
-    )
-
-
-@triton.jit(do_not_specialize=["M"])
-def _k11_bwd_up_mix_direct(
-    h_ptr,
-    m_ptr,
-    down_ptr,
-    wfg_ptr,
-    wmg_ptr,
-    dy_ptr,
-    dh_mix_ptr,
-    dm_mix_ptr,
-    d_down_ptr,
-    dwfg_ptr,
-    dwmg_ptr,
-    M,
-    H,
-    R,
-    stride_hm,
-    stride_mm,
-    stride_dym,
-    stride_wfg_n,
-    stride_wmg_n,
-    USE_BF16_DOT: tl.constexpr,
-    NEEDS_DH: tl.constexpr,
-    NEEDS_DM: tl.constexpr,
-    NEEDS_DDOWN: tl.constexpr,
-    NEEDS_DWFG: tl.constexpr,
-    NEEDS_DWMG: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-):
-    n_pid = tl.program_id(0)
-    n_offs = n_pid * BLOCK_N + tl.arange(0, BLOCK_N)
-    n_mask = n_offs < H
-    r_offs = tl.arange(0, BLOCK_R)
-    r_mask = r_offs < R
-
-    wfg_raw = tl.load(
-        wfg_ptr + n_offs[:, None] * stride_wfg_n + r_offs[None, :],
-        mask=n_mask[:, None] & r_mask[None, :],
-        other=0.0,
-    )
-    wmg_raw = tl.load(
-        wmg_ptr + n_offs[:, None] * stride_wmg_n + r_offs[None, :],
-        mask=n_mask[:, None] & r_mask[None, :],
-        other=0.0,
-    )
-    wfg_dot = wfg_raw.to(tl.bfloat16) if USE_BF16_DOT else wfg_raw.to(tl.float32)
-    wmg_dot = wmg_raw.to(tl.bfloat16) if USE_BF16_DOT else wmg_raw.to(tl.float32)
-
-    acc_dwfg = tl.zeros((BLOCK_N, BLOCK_R), dtype=tl.float32)
-    acc_dwmg = tl.zeros((BLOCK_N, BLOCK_R), dtype=tl.float32)
-
-    for m0 in range(0, M, BLOCK_M):
-        m_offs = m0 + tl.arange(0, BLOCK_M)
-        m_mask = m_offs < M
-        down = tl.load(
-            down_ptr + m_offs[:, None] * R + r_offs[None, :],
-            mask=m_mask[:, None] & r_mask[None, :],
-            other=0.0,
-        )
-        if USE_BF16_DOT:
-            d_dot = down.to(tl.bfloat16)
-            fg_raw = tl.dot(d_dot, tl.trans(wfg_dot), out_dtype=tl.float32)
-            mg_raw = tl.dot(d_dot, tl.trans(wmg_dot), out_dtype=tl.float32)
-        else:
-            d_dot = down.to(tl.float32)
-            fg_raw = tl.dot(d_dot, tl.trans(wfg_dot), input_precision="ieee")
-            mg_raw = tl.dot(d_dot, tl.trans(wmg_dot), input_precision="ieee")
-
-        sf = tl.sigmoid(2.0 * fg_raw)
-        sm = tl.sigmoid(2.0 * mg_raw)
-        fg = 2.0 * sf - 1.0
-        mg = 2.0 * sm - 1.0
-
-        dy = tl.load(
-            dy_ptr + m_offs[:, None] * stride_dym + n_offs[None, :],
-            mask=m_mask[:, None] & n_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        h_val = tl.load(
-            h_ptr + m_offs[:, None] * stride_hm + n_offs[None, :],
-            mask=m_mask[:, None] & n_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        m_val = tl.load(
-            m_ptr + m_offs[:, None] * stride_mm + n_offs[None, :],
-            mask=m_mask[:, None] & n_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-
-        if NEEDS_DH:
-            tl.store(
-                dh_mix_ptr + m_offs[:, None] * H + n_offs[None, :],
-                (1.0 - fg) * dy,
-                mask=m_mask[:, None] & n_mask[None, :],
-            )
-        if NEEDS_DM:
-            tl.store(
-                dm_mix_ptr + m_offs[:, None] * H + n_offs[None, :],
-                mg * dy,
-                mask=m_mask[:, None] & n_mask[None, :],
-            )
-
-        dfg = -h_val * (4.0 * sf * (1.0 - sf)) * dy
-        dmg = m_val * (4.0 * sm * (1.0 - sm)) * dy
-
-        if USE_BF16_DOT:
-            dfg_d = dfg.to(tl.bfloat16)
-            dmg_d = dmg.to(tl.bfloat16)
-            if NEEDS_DWFG:
-                acc_dwfg += tl.dot(tl.trans(dfg_d), d_dot, out_dtype=tl.float32)
-            if NEEDS_DWMG:
-                acc_dwmg += tl.dot(tl.trans(dmg_d), d_dot, out_dtype=tl.float32)
-            if NEEDS_DDOWN:
-                dd_part = tl.dot(dfg_d, wfg_dot, out_dtype=tl.float32) + tl.dot(dmg_d, wmg_dot, out_dtype=tl.float32)
-                tl.atomic_add(
-                    d_down_ptr + m_offs[:, None] * R + r_offs[None, :],
-                    dd_part,
-                    mask=m_mask[:, None] & r_mask[None, :],
-                )
-        else:
-            if NEEDS_DWFG:
-                acc_dwfg += tl.dot(tl.trans(dfg), d_dot, input_precision="ieee")
-            if NEEDS_DWMG:
-                acc_dwmg += tl.dot(tl.trans(dmg), d_dot, input_precision="ieee")
-            if NEEDS_DDOWN:
-                dd_part = tl.dot(dfg, wfg_dot, input_precision="ieee") + tl.dot(dmg, wmg_dot, input_precision="ieee")
-                tl.atomic_add(
-                    d_down_ptr + m_offs[:, None] * R + r_offs[None, :],
-                    dd_part,
-                    mask=m_mask[:, None] & r_mask[None, :],
-                )
-
-    if NEEDS_DWFG:
-        tl.store(
-            dwfg_ptr + n_offs[:, None] * R + r_offs[None, :],
-            acc_dwfg.to(dwfg_ptr.dtype.element_ty),
-            mask=n_mask[:, None] & r_mask[None, :],
-        )
-    if NEEDS_DWMG:
-        tl.store(
-            dwmg_ptr + n_offs[:, None] * R + r_offs[None, :],
-            acc_dwmg.to(dwmg_ptr.dtype.element_ty),
-            mask=n_mask[:, None] & r_mask[None, :],
-        )
-
-
-@triton.jit(do_not_specialize=["M"])
-def _k11_bwd_down_dx(
-    h_ptr,
-    m_ptr,
-    rstd_h_ptr,
-    rstd_m_ptr,
-    d_down_ptr,
-    wd_ptr,
-    dh_mix_ptr,
-    dm_mix_ptr,
-    dh_out_ptr,
-    dm_out_ptr,
-    M,
-    H,
-    R,
-    inv_h,
-    stride_hm,
-    stride_mm,
-    stride_wd_r,
-    stride_dhm,
-    stride_dmm,
-    USE_BF16_DOT: tl.constexpr,
-    NEEDS_DH: tl.constexpr,
-    NEEDS_DM: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-):
-    m_pid = tl.program_id(0)
-    m_offs = m_pid * BLOCK_M + tl.arange(0, BLOCK_M)
-    m_mask = m_offs < M
-    r_offs = tl.arange(0, BLOCK_R)
-    r_mask = r_offs < R
-
-    dd_raw = tl.load(
-        d_down_ptr + m_offs[:, None] * R + r_offs[None, :],
-        mask=m_mask[:, None] & r_mask[None, :],
-        other=0.0,
-    )
-    dd_dot = dd_raw.to(tl.bfloat16) if USE_BF16_DOT else dd_raw.to(tl.float32)
-    rh = tl.load(rstd_h_ptr + m_offs, mask=m_mask, other=0.0)
-    rm = tl.load(rstd_m_ptr + m_offs, mask=m_mask, other=0.0)
-
-    dot_h = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    dot_m = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    for k0 in range(0, H, BLOCK_K):
-        k_offs = k0 + tl.arange(0, BLOCK_K)
-        k_mask = k_offs < H
-        if NEEDS_DH:
-            h_f = tl.load(
-                h_ptr + m_offs[:, None] * stride_hm + k_offs[None, :],
-                mask=m_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            wh = tl.load(
-                wd_ptr + r_offs[:, None] * stride_wd_r + k_offs[None, :],
-                mask=r_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            )
-            d_nh = (
-                tl.dot(dd_dot, wh.to(tl.bfloat16), out_dtype=tl.float32)
-                if USE_BF16_DOT
-                else tl.dot(dd_dot, wh.to(tl.float32), input_precision="ieee")
-            )
-            dot_h += tl.sum(d_nh * h_f, axis=1)
-        if NEEDS_DM:
-            m_f = tl.load(
-                m_ptr + m_offs[:, None] * stride_mm + k_offs[None, :],
-                mask=m_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            wm = tl.load(
-                wd_ptr + r_offs[:, None] * stride_wd_r + (H + k_offs[None, :]),
-                mask=r_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            )
-            d_nm = (
-                tl.dot(dd_dot, wm.to(tl.bfloat16), out_dtype=tl.float32)
-                if USE_BF16_DOT
-                else tl.dot(dd_dot, wm.to(tl.float32), input_precision="ieee")
-            )
-            dot_m += tl.sum(d_nm * m_f, axis=1)
-
-    c_h = rh * rh * inv_h * dot_h
-    c_m = rm * rm * inv_h * dot_m
-
-    for k0 in range(0, H, BLOCK_K):
-        k_offs = k0 + tl.arange(0, BLOCK_K)
-        k_mask = k_offs < H
-        if NEEDS_DH:
-            h_f = tl.load(
-                h_ptr + m_offs[:, None] * stride_hm + k_offs[None, :],
-                mask=m_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            wh = tl.load(
-                wd_ptr + r_offs[:, None] * stride_wd_r + k_offs[None, :],
-                mask=r_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            )
-            d_nh = (
-                tl.dot(dd_dot, wh.to(tl.bfloat16), out_dtype=tl.float32)
-                if USE_BF16_DOT
-                else tl.dot(dd_dot, wh.to(tl.float32), input_precision="ieee")
-            )
-            dhm = tl.load(
-                dh_mix_ptr + m_offs[:, None] * H + k_offs[None, :],
-                mask=m_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            )
-            tl.store(
-                dh_out_ptr + m_offs[:, None] * stride_dhm + k_offs[None, :],
-                (dhm + rh[:, None] * (d_nh - h_f * c_h[:, None])).to(dh_out_ptr.dtype.element_ty),
-                mask=m_mask[:, None] & k_mask[None, :],
-            )
-        if NEEDS_DM:
-            m_f = tl.load(
-                m_ptr + m_offs[:, None] * stride_mm + k_offs[None, :],
-                mask=m_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            wm = tl.load(
-                wd_ptr + r_offs[:, None] * stride_wd_r + (H + k_offs[None, :]),
-                mask=r_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            )
-            d_nm = (
-                tl.dot(dd_dot, wm.to(tl.bfloat16), out_dtype=tl.float32)
-                if USE_BF16_DOT
-                else tl.dot(dd_dot, wm.to(tl.float32), input_precision="ieee")
-            )
-            dmm = tl.load(
-                dm_mix_ptr + m_offs[:, None] * H + k_offs[None, :],
-                mask=m_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            )
-            tl.store(
-                dm_out_ptr + m_offs[:, None] * stride_dmm + k_offs[None, :],
-                (dmm + rm[:, None] * (d_nm - m_f * c_m[:, None])).to(dm_out_ptr.dtype.element_ty),
-                mask=m_mask[:, None] & k_mask[None, :],
-            )
-
-
-@triton.jit(do_not_specialize=["M"])
-def _k11_bwd_dwd_direct(
-    h_ptr,
-    m_ptr,
-    rstd_h_ptr,
-    rstd_m_ptr,
-    d_down_ptr,
-    dwd_ptr,
-    M,
-    H,
-    R,
-    stride_hm,
-    stride_mm,
-    USE_BF16_DOT: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-):
-    k_pid = tl.program_id(0)
-    half_id = tl.program_id(1)
-    k_offs = k_pid * BLOCK_K + tl.arange(0, BLOCK_K)
-    k_mask = k_offs < H
-    r_offs = tl.arange(0, BLOCK_R)
-    r_mask = r_offs < R
-
-    x_ptr = h_ptr if half_id == 0 else m_ptr
-    stride_xm = stride_hm if half_id == 0 else stride_mm
-    rstd_ptr = rstd_h_ptr if half_id == 0 else rstd_m_ptr
-    col_off = 0 if half_id == 0 else H
-
-    acc = tl.zeros((BLOCK_R, BLOCK_K), dtype=tl.float32)
-    for m0 in range(0, M, BLOCK_M):
-        m_offs = m0 + tl.arange(0, BLOCK_M)
-        m_mask = m_offs < M
-        dd = tl.load(
-            d_down_ptr + m_offs[:, None] * R + r_offs[None, :],
-            mask=m_mask[:, None] & r_mask[None, :],
-            other=0.0,
-        )
-        rs = tl.load(rstd_ptr + m_offs, mask=m_mask, other=0.0)
-        xn = (
-            tl.load(
-                x_ptr + m_offs[:, None] * stride_xm + k_offs[None, :],
-                mask=m_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            * rs[:, None]
-        )
-        if USE_BF16_DOT:
-            acc += tl.dot(tl.trans(dd.to(tl.bfloat16)), xn.to(tl.bfloat16), out_dtype=tl.float32)
-        else:
-            acc += tl.dot(tl.trans(dd.to(tl.float32)), xn, input_precision="ieee")
-
-    tl.store(
-        dwd_ptr + r_offs[:, None] * (2 * H) + (col_off + k_offs[None, :]),
-        acc.to(dwd_ptr.dtype.element_ty),
-        mask=r_mask[:, None] & k_mask[None, :],
-    )
+    """Recompute ``[h * rstd_h, m * rstd_m]`` in ``out_ptr`` dtype from saved ``rstd`` (zero reduction)."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = cols < H
+    rh = tl.load(rh_ptr + row)
+    rm = tl.load(rm_ptr + row)
+    h = tl.load(h_ptr + row * stride_hn + cols, mask=mask, other=0.0).to(tl.float32)
+    m = tl.load(m_ptr + row * stride_mn + cols, mask=mask, other=0.0).to(tl.float32)
+    out_row = out_ptr + row * stride_on
+    tl.store(out_row + cols, (h * rh).to(out_ptr.dtype.element_ty), mask=mask)
+    tl.store(out_row + H + cols, (m * rm).to(out_ptr.dtype.element_ty), mask=mask)
 
 
 def _k11_forward_impl(
@@ -780,12 +316,20 @@ def _k11_forward_impl(
     M, H = h2d.shape
     R = wd.shape[0]
     block_r = max(16, triton.next_power_of_2(R))
-    out = torch.empty((M, H), device=h2d.device, dtype=torch.float32)
 
     use_bf16_down = wd.dtype == torch.bfloat16
     use_bf16_up = (wfg.dtype == torch.bfloat16) and (wmg.dtype == torch.bfloat16)
 
-    if M <= 32 and not use_bf16_down and not use_bf16_up:
+    # K11-v3 dispatch:
+    # 1. Decode Split-K (M <= 32): enabled for ALL 4 FP32/BF16 weight combos during inference (not save_bwd),
+    #    and for exact FP32 weights when save_bwd=True. Loads BF16 weights cleanly into FP32 registers so
+    #    FP32 down_proj keeps exact FP32 precision (KILL K02) while BF16 Inkling-2-Mini gets the 3.22x Split-K path.
+    # 2. Hybrid zero-intermediate (M > 32, or save_bwd with BF16 weights): fused Triton dual-RMSNorm + cuBLAS
+    #    F.linear (Hopper BF16 WGMMA / IEEE FP32 SGEMM) + fused Triton tanh-mix, saving only compact [M, R]
+    #    bottleneck activations for backward (-10.79 GiB VRAM, zero scalar FP32 tl.dot tax under --no-allow_tf32).
+    use_splitk = M <= 32 and (not save_bwd or (not use_bf16_down and not use_bf16_up))
+    if use_splitk:
+        out = torch.empty((M, H), device=h2d.device, dtype=torch.float32)
         split_k = 18 if H >= 2048 else max(1, H // 128)
         block_m = 1 if M == 1 else (16 if M <= 16 else 32)
         block_r_sk = 16 if M <= 16 else 32
@@ -840,57 +384,35 @@ def _k11_forward_impl(
             num_warps=4,
         )
     else:
-        down_out = torch.empty((M, R), device=h2d.device, dtype=torch.float32)
-        rstd_h = torch.empty((M,), device=h2d.device, dtype=torch.float32)
-        rstd_m = torch.empty((M,), device=h2d.device, dtype=torch.float32)
-        bm1 = 16 if (not use_bf16_down and M <= 2048) else (32 if M >= 256 else 16)
-        bk1 = 64 if not use_bf16_down else 128
-        _k11_train_norm_down_fwd[(triton.cdiv(M, bm1),)](
+        single_tile, block_h, num_warps = _norm_tile_cfg(H)
+        gate_in = torch.empty((M, 2 * H), device=h2d.device, dtype=wd.dtype)
+        rstd_h = torch.empty((M,), device=h2d.device, dtype=torch.float32) if save_bwd else h2d
+        rstd_m = torch.empty((M,), device=h2d.device, dtype=torch.float32) if save_bwd else h2d
+        _dual_rmsnorm_cat_fwd_kernel[(M,)](
             h2d,
             m2d,
-            wd,
-            down_out,
+            gate_in,
             rstd_h,
             rstd_m,
             M,
             H,
-            R,
+            h2d.stride(0),
+            m2d.stride(0),
+            gate_in.stride(0),
             float(eps),
-            h2d.stride(0),
-            m2d.stride(0),
-            wd.stride(0),
-            USE_BF16_DOT=use_bf16_down,
-            BLOCK_M=bm1,
-            BLOCK_R=block_r,
-            BLOCK_K=bk1,
-            num_warps=4,
-            num_stages=3,
+            SINGLE_TILE=single_tile,
+            SAVE_FOR_BWD=save_bwd,
+            BLOCK_H=block_h,
+            num_warps=num_warps,
         )
-        bm2 = 32 if M >= 64 else 16
-        bn2 = 64
-        _k11_train_up_mix_fwd[(triton.cdiv(M, bm2), triton.cdiv(H, bn2))](
-            h2d,
-            m2d,
-            down_out,
-            wfg,
-            wmg,
-            out,
-            M,
-            H,
-            R,
-            h2d.stride(0),
-            m2d.stride(0),
-            wfg.stride(0),
-            wmg.stride(0),
-            out.stride(0),
-            USE_BF16_DOT=use_bf16_up,
-            BLOCK_M=bm2,
-            BLOCK_N=bn2,
-            BLOCK_R=block_r,
-            num_warps=4,
-            num_stages=2,
-        )
-    return out.view(*lead, H), h2d, m2d, wd, wfg, wmg, down_out, rstd_h, rstd_m, lead, use_bf16_down, use_bf16_up
+        down_out = F.linear(gate_in, wd).float()
+        del gate_in
+        down_up = down_out if down_out.dtype == wfg.dtype else down_out.to(wfg.dtype)
+        fg_raw = F.linear(down_up, wfg)
+        mg_raw = F.linear(down_up, wmg)
+        out = _launch_tanh_mix_fwd(h2d, m2d, fg_raw, mg_raw)
+        del fg_raw, mg_raw
+    return out.view(*lead, H), h2d, m2d, wd, wfg, wmg, down_out, rstd_h, rstd_m, lead
 
 
 @torch.library.custom_op("halo_k11::fused_message_gate_infer", mutates_args=())
@@ -933,132 +455,151 @@ class _FusedMessageGateV2(torch.autograd.Function):
     ) -> torch.Tensor:
         save_bwd = any(ctx.needs_input_grad[:5])
         with torch.autocast(hidden.device.type, enabled=False):
-            out, h2d, m2d, wd, wfg, wmg, down_out, rstd_h, rstd_m, lead, ub_d, ub_u = _k11_forward_impl(
+            out, h2d, m2d, wd, wfg, wmg, down_out, rstd_h, rstd_m, lead = _k11_forward_impl(
                 hidden, message, w_down, w_fg, w_mg, eps, save_bwd
             )
         if save_bwd:
             ctx.save_for_backward(h2d, m2d, wd, wfg, wmg, down_out, rstd_h, rstd_m)
-            ctx.meta = (lead, h2d.shape[1], wd.shape[0], ub_d, ub_u)
+            ctx.meta = (lead, h2d.shape[1])
         return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, dout: torch.Tensor):
         h2d, m2d, wd, wfg, wmg, down_out, rstd_h, rstd_m = ctx.saved_tensors
-        lead, H, R, ub_d, ub_u = ctx.meta
+        lead, H = ctx.meta
         M = h2d.shape[0]
         needs_dh, needs_dm, needs_dwd, needs_dwfg, needs_dwmg = ctx.needs_input_grad[:5]
         needs_ddown = needs_dh or needs_dm or needs_dwd
-        block_r = max(16, triton.next_power_of_2(R))
+        needs_dfg = needs_dwfg or needs_ddown
+        needs_dmg = needs_dwmg or needs_ddown
 
         with torch.autocast(h2d.device.type, enabled=False):
-            dy2d = dout.contiguous().view(M, H)
-            dh_mix = torch.empty((M, H), device=h2d.device, dtype=torch.float32) if needs_dh else h2d
-            dm_mix = torch.empty((M, H), device=h2d.device, dtype=torch.float32) if needs_dm else m2d
-            d_down = torch.zeros((M, R), device=h2d.device, dtype=torch.float32) if needs_ddown else down_out
-            dwfg = torch.empty(wfg.shape, device=wfg.device, dtype=wfg.dtype) if needs_dwfg else wfg
-            dwmg = torch.empty(wmg.shape, device=wmg.device, dtype=wmg.dtype) if needs_dwmg else wmg
+            down_up = down_out if down_out.dtype == wfg.dtype else down_out.to(wfg.dtype)
+            fg_raw = F.linear(down_up, wfg)
+            mg_raw = F.linear(down_up, wmg)
 
-            bn = 32 if ub_u else 16
-            bm = 64 if M >= 256 else 16
-            _k11_bwd_up_mix_direct[(triton.cdiv(H, bn),)](
+            dy2d = dout.contiguous().view(M, H)
+            dh_mix = torch.empty((M, H), device=h2d.device, dtype=torch.float32) if needs_dh else None
+            dm_mix = torch.empty((M, H), device=h2d.device, dtype=torch.float32) if needs_dm else None
+            dfg = torch.empty((M, H), device=wfg.device, dtype=wfg.dtype) if needs_dfg else None
+            dmg = torch.empty((M, H), device=wmg.device, dtype=wmg.dtype) if needs_dmg else None
+
+            block_mix = min(1024, max(128, triton.next_power_of_2(H)))
+            _tanh_gate_mix_bwd_kernel[(M, triton.cdiv(H, block_mix))](
                 h2d,
                 m2d,
-                down_out,
-                wfg,
-                wmg,
+                fg_raw,
+                mg_raw,
                 dy2d,
-                dh_mix,
-                dm_mix,
-                d_down,
-                dwfg,
-                dwmg,
+                dh_mix if dh_mix is not None else h2d,
+                dm_mix if dm_mix is not None else m2d,
+                dfg if dfg is not None else fg_raw,
+                dmg if dmg is not None else mg_raw,
                 M,
                 H,
-                R,
                 h2d.stride(0),
                 m2d.stride(0),
+                fg_raw.stride(0),
+                mg_raw.stride(0),
                 dy2d.stride(0),
-                wfg.stride(0),
-                wmg.stride(0),
-                USE_BF16_DOT=ub_u,
-                NEEDS_DH=needs_dh,
-                NEEDS_DM=needs_dm,
-                NEEDS_DDOWN=needs_ddown,
-                NEEDS_DWFG=needs_dwfg,
-                NEEDS_DWMG=needs_dwmg,
-                BLOCK_M=bm,
-                BLOCK_N=bn,
-                BLOCK_R=block_r,
-                num_warps=4,
-                num_stages=2,
+                dh_mix.stride(0) if dh_mix is not None else 0,
+                dm_mix.stride(0) if dm_mix is not None else 0,
+                dfg.stride(0) if dfg is not None else 0,
+                dmg.stride(0) if dmg is not None else 0,
+                NEEDS_DH=bool(needs_dh),
+                NEEDS_DM=bool(needs_dm),
+                NEEDS_DFG=bool(needs_dfg),
+                NEEDS_DMG=bool(needs_dmg),
+                BLOCK_H=block_mix,
             )
+            del fg_raw, mg_raw
 
-            dh = torch.empty(h2d.shape, device=h2d.device, dtype=h2d.dtype) if needs_dh else None
-            dm = torch.empty(m2d.shape, device=m2d.device, dtype=m2d.dtype) if needs_dm else None
-            if needs_dh or needs_dm:
-                bm_dx = 16 if (not ub_d and M <= 2048) else (32 if M >= 256 else 16)
-                bk_dx = 64 if not ub_d else 128
-                _k11_bwd_down_dx[(triton.cdiv(M, bm_dx),)](
-                    h2d,
-                    m2d,
-                    rstd_h,
-                    rstd_m,
-                    d_down,
-                    wd,
-                    dh_mix,
-                    dm_mix,
-                    dh if dh is not None else h2d,
-                    dm if dm is not None else m2d,
-                    M,
-                    H,
-                    R,
-                    1.0 / H,
-                    h2d.stride(0),
-                    m2d.stride(0),
-                    wd.stride(0),
-                    dh.stride(0) if dh is not None else 0,
-                    dm.stride(0) if dm is not None else 0,
-                    USE_BF16_DOT=ub_d,
-                    NEEDS_DH=needs_dh,
-                    NEEDS_DM=needs_dm,
-                    BLOCK_M=bm_dx,
-                    BLOCK_K=bk_dx,
-                    BLOCK_R=block_r,
-                    num_warps=4,
-                    num_stages=2,
-                )
+            dwfg = torch.matmul(dfg.t(), down_up) if needs_dwfg else None
+            dwmg = torch.matmul(dmg.t(), down_up) if needs_dwmg else None
+            d_down = None
+            if needs_ddown:
+                assert dfg is not None and dmg is not None
+                d_down = torch.matmul(dfg, wfg).float() + torch.matmul(dmg, wmg).float()
+            del dfg, dmg
 
             dwd = None
-            if needs_dwd:
-                dwd = torch.empty(wd.shape, device=wd.device, dtype=wd.dtype)
-                bk_wd = 32
-                _k11_bwd_dwd_direct[(triton.cdiv(H, bk_wd), 2)](
-                    h2d,
-                    m2d,
-                    rstd_h,
-                    rstd_m,
-                    d_down,
-                    dwd,
-                    M,
-                    H,
-                    R,
-                    h2d.stride(0),
-                    m2d.stride(0),
-                    USE_BF16_DOT=ub_d,
-                    BLOCK_M=64 if M >= 256 else 16,
-                    BLOCK_K=bk_wd,
-                    BLOCK_R=block_r,
-                    num_warps=4,
-                    num_stages=2,
-                )
+            dh = None
+            dm = None
+            if needs_ddown:
+                assert d_down is not None
+                dd_wd = d_down if d_down.dtype == wd.dtype else d_down.to(wd.dtype)
+                del d_down
+
+                if needs_dwd:
+                    gate_in = torch.empty((M, 2 * H), device=h2d.device, dtype=wd.dtype)
+                    _dual_scale_cat_kernel[(M, triton.cdiv(H, block_mix))](
+                        h2d,
+                        m2d,
+                        rstd_h,
+                        rstd_m,
+                        gate_in,
+                        M,
+                        H,
+                        h2d.stride(0),
+                        m2d.stride(0),
+                        gate_in.stride(0),
+                        BLOCK_H=block_mix,
+                    )
+                    dwd = torch.matmul(dd_wd.t(), gate_in)
+                    del gate_in
+
+                if needs_dh or needs_dm:
+                    if needs_dh and needs_dm:
+                        d_gate = torch.matmul(dd_wd, wd)
+                        dm_col_off = H
+                    elif needs_dh:
+                        d_gate = torch.matmul(dd_wd, wd[:, :H])
+                        dm_col_off = 0
+                    else:
+                        d_gate = torch.matmul(dd_wd, wd[:, H:])
+                        dm_col_off = 0
+                    del dd_wd
+
+                    single_tile, block_h, num_warps = _norm_tile_cfg(H)
+                    dh = torch.empty(h2d.shape, device=h2d.device, dtype=h2d.dtype) if needs_dh else None
+                    dm = torch.empty(m2d.shape, device=m2d.device, dtype=m2d.dtype) if needs_dm else None
+                    _dual_rmsnorm_cat_bwd_kernel[(M,)](
+                        h2d,
+                        m2d,
+                        d_gate,
+                        rstd_h,
+                        rstd_m,
+                        dh if dh is not None else h2d,
+                        dm if dm is not None else m2d,
+                        dh_mix if dh_mix is not None else h2d,
+                        dm_mix if dm_mix is not None else m2d,
+                        M,
+                        H,
+                        h2d.stride(0),
+                        m2d.stride(0),
+                        d_gate.stride(0),
+                        dh.stride(0) if dh is not None else 0,
+                        dm.stride(0) if dm is not None else 0,
+                        dh_mix.stride(0) if dh_mix is not None else 0,
+                        dm_mix.stride(0) if dm_mix is not None else 0,
+                        dm_col_off,
+                        1.0 / H,
+                        SINGLE_TILE=single_tile,
+                        NEEDS_DH=bool(needs_dh),
+                        NEEDS_DM=bool(needs_dm),
+                        ADD_MIX=True,
+                        BLOCK_H=block_h,
+                        num_warps=num_warps,
+                    )
+                    del d_gate, dh_mix, dm_mix
 
         return (
             None if dh is None else dh.view(*lead, H),
             None if dm is None else dm.view(*lead, H),
             dwd,
-            dwfg if needs_dwfg else None,
-            dwmg if needs_dwmg else None,
+            dwfg,
+            dwmg,
             None,
         )
 
@@ -1188,18 +729,23 @@ def _dual_rmsnorm_cat_fwd_kernel(
 
 @triton.jit
 def _rms_bwd_one(
-    x_ptr, dy_ptr, rstd_ptr, dx_ptr, n, stride_xn, stride_dyn, dy_col_off, stride_dxn, H, inv_h,
-    SINGLE_TILE: tl.constexpr, BLOCK_H: tl.constexpr,
+    x_ptr, dy_ptr, rstd_ptr, dx_ptr, mix_ptr,
+    n, stride_xn, stride_dyn, dy_col_off, stride_dxn, stride_mixn, H, inv_h,
+    SINGLE_TILE: tl.constexpr, ADD_MIX: tl.constexpr, BLOCK_H: tl.constexpr,
 ):  # fmt: skip
     r = tl.load(rstd_ptr + n)
     x_row, dy_row, dx_row = x_ptr + n * stride_xn, dy_ptr + n * stride_dyn + dy_col_off, dx_ptr + n * stride_dxn
+    mix_row = mix_ptr + n * stride_mixn
     if SINGLE_TILE:
         offs = tl.arange(0, BLOCK_H)
         mask = offs < H
         x = tl.load(x_row + offs, mask=mask, other=0.0).to(tl.float32)
         dy = tl.load(dy_row + offs, mask=mask, other=0.0).to(tl.float32)
         c = r * r * inv_h * tl.sum(dy * x, axis=0)
-        tl.store(dx_row + offs, (r * (dy - x * c)).to(dx_ptr.dtype.element_ty), mask=mask)
+        dx = r * (dy - x * c)
+        if ADD_MIX:
+            dx = dx + tl.load(mix_row + offs, mask=mask, other=0.0).to(tl.float32)
+        tl.store(dx_row + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
     else:
         dot = 0.0
         for h0 in range(0, H, BLOCK_H):
@@ -1214,23 +760,36 @@ def _rms_bwd_one(
             mask = offs < H
             x = tl.load(x_row + offs, mask=mask, other=0.0).to(tl.float32)
             dy = tl.load(dy_row + offs, mask=mask, other=0.0).to(tl.float32)
-            tl.store(dx_row + offs, (r * (dy - x * c)).to(dx_ptr.dtype.element_ty), mask=mask)
+            dx = r * (dy - x * c)
+            if ADD_MIX:
+                dx = dx + tl.load(mix_row + offs, mask=mask, other=0.0).to(tl.float32)
+            tl.store(dx_row + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
 def _dual_rmsnorm_cat_bwd_kernel(
-    h_ptr, m_ptr, dout_ptr, rh_ptr, rm_ptr, dh_ptr, dm_ptr,
-    n_rows, H, stride_hn, stride_mn, stride_don, stride_dhn, stride_dmn, inv_h,
-    SINGLE_TILE: tl.constexpr, NEEDS_DH: tl.constexpr, NEEDS_DM: tl.constexpr, BLOCK_H: tl.constexpr,
+    h_ptr, m_ptr, dout_ptr, rh_ptr, rm_ptr, dh_ptr, dm_ptr, dh_mix_ptr, dm_mix_ptr,
+    n_rows, H, stride_hn, stride_mn, stride_don, stride_dhn, stride_dmn, stride_dhmix, stride_dmmix,
+    dm_col_off, inv_h,
+    SINGLE_TILE: tl.constexpr, NEEDS_DH: tl.constexpr, NEEDS_DM: tl.constexpr,
+    ADD_MIX: tl.constexpr, BLOCK_H: tl.constexpr,
 ):  # fmt: skip
-    """Exact dual unweighted RMSNorm backward."""
+    """Exact dual unweighted RMSNorm backward with optional fused mix-residual gradient addition."""
     n = tl.program_id(0).to(tl.int64)
     if n >= n_rows:
         return
     if NEEDS_DH:
-        _rms_bwd_one(h_ptr, dout_ptr, rh_ptr, dh_ptr, n, stride_hn, stride_don, 0, stride_dhn, H, inv_h, SINGLE_TILE, BLOCK_H)  # fmt: skip
+        _rms_bwd_one(
+            h_ptr, dout_ptr, rh_ptr, dh_ptr, dh_mix_ptr,
+            n, stride_hn, stride_don, 0, stride_dhn, stride_dhmix, H, inv_h,
+            SINGLE_TILE, ADD_MIX, BLOCK_H,
+        )  # fmt: skip
     if NEEDS_DM:
-        _rms_bwd_one(m_ptr, dout_ptr, rm_ptr, dm_ptr, n, stride_mn, stride_don, H, stride_dmn, H, inv_h, SINGLE_TILE, BLOCK_H)  # fmt: skip
+        _rms_bwd_one(
+            m_ptr, dout_ptr, rm_ptr, dm_ptr, dm_mix_ptr,
+            n, stride_mn, stride_don, dm_col_off, stride_dmn, stride_dmmix, H, inv_h,
+            SINGLE_TILE, ADD_MIX, BLOCK_H,
+        )  # fmt: skip
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -1321,10 +880,12 @@ class _DualRMSNormCat(torch.autograd.Function):
             _dual_rmsnorm_cat_bwd_kernel[(n_rows,)](
                 h2d, m2d, dout2d, rstd_h, rstd_m,
                 dh if dh is not None else h2d, dm if dm is not None else m2d,
+                h2d, m2d,
                 n_rows, hidden_size, h2d.stride(0), m2d.stride(0), dout2d.stride(0),
-                dh.stride(0) if dh is not None else 0, dm.stride(0) if dm is not None else 0, 1.0 / hidden_size,
+                dh.stride(0) if dh is not None else 0, dm.stride(0) if dm is not None else 0,
+                0, 0, hidden_size, 1.0 / hidden_size,
                 SINGLE_TILE=single_tile, NEEDS_DH=bool(needs_dh), NEEDS_DM=bool(needs_dm),
-                BLOCK_H=block_h, num_warps=num_warps,
+                ADD_MIX=False, BLOCK_H=block_h, num_warps=num_warps,
             )  # fmt: skip
         return (
             (None if dh is None else dh.view(*lead, hidden_size)),

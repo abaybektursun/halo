@@ -21,6 +21,7 @@ from transformers import (
     PretrainedConfig,
 )
 
+from halo.kernels.circular_swa import circular_swa_compiled_enabled
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.rewards.samples import ScoringSample
 from halo.rewards.scorers.base import ScoreResult
@@ -568,11 +569,12 @@ def test_eager_chunked_prefill_compiled_decode_two_frames_zero_recompiles_and_pa
     assert call_log[0]["prefill_chunk_size"] == 8
     assert call_log[1]["prefill_chunk_size"] == 8
     assert hasattr(model, "_compiled_call")
-    # Compiled q_len=1 decode compiles exactly 2 frames total and 0 recompiles across heterogeneous prompt_w!
-    assert call_log[0]["frames_total"] == 2
-    assert call_log[0]["frames_ok"] == 2
-    assert call_log[1]["frames_total"] == 2
-    assert call_log[1]["frames_ok"] == 2
+    # Compiled q_len=1 decode compiles 1 frame total with circular SWA (2 on stock SWA) and 0 recompiles across heterogeneous prompt_w!
+    expected_frames = 1 if circular_swa_compiled_enabled() else 2
+    assert call_log[0]["frames_total"] == expected_frames
+    assert call_log[0]["frames_ok"] == expected_frames
+    assert call_log[1]["frames_total"] == expected_frames
+    assert call_log[1]["frames_ok"] == expected_frames
     assert compiled_outs == eager_outs
     # _eager_prefill_only must leave zero residue on the model instance.
     assert "_prefill" not in model.__dict__

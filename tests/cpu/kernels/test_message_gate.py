@@ -56,18 +56,28 @@ def _ref_message_gate(
 
 
 @pytest.mark.parametrize("shape", [(1, 64), (2, 4, 64), (3, 12, 96)])
-@pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16])
-def test_fused_message_gate_cpu_fallback_fb_parity(shape: tuple[int, ...], weight_dtype: torch.dtype) -> None:
+@pytest.mark.parametrize(
+    ("wd_dtype", "up_dtype"),
+    [
+        (torch.float32, torch.float32),
+        (torch.float32, torch.bfloat16),
+        (torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float32),
+    ],
+)
+def test_fused_message_gate_cpu_fallback_fb_parity(
+    shape: tuple[int, ...], wd_dtype: torch.dtype, up_dtype: torch.dtype
+) -> None:
     torch.manual_seed(101)
     H = shape[-1]
     R = 16
     eps = 1e-6
-    in_dtype = weight_dtype
+    in_dtype = up_dtype
     h = torch.randn(shape, dtype=in_dtype, requires_grad=True)
     m = torch.randn(shape, dtype=in_dtype, requires_grad=True)
-    wd = (torch.randn(R, 2 * H, dtype=weight_dtype) * 0.05).detach().requires_grad_(True)
-    wfg = (torch.randn(H, R, dtype=weight_dtype) * 0.05).detach().requires_grad_(True)
-    wmg = (torch.randn(H, R, dtype=weight_dtype) * 0.05).detach().requires_grad_(True)
+    wd = (torch.randn(R, 2 * H, dtype=wd_dtype) * 0.05).detach().requires_grad_(True)
+    wfg = (torch.randn(H, R, dtype=up_dtype) * 0.05).detach().requires_grad_(True)
+    wmg = (torch.randn(H, R, dtype=up_dtype) * 0.05).detach().requires_grad_(True)
 
     out = fused_message_gate(h, m, wd, wfg, wmg, eps=eps)
     assert out.dtype == torch.float32
@@ -177,6 +187,7 @@ os.environ["TRITON_INTERPRET"] = "1"
 
 import torch
 import torch.nn.functional as F
+import halo.kernels.message_gate as mg_mod
 from halo.kernels.message_gate import _FusedMessageGateV2, _k11_custom_infer
 
 def ref(h, m, wd, wfg, wmg, eps=1e-6):
@@ -191,81 +202,146 @@ def ref(h, m, wd, wfg, wmg, eps=1e-6):
 
 H, R = 64, 16
 eps = 1e-6
+WEIGHT_COMBOS = (
+    (torch.float32, torch.float32),
+    (torch.float32, torch.bfloat16),  # Inkling-2-Mini Halo loader (FP32 down_proj + BF16 up_proj)
+    (torch.bfloat16, torch.bfloat16),  # Stock BF16
+    (torch.bfloat16, torch.float32),
+)
 
-# 1. Decode Split-K path (M=1, M=8, M=20; FP32 weights; F+B parity + custom_op infer)
-for M in (1, 8, 20):
-    torch.manual_seed(10 + M)
-    h = torch.randn(M, H, dtype=torch.float32, requires_grad=True)
-    m = torch.randn(M, H, dtype=torch.float32, requires_grad=True)
-    wd = (torch.randn(R, 2 * H, dtype=torch.float32) * 0.08).detach().requires_grad_(True)
-    wfg = (torch.randn(H, R, dtype=torch.float32) * 0.08).detach().requires_grad_(True)
-    wmg = (torch.randn(H, R, dtype=torch.float32) * 0.08).detach().requires_grad_(True)
+# 1. Decode Split-K path (M=1, M=8, M=20): verify Split-K kernel actually executes for ALL 4 weight combos!
+splitk_calls = {"down": 0}
+orig_splitk_down = mg_mod._k11_decode_splitk_down
 
-    out = _FusedMessageGateV2.apply(h, m, wd, wfg, wmg, eps)
-    gout = torch.randn_like(out)
-    grads = torch.autograd.grad(out, (h, m, wd, wfg, wmg), gout)
+class _CountingKernel:
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
+    def __getitem__(self, grid):
+        splitk_calls["down"] += 1
+        return self._wrapped[grid]
 
-    h_r = h.detach().clone().requires_grad_(True)
-    m_r = m.detach().clone().requires_grad_(True)
-    wd_r = wd.detach().clone().requires_grad_(True)
-    wfg_r = wfg.detach().clone().requires_grad_(True)
-    wmg_r = wmg.detach().clone().requires_grad_(True)
-    out_r = ref(h_r, m_r, wd_r, wfg_r, wmg_r, eps)
-    grads_r = torch.autograd.grad(out_r, (h_r, m_r, wd_r, wfg_r, wmg_r), gout)
+mg_mod._k11_decode_splitk_down = _CountingKernel(orig_splitk_down)
 
-    torch.testing.assert_close(out, out_r, rtol=1e-4, atol=1e-5)
-    for g, gr in zip(grads, grads_r, strict=True):
-        torch.testing.assert_close(g, gr, rtol=1e-4, atol=1e-4)
+for wd_dt, up_dt in WEIGHT_COMBOS:
+    for M in (1, 8, 20):
+        torch.manual_seed(10 + M)
+        in_dt = torch.bfloat16 if (wd_dt == torch.bfloat16 or up_dt == torch.bfloat16) else torch.float32
+        h = torch.randn(M, H, dtype=in_dt)
+        m = torch.randn(M, H, dtype=in_dt)
+        wd = torch.randn(R, 2 * H, dtype=wd_dt) * 0.08
+        wfg = torch.randn(H, R, dtype=up_dt) * 0.08
+        wmg = torch.randn(H, R, dtype=up_dt) * 0.08
 
-    with torch.no_grad():
-        out_op = _k11_custom_infer(h.detach(), m.detach(), wd.detach(), wfg.detach(), wmg.detach(), eps)
-        torch.testing.assert_close(out_op, out_r.detach(), rtol=1e-4, atol=1e-5)
+        before = splitk_calls["down"]
+        with torch.no_grad():
+            out_op = _k11_custom_infer(h, m, wd, wfg, wmg, eps)
+        assert splitk_calls["down"] == before + 1, f"Split-K decode NOT used for M={M}, wd={wd_dt}, up={up_dt}"
 
-# 2. Training path (M=40 > 32): FP32 & BF16 activations with exact FP32 weights (KILL K02 policy), full F+B parity
-# (Note: Triton's CPU interpreter stores bfloat16 as uint16 inside tl.dot, so BF16 weight tl.dot is verified on CUDA.)
-for act_dt, atol_f, atol_g in ((torch.float32, 1e-5, 1e-4), (torch.bfloat16, 1e-5, 5e-2)):
-    torch.manual_seed(99)
-    M = 40
-    h = torch.randn(M, H, dtype=act_dt, requires_grad=True)
-    m = torch.randn(M, H, dtype=act_dt, requires_grad=True)
-    wd = (torch.randn(R, 2 * H, dtype=torch.float32) * 0.08).detach().requires_grad_(True)
-    wfg = (torch.randn(H, R, dtype=torch.float32) * 0.08).detach().requires_grad_(True)
-    wmg = (torch.randn(H, R, dtype=torch.float32) * 0.08).detach().requires_grad_(True)
+        # Split-K accumulates weights in exact FP32 registers (preserving exact FP32 precision for KILL K02)
+        ref_fp32_acc = ref(h, m, wd.float(), wfg.float(), wmg.float(), eps)
+        torch.testing.assert_close(out_op, ref_fp32_acc, rtol=1e-4, atol=1e-5)
 
-    out = _FusedMessageGateV2.apply(h, m, wd, wfg, wmg, eps)
-    gout = torch.randn_like(out)
-    grads = torch.autograd.grad(out, (h, m, wd, wfg, wmg), gout)
-
-    h_r = h.detach().clone().requires_grad_(True)
-    m_r = m.detach().clone().requires_grad_(True)
-    wd_r = wd.detach().clone().requires_grad_(True)
-    wfg_r = wfg.detach().clone().requires_grad_(True)
-    wmg_r = wmg.detach().clone().requires_grad_(True)
-    out_r = ref(h_r, m_r, wd_r, wfg_r, wmg_r, eps)
-    grads_r = torch.autograd.grad(out_r, (h_r, m_r, wd_r, wfg_r, wmg_r), gout)
-
-    torch.testing.assert_close(out, out_r, rtol=1e-4, atol=atol_f)
-    for g, gr in zip(grads, grads_r, strict=True):
-        if g.dtype == torch.bfloat16:
-            torch.testing.assert_close(g.float(), gr.float(), rtol=2e-2, atol=atol_g)
+        ref_native = ref(h, m, wd, wfg, wmg, eps)
+        if wd_dt == torch.float32 and up_dt == torch.float32:
+            torch.testing.assert_close(out_op, ref_native, rtol=1e-4, atol=1e-5)
         else:
-            torch.testing.assert_close(g, gr, rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(out_op, ref_native, rtol=2e-2, atol=2e-2)
 
-# 3. Verify torch.compile(fullgraph=True) traces custom_op cleanly
+mg_mod._k11_decode_splitk_down = orig_splitk_down
+
+# 2. Full F+B parity for ALL 4 weight combos across BOTH decode-sized (M=8) and training-sized (M=40) batches
+for wd_dt, up_dt in WEIGHT_COMBOS:
+    for M, act_dt in ((8, torch.float32), (40, torch.float32), (40, torch.bfloat16)):
+        torch.manual_seed(99 + M)
+        h = torch.randn(M, H, dtype=act_dt, requires_grad=True)
+        m = torch.randn(M, H, dtype=act_dt, requires_grad=True)
+        wd = (torch.randn(R, 2 * H, dtype=wd_dt) * 0.08).detach().requires_grad_(True)
+        wfg = (torch.randn(H, R, dtype=up_dt) * 0.08).detach().requires_grad_(True)
+        wmg = (torch.randn(H, R, dtype=up_dt) * 0.08).detach().requires_grad_(True)
+
+        out = _FusedMessageGateV2.apply(h, m, wd, wfg, wmg, eps)
+        gout = torch.randn_like(out)
+        grads = torch.autograd.grad(out, (h, m, wd, wfg, wmg), gout)
+
+        h_r = h.detach().clone().requires_grad_(True)
+        m_r = m.detach().clone().requires_grad_(True)
+        wd_r = wd.detach().clone().requires_grad_(True)
+        wfg_r = wfg.detach().clone().requires_grad_(True)
+        wmg_r = wmg.detach().clone().requires_grad_(True)
+        out_r = ref(h_r, m_r, wd_r, wfg_r, wmg_r, eps)
+        grads_r = torch.autograd.grad(out_r, (h_r, m_r, wd_r, wfg_r, wmg_r), gout)
+
+        if wd_dt == torch.float32:
+            torch.testing.assert_close(out, out_r, rtol=1e-4, atol=1e-5)
+        else:
+            rel_f = ((out - out_r).norm() / (out_r.norm() + 1e-12)).item()
+            assert rel_f < 5e-3, f"fwd rel_l2={rel_f:.3e} for wd={wd_dt}, up={up_dt}, M={M}"
+        all_fp32 = wd_dt == torch.float32 and up_dt == torch.float32 and act_dt == torch.float32
+        for name, g, gr in zip(("dh", "dm", "dwd", "dwfg", "dwmg"), grads, grads_r, strict=True):
+            assert g.dtype == gr.dtype, f"{name} dtype mismatch: {g.dtype} != {gr.dtype}"
+            if all_fp32 or (wd_dt == torch.float32 and up_dt == torch.float32 and g.dtype == torch.float32):
+                torch.testing.assert_close(g, gr, rtol=1e-4, atol=1e-4)
+            else:
+                # Note: TRITON_INTERPRET=1 casts fp32->bf16 via RTZ (1 ULP) vs PyTorch RNE; CUDA uses hardware RNE.
+                rel_g = ((g.float() - gr.float()).norm() / (gr.float().norm() + 1e-12)).item()
+                assert rel_g < 1.5e-2, f"{name} rel_l2={rel_g:.3e} for wd={wd_dt}, up={up_dt}, M={M}, act={act_dt}"
+
+# 3. Partial requires_grad subsets on Inkling-2-Mini prod layout (BF16 acts, FP32 down_proj, BF16 up_proj)
+for mask in (
+    (True, False, False, False, False),
+    (False, True, False, False, False),
+    (False, False, True, False, False),
+    (False, False, False, True, False),
+    (True, False, True, False, True),
+):
+    torch.manual_seed(321)
+    M = 40
+    tensors = [
+        torch.randn(M, H, dtype=torch.bfloat16, requires_grad=mask[0]),
+        torch.randn(M, H, dtype=torch.bfloat16, requires_grad=mask[1]),
+        (torch.randn(R, 2 * H, dtype=torch.float32) * 0.08).detach().requires_grad_(mask[2]),
+        (torch.randn(H, R, dtype=torch.bfloat16) * 0.08).detach().requires_grad_(mask[3]),
+        (torch.randn(H, R, dtype=torch.bfloat16) * 0.08).detach().requires_grad_(mask[4]),
+    ]
+    refs = [t.detach().clone().requires_grad_(req) for t, req in zip(tensors, mask, strict=True)]
+    out = _FusedMessageGateV2.apply(*tensors, eps)
+    out_r = ref(*refs, eps)
+    torch.testing.assert_close(out, out_r, rtol=1e-4, atol=1e-5)
+    gout = torch.randn_like(out)
+    req_t = [t for t, req in zip(tensors, mask, strict=True) if req]
+    req_r = [t for t, req in zip(refs, mask, strict=True) if req]
+    grads = torch.autograd.grad(out, req_t, gout)
+    grads_r = torch.autograd.grad(out_r, req_r, gout)
+    for g, gr in zip(grads, grads_r, strict=True):
+        assert g.dtype == gr.dtype
+        rel_g = ((g.float() - gr.float()).norm() / (gr.float().norm() + 1e-12)).item()
+        assert rel_g < 1.5e-2, f"partial grad rel_l2={rel_g:.3e} for mask={mask}"
+
+# 4. Verify torch.compile(fullgraph=True) traces custom_op cleanly for ALL 4 combos (both Split-K decode & Hybrid prefill)
 compiled_fn = torch.compile(
     lambda a, b, c, d, e: _k11_custom_infer(a, b, c, d, e, eps),
     fullgraph=True,
     backend="eager",
 )
 with torch.no_grad():
-    h1 = torch.randn(1, 4, H, dtype=torch.float32)
-    m1 = torch.randn(1, 4, H, dtype=torch.float32)
-    wd1 = torch.randn(R, 2 * H, dtype=torch.float32) * 0.08
-    wfg1 = torch.randn(H, R, dtype=torch.float32) * 0.08
-    wmg1 = torch.randn(H, R, dtype=torch.float32) * 0.08
-    y_c = compiled_fn(h1, m1, wd1, wfg1, wmg1)
-    y_r = ref(h1, m1, wd1, wfg1, wmg1, eps)
-    torch.testing.assert_close(y_c, y_r, rtol=1e-4, atol=1e-5)
+    for wd_dt, up_dt in WEIGHT_COMBOS:
+        for seq_len in (4, 40):
+            h1 = torch.randn(1, seq_len, H, dtype=up_dt)
+            m1 = torch.randn(1, seq_len, H, dtype=up_dt)
+            wd1 = torch.randn(R, 2 * H, dtype=wd_dt) * 0.08
+            wfg1 = torch.randn(H, R, dtype=up_dt) * 0.08
+            wmg1 = torch.randn(H, R, dtype=up_dt) * 0.08
+            y_c = compiled_fn(h1, m1, wd1, wfg1, wmg1)
+            if seq_len <= 32:
+                y_r = ref(h1, m1, wd1.float(), wfg1.float(), wmg1.float(), eps)
+                torch.testing.assert_close(y_c, y_r, rtol=1e-4, atol=1e-5)
+            elif wd_dt == torch.float32:
+                y_r = ref(h1, m1, wd1, wfg1, wmg1, eps)
+                torch.testing.assert_close(y_c, y_r, rtol=1e-4, atol=1e-5)
+            else:
+                y_r = ref(h1, m1, wd1, wfg1, wmg1, eps)
+                rel_c = ((y_c - y_r).norm() / (y_r.norm() + 1e-12)).item()
+                assert rel_c < 5e-3, f"compiled prefill rel_l2={rel_c:.3e} for wd={wd_dt}, up={up_dt}"
 
 print("K11_TRITON_INTERPRET_OK")
 """

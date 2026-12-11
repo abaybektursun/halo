@@ -16,7 +16,8 @@
 """Deterministic CPU unit tests for Kernel #12 (``halo.kernels.circular_swa``):
 - Exact wrap-around parity (``W + 64`` steps) for both ``StaticCache`` and ``DynamicCache``
 - Heterogeneous left-padded ``B=4`` parity across the sliding window boundary
-- ``HALO_FUSED_CIRCULAR_SWA=0`` and ``HALO_FUSED_ALL_PROMOTED=0`` opt-out & ``CAV-K12-COMPILED-CONFIRM`` guard
+- Default-on compiled circular SWA with strict ``triton_attn=True`` enforcement under ``torch.compile``
+  and opt-out via ``HALO_FUSED_CIRCULAR_SWA_COMPILED=0`` / ``HALO_FUSED_CIRCULAR_SWA=0`` / ``HALO_FUSED_ALL_PROMOTED=0``
 - ``TRITON_INTERPRET=1`` parity for the fused Triton circular SWA decode attention kernel
 """
 
@@ -42,6 +43,7 @@ from halo.kernels.circular_swa import (
 )
 from halo.kernels.fused_profile import ALL_PROMOTED_ENV_VAR, fused_profile_status
 from halo.models.families.inkling2 import apply_inkling2_patches
+from halo.models.inkling2_prefix_cache import ZeroCopyPrefixStaticCache
 
 
 def _build_tiny_inkling2_loop(*, sliding_window: int = 16, seed: int = 42) -> Inkling2LoopForCausalLM:
@@ -199,50 +201,131 @@ def test_circular_swa_heterogeneous_left_padded_batch4_parity(cache_kind: str) -
         assert max_abs < 1e-5, f"B=4 logit drift {max_abs:.3e} at step={step} (cache={cache_kind})"
 
 
-def test_circular_swa_flags_opt_out_and_compiled_guard(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify default-on eager, ``HALO_FUSED_ALL_PROMOTED=0`` opt-out, and ``CAV-K12-COMPILED-CONFIRM`` guard."""
+def test_circular_swa_flags_default_on_compiled_and_triton_enforcement(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify default-on eager & compiled circular SWA, strict compiled ``triton_attn=True``, and opt-outs."""
     for var in (ALL_PROMOTED_ENV_VAR, "HALO_FUSED_CIRCULAR_SWA", "HALO_FUSED_CIRCULAR_SWA_COMPILED"):
         monkeypatch.delenv(var, raising=False)
 
     with scoped_circular_swa(None):
-        # Default: ON in eager, OFF in compiled!
+        # Default: ON in BOTH eager and compiled!
         assert circular_swa_enabled() is True
         assert circular_swa_triton_attn_enabled() is True
-        assert circular_swa_compiled_enabled() is False
+        assert circular_swa_compiled_enabled() is True
         assert fused_profile_status()["HALO_FUSED_CIRCULAR_SWA"] is True
+        assert fused_profile_status()["HALO_FUSED_CIRCULAR_SWA_COMPILED"] is True
 
-        # Under mocked torch.compiler.is_compiling() -> True, stays OFF by default (CAV-K12-COMPILED-CONFIRM).
+        # Under mocked torch.compiler.is_compiling() -> True: ON by default with triton_attn=True strictly enforced!
         monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+        assert circular_swa_enabled() is True
+        assert circular_swa_triton_attn_enabled() is True
+
+        # Even if caller attempts scoped_circular_swa(True, triton_attn=False), compiled mode enforces triton_attn=True!
+        with scoped_circular_swa(True, triton_attn=False):
+            assert circular_swa_enabled() is True
+            assert circular_swa_triton_attn_enabled() is True
+
+        # Explicit HALO_FUSED_CIRCULAR_SWA_COMPILED=0 disables compiled mode while leaving eager enabled!
+        monkeypatch.setenv("HALO_FUSED_CIRCULAR_SWA_COMPILED", "0")
+        assert circular_swa_compiled_enabled() is False
         assert circular_swa_enabled() is False
         assert circular_swa_triton_attn_enabled() is False
+        assert fused_profile_status()["HALO_FUSED_CIRCULAR_SWA_COMPILED"] is False
+        assert fused_profile_status()["HALO_FUSED_CIRCULAR_SWA"] is True
 
-        # Even HALO_FUSED_ALL_PROMOTED=1 does NOT implicitly enable compiled circular SWA!
-        monkeypatch.setenv(ALL_PROMOTED_ENV_VAR, "1")
-        assert circular_swa_compiled_enabled() is False
-        assert circular_swa_enabled() is False
-
-        # Explicit HALO_FUSED_CIRCULAR_SWA_COMPILED=1 enables compiled circular SWA!
-        monkeypatch.setenv("HALO_FUSED_CIRCULAR_SWA_COMPILED", "1")
-        assert circular_swa_compiled_enabled() is True
-        assert circular_swa_enabled() is True
-
-        # Back to eager mode: HALO_FUSED_ALL_PROMOTED=0 cleanly disables everything (including compiled).
         monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+        assert circular_swa_enabled() is True
+        with scoped_circular_swa(True, triton_attn=False):
+            assert circular_swa_triton_attn_enabled() is False
+
+        # HALO_FUSED_ALL_PROMOTED=0 cleanly disables BOTH eager and compiled circular SWA!
+        monkeypatch.delenv("HALO_FUSED_CIRCULAR_SWA_COMPILED", raising=False)
         monkeypatch.setenv(ALL_PROMOTED_ENV_VAR, "0")
         assert circular_swa_enabled() is False
         assert circular_swa_compiled_enabled() is False
         assert fused_profile_status()["HALO_FUSED_CIRCULAR_SWA"] is False
+        assert fused_profile_status()["HALO_FUSED_CIRCULAR_SWA_COMPILED"] is False
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+        assert circular_swa_enabled() is False
+        assert circular_swa_triton_attn_enabled() is False
 
-        # Explicit HALO_FUSED_CIRCULAR_SWA=1 overrides HALO_FUSED_ALL_PROMOTED=0.
+        # Explicit HALO_FUSED_CIRCULAR_SWA=1 re-enables eager; compiled also needs HALO_FUSED_CIRCULAR_SWA_COMPILED=1 under ALL_PROMOTED=0.
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
         monkeypatch.setenv("HALO_FUSED_CIRCULAR_SWA", "1")
         assert circular_swa_enabled() is True
+        assert circular_swa_compiled_enabled() is False
         assert fused_profile_status()["HALO_FUSED_CIRCULAR_SWA"] is True
+        monkeypatch.setenv("HALO_FUSED_CIRCULAR_SWA_COMPILED", "1")
+        assert circular_swa_compiled_enabled() is True
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+        assert circular_swa_enabled() is True
+        assert circular_swa_triton_attn_enabled() is True
 
-        # Explicit HALO_FUSED_CIRCULAR_SWA=0 disables even when HALO_FUSED_ALL_PROMOTED is unset.
+        # Explicit HALO_FUSED_CIRCULAR_SWA=0 disables BOTH eager and compiled even when HALO_FUSED_CIRCULAR_SWA_COMPILED=1!
         monkeypatch.delenv(ALL_PROMOTED_ENV_VAR, raising=False)
         monkeypatch.setenv("HALO_FUSED_CIRCULAR_SWA", "0")
+        assert circular_swa_compiled_enabled() is False
+        assert circular_swa_enabled() is False
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
         assert circular_swa_enabled() is False
         assert fused_profile_status()["HALO_FUSED_CIRCULAR_SWA"] is False
+
+
+def test_circular_swa_zero_copy_prefix_post_wrap_parity() -> None:
+    """Verify ``ZeroCopyPrefixStaticCache(decode_compatible=True)`` with ``prefix_len > W`` stays exact with circular SWA compiled default-on."""
+    apply_inkling2_patches()
+    install_circular_swa_patches()
+    W = 16
+    prefix_len = W + 7
+    suffix_len = 5
+    model = _build_tiny_inkling2_loop(sliding_window=W, seed=314)
+    gen = torch.Generator().manual_seed(271)
+    prefix_ids = torch.randint(3, 96, (1, prefix_len), generator=gen)
+    suffix_ids = torch.randint(3, 96, (1, suffix_len), generator=gen)
+    full_ids = torch.cat([prefix_ids, suffix_ids], dim=1)
+
+    with torch.no_grad():
+        with scoped_circular_swa(False):
+            ref_toks, ref_logits = _greedy_decode_steps(
+                model, full_ids, attention_mask=None, cache_kind="static", n_steps=12
+            )
+
+        with scoped_circular_swa(True, triton_attn=False, compiled=True):
+            src_cache = StaticCache(config=model.config, max_cache_len=prefix_len + suffix_len + 16)
+            _ = model(input_ids=prefix_ids, cache=src_cache, use_cache=True, logits_to_keep=1)
+            zcp = ZeroCopyPrefixStaticCache.from_cache(
+                model.config,
+                src_cache,
+                prefix_len=prefix_len,
+                prefix_ids=prefix_ids[0].tolist(),
+                batch_size=1,
+                max_cache_len=prefix_len + suffix_len + 16,
+                device="cpu",
+                decode_compatible=True,
+            )
+            cache = zcp.seed_in_place(active_batch_size=1)
+            pos_suf = torch.arange(prefix_len, prefix_len + suffix_len, dtype=torch.long).unsqueeze(0)
+            out = model(
+                input_ids=suffix_ids,
+                position_ids=pos_suf,
+                cache=cache,
+                use_cache=True,
+                logits_to_keep=1,
+            )
+            tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+            assert torch.equal(tok, ref_toks[0])
+            assert float((out.logits[:, -1, :] - ref_logits[0]).abs().max().item()) < 1e-5
+            for step in range(1, 12):
+                next_pos = torch.full((1, 1), prefix_len + suffix_len + step - 1, dtype=torch.long)
+                out = model(
+                    input_ids=tok,
+                    position_ids=next_pos,
+                    cache=cache,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
+                tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+                assert torch.equal(tok, ref_toks[step]), f"ZCP decode mismatch at step={step}"
+                assert float((out.logits[:, -1, :] - ref_logits[step]).abs().max().item()) < 1e-5
 
 
 _TRITON_SWA_INTERPRET_SCRIPT = r"""
