@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import types
 from pathlib import Path
 
 import pytest
@@ -13,11 +14,13 @@ from halo.environments.tasks.kernelforge.theseus_spec_decode import forward_kl_m
 from halo.kernels.distillation_divergences import fused_forward_kl_vocab_sum
 from scripts.environments.preparation.bench_candidate_kernel_promotions import (
     DEFAULT_MIN_SPEEDUP_VS_PROD,
+    CandidateKernelSpec,
     build_rsi_promotion_state_delta,
     code_has_backward_support,
     evaluate_promotion_gate,
     main,
     scan_artifact_for_promotions,
+    validate_candidate,
 )
 
 _VALID_FB_CODE = """
@@ -233,6 +236,59 @@ def test_theseus_forward_kl_mixture_loss_matches_fused_scaling() -> None:
     torch.testing.assert_close(g_fused, g_eager, rtol=1e-5, atol=1e-6)
     assert stats["kl_t10"] == pytest.approx(float(kl_10.item()), rel=1e-5, abs=1e-6)
     assert stats["kl_t07"] == pytest.approx(float(kl_07.item()), rel=1e-5, abs=1e-6)
+
+
+def test_validate_candidate_populates_required_parsed_spec_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression test: GPU validation ``parsed_spec`` must include ``target_arch``, ``seed``, ``min_bytes_moved``, and ``flops``."""
+    captured_specs: list[dict[str, object]] = []
+
+    class _FakeEnv:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def verify_batch_for_specs(self, pairs):
+            for parsed_spec, _code in pairs:
+                captured_specs.append(parsed_spec)
+            return [
+                {
+                    "correctness_passed": True,
+                    "candidate_timing": {"median_ms": 0.35},
+                    "compile_timing": {"median_ms": 0.70},
+                    "speedup_vs_compile": 2.0,
+                    "error": None,
+                }
+            ]
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _idx: types.SimpleNamespace(major=9, minor=0))
+
+    spec = CandidateKernelSpec(
+        target_id="inkling2_message_gate",
+        candidate_id="cand_k11",
+        source_path="cand_k11.py",
+        selector="file",
+        code=_VALID_FB_CODE,
+        code_sha256="0" * 64,
+        reported_speedup=1.4,
+    )
+    res = validate_candidate(
+        spec, dry_run_cpu=False, allow_tf32=False, warmup_iters=3, bench_iters=5, env_cls=_FakeEnv
+    )
+    assert res.gpu_benchmarked is True
+    assert res.parity_passed is True
+    assert res.speedup_vs_compile == pytest.approx(2.0)
+    assert len(captured_specs) == 1
+    parsed = captured_specs[0]
+    assert parsed["problem_id"] == "inkling2_message_gate"
+    assert parsed["target_arch"] == "SM90"
+    assert parsed["seed"] == 42
+    assert parsed["min_bytes_moved"] == 0
+    assert parsed["flops"] == 0
+    assert parsed["warmup_iters"] == 3
+    assert parsed["bench_iters"] == 5
 
 
 if __name__ == "__main__":

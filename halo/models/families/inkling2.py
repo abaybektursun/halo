@@ -15,6 +15,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.kernels.block_attn_residual import fused_block_attention_residual
+from halo.kernels.circular_swa import install_circular_swa_patches, wrap_circular_sliding_attention_forward
 from halo.kernels.fused_glu import SoftcappedSwiGLUCombine, fused_glu_enabled
 from halo.kernels.inkling2_topk_router import (
     FusedElasticGGLRTopKRouter,
@@ -22,7 +23,12 @@ from halo.kernels.inkling2_topk_router import (
     fused_elastic_gglr_router_enabled,
     fused_sigmoid_topk_renormalize,
 )
-from halo.kernels.message_gate import fused_dual_rmsnorm_cat, fused_message_gate_enabled, fused_tanh_gate_mix
+from halo.kernels.message_gate import (
+    fused_dual_rmsnorm_cat,
+    fused_message_gate,
+    fused_message_gate_enabled,
+    fused_tanh_gate_mix,
+)
 from halo.kernels.short_conv import fused_short_conv_enabled, triton_short_conv
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.families.inkling2_selective_gc import selective_gc_text_model_forward
@@ -244,12 +250,11 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
-    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. On CUDA when enabled, fuses dual unweighted
-    RMSNorm + concat, runs one GEMM over concatenated ``[W_fg; W_mg]`` when plain ``nn.Linear``s, and computes the
-    fp32 tanh gate mix in one Triton kernel."""
+    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. On CUDA when enabled, uses Kernel #11's
+    2-kernel super-fused Triton forward+backward (and ``torch.compile(fullgraph=True)`` custom_op for inference)
+    when projections are plain unsharded ``nn.Linear``s, falling back to fused norm+mix for LoRA/FSDP2 wrappers."""
     if (
-        not torch.compiler.is_compiling()
-        and fused_message_gate_enabled()
+        fused_message_gate_enabled()
         and getattr(self.norm, "weight", None) is None
         and hidden_states.is_cuda
         and message.is_cuda
@@ -258,17 +263,35 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
         and message.dtype in _TRITON_DTYPES
     ):
         eps = getattr(self.norm, "eps", getattr(self.norm, "variance_epsilon", 1e-6))
-        down_dtype = _linear_weight_dtype(self.down_proj, hidden_states.dtype)
-        gate_hidden_states = fused_dual_rmsnorm_cat(hidden_states, message, eps=eps, out_dtype=down_dtype)
-        down_out = self.down_proj(gate_hidden_states)
-        fg, mg = self.forget_gate_proj, self.message_gate_proj
-        if _can_concat_gate_linears(fg, mg):
-            gate_in = down_out if down_out.dtype == fg.weight.dtype else down_out.to(fg.weight.dtype)
-            gates_2h = F.linear(gate_in, _concat_gate_weights(self, fg, mg))
-            return fused_tanh_gate_mix(hidden_states, message, gates_2h=gates_2h)
-        fg_raw = _gate_projection(fg, down_out)
-        mg_raw = _gate_projection(mg, down_out)
-        return fused_tanh_gate_mix(hidden_states, message, fg_raw=fg_raw, mg_raw=mg_raw)
+        down, fg, mg = self.down_proj, self.forget_gate_proj, self.message_gate_proj
+        if (
+            _is_plain_unhooked_linear(down)
+            and _can_concat_gate_linears(fg, mg)
+            and down.weight.device == hidden_states.device
+            and fg.weight.device == hidden_states.device
+            and down.weight.dtype in (torch.float32, torch.bfloat16)
+            and fg.weight.dtype in (torch.float32, torch.bfloat16)
+            and (not torch.compiler.is_compiling() or not torch.is_grad_enabled())
+        ):
+            return fused_message_gate(
+                hidden_states,
+                message,
+                down.weight,
+                fg.weight,
+                mg.weight,
+                eps=eps,
+            )
+        if not torch.compiler.is_compiling():
+            down_dtype = _linear_weight_dtype(down, hidden_states.dtype)
+            gate_hidden_states = fused_dual_rmsnorm_cat(hidden_states, message, eps=eps, out_dtype=down_dtype)
+            down_out = down(gate_hidden_states)
+            if _can_concat_gate_linears(fg, mg):
+                gate_in = down_out if down_out.dtype == fg.weight.dtype else down_out.to(fg.weight.dtype)
+                gates_2h = F.linear(gate_in, _concat_gate_weights(self, fg, mg))
+                return fused_tanh_gate_mix(hidden_states, message, gates_2h=gates_2h)
+            fg_raw = _gate_projection(fg, down_out)
+            mg_raw = _gate_projection(mg, down_out)
+            return fused_tanh_gate_mix(hidden_states, message, fg_raw=fg_raw, mg_raw=mg_raw)
 
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
@@ -827,6 +850,12 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+    if hasattr(modeling, f"{prefix}SlidingAttention"):
+        sliding_attn = cls("SlidingAttention")
+        patch_layer_forward(
+            sliding_attn,
+            takes_legacy_cache_names(wrap_circular_sliding_attention_forward(sliding_attn.forward)),
+        )
 
 
 def apply_inkling2_patches() -> None:
@@ -874,6 +903,7 @@ def apply_inkling2_patches() -> None:
             and hybrid_sliding.get("sliding_attention") is masking_utils.create_causal_mask
         ):
             hybrid_sliding["sliding_attention"] = masking_utils.create_sliding_window_causal_mask
+    install_circular_swa_patches()
 
 
 def patch_elastic_gglr_router_class(router_cls: type) -> None:

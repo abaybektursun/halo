@@ -48,6 +48,8 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import (
     get_relative_distance,
 )
 
+from halo.kernels.circular_swa import disable_circular_swa_on_cache, is_circular_cache
+
 logger = logging.getLogger(__name__)
 
 # Tier-1 Quiet-9 non-boundary SWA bypass layers (respects all 4 AttnRes boundaries L00, L06, L12, L18
@@ -1230,7 +1232,13 @@ class TheseusDraftAdapter(nn.Module):
         q_len = int(inputs_embeds.shape[1])
         device = inputs_embeds.device
 
-        if q_len == 1 and cache is not None and attention_mask is None and position_ids is None:
+        if (
+            q_len == 1
+            and cache is not None
+            and attention_mask is None
+            and position_ids is None
+            and not is_circular_cache(cache)
+        ):
             return self._fast_masks_and_rel_dist_q1(cache, device)
 
         if position_ids is None:
@@ -1506,7 +1514,8 @@ class TheseusDraftAdapter(nn.Module):
         inputs_embeds = backbone.embed_tokens(input_ids)
         if cache is None:
             cache = DynamicCache(config=backbone.config)
-        if inputs_embeds.shape[1] == 1:
+            disable_circular_swa_on_cache(cache)
+        if inputs_embeds.shape[1] == 1 and not is_circular_cache(cache):
             position_ids, causal_mask_mapping, relative_distance_mapping = self._fast_masks_and_rel_dist_q1(
                 cache, inputs_embeds.device
             )

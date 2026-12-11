@@ -238,7 +238,17 @@ def extract_prefix_snapshot_from_cache(
         if torch.is_tensor(keys) and torch.is_tensor(values):
             if is_sliding:
                 layer_w = getattr(layer, "max_cache_len", None)
-                if isinstance(layer_w, int) and layer_w > 0 and keys.shape[-2] == layer_w:
+                if not isinstance(layer_w, int) or layer_w <= 0:
+                    layer_w = getattr(layer, "sliding_window", None)
+                if getattr(layer, "_circular_layout_active", False) and isinstance(layer_w, int) and layer_w > 0:
+                    # Circular ring layout: logical position p sits at physical slot p % W.
+                    n_keep = min(p_len, layer_w - 1) if p_len >= layer_w else p_len
+                    slots = torch.remainder(
+                        torch.arange(p_len - n_keep, p_len, device=keys.device, dtype=torch.long), layer_w
+                    )
+                    k_slice = keys.index_select(2, slots)
+                    v_slice = values.index_select(2, slots)
+                elif isinstance(layer_w, int) and layer_w > 0 and keys.shape[-2] == layer_w:
                     # StaticSlidingWindowLayer layout: when full (p_len >= W), active tail for continuation is [:, :, 1:, :].
                     if p_len >= layer_w:
                         k_slice = keys[:, :, 1:, :]
@@ -484,6 +494,7 @@ class ZeroCopyPrefixStaticCache:
                                 return k_view, v_view
                             return type(_layer).update(_layer, key_states, value_states, *args, **kwargs)
 
+                        layer._disable_circular_swa = True
                         layer.update = _fast_sliding_update
 
                     self._sliding_seed_plan.append((layer, k_buf, v_buf, k_src, v_src, is_full, w))
@@ -665,6 +676,7 @@ class ZeroCopyPrefixStaticCache:
             layer.batch_size = b
             layer.cumulative_length.fill_(p)
             layer.cumulative_length_int = p
+            layer._circular_layout_active = False
             if not self.decode_compatible:
                 layer._zcp_sw_p_int = p
         for layer, dk, c_buf, c_src, k_size in self._conv_seed_plan:

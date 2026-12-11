@@ -515,6 +515,7 @@ def validate_candidate(
     allow_tf32: bool = False,
     warmup_iters: int = 10,
     bench_iters: int = 50,
+    env_cls: type | None = None,
 ) -> CandidateValidationResult:
     """Run static AST audit and, on CUDA (unless ``dry_run_cpu``), benchmark against HaloBench reference."""
     ast_valid, has_model_new, has_triton_jit, static_err = static_audit_candidate(spec)
@@ -537,9 +538,12 @@ def validate_candidate(
             error=static_err,
         )
 
-    from halo.environments.tasks.kernelforge.environment import (  # noqa: PLC0415
-        KernelForgeEnvironment,
-    )
+    if env_cls is None:
+        from halo.environments.tasks.kernelforge.environment import (  # noqa: PLC0415
+            KernelForgeEnvironment,
+        )
+
+        env_cls = KernelForgeEnvironment
     from scripts.environments.evaluation.halobench_targets import (  # noqa: PLC0415
         build_halo_unfused_targets,
     )
@@ -567,7 +571,7 @@ def validate_candidate(
     target = targets[spec.target_id]
     props = torch.cuda.get_device_properties(0)
     target_arch = f"SM{props.major}{props.minor}"
-    env = KernelForgeEnvironment(
+    env = env_cls(
         target_arch=target_arch,
         num_workers=1,
         verifier_compile_workers=1,
@@ -579,6 +583,10 @@ def validate_candidate(
             "problem_id": target.target_id,
             "reference_code": target.reference_code,
             "operator_spec": asdict(target.operator_spec),
+            "target_arch": target_arch,
+            "seed": 42,
+            "min_bytes_moved": 0,
+            "flops": 0,
             "warmup_iters": int(warmup_iters),
             "bench_iters": int(bench_iters),
         }

@@ -53,6 +53,7 @@ from halo.environments.tasks.kernelforge.theseus_spec_decode import (
     crop_inkling_cache,
     verify_draft_tokens_exact,
 )
+from halo.kernels.circular_swa import disable_circular_swa_on_cache
 
 __all__ = [
     "CompiledBenchmarkStats",
@@ -231,6 +232,7 @@ class StaticCacheRollbackManager:
         if mode not in ("draft_stepwise", "verify_ring"):
             raise ValueError(f"mode must be 'draft_stepwise' or 'verify_ring', got {mode!r}")
         self.cache = cache
+        disable_circular_swa_on_cache(cache)
         self.max_round_tokens = int(max_round_tokens)
         self.mode = mode
 
@@ -908,6 +910,7 @@ class CompiledTheseusSpecDecoder:
         if self.cache_type == "static":
             if self._t_cache is None:
                 self._t_cache = StaticCache(config=backbone.config, max_cache_len=self.max_cache_len)
+                disable_circular_swa_on_cache(self._t_cache)
             else:
                 reset_static_cache_preserving_addresses(self._t_cache)
 
@@ -922,6 +925,7 @@ class CompiledTheseusSpecDecoder:
 
             if self._d_cache is None:
                 self._d_cache = StaticCache(config=backbone.config, max_cache_len=self.max_cache_len)
+                disable_circular_swa_on_cache(self._d_cache)
             else:
                 reset_static_cache_preserving_addresses(self._d_cache)
 
