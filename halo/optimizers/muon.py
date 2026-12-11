@@ -230,7 +230,7 @@ class Muon(DeviceStepSkipMixin, UpstreamMuon):
             n = m_local.numel()
             _momentum_nesterov_kernel[(triton.cdiv(n, SR_BLOCK_SIZE),)](
                 m_local.view(-1),
-                to_local(p.grad).reshape(-1),
+                to_local(p.grad).contiguous().reshape(-1),
                 u.view(-1),
                 momentum,
                 n,
