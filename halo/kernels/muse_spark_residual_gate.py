@@ -128,7 +128,7 @@ def _reduce_cfg(n_m: int, D: int) -> tuple[int, int, int, int, bool]:
 
 if _HAS_TRITON:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["M"])
     def _rg_fwd_kernel(
         res_ptr,
         hid_ptr,
@@ -179,7 +179,7 @@ if _HAS_TRITON:
                 tl.store(op + cols, o.to(out_ptr.dtype.element_ty))
             base += D
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["M"])
     def _rg_bwd_kernel(
         go_ptr,
         res_ptr,
@@ -265,7 +265,7 @@ if _HAS_TRITON:
             else:
                 tl.store(pp + cols, p)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["NB"])
     def _rg_reduce_kernel(
         part_ptr,
         gg_ptr,

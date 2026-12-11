@@ -466,13 +466,32 @@ def test_muse_spark_residual_gate_specializes_inner_dim_d() -> None:
     tree = ast.parse(src)
     found: dict[str, list[str]] = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name in ("_rg_fwd_kernel", "_rg_bwd_kernel"):
+        if isinstance(node, ast.FunctionDef) and node.name in (
+            "_rg_fwd_kernel",
+            "_rg_bwd_kernel",
+            "_rg_reduce_kernel",
+        ):
             for dec in node.decorator_list:
                 if isinstance(dec, ast.Call):
                     for kw in dec.keywords:
                         if kw.arg == "do_not_specialize" and isinstance(kw.value, (ast.List, ast.Tuple)):
                             found[node.name] = [elt.value for elt in kw.value.elts if isinstance(elt, ast.Constant)]
-    assert found == {"_rg_fwd_kernel": ["M"], "_rg_bwd_kernel": ["M"]}
+    assert found == {
+        "_rg_fwd_kernel": ["M"],
+        "_rg_bwd_kernel": ["M"],
+        "_rg_reduce_kernel": ["NB"],
+    }
+    if muse_rg_mod._HAS_TRITON:
+        for kname in ("_rg_fwd_kernel", "_rg_bwd_kernel", "_rg_reduce_kernel"):
+            kern = getattr(muse_rg_mod, kname)
+            d_param = next(p for p in kern.params if p.name == "D")
+            assert not d_param.do_not_specialize, f"{kname} must specialize inner dim D"
+    for aligned_d in (512, 1024, 4096):
+        block_d, _nw, _n_d, _rows, _n_m, col_mask = muse_rg_mod._tile_cfg(256, aligned_d)
+        assert block_d == 512 and col_mask is False
+    for unaligned_d in (70, 133, 600):
+        _block_d, _nw, _n_d, _rows, _n_m, col_mask = muse_rg_mod._tile_cfg(256, unaligned_d)
+        assert col_mask is True
 
 
 # ---------------------------------------------------------------------------

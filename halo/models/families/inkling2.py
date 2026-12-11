@@ -620,13 +620,77 @@ def _cached_triton_short_conv_state_update(
     return prev_k_minus_1
 
 
+def _compiled_short_conv_q1_step(
+    hidden_states: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_mask: torch.Tensor | None,
+    kernel_size: int,
+) -> torch.Tensor:
+    """Inductor-fusable unrolled 1-step depthwise conv for compiled ``q_len == 1`` cached decode.
+
+    Replaces ``F.conv1d`` (``conv_depthwise2d``) with explicit ``K``-tap pointwise multiply-adds
+    while preserving exact in-place ``conv_state.copy_`` static-address mutation and numerical
+    parity with upstream ``causal_conv1d_update`` + residual scaling.
+    """
+    input_dtype = hidden_states.dtype
+    residual = hidden_states.float()
+    masked = inkling2_modeling.apply_mask_to_padding_states(residual, conv_mask)
+    w = weight.squeeze(1)
+    w_dtype = w.dtype
+    taps = [conv_state[:, :, i].to(w_dtype) for i in range(1, kernel_size)]
+    taps.append(masked[:, 0, :].to(w_dtype))
+    new_state = torch.stack(taps, dim=-1)
+    acc = new_state[:, :, 0].float() * w[:, 0].float()
+    for i in range(1, kernel_size):
+        acc = acc + new_state[:, :, i].float() * w[:, i].float()
+    if bias is not None:
+        acc = acc + bias.float()
+    conv_state.copy_(new_state)
+    out = (acc.to(w_dtype).float() + residual[:, 0, :]) / math.sqrt(kernel_size + 1)
+    return out.unsqueeze(1).to(input_dtype)
+
+
 def _short_convolution_forward(upstream):
     """On CUDA without cache: zero-sync Triton short convolution (eliminating eager fp32 intermediates and packed-row
-    host syncs). CPU / cache paths preserve upstream and crossing-tap subtraction."""
+    host syncs). Under ``torch.compile`` inference with ``q_len == 1`` cached decode: Inductor-fusable unrolled K-tap
+    multiply-add avoiding ``conv_depthwise2d``. Eager CPU / other cache paths preserve upstream and crossing-tap
+    subtraction."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         conv = self.conv1d
+        if (
+            torch.compiler.is_compiling()
+            and not torch.is_grad_enabled()
+            and fused_short_conv_enabled()
+            and cache is not None
+            and hidden_states.shape[1] == 1
+            and kwargs.get("seq_idx") is None
+            and type(conv) is nn.Conv1d
+            and not hasattr(conv, "_fsdp_state")
+            and type(conv.weight.data) is torch.Tensor
+            and conv.groups == conv.in_channels == conv.out_channels == hidden_states.shape[-1]
+            and conv.dilation == (1,)
+            and conv.weight.shape[-1] == self.conv_kernel_size
+            and not conv._forward_hooks
+            and not conv._forward_pre_hooks
+            and not conv._backward_hooks
+        ):
+            cache_layer_idx = self.layer_idx + cache_offset
+            conv_state = cache.get_conv_state(cache_layer_idx, state_idx=self.conv_idx)
+            kernel_size = self.conv_kernel_size
+            if (
+                conv_state is not None
+                and not cache.is_recording_past(cache_layer_idx)
+                and conv_state.shape[-1] == kernel_size
+                and 1 <= kernel_size <= 8
+            ):
+                return _compiled_short_conv_q1_step(
+                    hidden_states, conv_state, conv.weight, conv.bias, conv_mask, kernel_size
+                )
+
         if (
             _can_use_triton_short_conv(self, hidden_states, cache)
             and type(conv) is nn.Conv1d
