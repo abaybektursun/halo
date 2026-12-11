@@ -38,6 +38,10 @@ _FUSED_MESSAGE_GATE_ENABLED = fused_kernel_enabled("HALO_FUSED_MESSAGE_GATE", Tr
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 _SUPERFUSED_WEIGHT_DTYPES = (torch.float32, torch.bfloat16)
 _SINGLE_TILE_MAX_H = 4096
+# Under torch.compile inference, M <= 8 falls through to native PyTorch (F.linear + tanh) so
+# TorchInductor fuses the gate instead of launching 192 opaque custom_ops/step (proven +18.5% on H200
+# at bs=1/8 while keeping K11-v3 Split-K active at bs>=16, eager decode, and training F+B).
+_K11_COMPILED_MAX_NATIVE_ROWS = 8
 
 _decode_scratch_cache: dict[tuple[str, int], torch.Tensor] = {}
 
@@ -153,14 +157,8 @@ def _k11_decode_splitk_down(
             mask=r_mask[:, None] & k_mask[None, :],
             other=0.0,
         ).to(tl.float32)
-        if BLOCK_M == 1:
-            h_vec = tl.reshape(h_tile, (BLOCK_K,))
-            m_vec = tl.reshape(m_tile, (BLOCK_K,))
-            acc_h += tl.reshape(tl.sum(wh_tile * h_vec[None, :], axis=1), (1, BLOCK_R))
-            acc_m += tl.reshape(tl.sum(wm_tile * m_vec[None, :], axis=1), (1, BLOCK_R))
-        else:
-            acc_h += tl.dot(h_tile, tl.trans(wh_tile), input_precision="ieee")
-            acc_m += tl.dot(m_tile, tl.trans(wm_tile), input_precision="ieee")
+        acc_h += tl.dot(h_tile, tl.trans(wh_tile), input_precision="ieee")
+        acc_m += tl.dot(m_tile, tl.trans(wm_tile), input_precision="ieee")
 
     block_sz = SPLIT_K * M * R
     out_off = (k_pid * M + m_offs[:, None]) * R + r_offs[None, :]
@@ -242,13 +240,8 @@ def _k11_decode_reduce_up_mix(
         other=0.0,
     ).to(tl.float32)
 
-    if BLOCK_M == 1:
-        d_vec = tl.reshape(down, (BLOCK_R,))
-        fg_raw = tl.reshape(tl.sum(wfg * d_vec[None, :], axis=1), (1, BLOCK_N))
-        mg_raw = tl.reshape(tl.sum(wmg * d_vec[None, :], axis=1), (1, BLOCK_N))
-    else:
-        fg_raw = tl.dot(down, tl.trans(wfg), input_precision="ieee")
-        mg_raw = tl.dot(down, tl.trans(wmg), input_precision="ieee")
+    fg_raw = tl.dot(down, tl.trans(wfg), input_precision="ieee")
+    mg_raw = tl.dot(down, tl.trans(wmg), input_precision="ieee")
 
     fg = _mg_tanh(fg_raw)
     mg = _mg_tanh(mg_raw)
@@ -331,7 +324,9 @@ def _k11_forward_impl(
     if use_splitk:
         out = torch.empty((M, H), device=h2d.device, dtype=torch.float32)
         split_k = 18 if H >= 2048 else max(1, H // 128)
-        block_m = 1 if M == 1 else (16 if M <= 16 else 32)
+        # Uniform BLOCK_M=16 across 1 <= M <= 16 guarantees identical IEEE FP32 reduction order
+        # across rows so M=1 decode and row 0 of M=5 speculative verify are bit-exact (max_abs == 0.0).
+        block_m = 16 if M <= 16 else 32
         block_r_sk = 16 if M <= 16 else 32
         block_k = 128
         need_floats = 2 * split_k * M * R + 2 * split_k * M
@@ -622,6 +617,29 @@ def _eager_message_gate(
     return (1.0 - torch.tanh(fg_raw)) * hf + torch.tanh(mg_raw) * mf
 
 
+def _can_use_k11_triton(
+    hidden: torch.Tensor,
+    message: torch.Tensor,
+    w_down: torch.Tensor,
+    w_fg: torch.Tensor,
+    w_mg: torch.Tensor,
+) -> bool:
+    return (
+        fused_message_gate_enabled()
+        and hidden.is_cuda
+        and message.is_cuda
+        and w_down.is_cuda
+        and w_fg.is_cuda
+        and w_mg.is_cuda
+        and hidden.device == message.device == w_down.device == w_fg.device == w_mg.device
+        and hidden.dtype in _TRITON_DTYPES
+        and message.dtype in _TRITON_DTYPES
+        and w_down.dtype in _SUPERFUSED_WEIGHT_DTYPES
+        and w_fg.dtype == w_mg.dtype
+        and w_fg.dtype in _SUPERFUSED_WEIGHT_DTYPES
+    )
+
+
 def fused_message_gate(
     hidden: torch.Tensor,
     message: torch.Tensor,
@@ -634,8 +652,9 @@ def fused_message_gate(
     """Super-fused 2-kernel Inkling-2-Mini MessageGate forward + exact analytical backward.
 
     Computes ``(1 - tanh(W_fg @ (W_down @ [RMSNorm(h); RMSNorm(m)]))) * h + tanh(W_mg @ ...) * m`` in fp32.
-    Uses ``torch.library.custom_op`` for ``torch.compile(fullgraph=True)`` inference safety, and falls back
-    cleanly to exact eager PyTorch on CPU, disabled flag, or unsupported weight dtypes.
+    Uses ``torch.library.custom_op`` for ``torch.compile(fullgraph=True)`` inference when ``M > 8``, falls
+    through to native PyTorch for compiled ``M <= 8`` so TorchInductor fuses the gate natively, and falls
+    back cleanly to exact eager PyTorch on CPU, disabled flag, or unsupported weight dtypes.
     """
     if hidden.shape != message.shape:
         raise ValueError(f"hidden shape {tuple(hidden.shape)} != message shape {tuple(message.shape)}")
@@ -650,25 +669,11 @@ def fused_message_gate(
             hidden.shape, hidden.device, torch.float32, (hidden, message, w_down, w_fg, w_mg)
         )
 
-    can_fuse_device_dtype = (
-        fused_message_gate_enabled()
-        and hidden.is_cuda
-        and message.is_cuda
-        and w_down.is_cuda
-        and w_fg.is_cuda
-        and w_mg.is_cuda
-        and hidden.device == message.device == w_down.device == w_fg.device == w_mg.device
-        and hidden.dtype in _TRITON_DTYPES
-        and message.dtype in _TRITON_DTYPES
-        and w_down.dtype in _SUPERFUSED_WEIGHT_DTYPES
-        and w_fg.dtype == w_mg.dtype
-        and w_fg.dtype in _SUPERFUSED_WEIGHT_DTYPES
-    )
-    if not can_fuse_device_dtype:
+    if not _can_use_k11_triton(hidden, message, w_down, w_fg, w_mg):
         return _eager_message_gate(hidden, message, w_down, w_fg, w_mg, float(eps))
 
     if torch.compiler.is_compiling():
-        if not torch.is_grad_enabled():
+        if not torch.is_grad_enabled() and hidden.numel() // H > _K11_COMPILED_MAX_NATIVE_ROWS:
             return _k11_custom_infer(hidden, message, w_down, w_fg, w_mg, float(eps))
         return _eager_message_gate(hidden, message, w_down, w_fg, w_mg, float(eps))
 

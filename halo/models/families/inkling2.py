@@ -151,10 +151,15 @@ def _softcapped_swiglu_forward(self, gate: torch.Tensor, up: torch.Tensor) -> to
     return (self.gate_softcap(g) * torch.sigmoid(g) * self.up_softcap(u)).to(input_dtype)
 
 
+_MOE_SWIGLU_MIN_INFER_TOKENS = 64
+_K11_COMPILED_MAX_NATIVE_ROWS = 8
+
+
 def _experts_forward(upstream):
     """Fused Triton softcapped SwiGLU + grouped/gather GEMM MoE FFN on CUDA (``HALO_FUSED_MOE_SWIGLU=1``)
-    for eager/training; transparently delegates to ``upstream`` under ``torch.compile``, EP, FSDP2/DTensor,
-    LoRA/hooked wrappers, mixed-dtype weights, or CPU."""
+    for training and large-token prefill (``M >= 64`` or ``torch.is_grad_enabled()``); keeps small-token
+    eager decode on ``upstream`` (``fast_decode="triton_gather_mm"``) and delegates transparently under
+    ``torch.compile``, EP, FSDP2/DTensor, LoRA/hooked wrappers, mixed-dtype weights, or CPU."""
 
     @functools.wraps(upstream)
     def forward(
@@ -167,6 +172,7 @@ def _experts_forward(upstream):
             not torch.compiler.is_compiling()
             and fused_moe_swiglu_enabled()
             and hidden_states.is_cuda
+            and (hidden_states.shape[0] >= _MOE_SWIGLU_MIN_INFER_TOKENS or torch.is_grad_enabled())
             and not getattr(self, "_is_expert_parallel", False)
             and not hasattr(self, "_fsdp_state")
             and not type(self).__name__.startswith("FSDP")
@@ -299,8 +305,9 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. On CUDA when enabled, uses Kernel #11's
-    2-kernel super-fused Triton forward+backward (and ``torch.compile(fullgraph=True)`` custom_op for inference)
-    when projections are plain unsharded ``nn.Linear``s, falling back to fused norm+mix for LoRA/FSDP2 wrappers."""
+    2-kernel super-fused Triton forward+backward (and ``torch.compile(fullgraph=True)`` custom_op for inference
+    at ``M > 8``; ``M <= 8`` falls through to native PyTorch so TorchInductor fuses ``F.linear`` + ``tanh``),
+    falling back to fused norm+mix for LoRA/FSDP2 wrappers."""
     if (
         fused_message_gate_enabled()
         and getattr(self.norm, "weight", None) is None
@@ -319,7 +326,14 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
             and fg.weight.device == hidden_states.device
             and down.weight.dtype in (torch.float32, torch.bfloat16)
             and fg.weight.dtype in (torch.float32, torch.bfloat16)
-            and (not torch.compiler.is_compiling() or not torch.is_grad_enabled())
+            and (
+                not torch.compiler.is_compiling()
+                or (
+                    not torch.is_grad_enabled()
+                    and hidden_states.shape[-1] > 0
+                    and hidden_states.numel() // hidden_states.shape[-1] > _K11_COMPILED_MAX_NATIVE_ROWS
+                )
+            )
         ):
             return fused_message_gate(
                 hidden_states,

@@ -219,6 +219,120 @@ def test_inkling2_experts_wiring_dispatch_opt_out_and_guards(monkeypatch: pytest
     delattr(experts, "_fsdp_state")
 
 
+@pytest.mark.parametrize("is_loop", [False, True])
+def test_inkling2_experts_decode_threshold_dispatch(monkeypatch: pytest.MonkeyPatch, is_loop: bool):
+    """Small-M no-grad decode (M < 64) must stay on upstream fast_decode/triton_gather_mm,
+    while prefill (M >= 64) and training (torch.is_grad_enabled()) route to fused_inkling2_moe_swiglu."""
+    apply_inkling2_patches()
+    torch.manual_seed(29)
+    if is_loop:
+        cfg = Inkling2LoopTextConfig(
+            vocab_size=64,
+            unpadded_vocab_size=64,
+            hidden_size=32,
+            moe_intermediate_size=16,
+            num_hidden_layers=6,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            swa_num_attention_heads=4,
+            swa_num_key_value_heads=2,
+            swa_head_dim=16,
+            sliding_window_size=16,
+            rel_extent=16,
+            d_rel=4,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            loop_layer_index_start=2,
+            loop_layer_index_end=4,
+            loop_num_passes=2,
+            loop_gate_rank=8,
+            n_layers_per_attn_res_block=2,
+        )
+        experts = Inkling2LoopExperts(cfg).eval()
+    else:
+        cfg = Inkling2TextConfig(
+            vocab_size=64,
+            unpadded_vocab_size=64,
+            hidden_size=32,
+            moe_intermediate_size=16,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            swa_num_attention_heads=4,
+            swa_num_key_value_heads=2,
+            swa_head_dim=16,
+            sliding_window_size=16,
+            rel_extent=16,
+            d_rel=4,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            n_layers_per_attn_res_block=2,
+        )
+        experts = Inkling2Experts(cfg).eval()
+
+    with torch.no_grad():
+        experts.gate_up_proj.normal_(std=0.1)
+        experts.down_proj.normal_(std=0.1)
+
+    calls: list[int] = []
+
+    def spy_fused(hs, tk_idx, tk_w, gup, dn, *, gate_softcap=4.0, up_softcap=25.0):
+        calls.append(int(hs.shape[0]))
+        return eager_inkling2_moe_swiglu(
+            hs.as_subclass(torch.Tensor),
+            tk_idx,
+            tk_w,
+            gup,
+            dn,
+            gate_softcap=gate_softcap,
+            up_softcap=up_softcap,
+        )
+
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
+    monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU", raising=False)
+    monkeypatch.setattr(inkling2_mod, "fused_inkling2_moe_swiglu", spy_fused)
+    # Prevent SoftcappedSwiGLU inside upstream fallback from launching CUDA Triton on _FakeCudaTensor.
+    monkeypatch.setattr(inkling2_mod, "fused_glu_enabled", lambda: False)
+
+    def _make_inputs(m_tokens: int):
+        x = torch.randn(m_tokens, 32)
+        idx = torch.stack([torch.randperm(4)[:2] for _ in range(m_tokens)], dim=0)
+        wts = torch.softmax(torch.randn(m_tokens, 2), dim=-1)
+        ref = eager_inkling2_moe_swiglu(x, idx, wts, experts.gate_up_proj, experts.down_proj)
+        return _FakeCudaTensor(x), idx, wts, ref
+
+    # 1. Small-M eager decode (no_grad / inference_mode): stays on upstream fast_decode (never fused MoE).
+    with torch.no_grad():
+        for m_tokens in (1, 8, 30, 63):
+            x_cuda, idx, wts, ref = _make_inputs(m_tokens)
+            out = experts(x_cuda, idx, wts)
+            torch.testing.assert_close(out.as_subclass(torch.Tensor), ref, rtol=1e-5, atol=1e-5)
+    assert calls == []
+
+    with torch.inference_mode():
+        x_cuda, idx, wts, ref = _make_inputs(16)
+        out = experts(x_cuda, idx, wts)
+        torch.testing.assert_close(out.as_subclass(torch.Tensor), ref, rtol=1e-5, atol=1e-5)
+    assert calls == []
+
+    # 2. Large-M no-grad prefill (M >= 64): routes through fused_inkling2_moe_swiglu.
+    with torch.no_grad():
+        for m_tokens in (64, 96):
+            x_cuda, idx, wts, ref = _make_inputs(m_tokens)
+            out = experts(x_cuda, idx, wts)
+            torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+    assert calls == [64, 96]
+
+    # 3. Training (grad enabled) even at small M < 64: routes through fused_inkling2_moe_swiglu.
+    with torch.enable_grad():
+        x_cuda, idx, wts, ref = _make_inputs(4)
+        out = experts(x_cuda, idx, wts)
+        torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+    assert calls == [64, 96, 4]
+
+
 _INTERP_PROBE = r"""
 import torch
 from halo.kernels import inkling2_moe_fused_swiglu as moe

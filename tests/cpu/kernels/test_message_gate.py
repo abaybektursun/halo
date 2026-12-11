@@ -28,6 +28,7 @@ import torch.nn.functional as F
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopMessageGate
 
+import halo.models.families.inkling2 as inkling2_mod
 from halo.kernels.message_gate import (
     fused_dual_rmsnorm_cat,
     fused_message_gate,
@@ -181,6 +182,88 @@ def test_inkling2_message_gate_module_parity() -> None:
     torch.testing.assert_close(out, ref, rtol=1e-6, atol=1e-6)
 
 
+@pytest.mark.parametrize(
+    ("wd_dtype", "up_dtype"),
+    [
+        (torch.float32, torch.bfloat16),
+        (torch.bfloat16, torch.bfloat16),
+    ],
+)
+def test_message_gate_m1_vs_m5_row0_cpu_exact_parity(wd_dtype: torch.dtype, up_dtype: torch.dtype) -> None:
+    """CPU eager fallback is bit-exact row-invariant between M=1 decode and row 0 of M=5 verify."""
+    torch.manual_seed(77)
+    H, R = 64, 16
+    h5 = torch.randn(1, 5, H, dtype=torch.bfloat16)
+    m5 = torch.randn(1, 5, H, dtype=torch.bfloat16)
+    wd = torch.randn(R, 2 * H, dtype=wd_dtype) * 0.08
+    wfg = torch.randn(H, R, dtype=up_dtype) * 0.08
+    wmg = torch.randn(H, R, dtype=up_dtype) * 0.08
+    with torch.no_grad():
+        y1 = fused_message_gate(h5[:, :1, :], m5[:, :1, :], wd, wfg, wmg, eps=1e-6)
+        y5 = fused_message_gate(h5, m5, wd, wfg, wmg, eps=1e-6)
+    max_abs = float((y1 - y5[:, :1, :]).abs().max().item())
+    assert max_abs == 0.0, f"CPU M=1 vs M=5[0] max_abs={max_abs} for ({wd_dtype}, {up_dtype})"
+
+
+class _FakeCudaTensor(torch.Tensor):
+    @staticmethod
+    def __new__(cls, data: torch.Tensor):
+        return torch.Tensor._make_subclass(cls, data.detach(), require_grad=data.requires_grad)
+
+    @property
+    def is_cuda(self) -> bool:
+        return True
+
+
+def test_inkling2_message_gate_compiled_threshold_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """In _message_gate_forward, compiled inference with M <= 8 falls through to native PyTorch
+    for TorchInductor fusion, while compiled M > 8 and eager decode route to fused_message_gate."""
+    apply_inkling2_patches()
+    cfg = Inkling2LoopTextConfig(hidden_size=64, loop_gate_rank=16, rms_norm_eps=1e-6)
+    torch.manual_seed(19)
+    gate = Inkling2LoopMessageGate(cfg).eval()
+
+    calls: list[int] = []
+
+    def spy_fused(h, m, wd, wfg, wmg, *, eps=1e-6):
+        calls.append(int(h.numel() // h.shape[-1]))
+        return _ref_message_gate(h.as_subclass(torch.Tensor), m.as_subclass(torch.Tensor), wd, wfg, wmg, eps=eps)
+
+    monkeypatch.setattr(inkling2_mod, "fused_message_gate_enabled", lambda: True)
+    monkeypatch.setattr(inkling2_mod, "fused_message_gate", spy_fused)
+
+    # Compiled inference: M <= 8 stays on native PyTorch path; M = 16 routes to fused_message_gate.
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    with torch.no_grad():
+        for m_rows in (1, 5, 8):
+            h = torch.randn(1, m_rows, 64)
+            m = torch.randn(1, m_rows, 64)
+            out = gate(_FakeCudaTensor(h), _FakeCudaTensor(m))
+            ref = _ref_message_gate(
+                h, m, gate.down_proj.weight, gate.forget_gate_proj.weight, gate.message_gate_proj.weight, eps=1e-6
+            )
+            torch.testing.assert_close(out.as_subclass(torch.Tensor), ref, rtol=1e-5, atol=1e-5)
+        assert calls == []
+
+        h16 = torch.randn(1, 16, 64)
+        m16 = torch.randn(1, 16, 64)
+        out16 = gate(_FakeCudaTensor(h16), _FakeCudaTensor(m16))
+        ref16 = _ref_message_gate(
+            h16, m16, gate.down_proj.weight, gate.forget_gate_proj.weight, gate.message_gate_proj.weight, eps=1e-6
+        )
+        torch.testing.assert_close(out16, ref16, rtol=1e-5, atol=1e-5)
+        assert calls == [16]
+
+    # Eager decode: M = 1 and M = 5 route to fused_message_gate (Split-K).
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    with torch.no_grad():
+        for m_rows in (1, 5):
+            h = torch.randn(1, m_rows, 64)
+            m = torch.randn(1, m_rows, 64)
+            _ = gate(_FakeCudaTensor(h), _FakeCudaTensor(m))
+    assert calls == [16, 1, 5]
+
+
 _TRITON_INTERPRET_SCRIPT = r"""
 import os
 os.environ["TRITON_INTERPRET"] = "1"
@@ -248,6 +331,30 @@ for wd_dt, up_dt in WEIGHT_COMBOS:
             torch.testing.assert_close(out_op, ref_native, rtol=2e-2, atol=2e-2)
 
 mg_mod._k11_decode_splitk_down = orig_splitk_down
+
+# 1b. Bit-exact row-invariant Split-K parity (CAV-K11V3-SPLITK-BLOCKM-PARITY):
+# M=1 decode vs row 0 of M=5 (Theseus verify) and M=16 must have max_abs == 0.0 across (FP32, BF16) and (BF16, BF16).
+for wd_dt, up_dt in (
+    (torch.float32, torch.bfloat16),
+    (torch.bfloat16, torch.bfloat16),
+    (torch.float32, torch.float32),
+    (torch.bfloat16, torch.float32),
+):
+    torch.manual_seed(515)
+    in_dt = torch.bfloat16 if (wd_dt == torch.bfloat16 or up_dt == torch.bfloat16) else torch.float32
+    h16 = torch.randn(16, H, dtype=in_dt)
+    m16 = torch.randn(16, H, dtype=in_dt)
+    wd = torch.randn(R, 2 * H, dtype=wd_dt) * 0.08
+    wfg = torch.randn(H, R, dtype=up_dt) * 0.08
+    wmg = torch.randn(H, R, dtype=up_dt) * 0.08
+    with torch.no_grad():
+        y1 = _k11_custom_infer(h16[:1], m16[:1], wd, wfg, wmg, eps)
+        y5 = _k11_custom_infer(h16[:5], m16[:5], wd, wfg, wmg, eps)
+        y16 = _k11_custom_infer(h16, m16, wd, wfg, wmg, eps)
+    diff_1_5 = float((y1 - y5[:1]).abs().max().item())
+    diff_1_16 = float((y1 - y16[:1]).abs().max().item())
+    assert diff_1_5 == 0.0, f"Split-K M=1 vs M=5[0] max_abs={diff_1_5} for wd={wd_dt}, up={up_dt}"
+    assert diff_1_16 == 0.0, f"Split-K M=1 vs M=16[0] max_abs={diff_1_16} for wd={wd_dt}, up={up_dt}"
 
 # 2. Full F+B parity for ALL 4 weight combos across BOTH decode-sized (M=8) and training-sized (M=40) batches
 for wd_dt, up_dt in WEIGHT_COMBOS:
@@ -317,21 +424,61 @@ for mask in (
         rel_g = ((g.float() - gr.float()).norm() / (gr.float().norm() + 1e-12)).item()
         assert rel_g < 1.5e-2, f"partial grad rel_l2={rel_g:.3e} for mask={mask}"
 
-# 4. Verify torch.compile(fullgraph=True) traces custom_op cleanly for ALL 4 combos (both Split-K decode & Hybrid prefill)
-compiled_fn = torch.compile(
-    lambda a, b, c, d, e: _k11_custom_infer(a, b, c, d, e, eps),
+# 4. Verify torch.compile(fullgraph=True) dispatch on fused_message_gate:
+#    - M <= 8 (M=1, 5, 8): native PyTorch path (0 custom_op nodes, 0 graph breaks, exact parity)
+#    - M = 16 and M = 40: _k11_custom_infer custom_op path (1 custom_op node, 0 graph breaks, exact parity)
+orig_can_use = mg_mod._can_use_k11_triton
+mg_mod._can_use_k11_triton = lambda *args: True
+
+executed_custom_op_counts = []
+
+def _capture_backend(gm, example_inputs):
+    n_custom = sum(1 for node in gm.graph.nodes if "fused_message_gate_infer" in str(node.target))
+    fn = gm.forward
+    def _run(*args):
+        executed_custom_op_counts.append(n_custom)
+        return fn(*args)
+    return _run
+
+compiled_gate = torch.compile(
+    lambda a, b, c, d, e: mg_mod.fused_message_gate(a, b, c, d, e, eps=eps),
     fullgraph=True,
-    backend="eager",
+    backend=_capture_backend,
 )
+
 with torch.no_grad():
+    # M <= 8: native Inductor-fusible path (no opaque custom_op launch)
+    for wd_dt, up_dt in ((torch.float32, torch.bfloat16), (torch.bfloat16, torch.bfloat16)):
+        h8 = torch.randn(1, 8, H, dtype=up_dt)
+        m8 = torch.randn(1, 8, H, dtype=up_dt)
+        wd1 = torch.randn(R, 2 * H, dtype=wd_dt) * 0.08
+        wfg1 = torch.randn(H, R, dtype=up_dt) * 0.08
+        wmg1 = torch.randn(H, R, dtype=up_dt) * 0.08
+        outs_by_m = {}
+        for seq_len in (1, 5, 8):
+            executed_custom_op_counts.clear()
+            y_c = compiled_gate(h8[:, :seq_len, :], m8[:, :seq_len, :], wd1, wfg1, wmg1)
+            assert executed_custom_op_counts == [0], (
+                f"Expected native PyTorch path (0 custom_op) for compiled M={seq_len}, got {executed_custom_op_counts}"
+            )
+            y_r = ref(h8[:, :seq_len, :], m8[:, :seq_len, :], wd1, wfg1, wmg1, eps)
+            torch.testing.assert_close(y_c, y_r, rtol=0.0, atol=0.0)
+            outs_by_m[seq_len] = y_c
+        assert float((outs_by_m[1] - outs_by_m[5][:, :1, :]).abs().max().item()) == 0.0
+
+    # M = 16 (Split-K) and M = 40 (Hybrid prefill): _k11_custom_infer custom_op path across all 4 weight combos
     for wd_dt, up_dt in WEIGHT_COMBOS:
-        for seq_len in (4, 40):
+        for seq_len in (16, 40):
+            executed_custom_op_counts.clear()
             h1 = torch.randn(1, seq_len, H, dtype=up_dt)
             m1 = torch.randn(1, seq_len, H, dtype=up_dt)
             wd1 = torch.randn(R, 2 * H, dtype=wd_dt) * 0.08
             wfg1 = torch.randn(H, R, dtype=up_dt) * 0.08
             wmg1 = torch.randn(H, R, dtype=up_dt) * 0.08
-            y_c = compiled_fn(h1, m1, wd1, wfg1, wmg1)
+            y_c = compiled_gate(h1, m1, wd1, wfg1, wmg1)
+            assert executed_custom_op_counts == [1], (
+                f"Expected 1 _k11_custom_infer node for compiled M={seq_len}, got {executed_custom_op_counts}"
+            )
             if seq_len <= 32:
                 y_r = ref(h1, m1, wd1.float(), wfg1.float(), wmg1.float(), eps)
                 torch.testing.assert_close(y_c, y_r, rtol=1e-4, atol=1e-5)
@@ -342,6 +489,8 @@ with torch.no_grad():
                 y_r = ref(h1, m1, wd1, wfg1, wmg1, eps)
                 rel_c = ((y_c - y_r).norm() / (y_r.norm() + 1e-12)).item()
                 assert rel_c < 5e-3, f"compiled prefill rel_l2={rel_c:.3e} for wd={wd_dt}, up={up_dt}"
+
+mg_mod._can_use_k11_triton = orig_can_use
 
 print("K11_TRITON_INTERPRET_OK")
 """
