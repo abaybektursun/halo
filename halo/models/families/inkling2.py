@@ -592,6 +592,7 @@ def _short_convolution_forward(upstream):
             and type(conv.weight.data) is torch.Tensor
             and hasattr(cache, "layers")
             and not getattr(cache.layers[self.layer_idx + cache_offset], "record_past", False)
+            and not getattr(cache.layers[self.layer_idx + cache_offset], "_verify_conv_patched", False)
         ):
             k = self.conv_kernel_size
             km1 = k - 1
@@ -689,6 +690,7 @@ def _dynamic_short_convolution_forward(upstream):
             and type(self.static_weight.data) is torch.Tensor
             and hasattr(cache, "layers")
             and not getattr(cache.layers[self.layer_idx + cache_offset], "record_past", False)
+            and not getattr(cache.layers[self.layer_idx + cache_offset], "_verify_conv_patched", False)
         ):
             b, s, _ = hidden_states.shape
             k = self.conv_kernel_size
