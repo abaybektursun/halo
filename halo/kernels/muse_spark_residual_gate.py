@@ -1,4 +1,18 @@
-"""Fused Triton kernel for Muse Spark's fp32-mixed residual gate
+# Copyright 2026 Halo Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Fused zero-spill Triton kernel for Muse Spark's fp32-mixed residual gate
 (``alpha * residual + beta * hidden_states``), default-on via
 ``HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE`` (set ``=0`` or ``HALO_FUSED_ALL_PROMOTED=0`` to opt out)."""
 
@@ -21,8 +35,13 @@ except ImportError:  # pragma: no cover - CPU-only hosts without Triton
     tl = None
     _HAS_TRITON = False
 
+__all__ = [
+    "eager_muse_spark_residual_gate",
+    "fused_muse_spark_residual_gate",
+    "fused_muse_spark_residual_gate_enabled",
+]
+
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
-_FWD_ROWS = 16
 
 
 def fused_muse_spark_residual_gate_enabled() -> bool:
@@ -66,13 +85,50 @@ def _can_use_triton_residual_gate(
         and temperature != 0.0
         and math.isfinite(eps)
         and eps > 0.0
-        and not (torch.are_deterministic_algorithms_enabled() and torch.is_grad_enabled() and gate.requires_grad)
     )
+
+
+def _pow2_ceil(n: int) -> int:
+    p = 1
+    while p < n:
+        p <<= 1
+    return p
+
+
+def _pow2_floor(n: int) -> int:
+    p = 1
+    while (p << 1) <= n:
+        p <<= 1
+    return p
+
+
+def _tile_cfg(M: int, D: int) -> tuple[int, int, int, int, int, bool]:
+    # 8 bf16 / thread (128-bit loads) for D >= 512; 2-warp CTAs for full occupancy.
+    block_d = 512 if D >= 512 else max(16, _pow2_ceil(D))
+    num_warps = 2 if block_d >= 512 else 1
+    n_d = (D + block_d - 1) // block_d
+    # ~2048 CTAs to saturate SM90+, keep partial buffer <= ~256 rows.
+    want = _pow2_floor(max(1, (M * n_d) // 2048))
+    lo = (M + 255) // 256
+    rows = max(lo, min(64, want))
+    rows = max(1, min(rows, M))
+    n_m = (M + rows - 1) // rows
+    col_mask = (D % block_d) != 0
+    return block_d, num_warps, n_d, rows, n_m, col_mask
+
+
+def _reduce_cfg(n_m: int, D: int) -> tuple[int, int, int, int, bool]:
+    rt = min(64, _pow2_ceil(n_m))
+    bc = min(64, max(16, _pow2_ceil(D)))
+    nw = 4 if rt * bc >= 2048 else 1
+    n_c = (D + bc - 1) // bc
+    col_mask = (D % bc) != 0
+    return rt, bc, nw, n_c, col_mask
 
 
 if _HAS_TRITON:
 
-    @triton.jit(do_not_specialize=["M"])
+    @triton.jit
     def _rg_fwd_kernel(
         res_ptr,
         hid_ptr,
@@ -80,49 +136,50 @@ if _HAS_TRITON:
         out_ptr,
         M,
         D,
-        temperature,
+        ROWS,
+        inv_t,
         eps,
-        MASKED: tl.constexpr,
-        ROWS: tl.constexpr,
         BLOCK_D: tl.constexpr,
+        COL_MASK: tl.constexpr,
     ):
         pid_d = tl.program_id(0)
         pid_m = tl.program_id(1)
-
         cols = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-        cols = tl.max_contiguous(tl.multiple_of(cols, BLOCK_D), BLOCK_D)
-        cmask = cols < D
 
-        if MASKED:
+        if COL_MASK:
+            cmask = cols < D
             g = tl.load(gate_ptr + cols, mask=cmask, other=0.0).to(tl.float32)
         else:
             g = tl.load(gate_ptr + cols).to(tl.float32)
-        w = g / temperature
-        beta = tl.sigmoid(w)
-        x = tl.sigmoid(-w) * (1.0 + beta)
-        x = tl.where(x < eps, eps, x)
-        alpha = tl.sqrt(x)
+
+        # Per-column gate math computed once per CTA in FP32.
+        w = g * inv_t
+        beta = 1.0 / (1.0 + tl.exp(-w))
+        s = 1.0 / (1.0 + tl.exp(w))
+        x = s * (1.0 + beta)
+        alpha = tl.sqrt(tl.where(x < eps, eps, x))
 
         row0 = pid_m * ROWS
-        nrows = tl.minimum(ROWS, M - row0)
+        n = tl.minimum(ROWS, M - row0)
         base = row0.to(tl.int64) * D
 
-        for _ in range(nrows):
-            if MASKED:
-                offs = base + cols
-                rv = tl.load(res_ptr + offs, mask=cmask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-                hv = tl.load(hid_ptr + offs, mask=cmask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-                o = alpha * rv + beta * hv
-                tl.store(out_ptr + offs, o.to(out_ptr.dtype.element_ty), mask=cmask)
+        for _ in range(n):
+            rp = res_ptr + base
+            hp = hid_ptr + base
+            op = out_ptr + base
+            if COL_MASK:
+                r = tl.load(rp + cols, mask=cmask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                h = tl.load(hp + cols, mask=cmask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                o = alpha * r + beta * h
+                tl.store(op + cols, o.to(out_ptr.dtype.element_ty), mask=cmask)
             else:
-                offs = tl.max_contiguous(tl.multiple_of(base + cols, BLOCK_D), BLOCK_D)
-                rv = tl.load(res_ptr + offs, eviction_policy="evict_first").to(tl.float32)
-                hv = tl.load(hid_ptr + offs, eviction_policy="evict_first").to(tl.float32)
-                o = alpha * rv + beta * hv
-                tl.store(out_ptr + offs, o.to(out_ptr.dtype.element_ty))
+                r = tl.load(rp + cols, eviction_policy="evict_first").to(tl.float32)
+                h = tl.load(hp + cols, eviction_policy="evict_first").to(tl.float32)
+                o = alpha * r + beta * h
+                tl.store(op + cols, o.to(out_ptr.dtype.element_ty))
             base += D
 
-    @triton.jit(do_not_specialize=["M"])
+    @triton.jit
     def _rg_bwd_kernel(
         go_ptr,
         res_ptr,
@@ -130,73 +187,115 @@ if _HAS_TRITON:
         gate_ptr,
         gr_ptr,
         gh_ptr,
-        gg_ptr,
+        part_ptr,
         M,
         D,
-        temperature,
+        ROWS,
+        inv_t,
         eps,
-        ROWS: tl.constexpr,
         BLOCK_D: tl.constexpr,
-        NEED_R: tl.constexpr,
-        NEED_H: tl.constexpr,
+        COL_MASK: tl.constexpr,
+        WRITE_R: tl.constexpr,
+        WRITE_H: tl.constexpr,
         NEED_G: tl.constexpr,
     ):
         pid_d = tl.program_id(0)
         pid_m = tl.program_id(1)
-
         cols = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-        cols = tl.max_contiguous(tl.multiple_of(cols, BLOCK_D), BLOCK_D)
-        cmask = cols < D
 
-        g = tl.load(gate_ptr + cols, mask=cmask, other=0.0).to(tl.float32)
-        w = g / temperature
-        beta = tl.sigmoid(w)
-        sn = tl.sigmoid(-w)
-        x = sn * (1.0 + beta)
-        xc = tl.where(x < eps, eps, x)
-        alpha = tl.sqrt(xc)
-        db = (beta * sn) / temperature
-        da = tl.where(x >= eps, (-beta * db) / alpha, 0.0)
+        if COL_MASK:
+            cmask = cols < D
+            g = tl.load(gate_ptr + cols, mask=cmask, other=0.0).to(tl.float32)
+        else:
+            g = tl.load(gate_ptr + cols).to(tl.float32)
 
-        acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+        w = g * inv_t
+        beta = 1.0 / (1.0 + tl.exp(-w))
+        s = 1.0 / (1.0 + tl.exp(w))
+        x = s * (1.0 + beta)
+        alpha = tl.sqrt(tl.where(x < eps, eps, x))
 
         row0 = pid_m * ROWS
-        nrows = tl.minimum(ROWS, M - row0)
+        n = tl.minimum(ROWS, M - row0)
         base = row0.to(tl.int64) * D
-        for _ in range(nrows):
-            offs = base + cols
-            go = tl.load(go_ptr + offs, mask=cmask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            if NEED_R:
-                tl.store(gr_ptr + offs, (go * alpha).to(gr_ptr.dtype.element_ty), mask=cmask)
-            if NEED_H:
-                tl.store(gh_ptr + offs, (go * beta).to(gh_ptr.dtype.element_ty), mask=cmask)
-            if NEED_G:
-                rv = tl.load(res_ptr + offs, mask=cmask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-                hv = tl.load(hid_ptr + offs, mask=cmask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-                acc += go * (da * rv + db * hv)
+
+        sr = tl.zeros([BLOCK_D], dtype=tl.float32)
+        sh = tl.zeros([BLOCK_D], dtype=tl.float32)
+
+        for _ in range(n):
+            gop = go_ptr + base
+            if COL_MASK:
+                go = tl.load(gop + cols, mask=cmask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                if NEED_G:
+                    r = tl.load(res_ptr + base + cols, mask=cmask, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                    h = tl.load(hid_ptr + base + cols, mask=cmask, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                    sr += go * r
+                    sh += go * h
+                if WRITE_R:
+                    tl.store(gr_ptr + base + cols, (alpha * go).to(gr_ptr.dtype.element_ty), mask=cmask)
+                if WRITE_H:
+                    tl.store(gh_ptr + base + cols, (beta * go).to(gh_ptr.dtype.element_ty), mask=cmask)
+            else:
+                go = tl.load(gop + cols, eviction_policy="evict_first").to(tl.float32)
+                if NEED_G:
+                    r = tl.load(res_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                    h = tl.load(hid_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                    sr += go * r
+                    sh += go * h
+                if WRITE_R:
+                    tl.store(gr_ptr + base + cols, (alpha * go).to(gr_ptr.dtype.element_ty))
+                if WRITE_H:
+                    tl.store(gh_ptr + base + cols, (beta * go).to(gh_ptr.dtype.element_ty))
             base += D
 
         if NEED_G:
-            tl.atomic_add(gg_ptr + cols, acc, mask=cmask)
+            # dbeta/dw = beta * (1 - beta) = beta * s
+            # dx/dw = -2 * beta^2 * s
+            # dalpha/dx = 0.5 / alpha if x >= eps else 0 (exact clamp-min derivative)
+            dbeta = beta * s
+            dalpha = tl.where(x >= eps, -(beta * beta * s) / alpha, 0.0)
+            p = (sr * dalpha + sh * dbeta) * inv_t
+            pp = part_ptr + pid_m.to(tl.int64) * D
+            if COL_MASK:
+                tl.store(pp + cols, p, mask=cmask)
+            else:
+                tl.store(pp + cols, p)
 
+    @triton.jit
+    def _rg_reduce_kernel(
+        part_ptr,
+        gg_ptr,
+        NB,
+        D,
+        RT: tl.constexpr,
+        BC: tl.constexpr,
+        COL_MASK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        cols = pid * BC + tl.arange(0, BC)
+        rows = tl.arange(0, RT)
+        acc = tl.zeros([BC], dtype=tl.float32)
+        if COL_MASK:
+            cmask = cols < D
 
-def _fwd_block_config(D: int) -> tuple[int, int]:
-    if D >= 1024:
-        return 1024, 4
-    if D >= 512:
-        return 512, 2
-    if D >= 256:
-        return 256, 1
-    if D >= 128:
-        return 128, 1
-    return 64, 1
+        for r0 in range(0, NB, RT):
+            rr = r0 + rows
+            offs = rr[:, None].to(tl.int64) * D + cols[None, :]
+            rmask = rr[:, None] < NB
+            if COL_MASK:
+                t = tl.load(part_ptr + offs, mask=rmask & cmask[None, :], other=0.0)
+            else:
+                t = tl.load(part_ptr + offs, mask=rmask, other=0.0)
+            acc += tl.sum(t, axis=0)
 
-
-def _bwd_block_dim(D: int) -> int:
-    block_d = 16
-    while block_d < D and block_d < 1024:
-        block_d *= 2
-    return block_d
+        if COL_MASK:
+            tl.store(gg_ptr + cols, acc.to(gg_ptr.dtype.element_ty), mask=cmask)
+        else:
+            tl.store(gg_ptr + cols, acc.to(gg_ptr.dtype.element_ty))
 
 
 def _prep_inputs(
@@ -261,20 +360,19 @@ def _launch_fwd(
 ) -> torch.Tensor:
     if M * D == 0:
         return out
-    bd, nw = _fwd_block_config(D)
-    grid = (triton.cdiv(D, bd), triton.cdiv(M, _FWD_ROWS))
-    _rg_fwd_kernel[grid](
+    block_d, nw, n_d, rows, n_m, col_mask = _tile_cfg(M, D)
+    _rg_fwd_kernel[(n_d, n_m)](
         res,
         hid,
         g_flat,
         out,
         M,
         D,
-        temperature,
+        rows,
+        1.0 / temperature,
         eps,
-        MASKED=(D % bd != 0),
-        ROWS=_FWD_ROWS,
-        BLOCK_D=bd,
+        BLOCK_D=block_d,
+        COL_MASK=col_mask,
         num_warps=nw,
         num_stages=1,
     )
@@ -348,41 +446,56 @@ class _MuseSparkResidualGateFn(torch.autograd.Function):
             gh_dtype = h_dtype if h_shape == out_shape else torch.float32
             gr = torch.empty(out_shape, dtype=gr_dtype, device=dev) if need_r else go
             gh = torch.empty(out_shape, dtype=gh_dtype, device=dev) if need_h else go
-            gg32 = torch.zeros(D if need_g else 1, dtype=torch.float32, device=dev)
 
-            block_d = _bwd_block_dim(D)
-            rows = 32 if (rows_mode and M > 1 and need_g) else (8 if (rows_mode and M > 1) else 1)
-            grid = (triton.cdiv(D, block_d), triton.cdiv(M, rows))
-            _rg_bwd_kernel[grid](
+            block_d, nw, n_d, rows, n_m, col_mask = _tile_cfg(M, D)
+            part = torch.empty((n_m, D), dtype=torch.float32, device=dev) if need_g else go
+
+            _rg_bwd_kernel[(n_d, n_m)](
                 go,
                 res,
                 hid,
                 g_flat,
                 gr,
                 gh,
-                gg32,
+                part,
                 M,
                 D,
-                temperature,
+                rows,
+                1.0 / temperature,
                 eps,
-                ROWS=rows,
                 BLOCK_D=block_d,
-                NEED_R=bool(need_r),
-                NEED_H=bool(need_h),
+                COL_MASK=col_mask,
+                WRITE_R=bool(need_r),
+                WRITE_H=bool(need_h),
                 NEED_G=bool(need_g),
-                num_warps=4,
+                num_warps=nw,
+                num_stages=1,
             )
 
             grad_r = (gr if r_shape == out_shape else gr.sum_to_size(r_shape).to(r_dtype)) if need_r else None
             grad_h = (gh if h_shape == out_shape else gh.sum_to_size(h_shape).to(h_dtype)) if need_h else None
             grad_g = None
             if need_g:
-                if rows_mode:
-                    grad_g = (gg32.sum().reshape(g_shape) if math.prod(g_shape) == 1 else gg32.reshape(g_shape)).to(
-                        g_dtype
-                    )
+                direct_g = rows_mode and (math.prod(g_shape) == D)
+                gg_buf = torch.empty(D, dtype=g_dtype if direct_g else torch.float32, device=dev)
+                rt, bc, rnw, n_c, rmask = _reduce_cfg(n_m, D)
+                _rg_reduce_kernel[(n_c,)](
+                    part,
+                    gg_buf,
+                    n_m,
+                    D,
+                    RT=rt,
+                    BC=bc,
+                    COL_MASK=rmask,
+                    num_warps=rnw,
+                    num_stages=1,
+                )
+                if direct_g:
+                    grad_g = gg_buf.reshape(g_shape)
+                elif rows_mode:
+                    grad_g = gg_buf.sum().reshape(g_shape).to(g_dtype)
                 else:
-                    grad_g = gg32.reshape(out_shape).sum_to_size(g_shape).to(g_dtype)
+                    grad_g = gg_buf.reshape(out_shape).sum_to_size(g_shape).to(g_dtype)
         return grad_r, grad_h, grad_g, None, None
 
 

@@ -93,6 +93,17 @@ def _build_tiny_adapter(model: Inkling2LoopForCausalLM, *, quiet9: bool) -> Thes
     )
 
 
+def _linear_swa_kv(layer, sw: int) -> tuple[torch.Tensor, torch.Tensor]:
+    cur = int(layer.cumulative_length_int)
+    k, v = layer.keys, layer.values
+    if getattr(layer, "_circular_layout_active", False) and cur > sw:
+        shift = cur % sw
+        if shift != 0:
+            k = k.roll(-shift, dims=-2)
+            v = v.roll(-shift, dims=-2)
+    return k, v
+
+
 def _assert_static_caches_bit_exact(c_rb: StaticCache, c_ref: StaticCache, *, atol: float = 1e-5) -> None:
     assert len(c_rb.layers) == len(c_ref.layers)
     for li, (l_rb, l_ref) in enumerate(zip(c_rb.layers, c_ref.layers, strict=True)):
@@ -104,8 +115,10 @@ def _assert_static_caches_bit_exact(c_rb: StaticCache, c_ref: StaticCache, *, at
                 assert int(l_rb.cumulative_length_int) == int(l_ref.cumulative_length_int), f"L{li} SWA int mismatch"
                 sw = int(l_rb.max_cache_len)
                 valid = min(int(l_rb.cumulative_length_int), sw)
-                diff_k = float((l_rb.keys[:, :, :valid, :] - l_ref.keys[:, :, :valid, :]).abs().max().item())
-                diff_v = float((l_rb.values[:, :, :valid, :] - l_ref.values[:, :, :valid, :]).abs().max().item())
+                k_rb, v_rb = _linear_swa_kv(l_rb, sw)
+                k_ref, v_ref = _linear_swa_kv(l_ref, sw)
+                diff_k = float((k_rb[:, :, :valid, :] - k_ref[:, :, :valid, :]).abs().max().item())
+                diff_v = float((v_rb[:, :, :valid, :] - v_ref[:, :, :valid, :]).abs().max().item())
                 assert diff_k <= atol, f"L{li} SWA keys diff={diff_k}"
                 assert diff_v <= atol, f"L{li} SWA values diff={diff_v}"
                 if int(l_rb.cumulative_length_int) < sw:

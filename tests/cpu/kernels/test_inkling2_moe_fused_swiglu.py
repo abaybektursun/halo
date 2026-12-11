@@ -1,0 +1,282 @@
+#!/usr/bin/env python
+# Copyright 2026 Halo Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Deterministic CPU + ``TRITON_INTERPRET=1`` unit tests for ``halo.kernels.inkling2_moe_fused_swiglu``
+and its wiring into ``halo.models.families.inkling2``."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+
+import pytest
+import torch
+from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
+from transformers.models.inkling2.modeling_inkling2 import Inkling2Experts
+from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopExperts
+
+import halo.models.families.inkling2 as inkling2_mod
+from halo.kernels.inkling2_moe_fused_swiglu import (
+    _can_use_triton_moe_swiglu,
+    eager_inkling2_moe_swiglu,
+    fused_inkling2_moe_swiglu,
+    fused_moe_swiglu_enabled,
+)
+from halo.models.families.inkling2 import apply_inkling2_patches
+
+
+@pytest.mark.parametrize("M", [1, 8, 32])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_cpu_fallback_parity_values_and_grads(M: int, dtype: torch.dtype):
+    torch.manual_seed(101 + M)
+    H, I, E, K = 32, 16, 4, 2
+    x = torch.randn(M, H, dtype=dtype)
+    idx = torch.stack([torch.randperm(E)[:K] for _ in range(M)], dim=0)
+    wts = torch.softmax(torch.randn(M, K, dtype=torch.float32), dim=-1).to(dtype)
+    gup = torch.randn(E, 2 * I, H, dtype=dtype) * 0.1
+    dn = torch.randn(E, H, I, dtype=dtype) * 0.1
+    gout = torch.randn(M, H, dtype=dtype)
+
+    x_r, w_r, gu_r, dn_r = (t.clone().requires_grad_(True) for t in (x, wts, gup, dn))
+    y_r = eager_inkling2_moe_swiglu(x_r, idx, w_r, gu_r, dn_r, gate_softcap=4.0, up_softcap=25.0)
+    grads_r = torch.autograd.grad(y_r, (x_r, w_r, gu_r, dn_r), gout)
+
+    x_d, w_d, gu_d, dn_d = (t.clone().requires_grad_(True) for t in (x, wts, gup, dn))
+    y_d = fused_inkling2_moe_swiglu(x_d, idx, w_d, gu_d, dn_d, gate_softcap=4.0, up_softcap=25.0)
+    grads_d = torch.autograd.grad(y_d, (x_d, w_d, gu_d, dn_d), gout)
+
+    assert torch.equal(y_d, y_r)
+    for gd, gr in zip(grads_d, grads_r, strict=True):
+        assert torch.equal(gd, gr)
+
+
+def test_env_flag_defaults_on_and_opt_out(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
+    monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU", raising=False)
+    assert fused_moe_swiglu_enabled() is True
+    monkeypatch.setenv("HALO_FUSED_MOE_SWIGLU", "0")
+    assert fused_moe_swiglu_enabled() is False
+    monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU", raising=False)
+    monkeypatch.setenv("HALO_FUSED_ALL_PROMOTED", "0")
+    assert fused_moe_swiglu_enabled() is False
+    monkeypatch.setenv("HALO_FUSED_MOE_SWIGLU", "1")
+    assert fused_moe_swiglu_enabled() is True
+
+
+def test_compile_and_shape_guards(monkeypatch: pytest.MonkeyPatch):
+    x = torch.randn(4, 32)
+    idx = torch.randint(0, 4, (4, 2))
+    wts = torch.ones(4, 2) * 0.5
+    gup = torch.randn(4, 32, 32)
+    dn = torch.randn(4, 32, 16)
+    assert not _can_use_triton_moe_swiglu(x, idx, wts, gup, dn, 4.0, 25.0)
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert not _can_use_triton_moe_swiglu(x, idx, wts, gup, dn, 4.0, 25.0)
+
+
+class _FakeCudaTensor(torch.Tensor):
+    @staticmethod
+    def __new__(cls, data: torch.Tensor):
+        return torch.Tensor._make_subclass(cls, data.detach(), require_grad=data.requires_grad)
+
+    @property
+    def is_cuda(self) -> bool:
+        return True
+
+
+@pytest.mark.parametrize("is_loop", [False, True])
+def test_inkling2_experts_wiring_dispatch_opt_out_and_guards(monkeypatch: pytest.MonkeyPatch, is_loop: bool):
+    apply_inkling2_patches()
+    torch.manual_seed(23)
+    if is_loop:
+        cfg = Inkling2LoopTextConfig(
+            vocab_size=64,
+            unpadded_vocab_size=64,
+            hidden_size=32,
+            moe_intermediate_size=16,
+            num_hidden_layers=6,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            swa_num_attention_heads=4,
+            swa_num_key_value_heads=2,
+            swa_head_dim=16,
+            sliding_window_size=16,
+            rel_extent=16,
+            d_rel=4,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            loop_layer_index_start=2,
+            loop_layer_index_end=4,
+            loop_num_passes=2,
+            loop_gate_rank=8,
+            n_layers_per_attn_res_block=2,
+        )
+        experts = Inkling2LoopExperts(cfg).eval()
+    else:
+        cfg = Inkling2TextConfig(
+            vocab_size=64,
+            unpadded_vocab_size=64,
+            hidden_size=32,
+            moe_intermediate_size=16,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            swa_num_attention_heads=4,
+            swa_num_key_value_heads=2,
+            swa_head_dim=16,
+            sliding_window_size=16,
+            rel_extent=16,
+            d_rel=4,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            n_layers_per_attn_res_block=2,
+        )
+        experts = Inkling2Experts(cfg).eval()
+
+    with torch.no_grad():
+        experts.gate_up_proj.normal_(std=0.1)
+        experts.down_proj.normal_(std=0.1)
+
+    x_cpu = torch.randn(4, 32)
+    idx = torch.stack([torch.randperm(4)[:2] for _ in range(4)], dim=0)
+    wts = torch.softmax(torch.randn(4, 2), dim=-1)
+    ref = eager_inkling2_moe_swiglu(x_cpu, idx, wts, experts.gate_up_proj, experts.down_proj)
+
+    calls: list[tuple[float, float]] = []
+
+    def spy_fused(hs, tk_idx, tk_w, gup, dn, *, gate_softcap=4.0, up_softcap=25.0):
+        calls.append((gate_softcap, up_softcap))
+        return eager_inkling2_moe_swiglu(
+            hs.as_subclass(torch.Tensor),
+            tk_idx,
+            tk_w,
+            gup,
+            dn,
+            gate_softcap=gate_softcap,
+            up_softcap=up_softcap,
+        )
+
+    monkeypatch.setattr(inkling2_mod, "fused_inkling2_moe_swiglu", spy_fused)
+
+    # CPU stays on upstream path.
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
+    monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU", raising=False)
+    out_cpu = experts(x_cpu, idx, wts)
+    torch.testing.assert_close(out_cpu, ref, rtol=1e-5, atol=1e-5)
+    assert calls == []
+
+    # Fake CUDA routes through fused_inkling2_moe_swiglu when enabled.
+    x_cuda = _FakeCudaTensor(x_cpu)
+    out_on = experts(x_cuda, idx, wts)
+    torch.testing.assert_close(out_on, ref, rtol=1e-5, atol=1e-5)
+    assert len(calls) == 1
+
+    # Opt-out via HALO_FUSED_MOE_SWIGLU=0 skips fused kernel.
+    monkeypatch.setenv("HALO_FUSED_MOE_SWIGLU", "0")
+    out_off = experts(x_cpu, idx, wts)
+    torch.testing.assert_close(out_off, ref, rtol=1e-5, atol=1e-5)
+    assert len(calls) == 1
+
+    # Opt-out via HALO_FUSED_ALL_PROMOTED=0 skips fused kernel.
+    monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU", raising=False)
+    monkeypatch.setenv("HALO_FUSED_ALL_PROMOTED", "0")
+    out_all_off = experts(x_cpu, idx, wts)
+    torch.testing.assert_close(out_all_off, ref, rtol=1e-5, atol=1e-5)
+    assert len(calls) == 1
+
+    # Compiling guard bypasses fused kernel cleanly (0 graph breaks).
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    _ = experts(x_cpu, idx, wts)
+    assert len(calls) == 1
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+
+    # FSDP2 / EP markers bypass fused kernel cleanly.
+    experts._is_expert_parallel = True
+    _ = experts(x_cpu, idx, wts)
+    assert len(calls) == 1
+    experts._is_expert_parallel = False
+    experts._fsdp_state = object()
+    _ = experts(x_cpu, idx, wts)
+    assert len(calls) == 1
+    delattr(experts, "_fsdp_state")
+
+
+_INTERP_PROBE = r"""
+import torch
+from halo.kernels import inkling2_moe_fused_swiglu as moe
+
+torch.manual_seed(7)
+H, I, E, K = 64, 32, 6, 2
+gate_cap, up_cap = 4.0, 25.0
+
+# 1. Decode fast path for M=1 (zero-sort fast path) and M=8 (grouped tile path).
+# Note: Triton 3.9's CPU interpreter stores bf16 as raw uint16 inside tl.dot, so exercise
+# _decode_forward in fp32 + fp16 here (CUDA executes hardware bf16 mma) and test full bf16+fp32
+# F+B parity in _MoESwiGLUFn below.
+for M in (1, 8):
+    for dec_dtype, tol in ((torch.float32, 1e-4), (torch.float16, 2e-2)):
+        x = torch.randn(M, H, dtype=dec_dtype)
+        idx = torch.stack([torch.randperm(E)[:K] for _ in range(M)], dim=0)
+        wts = torch.softmax(torch.randn(M, K, dtype=torch.float32), dim=-1).to(dec_dtype)
+        gup = torch.randn(E, 2 * I, H, dtype=dec_dtype) * 0.1
+        dn = torch.randn(E, H, I, dtype=dec_dtype) * 0.1
+
+        out_ref = moe.eager_inkling2_moe_swiglu(x, idx, wts, gup, dn, gate_softcap=gate_cap, up_softcap=up_cap)
+        out_dec = moe._decode_forward(x, idx, wts, gup, dn, gate_cap, up_cap)
+        torch.testing.assert_close(out_dec.float(), out_ref.float(), rtol=tol, atol=tol)
+
+# 2. Full F+B autograd path (_MoESwiGLUFn) across decode (M=1, 8) and training (M=32) shapes.
+for M in (1, 8, 32):
+    for dtype in (torch.float32, torch.bfloat16):
+        tol = 3e-2 if dtype == torch.bfloat16 else 1e-4
+        x = torch.randn(M, H, dtype=dtype)
+        idx = torch.stack([torch.randperm(E)[:K] for _ in range(M)], dim=0)
+        wts = torch.softmax(torch.randn(M, K, dtype=torch.float32), dim=-1).to(dtype)
+        gup = torch.randn(E, 2 * I, H, dtype=dtype) * 0.1
+        dn = torch.randn(E, H, I, dtype=dtype) * 0.1
+        gout = torch.randn(M, H, dtype=dtype)
+
+        x_r, w_r, gu_r, dn_r = (t.clone().requires_grad_(True) for t in (x, wts, gup, dn))
+        y_r = moe.eager_inkling2_moe_swiglu(x_r, idx, w_r, gu_r, dn_r, gate_softcap=gate_cap, up_softcap=up_cap)
+        gr_r = torch.autograd.grad(y_r, (x_r, w_r, gu_r, dn_r), gout)
+
+        x_t, w_t, gu_t, dn_t = (t.clone().requires_grad_(True) for t in (x, wts, gup, dn))
+        y_t = moe._MoESwiGLUFn.apply(x_t, idx, w_t, gu_t, dn_t, gate_cap, up_cap)
+        gr_t = torch.autograd.grad(y_t, (x_t, w_t, gu_t, dn_t), gout)
+
+        torch.testing.assert_close(y_t.float(), y_r.float(), rtol=tol, atol=tol)
+        for gt, gr in zip(gr_t, gr_r, strict=True):
+            torch.testing.assert_close(gt.float(), gr.float(), rtol=tol, atol=tol)
+
+print("INKLING2_MOE_SWIGLU_INTERP_OK")
+"""
+
+
+def test_triton_kernel_parity_under_interpreter():
+    env = {**os.environ, "TRITON_INTERPRET": "1"}
+    proc = subprocess.run([sys.executable, "-c", _INTERP_PROBE], capture_output=True, text=True, env=env, check=False)
+    assert proc.returncode == 0 and "INKLING2_MOE_SWIGLU_INTERP_OK" in proc.stdout, (
+        f"Triton interpreter check failed (rc={proc.returncode}):\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -8,6 +8,7 @@ import torch.nn.functional as F
 import transformers.models.qwen4_exp.modeling_qwen4_exp as qwen4_exp_modeling
 from torch import nn
 
+from halo.kernels.doc_short_conv import fused_doc_short_conv
 from halo.models.families.qwen4_exp.ngram_table import HostNGramTable
 from halo.models.segment_markers import document_boundaries, document_starts
 
@@ -81,8 +82,9 @@ def ngram_rows(embedding: nn.Module, ngram_ids: torch.Tensor) -> torch.Tensor:
 
 
 def document_short_conv(conv: nn.Module, hidden_states: torch.Tensor, starts: torch.Tensor) -> torch.Tensor:
-    """``silu`` of the PLE conv, every tap reaching before its document start reading zero. One multiply-add per tap,
-    accumulated in fp32, over a view of the left-padded states keeps the backward to one padded copy and off cuDNN."""
+    """``silu`` of the PLE conv, every tap reaching before its document start reading zero. Uses the fused Triton
+    ``doc_short_conv`` kernel on CUDA when enabled (``HALO_FUSED_DOC_SHORT_CONV=1``), and exact eager fp32 accumulation
+    otherwise."""
     if (
         not isinstance(conv, nn.Conv1d)
         or conv.bias is not None
@@ -95,20 +97,7 @@ def document_short_conv(conv: nn.Module, hidden_states: torch.Tensor, starts: to
             f"directly, got {conv!r}; an adapter on the PLE conv1d would be bypassed. Leave it out of "
             f"lora_target_modules."
         )
-    length = hidden_states.shape[1]
-    kernel, dilation = conv.kernel_size[0], conv.dilation[0]
-    reach = (kernel - 1) * dilation
-    padded = F.pad(hidden_states, (0, 0, reach, 0))
-    offsets = torch.arange(length, device=hidden_states.device) - starts
-    weight = conv.weight[:, 0, :]
-    out = None
-    for tap in range(kernel):
-        lag = reach - tap * dilation
-        term = padded[:, reach - lag : reach - lag + length] * weight[:, tap]
-        if lag:
-            term = term * (offsets >= lag).unsqueeze(-1).to(term.dtype)
-        out = term.float() if out is None else out + term.float()
-    return F.silu(out.to(hidden_states.dtype))
+    return fused_doc_short_conv(hidden_states, conv.weight, starts, dilation=conv.dilation[0])
 
 
 def document_ple_forward(

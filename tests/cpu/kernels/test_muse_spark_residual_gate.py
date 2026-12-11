@@ -113,11 +113,11 @@ import torch
 from halo.kernels import muse_spark_residual_gate as rg
 
 torch.manual_seed(123)
-for shape in [(4, 64), (5, 70), (2, 19, 128), (2, 3, 133)]:
+for shape in [(4, 64), (5, 70), (2, 19, 128), (2, 3, 133), (4, 512), (3, 1024), (2, 4096)]:
     for dtype in (torch.float32, torch.bfloat16):
         res = torch.randn(*shape, dtype=dtype)
         hid = torch.randn(*shape, dtype=dtype)
-        # Include large positive gate values to trigger the eps clamp branch in both fwd and bwd.
+        # Include large positive/negative gate values to trigger the eps clamp branch in both fwd and bwd.
         gate = torch.randn(shape[-1], dtype=dtype) * 4.0
         gate[0] = 20.0
         gate[-1] = -20.0

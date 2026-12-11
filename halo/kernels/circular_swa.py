@@ -133,10 +133,13 @@ def scoped_circular_swa(
 
 
 def disable_circular_swa_on_cache(cache: Any) -> None:
-    """Mark all layers of ``cache`` to stay in stock linear sliding-window layout (e.g. rollback-managed caches)."""
+    """Mark all layers of ``cache`` to stay in stock linear sliding-window layout (e.g. rollback-managed caches),
+    unrotating any ``StaticSlidingWindowLayer`` already in circular layout."""
     if cache is None or not hasattr(cache, "layers"):
         return
     for layer in cache.layers:
+        if getattr(layer, "_circular_layout_active", False) and hasattr(layer, "max_cache_len"):
+            _unrotate_static_layer_to_linear(layer)
         layer._disable_circular_swa = True
 
 
@@ -479,7 +482,13 @@ def _is_circular_layer(layer: Any) -> bool:
         return False
     if getattr(layer, "record_past", False) or getattr(layer, "_disable_circular_swa", False):
         return False
-    return bool(getattr(layer, "is_sliding", False))
+    if not bool(getattr(layer, "is_sliding", False)):
+        return False
+    # StaticSlidingWindowLayer caches can span an eager mask/distance preamble (is_compiling=False)
+    # and a compiled decoder body (is_compiling=True). When HALO_FUSED_CIRCULAR_SWA=1 is paired with
+    # HALO_FUSED_CIRCULAR_SWA_COMPILED=0, keep StaticSlidingWindowLayer on stock linear layout so
+    # mask creation, relative distance, KV update, and attention never split-brain across compile boundaries.
+    return not (hasattr(layer, "max_cache_len") and not circular_swa_compiled_enabled())
 
 
 def is_circular_cache(cache: Any) -> bool:
@@ -560,7 +569,7 @@ def _unrotate_static_layer_to_linear(layer: Any) -> None:
 
 def _circular_static_swa_update(self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs):
     disabled = getattr(self, "_disable_circular_swa", False)
-    if disabled or not circular_swa_enabled():
+    if disabled or not circular_swa_enabled() or not circular_swa_compiled_enabled():
         if not torch.compiler.is_compiling() and getattr(self, "_circular_layout_active", False):
             _unrotate_static_layer_to_linear(self)
         return _ORIG_STATIC_UPDATE(self, key_states, value_states, *args, **kwargs)
@@ -781,8 +790,17 @@ def _circular_get_relative_distance(upstream):
     return get_relative_distance
 
 
-def _can_skip_4d_mask_for_triton(config: Any, inputs_embeds: torch.Tensor, kwargs: dict[str, Any]) -> bool:
+def _can_skip_4d_mask_for_triton(
+    config: Any,
+    inputs_embeds: torch.Tensor,
+    kwargs: dict[str, Any],
+    layer: Any = None,
+) -> bool:
     if not (circular_swa_triton_attn_enabled() and inputs_embeds.is_cuda and not torch.is_grad_enabled()):
+        return False
+    if layer is not None and not _is_circular_layer(layer):
+        return False
+    if (layer is None or hasattr(layer, "max_cache_len")) and not circular_swa_compiled_enabled():
         return False
     if kwargs.get("output_attentions", False):
         return False
@@ -805,7 +823,7 @@ def _circular_create_sliding_window_causal_mask(upstream):
             if _is_circular_layer(layer):
                 # If fused Triton circular SWA attention will consume this step, pass 2D pad mask directly
                 # (avoiding [B, 1, 1, W] mask allocation & HBM write entirely!).
-                if _can_skip_4d_mask_for_triton(config, inputs_embeds, kwargs):
+                if _can_skip_4d_mask_for_triton(config, inputs_embeds, kwargs, layer=layer):
                     return attention_mask
                 return _build_circular_additive_mask(
                     layer, inputs_embeds.shape[0], inputs_embeds.device, inputs_embeds.dtype, attention_mask
@@ -848,6 +866,7 @@ def wrap_circular_sliding_attention_forward(upstream):
                     and not self.training
                     and not torch.is_grad_enabled()
                     and not kwargs.get("output_attentions", False)
+                    and (attention_mask is None or attention_mask.ndim == 2)
                 )
                 if use_triton:
                     k_in = hidden_states if key_hidden_states is None else key_hidden_states

@@ -28,6 +28,7 @@ import sys
 
 import pytest
 import torch
+import transformers.masking_utils as mu
 from transformers.cache_utils import DynamicCache, StaticCache
 from transformers.models.inkling2_loop import (
     Inkling2LoopForCausalLM,
@@ -35,10 +36,13 @@ from transformers.models.inkling2_loop import (
 )
 
 from halo.kernels.circular_swa import (
+    _can_skip_4d_mask_for_triton,
+    _find_first_sliding_layer,
     circular_swa_compiled_enabled,
     circular_swa_enabled,
     circular_swa_triton_attn_enabled,
     install_circular_swa_patches,
+    is_circular_cache,
     scoped_circular_swa,
 )
 from halo.kernels.fused_profile import ALL_PROMOTED_ENV_VAR, fused_profile_status
@@ -413,6 +417,101 @@ def test_k12_triton_decode_attn_interpret_parity() -> None:
     )
     assert proc.returncode == 0, f"TRITON_INTERPRET=1 failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "K12_TRITON_INTERPRET_OK" in proc.stdout
+
+
+class _FakeCudaEmbeds(torch.Tensor):
+    @staticmethod
+    def __new__(cls, data: torch.Tensor):
+        return torch.Tensor._make_subclass(cls, data.detach(), require_grad=False)
+
+    @property
+    def is_cuda(self) -> bool:
+        return True
+
+
+def test_cav_k12_compile_splitbrain_regression(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression test for CAV-K12-COMPILE-SPLITBRAIN: when ``HALO_FUSED_CIRCULAR_SWA=1`` is paired
+    with ``HALO_FUSED_CIRCULAR_SWA_COMPILED=0``, eager mask creation (``is_compiling()=False``) MUST NOT
+    skip 4D causal mask creation for a ``StaticCache`` that compiled attention (``is_compiling()=True``)
+    consumes on the stock linear path."""
+    apply_inkling2_patches()
+    install_circular_swa_patches()
+    W = 16
+    model = _build_tiny_inkling2_loop(sliding_window=W, seed=404)
+    gen = torch.Generator().manual_seed(808)
+    prompt_len = W + 5
+    prompt_ids = torch.randint(3, 96, (2, prompt_len), generator=gen)
+    attn_mask = torch.ones((2, prompt_len), dtype=torch.long)
+    attn_mask[0, :4] = 0
+
+    monkeypatch.delenv(ALL_PROMOTED_ENV_VAR, raising=False)
+    monkeypatch.setenv("HALO_FUSED_CIRCULAR_SWA", "1")
+    monkeypatch.setenv("HALO_FUSED_CIRCULAR_SWA_COMPILED", "0")
+
+    with scoped_circular_swa(None), torch.no_grad():
+        # 1. StaticCache must NEVER skip 4D mask creation under HALO_FUSED_CIRCULAR_SWA=1 + COMPILED=0,
+        #    even when inputs_embeds.is_cuda is True and create_sliding_window_causal_mask runs eagerly!
+        static_cache = StaticCache(config=model.config, max_cache_len=prompt_len + 16)
+        _ = model(input_ids=prompt_ids, attention_mask=attn_mask, cache=static_cache, use_cache=True, logits_to_keep=1)
+        assert is_circular_cache(static_cache) is False
+        sliding_layer = _find_first_sliding_layer(static_cache)
+        fake_embeds = _FakeCudaEmbeds(torch.randn(2, 1, model.config.hidden_size))
+        decode_mask_2d = torch.cat([attn_mask, torch.ones((2, 1), dtype=torch.long)], dim=1)
+        pos_ids = torch.full((2, 1), prompt_len, dtype=torch.long)
+
+        assert _can_skip_4d_mask_for_triton(model.config, fake_embeds, {}, layer=sliding_layer) is False
+        built_mask = mu.create_sliding_window_causal_mask(
+            config=model.config,
+            inputs_embeds=fake_embeds.as_subclass(torch.Tensor),
+            attention_mask=decode_mask_2d,
+            cache=static_cache,
+            position_ids=pos_ids,
+        )
+        assert built_mask is not None and built_mask.ndim == 4
+
+        # Verify default-on (HALO_FUSED_CIRCULAR_SWA_COMPILED=1) still enables 4D mask skip on CUDA StaticCache!
+        monkeypatch.setenv("HALO_FUSED_CIRCULAR_SWA_COMPILED", "1")
+        assert _can_skip_4d_mask_for_triton(model.config, fake_embeds, {}, layer=sliding_layer) is True
+        monkeypatch.setenv("HALO_FUSED_CIRCULAR_SWA_COMPILED", "0")
+
+        # 2. End-to-end compiled decode (eager prefill + compiled step) under HALO_FUSED_CIRCULAR_SWA=1 + COMPILED=0
+        #    must produce 0 crashes and exact parity with stock (circular SWA off).
+        with scoped_circular_swa(False):
+            ref_toks, ref_logits = _greedy_decode_steps(
+                model, prompt_ids, attention_mask=attn_mask, cache_kind="static", n_steps=12
+            )
+
+        compiled_step = torch.compile(model.forward, backend="eager")
+        comp_cache = StaticCache(config=model.config, max_cache_len=prompt_len + 16)
+        cur_mask = attn_mask.clone()
+        pos_prefill = (cur_mask.cumsum(dim=-1) - 1).clamp(min=0)
+        out = model(
+            input_ids=prompt_ids,
+            attention_mask=cur_mask,
+            position_ids=pos_prefill,
+            cache=comp_cache,
+            use_cache=True,
+            logits_to_keep=1,
+        )
+        tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+        assert torch.equal(tok, ref_toks[0])
+        assert float((out.logits[:, -1, :] - ref_logits[0]).abs().max().item()) < 1e-5
+
+        pos_cur = pos_prefill[:, -1:]
+        for step in range(1, 12):
+            cur_mask = torch.cat([cur_mask, torch.ones((2, 1), dtype=cur_mask.dtype)], dim=1)
+            pos_cur = pos_cur + 1
+            out = compiled_step(
+                input_ids=tok,
+                attention_mask=cur_mask,
+                position_ids=pos_cur,
+                cache=comp_cache,
+                use_cache=True,
+                logits_to_keep=1,
+            )
+            tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+            assert torch.equal(tok, ref_toks[step]), f"Split-brain compiled mismatch at step={step}"
+            assert float((out.logits[:, -1, :] - ref_logits[step]).abs().max().item()) < 1e-5
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from halo.kernels.block_attn_residual import fused_block_attention_residual
 from halo.kernels.circular_swa import install_circular_swa_patches, wrap_circular_sliding_attention_forward
 from halo.kernels.fused_glu import SoftcappedSwiGLUCombine, fused_glu_enabled
+from halo.kernels.inkling2_moe_fused_swiglu import fused_inkling2_moe_swiglu, fused_moe_swiglu_enabled
 from halo.kernels.inkling2_topk_router import (
     FusedElasticGGLRTopKRouter,
     build_elastic_gglr_router_methods,
@@ -148,6 +149,53 @@ def _softcapped_swiglu_forward(self, gate: torch.Tensor, up: torch.Tensor) -> to
     input_dtype = gate.dtype
     g, u = gate.float(), up.float()
     return (self.gate_softcap(g) * torch.sigmoid(g) * self.up_softcap(u)).to(input_dtype)
+
+
+def _experts_forward(upstream):
+    """Fused Triton softcapped SwiGLU + grouped/gather GEMM MoE FFN on CUDA (``HALO_FUSED_MOE_SWIGLU=1``)
+    for eager/training; transparently delegates to ``upstream`` under ``torch.compile``, EP, FSDP2/DTensor,
+    LoRA/hooked wrappers, mixed-dtype weights, or CPU."""
+
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        if (
+            not torch.compiler.is_compiling()
+            and fused_moe_swiglu_enabled()
+            and hidden_states.is_cuda
+            and not getattr(self, "_is_expert_parallel", False)
+            and not hasattr(self, "_fsdp_state")
+            and not type(self).__name__.startswith("FSDP")
+            and hasattr(self, "gate_up_proj")
+            and hasattr(self, "down_proj")
+            and isinstance(self.gate_up_proj, torch.Tensor)
+            and isinstance(self.down_proj, torch.Tensor)
+            and type(self.gate_up_proj.data) is torch.Tensor
+            and type(self.down_proj.data) is torch.Tensor
+            and hidden_states.dtype == self.gate_up_proj.dtype == self.down_proj.dtype
+            and hasattr(self, "act_fn")
+        ):
+            gate_sc = getattr(self.act_fn, "gate_softcap", None)
+            up_sc = getattr(self.act_fn, "up_softcap", None)
+            gate_cap = getattr(gate_sc, "softcap", gate_sc)
+            up_cap = getattr(up_sc, "softcap", up_sc)
+            if _is_positive_number(gate_cap) and _is_positive_number(up_cap):
+                return fused_inkling2_moe_swiglu(
+                    hidden_states,
+                    top_k_index,
+                    top_k_weights,
+                    self.gate_up_proj,
+                    self.down_proj,
+                    gate_softcap=float(gate_cap),
+                    up_softcap=float(up_cap),
+                )
+        return upstream(self, hidden_states, top_k_index, top_k_weights)
+
+    return forward
 
 
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
@@ -830,6 +878,12 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "gate", "up"),
         "_softcapped_swiglu_forward",
     )
+    experts_cls = cls("Experts")
+    verify_upstream_parameters(
+        experts_cls.forward,
+        ("self", "hidden_states", "top_k_index", "top_k_weights"),
+        "_experts_forward",
+    )
     verify_upstream_parameters(
         cls("UnweightedRMSNorm").forward,
         ("self", "hidden_states"),
@@ -839,6 +893,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
     patch_layer_forward(cls("SoftcappedSwiGLU"), _softcapped_swiglu_forward)
+    patch_layer_forward(experts_cls, _experts_forward(experts_cls.forward))
     patch_layer_forward(cls("UnweightedRMSNorm"), _unweighted_rms_norm_forward)
     patch_layer_forward(
         cls("RelativePositionBias"), _relative_position_bias_forward(upstream["relative_position_bias"])

@@ -575,13 +575,15 @@ def test_fused_profile_registry_and_all_promoted_switch(monkeypatch: pytest.Monk
     assert len(FUSED_KERNEL_SPECS) >= 10
     assert len(PROMOTED_FUSED_KERNEL_FLAGS) == len(FUSED_KERNEL_SPECS)
     assert len(DEFAULT_ON_FUSED_KERNEL_FLAGS) + len(OPT_IN_FUSED_KERNEL_FLAGS) == len(FUSED_KERNEL_SPECS)
-    assert len(DEFAULT_ON_FUSED_KERNEL_FLAGS) == 14
+    assert len(DEFAULT_ON_FUSED_KERNEL_FLAGS) == 16
     assert OPT_IN_FUSED_KERNEL_FLAGS == ("HALO_FUSED_ELASTIC_GGLR_ROUTER",)
     assert get_fused_kernel_spec("HALO_FUSED_DISTILLATION_DIVERGENCES").default_on is True
     assert get_fused_kernel_spec("HALO_FUSED_BLOCK_FP8_QUANT").default_on is True
     assert get_fused_kernel_spec("HALO_FUSED_EP_GROUP_LIMITED_TOPK").default_on is True
     assert get_fused_kernel_spec("HALO_FUSED_CIRCULAR_SWA").default_on is True
     assert get_fused_kernel_spec("HALO_FUSED_CIRCULAR_SWA_COMPILED").default_on is True
+    assert get_fused_kernel_spec("HALO_FUSED_DOC_SHORT_CONV").default_on is True
+    assert get_fused_kernel_spec("HALO_FUSED_MOE_SWIGLU").default_on is True
     assert get_fused_kernel_spec("HALO_FUSED_ELASTIC_GGLR_ROUTER").default_on is False
 
     for flag in (ALL_PROMOTED_ENV_VAR, *PROMOTED_FUSED_KERNEL_FLAGS):
