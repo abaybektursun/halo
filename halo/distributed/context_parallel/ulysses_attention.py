@@ -150,14 +150,28 @@ class UlyssesAttention(nn.Module):
                 f"declares ROTATES_ONLY_GIVEN_POSITIONS."
             )
         batch_size, local_seq_len, _ = hidden_states.shape
-        query, key, value, *extras = self._project_qkv(hidden_states, batch_size, local_seq_len)
-        if position_embeddings is not None:
-            cos, sin = position_embeddings
-            query, key = self._apply_rotary(query, key, cos.unsqueeze(2), sin.unsqueeze(2), position_ids)
+        query, key, value, *extras = self._project_qkv_and_rotary(
+            hidden_states, batch_size, local_seq_len, position_embeddings, position_ids
+        )
         query, key, value = sequence_to_heads(query, key, value, self.cp_group)
         attn_output = heads_to_sequence(self._attend(query, key, value), self.cp_group)
         attn_output = self._post_attention(attn_output.reshape(batch_size, local_seq_len, -1), *extras)
         return getattr(self.original_attention, self.OUTPUT_PROJECTION)(attn_output), None
+
+    def _project_qkv_and_rotary(
+        self,
+        hidden_states: torch.Tensor,
+        batch_size: int,
+        local_seq_len: int,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+        position_ids: torch.LongTensor | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Project Q/K/V (plus family extras) and apply RoPE on the local sequence chunk."""
+        query, key, value, *extras = self._project_qkv(hidden_states, batch_size, local_seq_len)
+        if position_embeddings is not None:
+            cos, sin = position_embeddings
+            query, key = self._apply_rotary(query, key, cos.unsqueeze(2), sin.unsqueeze(2), position_ids)
+        return query, key, value, *extras
 
     def _project_qkv(
         self, hidden_states: torch.Tensor, batch_size: int, local_seq_len: int

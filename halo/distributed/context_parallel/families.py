@@ -11,6 +11,7 @@ from transformers.models.mistral4.modeling_mistral4 import get_llama_4_attn_scal
 from halo.distributed.context_parallel.gated_delta import Qwen3_5UlyssesGatedDelta as Qwen3_5UlyssesGatedDelta
 from halo.distributed.context_parallel.sequence_layer import UlyssesSequenceLayerBase
 from halo.distributed.context_parallel.ulysses_attention import MLAUlyssesAttention, UlyssesAttention
+from halo.kernels.fused_rope_qk_norm import fused_rope_qk_norm_enabled, fused_rope_qk_norm_scale
 from halo.models.attention.gpt_oss_sinks import neutralized_sink_floor
 from halo.subclass_registry import build_class_claim_map
 
@@ -211,10 +212,109 @@ class MuseGlimmerUlyssesAttention(UlyssesAttention):
         return attn_output * torch.sigmoid(gate)
 
 
+_STANDARD_QK_RMSNORM_NAMES = frozenset({"Qwen3RMSNorm", "Qwen3MoeRMSNorm", "Qwen3VLTextRMSNorm"})
+_ZERO_CENTERED_QK_RMSNORM_NAMES = frozenset({"Qwen3_5RMSNorm", "Qwen3_5MoeRMSNorm", "Qwen4ExpTextRMSNorm"})
+
+
+def _resolve_fusable_qk_rms_norms(attn: nn.Module, head_dim: int) -> tuple[torch.Tensor, torch.Tensor, float] | None:
+    """Return ``(q_weight, k_weight, eps)`` when ``attn.q_norm``/``attn.k_norm`` match fused QK-RMSNorm semantics."""
+    q_norm = getattr(attn, "q_norm", None)
+    k_norm = getattr(attn, "k_norm", None)
+    if q_norm is None or k_norm is None or type(q_norm) is not type(k_norm):
+        return None
+    if q_norm._forward_pre_hooks or q_norm._forward_hooks or k_norm._forward_pre_hooks or k_norm._forward_hooks:
+        return None
+    qw = getattr(q_norm, "weight", None)
+    kw = getattr(k_norm, "weight", None)
+    if (
+        type(qw) is not nn.Parameter
+        or type(kw) is not nn.Parameter
+        or type(qw.data) is not torch.Tensor
+        or type(kw.data) is not torch.Tensor
+        or qw.shape != (head_dim,)
+        or kw.shape != (head_dim,)
+    ):
+        return None
+    cls_name = type(q_norm).__name__
+    if cls_name in _STANDARD_QK_RMSNORM_NAMES:
+        q_eps = getattr(q_norm, "variance_epsilon", None)
+        k_eps = getattr(k_norm, "variance_epsilon", None)
+        if q_eps is not None and q_eps == k_eps:
+            return qw, kw, float(q_eps)
+        return None
+    if isinstance(q_norm, nn.RMSNorm):
+        if (
+            q_norm.elementwise_affine
+            and q_norm.eps is not None
+            and q_norm.eps == k_norm.eps
+            and tuple(q_norm.normalized_shape) == (head_dim,)
+            and tuple(k_norm.normalized_shape) == (head_dim,)
+        ):
+            return qw, kw, float(q_norm.eps)
+        return None
+    if cls_name in _ZERO_CENTERED_QK_RMSNORM_NAMES:
+        if getattr(q_norm, "group_size", None) is not None or getattr(k_norm, "group_size", None) is not None:
+            return None
+        q_eps = getattr(q_norm, "eps", None)
+        k_eps = getattr(k_norm, "eps", None)
+        if q_eps is not None and q_eps == k_eps:
+            return 1.0 + qw.float(), 1.0 + kw.float(), float(q_eps)
+    return None
+
+
+def _can_fuse_ulysses_rope_qk_norm(
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+    batch_size: int,
+    local_seq_len: int,
+    head_dim: int,
+) -> bool:
+    if not (
+        position_embeddings is not None
+        and fused_rope_qk_norm_enabled()
+        and hidden_states.is_cuda
+        and not torch.compiler.is_compiling()
+    ):
+        return False
+    cos, sin = position_embeddings
+    if cos.shape != sin.shape or cos.shape[-1] != head_dim:
+        return False
+    if cos.ndim == 2:
+        return cos.shape == (local_seq_len, head_dim)
+    return cos.ndim == 3 and cos.shape[0] in (1, batch_size) and cos.shape[1] == local_seq_len
+
+
 class Qwen3MoeUlyssesAttention(UlyssesAttention):
     """Qwen3 / Qwen3-MoE / Qwen3-VL text: Q/K RMSNorm after the projection, rotate-half RoPE."""
 
     HF_MODULE_NAMES = ("Qwen3MoeAttention", "Qwen3Attention", "Qwen3VLTextAttention")
+
+    def _project_qkv_and_rotary(
+        self,
+        hidden_states: torch.Tensor,
+        batch_size: int,
+        local_seq_len: int,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+        position_ids: torch.LongTensor | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        if _can_fuse_ulysses_rope_qk_norm(
+            hidden_states, position_embeddings, batch_size, local_seq_len, self.head_dim
+        ):
+            attn = self.original_attention
+            resolved = _resolve_fusable_qk_rms_norms(attn, self.head_dim)
+            if resolved is not None:
+                assert position_embeddings is not None
+                cos, sin = position_embeddings
+                q_w, k_w, eps = resolved
+                shape = (batch_size, local_seq_len, -1, self.head_dim)
+                query_raw = attn.q_proj(hidden_states).view(shape)
+                key_raw = attn.k_proj(hidden_states).view(shape)
+                value = attn.v_proj(hidden_states).view(shape)
+                query, key = fused_rope_qk_norm_scale(query_raw, key_raw, cos, sin, q_w, k_w, eps=eps)
+                return query, key, value
+        return super()._project_qkv_and_rotary(
+            hidden_states, batch_size, local_seq_len, position_embeddings, position_ids
+        )
 
     def _project_qkv(
         self, hidden_states: torch.Tensor, batch_size: int, local_seq_len: int
@@ -236,6 +336,35 @@ class Qwen3_5MoeUlyssesAttention(Qwen3MoeUlyssesAttention):
     after the all-to-all. Dense GatedDeltaNet has a separate CP2 wrapper; MoE GatedDeltaNet is refused."""
 
     HF_MODULE_NAMES = ("Qwen3_5MoeAttention", "Qwen3_5Attention")
+
+    def _project_qkv_and_rotary(
+        self,
+        hidden_states: torch.Tensor,
+        batch_size: int,
+        local_seq_len: int,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+        position_ids: torch.LongTensor | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        if _can_fuse_ulysses_rope_qk_norm(
+            hidden_states, position_embeddings, batch_size, local_seq_len, self.head_dim
+        ):
+            attn = self.original_attention
+            resolved = _resolve_fusable_qk_rms_norms(attn, self.head_dim)
+            if resolved is not None:
+                assert position_embeddings is not None
+                cos, sin = position_embeddings
+                q_w, k_w, eps = resolved
+                q_out = attn.q_proj(hidden_states).view(batch_size, local_seq_len, -1, self.head_dim * 2)
+                query_raw, gate = torch.chunk(q_out, 2, dim=-1)
+                gate = gate.reshape(batch_size, local_seq_len, -1)
+                shape = (batch_size, local_seq_len, -1, self.head_dim)
+                key_raw = attn.k_proj(hidden_states).view(shape)
+                value = attn.v_proj(hidden_states).view(shape)
+                query, key = fused_rope_qk_norm_scale(query_raw, key_raw, cos, sin, q_w, k_w, eps=eps)
+                return query, key, value, gate
+        return UlyssesAttention._project_qkv_and_rotary(
+            self, hidden_states, batch_size, local_seq_len, position_embeddings, position_ids
+        )
 
     def _project_qkv(
         self, hidden_states: torch.Tensor, batch_size: int, local_seq_len: int

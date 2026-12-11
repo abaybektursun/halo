@@ -22,6 +22,7 @@ from halo.kernels.block_sparse_attention import (
     warm_block_sparse_kernels,
 )
 from halo.kernels.fp32_matmul import to_autocast_dtype
+from halo.kernels.fused_rope_qk_norm import fused_rope_qk_norm_enabled, fused_rope_qk_norm_scale
 from halo.kernels.qsa_block_scores_select import fused_qsa_block_scores_enabled, fused_qsa_block_scores_select
 from halo.log import warn_once
 from halo.models.attention.selection import flash_attention_deterministic
@@ -375,6 +376,50 @@ def warm_qsa_kernels(model: nn.Module) -> None:
                 _failed_warmups[(dtype, device, head_dim, heads, kv_heads, ratio)] = str(error)
 
 
+def _can_fuse_qsa_rope_qk_norm(
+    module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> bool:
+    """Return True when QSA Q/K RMSNorm + full rotate-half RoPE can run in ``fused_rope_qk_norm_scale``."""
+    if not (fused_rope_qk_norm_enabled() and query.is_cuda and key.is_cuda and not torch.compiler.is_compiling()):
+        return False
+    q_norm = getattr(module, "q_norm", None)
+    k_norm = getattr(module, "k_norm", None)
+    if (
+        type(q_norm) is not qwen4_exp_modeling.Qwen4ExpTextRMSNorm
+        or type(k_norm) is not qwen4_exp_modeling.Qwen4ExpTextRMSNorm
+    ):
+        return False
+    if (
+        q_norm.group_size is not None
+        or k_norm.group_size is not None
+        or q_norm.eps != k_norm.eps
+        or q_norm._forward_pre_hooks
+        or q_norm._forward_hooks
+        or k_norm._forward_pre_hooks
+        or k_norm._forward_hooks
+        or type(q_norm.weight) is not nn.Parameter
+        or type(k_norm.weight) is not nn.Parameter
+        or type(q_norm.weight.data) is not torch.Tensor
+        or type(k_norm.weight.data) is not torch.Tensor
+    ):
+        return False
+    head_dim = module.head_dim
+    return (
+        query.ndim == 4
+        and key.ndim == 4
+        and query.shape[-1] == head_dim
+        and key.shape[-1] == head_dim
+        and cos.shape == sin.shape
+        and cos.ndim == 3
+        and cos.shape[:2] == query.shape[:2]
+        and cos.shape[-1] == head_dim
+    )
+
+
 def qsa_attention_forward(
     module: nn.Module,
     hidden_states: torch.Tensor,
@@ -399,11 +444,26 @@ def qsa_attention_forward(
     hidden_shape = (*input_shape, -1, module.head_dim)
     query, gate = torch.chunk(module.q_proj(hidden_states).view(*input_shape, -1, module.head_dim * 2), 2, dim=-1)
     gate = gate.reshape(*input_shape, -1)
-    query = module.q_norm(query.view(hidden_shape)).transpose(1, 2)
-    key = module.k_norm(module.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+    query_raw = query.view(hidden_shape)
+    key_raw = module.k_proj(hidden_states).view(hidden_shape)
     value = module.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
     cos, sin = position_embeddings
-    query, key = qwen4_exp_modeling.apply_rotary_pos_emb(query, key, cos, sin)
+    if _can_fuse_qsa_rope_qk_norm(module, query_raw, key_raw, cos, sin):
+        query, key = fused_rope_qk_norm_scale(
+            query_raw,
+            key_raw,
+            cos,
+            sin,
+            1.0 + module.q_norm.weight.float(),
+            1.0 + module.k_norm.weight.float(),
+            eps=module.q_norm.eps,
+        )
+        query = query.transpose(1, 2)
+        key = key.transpose(1, 2)
+    else:
+        query = module.q_norm(query_raw).transpose(1, 2)
+        key = module.k_norm(key_raw).transpose(1, 2)
+        query, key = qwen4_exp_modeling.apply_rotary_pos_emb(query, key, cos, sin)
     output = qsa_attention(query, key, value, selection, module.scaling)
     output = output.reshape(*input_shape, -1) * torch.sigmoid(gate)
     return module.o_proj(output), None

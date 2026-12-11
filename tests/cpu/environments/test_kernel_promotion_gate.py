@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from halo.environments.tasks.kernelforge.search_space import resolve_hardware_spec
 from halo.environments.tasks.kernelforge.theseus_spec_decode import forward_kl_mixture_loss
 from halo.kernels.distillation_divergences import fused_forward_kl_vocab_sum
 from scripts.environments.preparation.bench_candidate_kernel_promotions import (
@@ -19,6 +20,7 @@ from scripts.environments.preparation.bench_candidate_kernel_promotions import (
     code_has_backward_support,
     evaluate_promotion_gate,
     main,
+    resolve_promotion_target_arch,
     scan_artifact_for_promotions,
     validate_candidate,
 )
@@ -289,6 +291,140 @@ def test_validate_candidate_populates_required_parsed_spec_fields(monkeypatch: p
     assert parsed["flops"] == 0
     assert parsed["warmup_iters"] == 3
     assert parsed["bench_iters"] == 5
+
+
+@pytest.mark.parametrize(
+    ("cc", "expected_arch"),
+    [
+        ((8, 9), "SM89"),
+        ((9, 0), "SM90"),
+        ((10, 0), "SM100"),
+        ((10, 3), "SM100"),
+        ((12, 0), "SM120_MAPPED"),
+        ((12, 1), "SM120_MAPPED"),
+    ],
+)
+def test_resolve_promotion_target_arch_handles_sm100_and_sm120_without_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+    cc: tuple[int, int],
+    expected_arch: str,
+) -> None:
+    """Blackwell SM120/SM121 and SM100/SM103 map cleanly to valid ``resolve_hardware_spec()`` keys."""
+    major, minor = cc
+    expected = "SM100" if expected_arch == "SM120_MAPPED" else expected_arch
+    arch = resolve_promotion_target_arch(major, minor)
+    assert arch == expected
+    # Must resolve cleanly in search_space.resolve_hardware_spec without raising ValueError.
+    assert resolve_hardware_spec(arch).arch_key == expected
+
+    captured_arches: list[str] = []
+
+    class _FakeEnv:
+        def __init__(self, **kwargs):
+            # Mirror KernelForgeEnvironment.__init__ validation against resolve_hardware_spec.
+            resolved = resolve_hardware_spec(kwargs["target_arch"]).arch_key
+            captured_arches.append(resolved)
+
+        def verify_batch_for_specs(self, pairs):
+            for parsed_spec, _code in pairs:
+                assert resolve_hardware_spec(parsed_spec["target_arch"]).arch_key == expected
+            return [
+                {
+                    "correctness_passed": True,
+                    "candidate_timing": {"median_ms": 0.40},
+                    "compile_timing": {"median_ms": 0.80},
+                    "speedup_vs_compile": 2.0,
+                    "error": None,
+                }
+            ]
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _idx: types.SimpleNamespace(major=major, minor=minor)
+    )
+
+    spec = CandidateKernelSpec(
+        target_id="inkling2_message_gate",
+        candidate_id="cand_sm120",
+        source_path="cand_sm120.py",
+        selector="file",
+        code=_VALID_FB_CODE,
+        code_sha256="1" * 64,
+        reported_speedup=1.5,
+    )
+    res = validate_candidate(spec, dry_run_cpu=False, env_cls=_FakeEnv)
+    assert res.gpu_benchmarked is True
+    assert res.parity_passed is True
+    assert captured_arches == [expected]
+
+
+def test_scan_audit_json_uses_dtype_aware_bf16_and_strict_fp32_tolerances(tmp_path: Path) -> None:
+    """BF16 allows 1-2 ULP (<=2e-2 or matching ``prod_vs_ref_fwd``) while FP32 stays strict (<=1e-4)."""
+    audit_path = tmp_path / "bf16_fp32_audit.json"
+    audit_path.write_text(
+        json.dumps(
+            {
+                "candidate_kernel_audits": {
+                    # 1. BF16 max_abs=0.015625 (1 ULP at |x|~2.0, >1e-2) + strict FP32 5e-5 -> PROMOTE.
+                    "bf16_1ulp_within_2e2": {
+                        "candidate_file": "cand_ok1.py",
+                        "parity": {
+                            "bf16": {"cand_vs_ref_fwd": {"max_abs": 0.015625, "all_finite": True}},
+                            "fp32": {"cand_vs_ref_fwd": {"max_abs": 5e-5, "all_finite": True}},
+                        },
+                        "speed_ms_fb_canonical": {"cand_vs_prod_x": 1.45, "cand_vs_compile_x": 1.70},
+                    },
+                    # 2. BF16 max_abs=0.03125 matching prod_vs_ref_fwd=0.03125 (1 ULP at |x|~4.0) -> PROMOTE.
+                    "bf16_matches_prod_ulp": {
+                        "candidate_file": "cand_ok2.py",
+                        "parity": {
+                            "bf16": {
+                                "cand_vs_ref_fwd": {"max_abs": 0.03125, "all_finite": True},
+                                "prod_vs_ref_fwd": {"max_abs": 0.03125, "all_finite": True},
+                            },
+                            "fp32": {"cand_vs_ref_fwd": {"max_abs": 1e-5, "all_finite": True}},
+                        },
+                        "speed_ms_fb_canonical": {"cand_vs_prod_x": 1.35, "cand_vs_compile_x": 1.60},
+                    },
+                    # 3. BF16 max_abs=0.05 without matching prod ULP -> REJECT_PARITY_FAILED.
+                    "bf16_divergent": {
+                        "candidate_file": "cand_bad_bf16.py",
+                        "parity": {
+                            "bf16": {
+                                "cand_vs_ref_fwd": {"max_abs": 0.05, "all_finite": True},
+                                "prod_vs_ref_fwd": {"max_abs": 0.0078125, "all_finite": True},
+                            },
+                            "fp32": {"cand_vs_ref_fwd": {"max_abs": 1e-5, "all_finite": True}},
+                        },
+                        "speed_ms_fb_canonical": {"cand_vs_prod_x": 1.80, "cand_vs_compile_x": 2.00},
+                    },
+                    # 4. FP32 max_abs=5e-3 (>1e-4, even though <1e-2) -> REJECT_PARITY_FAILED.
+                    "fp32_too_loose": {
+                        "candidate_file": "cand_bad_fp32.py",
+                        "parity": {
+                            "bf16": {"cand_vs_ref_fwd": {"max_abs": 0.0078125, "all_finite": True}},
+                            "fp32": {"cand_vs_ref_fwd": {"max_abs": 5e-3, "all_finite": True}},
+                        },
+                        "speed_ms_fb_canonical": {"cand_vs_prod_x": 1.50, "cand_vs_compile_x": 1.75},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    decisions = {d.target_id: d for d in scan_artifact_for_promotions(audit_path)}
+    assert decisions["bf16_1ulp_within_2e2"].eligible is True
+    assert decisions["bf16_1ulp_within_2e2"].reason == "PROMOTE"
+    assert decisions["bf16_matches_prod_ulp"].eligible is True
+    assert decisions["bf16_matches_prod_ulp"].reason == "PROMOTE"
+    assert decisions["bf16_divergent"].eligible is False
+    assert decisions["bf16_divergent"].reason == "REJECT_PARITY_FAILED"
+    assert decisions["fp32_too_loose"].eligible is False
+    assert decisions["fp32_too_loose"].reason == "REJECT_PARITY_FAILED"
 
 
 if __name__ == "__main__":

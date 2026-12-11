@@ -36,6 +36,7 @@ import argparse
 import ast
 import hashlib
 import json
+import math
 import sys
 import time
 from collections.abc import Sequence
@@ -46,6 +47,10 @@ from typing import Any
 import torch
 
 DEFAULT_MIN_SPEEDUP_VS_PROD = 1.10
+BF16_FWD_MAX_ABS_TOL = 2e-2
+FP32_FWD_MAX_ABS_TOL = 1e-4
+_BF16_PROD_REF_CAP = 0.25
+_FP32_PROD_REF_CAP = 1e-2
 FORWARD_ONLY_PROMOTION_TARGETS: frozenset[str] = frozenset(
     {
         "qsa_block_scores_select",
@@ -319,6 +324,51 @@ def evaluate_promotion_gate(
     )
 
 
+def resolve_promotion_target_arch(major: int, minor: int) -> str:
+    """Map a CUDA compute capability ``(major, minor)`` to a ``resolve_hardware_spec()`` arch key.
+
+    Hopper (SM90) and datacenter Blackwell (SM100/SM103) resolve to ``SM90`` / ``SM100``.
+    Workstation Blackwell (SM120/SM121, e.g. RTX PRO 6000 / RTX 5090) maps to ``SM100`` so
+    ``KernelForgeEnvironment`` / ``resolve_hardware_spec()`` run cleanly without ``ValueError``
+    while keeping full Blackwell L2 flush sizing (>=256 MiB > SM120's 96 MiB L2).
+    """
+    maj, min_ = int(major), int(minor)
+    if maj == 8:
+        return "SM89"
+    if maj == 9:
+        return "SM90"
+    if maj >= 10:
+        return "SM100"
+    return f"SM{maj}{min_}"
+
+
+def _audit_fwd_parity_ok(dtype_parity: dict[str, Any], *, is_bf16: bool) -> bool:
+    """Check forward ``max_abs`` in an audit JSON parity block with dtype-appropriate tolerances.
+
+    BF16 uses a 2e-2 floor (accommodating 1-2 ULP rounding near |x| ~ 2.0) and also allows
+    matching a finite ``prod_vs_ref_*`` ULP bound (capped at 0.25). FP32 keeps a strict 1e-4
+    floor (and at most 1e-2 when matching a finite ``prod_vs_ref_*`` baseline).
+    """
+    base_tol = BF16_FWD_MAX_ABS_TOL if is_bf16 else FP32_FWD_MAX_ABS_TOL
+    prod_cap = _BF16_PROD_REF_CAP if is_bf16 else _FP32_PROD_REF_CAP
+    for key in ("cand_vs_ref_fwd", "cand_vs_ref_weights_fwd_sorted"):
+        sub = dtype_parity.get(key)
+        if not isinstance(sub, dict):
+            continue
+        max_abs = float(sub.get("max_abs", 0.0))
+        if not math.isfinite(max_abs):
+            return False
+        tol = base_tol
+        prod_sub = dtype_parity.get(key.replace("cand_vs_ref", "prod_vs_ref", 1))
+        if isinstance(prod_sub, dict) and prod_sub.get("all_finite", True) is not False:
+            prod_max_abs = float(prod_sub.get("max_abs", 0.0))
+            if math.isfinite(prod_max_abs) and prod_max_abs >= 0.0:
+                tol = max(base_tol, min(prod_max_abs, prod_cap) * 1.25 + 1e-6)
+        if max_abs > tol:
+            return False
+    return True
+
+
 def scan_artifact_for_promotions(
     artifact_path: Path,
     *,
@@ -400,12 +450,7 @@ def scan_artifact_for_promotions(
                     for d in (bf16_p, fp32_p)
                     if "cand_vs_ref_idx_set_match_rate" in d
                 ]
-                fwd_abs_ok = all(
-                    float(sub.get("max_abs", 0.0)) < 1e-2
-                    for d in (bf16_p, fp32_p)
-                    for k, sub in d.items()
-                    if k in ("cand_vs_ref_fwd", "cand_vs_ref_weights_fwd_sorted") and isinstance(sub, dict)
-                )
+                fwd_abs_ok = _audit_fwd_parity_ok(bf16_p, is_bf16=True) and _audit_fwd_parity_ok(fp32_p, is_bf16=False)
                 bwd_supported = (bf16_p.get("cand_supports_backward", True) is not False) and (
                     fp32_p.get("cand_supports_backward", True) is not False
                 )
@@ -570,7 +615,7 @@ def validate_candidate(
 
     target = targets[spec.target_id]
     props = torch.cuda.get_device_properties(0)
-    target_arch = f"SM{props.major}{props.minor}"
+    target_arch = resolve_promotion_target_arch(props.major, props.minor)
     env = env_cls(
         target_arch=target_arch,
         num_workers=1,
