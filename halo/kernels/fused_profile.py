@@ -43,7 +43,7 @@ FUSED_KERNEL_SPECS: tuple[FusedKernelFlagSpec, ...] = (
     FusedKernelFlagSpec(
         "HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", "halo.kernels.cohere2_topk_sigmoid_router", default_on=True
     ),
-    FusedKernelFlagSpec("HALO_FUSED_ELASTIC_GGLR_ROUTER", "halo.kernels.inkling2_topk_router", default_on=True),
+    FusedKernelFlagSpec("HALO_FUSED_ELASTIC_GGLR_ROUTER", "halo.kernels.inkling2_topk_router", default_on=False),
 )
 
 DEFAULT_ON_FUSED_KERNEL_FLAGS: tuple[str, ...] = tuple(spec.env_var for spec in FUSED_KERNEL_SPECS if spec.default_on)
@@ -60,7 +60,7 @@ def _all_promoted_override() -> bool | None:
 
 
 def all_promoted_fused_kernels_enabled() -> bool:
-    """Return True unless ``HALO_FUSED_ALL_PROMOTED`` is explicitly set to ``0``/false."""
+    """Return True when ``HALO_FUSED_ALL_PROMOTED=1`` (or when every promoted spec is default-on)."""
     override = _all_promoted_override()
     if override is not None:
         return override
@@ -72,8 +72,9 @@ def fused_kernel_enabled(flag_name: str, default: bool = True) -> bool:
 
     Precedence:
     1. Explicit per-kernel env var (``flag_name=0`` or ``flag_name=1``).
-    2. Explicit global ``HALO_FUSED_ALL_PROMOTED=0`` (1-flag stock opt-out) or ``=1``.
-    3. ``default`` (``True`` for all H200-verified promoted kernels).
+    2. Explicit global ``HALO_FUSED_ALL_PROMOTED=0`` (1-flag stock opt-out) or ``=1`` (enable all promoted,
+       including opt-in flags such as ``HALO_FUSED_ELASTIC_GGLR_ROUTER``).
+    3. ``default`` (``True`` for the 12 core default-on kernels; ``False`` for opt-in flags).
     """
     override = _all_promoted_override()
     effective_default = override if override is not None else bool(default)

@@ -40,6 +40,7 @@ MAX_BF16_MAG_U32 = 0x7F7F0000
 MAX_BF16_MAG_I32 = 0x7F7F0000
 
 M8_FAST_MODES = ("m8_fast", "m8_fast_rtn", "sr", "rtn")
+VALID_SR_RNG_MODES = ("cpu", "cuda_philox")
 
 # THM-H10 SplitMix64 constants in two's-complement signed int64 (mod 2^64 exact).
 _MASK64 = 0xFFFFFFFFFFFFFFFF
@@ -437,6 +438,10 @@ def map_adapter_module_to_base_tensor_key(adapter_module_name: str, base_keys: s
             )
             if raw_key in base_keys:
                 return raw_key
+        for prefix in ("model.language_model.", "model.", "language_model.", ""):
+            hf_cand = f"{prefix}layers.{layer_idx}.{tail}.weight"
+            if hf_cand in base_keys:
+                return hf_cand
 
     raise KeyError(f"Could not map LoRA module {adapter_module_name!r} to any base checkpoint weight key.")
 
@@ -470,6 +475,7 @@ def merge_peft_model_m8_fast(
     *,
     mode: str = "m8_fast",
     sr_seed: int = 42,
+    sr_rng: str = "cpu",
     require_full_inkling_counts: bool = False,
     row_offsets: dict[str, int] | None = None,
     col_offsets: dict[str, int] | None = None,
@@ -486,6 +492,13 @@ def merge_peft_model_m8_fast(
     """
     if mode not in M8_FAST_MODES:
         raise ValueError(f"Unsupported merge mode {mode!r}; expected one of {M8_FAST_MODES}")
+    if sr_rng not in VALID_SR_RNG_MODES:
+        raise ValueError(f"Unsupported sr_rng={sr_rng!r}; expected one of {VALID_SR_RNG_MODES}")
+    if sr_rng == "cuda_philox" and not torch.cuda.is_available():
+        raise RuntimeError(
+            "--sr-rng cuda_philox requires a CUDA GPU to reproduce Philox RNG; "
+            "pass --sr-rng cpu for deterministic CPU/cross-CUDA THM-H10 splitmix1 rounding."
+        )
 
     entries: list[tuple[str, nn.Module]] = []
     for name, mod in model.named_modules():
@@ -523,6 +536,11 @@ def merge_peft_model_m8_fast(
     upcast_down_proj = mode in ("m8_fast", "m8_fast_rtn")
     row_off_map = row_offsets or {}
     col_off_map = col_offsets or {}
+    cuda_philox_gen = (
+        torch.Generator(device="cuda").manual_seed(int(sr_seed))
+        if (sr_rng == "cuda_philox" and use_sr_on_bf16)
+        else None
+    )
 
     for name, mod in entries:
         bucket = classify_lora_module_name(name)
@@ -559,17 +577,25 @@ def merge_peft_model_m8_fast(
             counts["fp32_modules"] += 1
         else:
             if use_sr_on_bf16:
-                depth, stream = derive_h10_key(name)
-                r_off = int(row_off_map.get(name, row_off_map.get(_strip_peft_prefix(name), 0)))
-                c_off = int(col_off_map.get(name, col_off_map.get(_strip_peft_prefix(name), 0)))
-                out_bf16 = keyed_stochastic_round_fp32_to_bf16(
-                    merged_f32,
-                    seed=int(sr_seed),
-                    depth=depth,
-                    stream=stream,
-                    row_offset=r_off,
-                    col_offset=c_off,
-                )
+                if sr_rng == "cuda_philox":
+                    assert cuda_philox_gen is not None
+                    merged_on_cuda = merged_f32 if merged_f32.is_cuda else merged_f32.to(device="cuda")
+                    out_bf16 = stochastic_round_fp32_to_bf16(
+                        merged_on_cuda,
+                        generator=cuda_philox_gen,
+                    ).to(device=base_w.device)
+                else:
+                    depth, stream = derive_h10_key(name)
+                    r_off = int(row_off_map.get(name, row_off_map.get(_strip_peft_prefix(name), 0)))
+                    c_off = int(col_off_map.get(name, col_off_map.get(_strip_peft_prefix(name), 0)))
+                    out_bf16 = keyed_stochastic_round_fp32_to_bf16(
+                        merged_f32,
+                        seed=int(sr_seed),
+                        depth=depth,
+                        stream=stream,
+                        row_offset=r_off,
+                        col_offset=c_off,
+                    )
                 counts["sr_bf16_modules"] += 1
             else:
                 out_bf16 = merged_f32.to(torch.bfloat16)
@@ -593,7 +619,8 @@ def merge_peft_model_m8_fast(
     counts["down_proj_vram_delta_bytes"] = counts["down_proj_fp32_params"] * 2
     counts["mode"] = mode
     counts["sr_seed"] = int(sr_seed)
-    counts["sr_backend"] = "h10_splitmix1"
+    counts["sr_rng"] = sr_rng
+    counts["sr_backend"] = "h10_splitmix1" if sr_rng == "cpu" else "cuda_philox"
     return unwrapped, counts
 
 

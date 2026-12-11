@@ -78,7 +78,7 @@ VALID_SR_RNG_MODES = ("cpu", "cuda_philox")
 _OPTION_A_LOAD_HELPER_NOTE = (
     "Upstream Inkling2LoopPreTrainedModel._keep_in_fp32_modules_strict preserves message_gate_proj and "
     "forget_gate_proj in FP32, but casts *_message_gate.down_proj to BF16 when loaded with "
-    "AutoModelForCausalLM.from_pretrained(..., dtype=torch.bfloat16). Call "
+    "AutoModelForImageTextToText.from_pretrained(..., dtype=torch.bfloat16). Call "
     "restore_option_a_fp32_down_proj(model, checkpoint_dir) after from_pretrained to preserve "
     "bit-exact FP32 down_proj tensors."
 )
@@ -148,8 +148,10 @@ def restore_option_a_fp32_down_proj(model: torch.nn.Module, checkpoint_dir: str 
 
     ``Inkling2LoopPreTrainedModel._keep_in_fp32_modules_strict`` omits ``*_message_gate.down_proj``,
     so calling ``from_pretrained(..., dtype=torch.bfloat16)`` downcasts them to BF16. This helper
-    reads the native FP32 tensors directly from the checkpoint's safetensors shards and re-binds
-    them in FP32 on the corresponding modules' devices.
+    reads the native FP32 tensors directly from the checkpoint's safetensors shards (handling both
+    HF-style ``*_message_gate.down_proj.weight`` and raw ThinkingMachines
+    ``model.llm.layers.*.controllers.*.down_weight`` keys via ``map_adapter_module_to_base_tensor_key``)
+    and re-binds them in FP32 on the corresponding modules' devices.
     """
     ckpt_dir = Path(checkpoint_dir)
     weight_map, _ = _iter_checkpoint_weight_map(ckpt_dir)
@@ -157,7 +159,20 @@ def restore_option_a_fp32_down_proj(model: torch.nn.Module, checkpoint_dir: str 
     if not target_keys:
         return {"restored": 0, "skipped_non_fp32": 0, "missing_modules": []}
 
+    target_key_set = set(target_keys)
     mod_map = dict(model.named_modules())
+    key_to_mod: dict[str, torch.nn.Module] = {}
+    for mod_name, mod in mod_map.items():
+        if classify_lora_module_name(mod_name) != "message_gate_down":
+            continue
+        if not hasattr(mod, "weight") or not isinstance(mod.weight, torch.nn.Parameter):
+            continue
+        try:
+            src_key = map_adapter_module_to_base_tensor_key(mod_name, target_key_set)
+        except KeyError:
+            continue
+        key_to_mod[src_key] = mod
+
     by_shard: dict[Path, list[str]] = {}
     for k in target_keys:
         by_shard.setdefault(weight_map[k], []).append(k)
@@ -172,10 +187,12 @@ def restore_option_a_fp32_down_proj(model: torch.nn.Module, checkpoint_dir: str 
                 if t.dtype != torch.float32:
                     skipped_non_fp32 += 1
                     continue
-                mod_name = k[: -len(".weight")] if k.endswith(".weight") else k
-                mod = mod_map.get(mod_name)
-                if mod is None and mod_name.startswith("model."):
-                    mod = mod_map.get(mod_name[len("model.") :])
+                mod = key_to_mod.get(k)
+                if mod is None:
+                    mod_name = k[: -len(".weight")] if k.endswith(".weight") else k
+                    mod = mod_map.get(mod_name)
+                    if mod is None and mod_name.startswith("model."):
+                        mod = mod_map.get(mod_name[len("model.") :])
                 if mod is None or not hasattr(mod, "weight"):
                     missing_modules.append(k)
                     continue
@@ -599,18 +616,23 @@ def _export_quantized_base_via_transformers(
 ) -> dict[str, Any]:
     """Dequantize packed NVFP4/MXFP8 Inkling-2-Mini experts via Transformers, fold Arm 1A + Expert LoRAs, and save."""
     from peft import PeftModel  # noqa: PLC0415
-    from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: PLC0415
+    from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer  # noqa: PLC0415
 
     from halo.environments.tasks.kernelforge.sparse_expert_lora import (  # noqa: PLC0415
         fold_sparse_expert_lora_into_model,
     )
     from scripts.environments.preparation.merge_m8_fast import merge_peft_model_m8_fast  # noqa: PLC0415
 
-    model = AutoModelForCausalLM.from_pretrained(str(base_dir), dtype=torch.bfloat16, trust_remote_code=False)
+    try:
+        model = AutoModelForImageTextToText.from_pretrained(
+            str(base_dir), dtype=torch.bfloat16, trust_remote_code=False
+        )
+    except ValueError:
+        model = AutoModelForCausalLM.from_pretrained(str(base_dir), dtype=torch.bfloat16, trust_remote_code=False)
     arm1a_stats: dict[str, Any] = {}
     if arm1a_adapter is not None:
         peft_model = PeftModel.from_pretrained(model, str(arm1a_adapter))
-        model, arm1a_stats = merge_peft_model_m8_fast(peft_model, mode=mode, sr_seed=sr_seed)
+        model, arm1a_stats = merge_peft_model_m8_fast(peft_model, mode=mode, sr_seed=sr_seed, sr_rng=sr_rng)
 
     flat_expert_paths = _flatten_expert_paths(expert_lora_paths)
     expert_stats: dict[str, Any] = {}

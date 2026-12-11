@@ -34,9 +34,9 @@ def fused_topk_router_enabled() -> bool:
 
 
 def fused_elastic_gglr_router_enabled() -> bool:
-    """Default-on switch for :class:`FusedElasticGGLRTopKRouter` in Inkling-2 eval/inference routing
-    (set ``HALO_FUSED_ELASTIC_GGLR_ROUTER=0`` or ``HALO_FUSED_ALL_PROMOTED=0`` to opt out)."""
-    return fused_kernel_enabled("HALO_FUSED_ELASTIC_GGLR_ROUTER", True)
+    """Opt-in switch for :class:`FusedElasticGGLRTopKRouter` in Inkling-2 eval/inference routing
+    (set ``HALO_FUSED_ELASTIC_GGLR_ROUTER=1`` or ``HALO_FUSED_ALL_PROMOTED=1`` to enable)."""
+    return fused_kernel_enabled("HALO_FUSED_ELASTIC_GGLR_ROUTER", False)
 
 
 def _router_block_config(num_rows: int, num_experts: int) -> tuple[int, int, int]:

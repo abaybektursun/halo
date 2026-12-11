@@ -575,19 +575,21 @@ def test_fused_profile_registry_and_all_promoted_switch(monkeypatch: pytest.Monk
     assert len(FUSED_KERNEL_SPECS) >= 10
     assert len(PROMOTED_FUSED_KERNEL_FLAGS) == len(FUSED_KERNEL_SPECS)
     assert len(DEFAULT_ON_FUSED_KERNEL_FLAGS) + len(OPT_IN_FUSED_KERNEL_FLAGS) == len(FUSED_KERNEL_SPECS)
-    assert len(OPT_IN_FUSED_KERNEL_FLAGS) == 0
+    assert len(DEFAULT_ON_FUSED_KERNEL_FLAGS) == 12
+    assert OPT_IN_FUSED_KERNEL_FLAGS == ("HALO_FUSED_ELASTIC_GGLR_ROUTER",)
     assert get_fused_kernel_spec("HALO_FUSED_DISTILLATION_DIVERGENCES").default_on is True
     assert get_fused_kernel_spec("HALO_FUSED_BLOCK_FP8_QUANT").default_on is True
     assert get_fused_kernel_spec("HALO_FUSED_EP_GROUP_LIMITED_TOPK").default_on is True
-    assert get_fused_kernel_spec("HALO_FUSED_ELASTIC_GGLR_ROUTER").default_on is True
+    assert get_fused_kernel_spec("HALO_FUSED_ELASTIC_GGLR_ROUTER").default_on is False
 
     for flag in (ALL_PROMOTED_ENV_VAR, *PROMOTED_FUSED_KERNEL_FLAGS):
         monkeypatch.delenv(flag, raising=False)
 
-    # All H200-verified promoted kernels are default-on when unset.
-    assert all_promoted_fused_kernels_enabled() is True
+    # All 12 core H200-verified promoted kernels are default-on when unset; HALO_FUSED_ELASTIC_GGLR_ROUTER is opt-in.
+    assert all_promoted_fused_kernels_enabled() is False
     status_default = fused_profile_status()
-    assert all(status_default[f] is True for f in PROMOTED_FUSED_KERNEL_FLAGS)
+    assert all(status_default[f] is True for f in DEFAULT_ON_FUSED_KERNEL_FLAGS)
+    assert all(status_default[f] is False for f in OPT_IN_FUSED_KERNEL_FLAGS)
     assert fused_muse_spark_residual_gate_enabled() is True
     assert fused_qsa_block_scores_enabled() is True
     assert fused_ep_group_limited_topk_enabled() is True

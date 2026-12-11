@@ -360,15 +360,15 @@ def test_production_inkling2_router_wires_fused_elastic_gglr_with_exact_parity(
     """Verify HALO_FUSED_ELASTIC_GGLR_ROUTER and HALO_FUSED_ALL_PROMOTED dispatch Inkling2TopKRouter
     through FusedElasticGGLRTopKRouter with exact CPU parity, clean state_dict, and live weight invalidation."""
     spec = get_fused_kernel_spec("HALO_FUSED_ELASTIC_GGLR_ROUTER")
-    assert spec.default_on is True
+    assert spec.default_on is False
     assert spec.module == "halo.kernels.inkling2_topk_router"
 
     monkeypatch.delenv("HALO_FUSED_ELASTIC_GGLR_ROUTER", raising=False)
     monkeypatch.delenv(ALL_PROMOTED_ENV_VAR, raising=False)
-    assert fused_elastic_gglr_router_enabled() is True
-    assert fused_profile_status()["HALO_FUSED_ELASTIC_GGLR_ROUTER"] is True
+    assert fused_elastic_gglr_router_enabled() is False
+    assert fused_profile_status()["HALO_FUSED_ELASTIC_GGLR_ROUTER"] is False
 
-    # Global 1-flag opt-out disables HALO_FUSED_ELASTIC_GGLR_ROUTER.
+    # Global 1-flag opt-out keeps HALO_FUSED_ELASTIC_GGLR_ROUTER disabled.
     monkeypatch.setenv(ALL_PROMOTED_ENV_VAR, "0")
     assert fused_elastic_gglr_router_enabled() is False
     assert fused_profile_status()["HALO_FUSED_ELASTIC_GGLR_ROUTER"] is False
@@ -392,7 +392,8 @@ def test_production_inkling2_router_wires_fused_elastic_gglr_with_exact_parity(
     with torch.no_grad():
         ref_logits, ref_weights, ref_indices = router_ref(h)
 
-    # Enable via default-on (unset flags) and confirm FusedElasticGGLRTopKRouter actually executes.
+    # Confirm default unset flags do NOT dispatch standard Inkling2TopKRouter through FusedElasticGGLRTopKRouter,
+    # and explicit HALO_FUSED_ELASTIC_GGLR_ROUTER=1 opts in and executes FusedElasticGGLRTopKRouter.forward.
     call_count = 0
     orig_fused_fwd = FusedElasticGGLRTopKRouter.forward
 
@@ -404,7 +405,14 @@ def test_production_inkling2_router_wires_fused_elastic_gglr_with_exact_parity(
     monkeypatch.setattr(FusedElasticGGLRTopKRouter, "forward", _counting_forward)
     monkeypatch.delenv(ALL_PROMOTED_ENV_VAR, raising=False)
     monkeypatch.delenv("HALO_FUSED_ELASTIC_GGLR_ROUTER", raising=False)
+    assert fused_elastic_gglr_router_enabled() is False
+    with torch.no_grad():
+        router_dut(h)
+    assert call_count == 0
+
+    monkeypatch.setenv("HALO_FUSED_ELASTIC_GGLR_ROUTER", "1")
     assert fused_elastic_gglr_router_enabled() is True
+    assert fused_profile_status()["HALO_FUSED_ELASTIC_GGLR_ROUTER"] is True
 
     with torch.no_grad():
         dut_logits, dut_weights, dut_indices = router_dut(h)

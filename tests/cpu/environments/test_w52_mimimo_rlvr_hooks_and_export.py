@@ -11,12 +11,18 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
+from transformers import AutoModelForImageTextToText
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
-from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForCausalLM
+from transformers.models.inkling2_loop.modeling_inkling2_loop import (
+    Inkling2LoopForCausalLM,
+    Inkling2LoopForConditionalGeneration,
+)
 
 from halo.rewards.scorers.base import ScoreResult
 from scripts.environments.preparation.export_merged_w52_mimimo import (
+    _export_quantized_base_via_transformers,
     export_merged_w52_mimimo_streaming,
     restore_option_a_fp32_down_proj,
 )
@@ -33,7 +39,7 @@ from scripts.environments.preparation.train_w52_mimimo_rlvr import (
     save_w52_checkpoint_files,
     score_rollouts_with_whitecircle,
 )
-from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, tiny_inkling2_loop_config
 
 
 def _make_rollout(problem_id: str, code_body: str, *, passed: bool = True) -> tuple[dict, dict]:
@@ -357,6 +363,152 @@ def test_export_merged_w52_sr_rng_flag_and_option_a_fp32_down_proj_helper(tmp_pa
     restored_w = dummy.model.layers["6"].q_message_gate.down_proj.weight
     assert restored_w.dtype == torch.float32
     assert torch.equal(restored_w, expected_fp32)
+
+
+def test_restore_option_a_fp32_down_proj_thinkingmachines_save_pretrained_keys(tmp_path: Path) -> None:
+    """Verify restore_option_a_fp32_down_proj restores 100% of raw ThinkingMachines
+    ``model.llm.layers.*.controllers.*.down_weight`` keys on an ``Inkling2LoopForConditionalGeneration``
+    checkpoint saved via ``save_pretrained`` and reloaded with ``dtype=torch.bfloat16``."""
+    torch.manual_seed(17)
+    vlm = Inkling2LoopForConditionalGeneration(tiny_inkling2_loop_config()).to(torch.bfloat16)
+
+    # First verify a BF16-only save_pretrained checkpoint skips all non-FP32 down_weight tensors.
+    bf16_dir = tmp_path / "bf16_vlm"
+    vlm.save_pretrained(str(bf16_dir))
+    reloaded_bf16 = AutoModelForImageTextToText.from_pretrained(str(bf16_dir), dtype=torch.bfloat16)
+    res_bf16 = restore_option_a_fp32_down_proj(reloaded_bf16, bf16_dir)
+    assert res_bf16 == {"restored": 0, "skipped_non_fp32": 16, "missing_modules": []}
+
+    # Upcast all 16 (4 looped layers x 4 controllers) down_proj weights to distinct FP32 values and save.
+    expected_by_mod: dict[str, torch.Tensor] = {}
+    for mod_name, mod in vlm.named_modules():
+        if "_message_gate" in mod_name and mod_name.endswith(".down_proj"):
+            # Perturb low FP32 mantissa bits that BF16 truncation would destroy.
+            w_f32 = mod.weight.detach().float() + 1.234567e-4
+            mod.weight = nn.Parameter(w_f32, requires_grad=False)
+            expected_by_mod[mod_name] = w_f32.clone()
+    assert len(expected_by_mod) == 16
+
+    fp32_dir = tmp_path / "option_a_vlm"
+    vlm.save_pretrained(str(fp32_dir))
+    with safe_open(str(fp32_dir / "model.safetensors"), framework="pt") as reader:
+        tm_keys = [k for k in reader.keys() if ".controllers." in k and k.endswith(".down_weight")]  # noqa: SIM118
+        assert len(tm_keys) == 16
+        assert all(reader.get_slice(k).get_dtype() == "F32" for k in tm_keys)
+
+    # Reload via AutoModelForImageTextToText(..., dtype=torch.bfloat16): upstream downcasts down_proj to BF16.
+    reloaded = AutoModelForImageTextToText.from_pretrained(str(fp32_dir), dtype=torch.bfloat16)
+    for mod_name in expected_by_mod:
+        mod = dict(reloaded.named_modules())[mod_name]
+        assert mod.weight.dtype == torch.bfloat16
+
+    res = restore_option_a_fp32_down_proj(reloaded, fp32_dir)
+    assert res == {"restored": 16, "skipped_non_fp32": 0, "missing_modules": []}
+    reloaded_mods = dict(reloaded.named_modules())
+    for mod_name, expected_w in expected_by_mod.items():
+        actual_w = reloaded_mods[mod_name].weight
+        assert actual_w.dtype == torch.float32
+        assert torch.equal(actual_w, expected_w)
+
+
+def test_export_quantized_base_via_transformers_uses_i2t_and_propagates_sr_rng(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _export_quantized_base_via_transformers loads with AutoModelForImageTextToText
+    (with AutoModelForCausalLM fallback) and propagates sr_rng into merge_peft_model_m8_fast."""
+    import peft  # noqa: PLC0415
+    import transformers  # noqa: PLC0415
+
+    import scripts.environments.preparation.merge_m8_fast as m8_mod  # noqa: PLC0415
+
+    calls: dict[str, list[dict]] = {"i2t": [], "clm": [], "peft": [], "merge": []}
+
+    class _FakeModel:
+        def save_pretrained(self, save_dir: str, **kwargs) -> None:
+            Path(save_dir).mkdir(parents=True, exist_ok=True)
+            (Path(save_dir) / "config.json").write_text('{"model_type": "inkling2_loop"}\n', encoding="utf-8")
+
+    def _fake_i2t_load(path: str, **kwargs):
+        calls["i2t"].append({"path": path, **kwargs})
+        if "fallback_clm" in path:
+            raise ValueError("Unrecognized configuration class for AutoModelForImageTextToText")
+        return _FakeModel()
+
+    def _fake_clm_load(path: str, **kwargs):
+        calls["clm"].append({"path": path, **kwargs})
+        return _FakeModel()
+
+    def _fake_peft_load(model, adapter_dir: str, **kwargs):
+        calls["peft"].append({"adapter_dir": adapter_dir})
+        return model
+
+    def _fake_merge(peft_model, *, mode: str, sr_seed: int, sr_rng: str = "cpu", **kwargs):
+        calls["merge"].append({"mode": mode, "sr_seed": sr_seed, "sr_rng": sr_rng})
+        return peft_model, {"mode": mode, "sr_seed": sr_seed, "sr_rng": sr_rng}
+
+    monkeypatch.setattr(transformers.AutoModelForImageTextToText, "from_pretrained", staticmethod(_fake_i2t_load))
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", staticmethod(_fake_clm_load))
+    monkeypatch.setattr(peft.PeftModel, "from_pretrained", staticmethod(_fake_peft_load))
+    monkeypatch.setattr(m8_mod, "merge_peft_model_m8_fast", _fake_merge)
+
+    base_vlm = tmp_path / "base_vlm"
+    base_vlm.mkdir()
+    ad_dir = tmp_path / "arm1a"
+    ad_dir.mkdir()
+
+    # 1. Standard Inkling2LoopConfig path: AutoModelForImageTextToText + sr_rng="cuda_philox" propagated!
+    meta_philox = _export_quantized_base_via_transformers(
+        base_dir=base_vlm,
+        base_model_label=str(base_vlm),
+        out_dir=tmp_path / "out_vlm",
+        arm1a_adapter=ad_dir,
+        expert_lora_paths=None,
+        mimimo_control_plane_path=None,
+        theseus_draft_path=None,
+        mode="m8_fast",
+        expert_lora_merge_mode="bf16_rtn",
+        sr_seed=123,
+        sr_rng="cuda_philox",
+        max_shard_bytes=4_500_000_000,
+    )
+    assert len(calls["i2t"]) == 1
+    assert len(calls["clm"]) == 0
+    assert calls["merge"][-1] == {"mode": "m8_fast", "sr_seed": 123, "sr_rng": "cuda_philox"}
+    assert meta_philox["sr_rng"] == "cuda_philox"
+    assert meta_philox["sr_backend"] == "cuda_philox"
+    assert meta_philox["arm1a_merge_stats"]["sr_rng"] == "cuda_philox"
+
+    # 2. Text-only CausalLM fallback path: AutoModelForImageTextToText raises ValueError -> AutoModelForCausalLM.
+    base_clm = tmp_path / "fallback_clm"
+    base_clm.mkdir()
+    meta_cpu = _export_quantized_base_via_transformers(
+        base_dir=base_clm,
+        base_model_label=str(base_clm),
+        out_dir=tmp_path / "out_clm",
+        arm1a_adapter=ad_dir,
+        expert_lora_paths=None,
+        mimimo_control_plane_path=None,
+        theseus_draft_path=None,
+        mode="m8_fast",
+        expert_lora_merge_mode="bf16_rtn",
+        sr_seed=42,
+        sr_rng="cpu",
+        max_shard_bytes=4_500_000_000,
+    )
+    assert len(calls["i2t"]) == 2
+    assert len(calls["clm"]) == 1
+    assert calls["merge"][-1] == {"mode": "m8_fast", "sr_seed": 42, "sr_rng": "cpu"}
+    assert meta_cpu["sr_rng"] == "cpu"
+    assert meta_cpu["sr_backend"] == "h10_splitmix1"
+
+    # 3. Direct merge_peft_model_m8_fast sr_rng validation on CPU-only host.
+    monkeypatch.undo()
+    if not torch.cuda.is_available():
+        with pytest.raises(RuntimeError, match="cuda_philox requires a CUDA GPU"):
+            m8_mod.merge_peft_model_m8_fast(nn.Linear(4, 4), sr_rng="cuda_philox")
+    with pytest.raises(ValueError, match="Unsupported sr_rng"):
+        m8_mod.merge_peft_model_m8_fast(nn.Linear(4, 4), sr_rng="bogus_rng")
 
 
 if __name__ == "__main__":
