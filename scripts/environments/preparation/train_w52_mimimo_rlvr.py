@@ -65,6 +65,7 @@ from halo.environments.tasks.kernelforge.sparse_expert_lora import (
     fold_sparse_expert_lora_into_model,
     tensor_sha256,
 )
+from halo.kernels.fused_profile import fused_profile_status
 from scripts.environments.preparation.train_sparse_expert_lora import (
     OnlineRolloutPersistenceWriter,
     resolve_rollouts_jsonl_path,
@@ -1266,6 +1267,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     #    Arm 1A (M8-Fast keyed SR) + Iter 2c C1 (48 exp) + Wave 5.1b C1 (72 exp)
     # =========================================================================
     t_load0 = time.monotonic()
+    active_fused_profile = fused_profile_status()
+    logger.info(
+        "[Wave5.2-MiMiMo] Active promoted fused kernels (%d/%d): %s",
+        sum(active_fused_profile.values()),
+        len(active_fused_profile),
+        json.dumps(active_fused_profile),
+    )
     model, tokenizer = load_local_hf_model_and_tokenizer(
         model_id=args.model_id,
         adapter_path=None,
@@ -2861,6 +2869,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     {
                         "wave": "wave5_2_mimimo",
                         "status": "running",
+                        "fast_decode": "triton_gather_mm",
+                        "fused_profile_status": active_fused_profile,
                         "step0_max_abs": step0_max_abs,
                         "anchor_sst_val_nll": round(anchor_sst_val_nll, 5),
                         "steps_completed": len(step_logs),
@@ -2903,6 +2913,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         final_telem = {
             "wave": "wave5_2_mimimo",
+            "fast_decode": "triton_gather_mm",
+            "fused_profile_status": active_fused_profile,
             "from_stock_base": bool(args.from_stock_base),
             "wc_live_weight": float(args.wc_live_weight),
             "wc_policy_mode": str(args.wc_policy_mode),

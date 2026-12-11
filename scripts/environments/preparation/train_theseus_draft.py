@@ -53,6 +53,7 @@ from halo.environments.tasks.kernelforge.theseus_spec_decode import (
     theseus2_multi_layer_rep_loss,
     verify_frozen_target_hashes,
 )
+from halo.kernels.fused_profile import fused_profile_status
 
 logger = logging.getLogger(__name__)
 
@@ -812,10 +813,18 @@ def train_theseus_draft_from_model(
     )
     del probe_adapter
 
+    active_fused_profile = fused_profile_status()
+    logger.info(
+        "[Theseus 2.0] Active promoted fused kernels (%d/%d): %s",
+        sum(active_fused_profile.values()),
+        len(active_fused_profile),
+        json.dumps(active_fused_profile),
+    )
     summary: dict[str, Any] = {
         "variants": list(variants),
         "n_train": len(train_cache),
         "n_val": len(val_cache),
+        "fused_profile_status": active_fused_profile,
         "results": {},
     }
 

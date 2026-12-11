@@ -8,10 +8,10 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag
+from halo.kernels.fused_profile import fused_kernel_enabled
 
-# ``HALO_FUSED_MESSAGE_GATE=0`` forces the eager message-gate path on CUDA too.
-_FUSED_MESSAGE_GATE_ENABLED = env_flag("HALO_FUSED_MESSAGE_GATE", True)
+# ``HALO_FUSED_MESSAGE_GATE=0`` (or ``HALO_FUSED_ALL_PROMOTED=0``) forces the eager message-gate path on CUDA too.
+_FUSED_MESSAGE_GATE_ENABLED = fused_kernel_enabled("HALO_FUSED_MESSAGE_GATE", True)
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 _SINGLE_TILE_MAX_H = 4096
 

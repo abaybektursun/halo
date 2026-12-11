@@ -45,13 +45,17 @@ def test_cpu_fallback_parity_values_and_grads(shape, dtype, temperature):
     assert torch.equal(gg_dut, gg_ref)
 
 
-def test_opt_in_env_flag_defaults_off(monkeypatch):
+def test_env_flag_defaults_on_and_opt_out(monkeypatch):
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
     monkeypatch.delenv("HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE", raising=False)
-    assert fused_muse_spark_residual_gate_enabled() is False
-    monkeypatch.setenv("HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE", "1")
     assert fused_muse_spark_residual_gate_enabled() is True
     monkeypatch.setenv("HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE", "0")
     assert fused_muse_spark_residual_gate_enabled() is False
+    monkeypatch.delenv("HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE", raising=False)
+    monkeypatch.setenv("HALO_FUSED_ALL_PROMOTED", "0")
+    assert fused_muse_spark_residual_gate_enabled() is False
+    monkeypatch.setenv("HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE", "1")
+    assert fused_muse_spark_residual_gate_enabled() is True
 
 
 def test_empty_tensor_and_deterministic_guard(monkeypatch):
@@ -86,16 +90,17 @@ def test_muse_spark_residual_gate_forward_dispatch_and_opt_in(monkeypatch):
 
     monkeypatch.setattr(muse_spark_mod, "fused_muse_spark_residual_gate", spy_fused)
 
-    # Default (opt-in off) stays on eager path.
-    monkeypatch.delenv("HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE", raising=False)
+    # Explicit opt-out stays on eager path.
+    monkeypatch.setenv("HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE", "0")
     out_off = _residual_gate_forward(mod, res_cpu, hid_cpu)
     torch.testing.assert_close(
         out_off, eager_muse_spark_residual_gate(res_cpu, hid_cpu, mod.gate, mod.temperature, mod.eps)
     )
     assert calls == []
 
-    # Opt-in on routes CUDA tensors to fused_muse_spark_residual_gate.
-    monkeypatch.setenv("HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE", "1")
+    # Default on routes CUDA tensors to fused_muse_spark_residual_gate.
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
+    monkeypatch.delenv("HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE", raising=False)
     out_on = _residual_gate_forward(mod, res_cuda, hid_cpu)
     torch.testing.assert_close(
         out_on, eager_muse_spark_residual_gate(res_cpu, hid_cpu, mod.gate, mod.temperature, mod.eps)

@@ -34,16 +34,16 @@ FUSED_KERNEL_SPECS: tuple[FusedKernelFlagSpec, ...] = (
         "HALO_FUSED_DISTILLATION_DIVERGENCES", "halo.kernels.distillation_divergences", default_on=True
     ),
     FusedKernelFlagSpec(
-        "HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE", "halo.kernels.muse_spark_residual_gate", default_on=False
+        "HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE", "halo.kernels.muse_spark_residual_gate", default_on=True
     ),
-    FusedKernelFlagSpec("HALO_FUSED_QSA_BLOCK_SCORES", "halo.kernels.qsa_block_scores_select", default_on=False),
-    FusedKernelFlagSpec("HALO_FUSED_EP_GROUP_LIMITED_TOPK", "halo.kernels.ep_group_limited_topk", default_on=False),
-    FusedKernelFlagSpec("HALO_FUSED_GRPO_SCORE_CENTERING", "halo.kernels.grpo_score_centering", default_on=False),
-    FusedKernelFlagSpec("HALO_FUSED_BLOCK_FP8_QUANT", "halo.kernels.lowp.block_fp8_triton", default_on=False),
+    FusedKernelFlagSpec("HALO_FUSED_QSA_BLOCK_SCORES", "halo.kernels.qsa_block_scores_select", default_on=True),
+    FusedKernelFlagSpec("HALO_FUSED_EP_GROUP_LIMITED_TOPK", "halo.kernels.ep_group_limited_topk", default_on=True),
+    FusedKernelFlagSpec("HALO_FUSED_GRPO_SCORE_CENTERING", "halo.kernels.grpo_score_centering", default_on=True),
+    FusedKernelFlagSpec("HALO_FUSED_BLOCK_FP8_QUANT", "halo.kernels.lowp.block_fp8_triton", default_on=True),
     FusedKernelFlagSpec(
-        "HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", "halo.kernels.cohere2_topk_sigmoid_router", default_on=False
+        "HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", "halo.kernels.cohere2_topk_sigmoid_router", default_on=True
     ),
-    FusedKernelFlagSpec("HALO_FUSED_ELASTIC_GGLR_ROUTER", "halo.kernels.inkling2_topk_router", default_on=False),
+    FusedKernelFlagSpec("HALO_FUSED_ELASTIC_GGLR_ROUTER", "halo.kernels.inkling2_topk_router", default_on=True),
 )
 
 DEFAULT_ON_FUSED_KERNEL_FLAGS: tuple[str, ...] = tuple(spec.env_var for spec in FUSED_KERNEL_SPECS if spec.default_on)
@@ -53,21 +53,40 @@ PROMOTED_FUSED_KERNEL_FLAGS: tuple[str, ...] = tuple(spec.env_var for spec in FU
 _SPEC_BY_ENV_VAR: dict[str, FusedKernelFlagSpec] = {spec.env_var: spec for spec in FUSED_KERNEL_SPECS}
 
 
+def _all_promoted_override() -> bool | None:
+    """Return explicit boolean override from ``HALO_FUSED_ALL_PROMOTED``, or None when unset/invalid."""
+    raw = env_str(ALL_PROMOTED_ENV_VAR)
+    return parse_flag(raw) if raw is not None else None
+
+
 def all_promoted_fused_kernels_enabled() -> bool:
-    """Return True when the unified ``HALO_FUSED_ALL_PROMOTED`` switch is enabled."""
-    return env_flag(ALL_PROMOTED_ENV_VAR, False)
+    """Return True unless ``HALO_FUSED_ALL_PROMOTED`` is explicitly set to ``0``/false."""
+    override = _all_promoted_override()
+    if override is not None:
+        return override
+    return all(spec.default_on for spec in FUSED_KERNEL_SPECS)
 
 
-def fused_kernel_enabled(flag_name: str, default: bool = False) -> bool:
-    """Resolve a single ``HALO_FUSED_*`` flag while honoring explicit ``0`` overrides under ``HALO_FUSED_ALL_PROMOTED``."""
-    effective_default = True if all_promoted_fused_kernels_enabled() else bool(default)
+def fused_kernel_enabled(flag_name: str, default: bool = True) -> bool:
+    """Resolve a single ``HALO_FUSED_*`` flag.
+
+    Precedence:
+    1. Explicit per-kernel env var (``flag_name=0`` or ``flag_name=1``).
+    2. Explicit global ``HALO_FUSED_ALL_PROMOTED=0`` (1-flag stock opt-out) or ``=1``.
+    3. ``default`` (``True`` for all H200-verified promoted kernels).
+    """
+    override = _all_promoted_override()
+    effective_default = override if override is not None else bool(default)
     return env_flag(flag_name, effective_default)
 
 
 def fused_profile_status() -> dict[str, bool]:
     """Return the resolved boolean status of every promoted ``HALO_FUSED_*`` kernel flag."""
-    all_on = all_promoted_fused_kernels_enabled()
-    return {spec.env_var: env_flag(spec.env_var, True if all_on else spec.default_on) for spec in FUSED_KERNEL_SPECS}
+    override = _all_promoted_override()
+    return {
+        spec.env_var: env_flag(spec.env_var, override if override is not None else spec.default_on)
+        for spec in FUSED_KERNEL_SPECS
+    }
 
 
 def apply_all_promoted_fused_profile(*, overwrite: bool = False) -> dict[str, bool]:

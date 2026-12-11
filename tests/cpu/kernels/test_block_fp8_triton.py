@@ -16,13 +16,17 @@ from halo.kernels.lowp.block_fp8 import BLOCK, quantize_block_fp8
 from halo.kernels.lowp.block_fp8_triton import can_use_triton_block_fp8, fused_block_fp8_quant_enabled
 
 
-def test_opt_in_env_flag_defaults_off(monkeypatch):
+def test_env_flag_defaults_on_and_opt_out(monkeypatch):
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
     monkeypatch.delenv("HALO_FUSED_BLOCK_FP8_QUANT", raising=False)
-    assert fused_block_fp8_quant_enabled() is False
-    monkeypatch.setenv("HALO_FUSED_BLOCK_FP8_QUANT", "1")
     assert fused_block_fp8_quant_enabled() is True
     monkeypatch.setenv("HALO_FUSED_BLOCK_FP8_QUANT", "0")
     assert fused_block_fp8_quant_enabled() is False
+    monkeypatch.delenv("HALO_FUSED_BLOCK_FP8_QUANT", raising=False)
+    monkeypatch.setenv("HALO_FUSED_ALL_PROMOTED", "0")
+    assert fused_block_fp8_quant_enabled() is False
+    monkeypatch.setenv("HALO_FUSED_BLOCK_FP8_QUANT", "1")
+    assert fused_block_fp8_quant_enabled() is True
 
 
 def test_cpu_guard_returns_false():
@@ -44,15 +48,16 @@ def test_quantize_block_fp8_dispatch_and_opt_in(monkeypatch):
     monkeypatch.setattr(block_fp8_mod, "quantize_block_fp8_triton", spy_triton)
     monkeypatch.setattr(block_fp8_mod, "can_use_triton_block_fp8", lambda weight, blk=BLOCK: True)
 
-    # Default off keeps eager path.
-    monkeypatch.delenv("HALO_FUSED_BLOCK_FP8_QUANT", raising=False)
+    # Explicit opt-out keeps eager path.
+    monkeypatch.setenv("HALO_FUSED_BLOCK_FP8_QUANT", "0")
     q_off, s_off = quantize_block_fp8(w)
     assert torch.equal(q_off.view(torch.uint8), ref_q.view(torch.uint8))
     assert torch.equal(s_off, ref_s)
     assert calls == []
 
-    # Opt-in on routes qualifying weights to quantize_block_fp8_triton.
-    monkeypatch.setenv("HALO_FUSED_BLOCK_FP8_QUANT", "1")
+    # Default on routes qualifying weights to quantize_block_fp8_triton.
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
+    monkeypatch.delenv("HALO_FUSED_BLOCK_FP8_QUANT", raising=False)
     q_on, s_on = quantize_block_fp8(w)
     assert torch.equal(q_on.view(torch.uint8), ref_q.view(torch.uint8))
     assert torch.equal(s_on, ref_s)

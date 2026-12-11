@@ -13,12 +13,12 @@ import triton
 import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
-from halo.env import env_flag
+from halo.kernels.fused_profile import fused_kernel_enabled
 
 logger = logging.getLogger(__name__)
 
-# ``HALO_FUSED_GLU=0`` runs every combine eagerly on CUDA too, for a GPU where a GLU kernel fails to build.
-_FUSED_GLU_ENABLED = env_flag("HALO_FUSED_GLU", True)
+# ``HALO_FUSED_GLU=0`` (or ``HALO_FUSED_ALL_PROMOTED=0``) runs every combine eagerly on CUDA too.
+_FUSED_GLU_ENABLED = fused_kernel_enabled("HALO_FUSED_GLU", True)
 
 _SILU = 0
 _GELU_TANH = 1

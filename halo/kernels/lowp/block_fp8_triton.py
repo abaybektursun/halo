@@ -1,5 +1,5 @@
 """Fused Triton kernel for DeepSeek-style 128x128 block FP8 (float8_e4m3fn) weight quantization
-with exact power-of-two scales, gated behind ``HALO_FUSED_BLOCK_FP8_QUANT=1``."""
+with exact power-of-two scales, default-on via ``HALO_FUSED_BLOCK_FP8_QUANT``."""
 
 from __future__ import annotations
 
@@ -21,8 +21,8 @@ _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 
 def fused_block_fp8_quant_enabled() -> bool:
-    """Return whether the fused Triton block-FP8 weight quantizer is enabled (opt-in)."""
-    return fused_kernel_enabled("HALO_FUSED_BLOCK_FP8_QUANT", False)
+    """Return whether the fused Triton block-FP8 weight quantizer is enabled."""
+    return fused_kernel_enabled("HALO_FUSED_BLOCK_FP8_QUANT", True)
 
 
 def _pow2_ge(x: int) -> int:

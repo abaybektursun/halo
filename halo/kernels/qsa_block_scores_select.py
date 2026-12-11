@@ -1,6 +1,6 @@
 """Fused forward-only Triton kernel for Qwen Sparse Attention (QSA) indexer block
-scoring and top-k selection with tie detection, gated behind
-``HALO_FUSED_QSA_BLOCK_SCORES=1``."""
+scoring and top-k selection with tie detection, default-on via
+``HALO_FUSED_QSA_BLOCK_SCORES`` (set ``=0`` or ``HALO_FUSED_ALL_PROMOTED=0`` to opt out)."""
 
 from __future__ import annotations
 
@@ -25,8 +25,8 @@ _INT_DTYPES = (torch.int16, torch.int32, torch.int64)
 
 
 def fused_qsa_block_scores_enabled() -> bool:
-    """Return whether the fused Triton QSA block-scoring and selection kernel is enabled (opt-in)."""
-    return fused_kernel_enabled("HALO_FUSED_QSA_BLOCK_SCORES", False)
+    """Return whether the fused Triton QSA block-scoring and selection kernel is enabled."""
+    return fused_kernel_enabled("HALO_FUSED_QSA_BLOCK_SCORES", True)
 
 
 def _next_pow2(x: int) -> int:

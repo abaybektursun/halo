@@ -1,0 +1,239 @@
+#!/usr/bin/env python
+"""CPU tests for the automatic RSI kernel-promotion gate helper and Theseus fused Forward-KL wiring."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import torch
+
+from halo.environments.tasks.kernelforge.theseus_spec_decode import forward_kl_mixture_loss
+from halo.kernels.distillation_divergences import fused_forward_kl_vocab_sum
+from scripts.environments.preparation.bench_candidate_kernel_promotions import (
+    DEFAULT_MIN_SPEEDUP_VS_PROD,
+    build_rsi_promotion_state_delta,
+    code_has_backward_support,
+    evaluate_promotion_gate,
+    main,
+    scan_artifact_for_promotions,
+)
+
+_VALID_FB_CODE = """
+import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+@triton.jit
+def _k(x_ptr):
+    pass
+
+class _Fn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        return x
+
+    @staticmethod
+    def backward(ctx, g):
+        return g
+
+class ModelNew(nn.Module):
+    def forward(self, x):
+        return _Fn.apply(x)
+"""
+
+_FWD_ONLY_CODE = """
+import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+@triton.jit
+def _k(x_ptr):
+    pass
+
+class ModelNew(nn.Module):
+    def forward(self, x):
+        return x
+"""
+
+
+def test_code_has_backward_support_distinguishes_fb_vs_fwd_only() -> None:
+    assert code_has_backward_support(_VALID_FB_CODE) is True
+    assert code_has_backward_support(_FWD_ONLY_CODE) is False
+    assert code_has_backward_support("def broken(:") is False
+
+
+def test_evaluate_promotion_gate_enforces_speedup_and_fb_parity() -> None:
+    # 1. Passing F+B candidate >= 1.10x over prod -> PROMOTE.
+    dec_ok = evaluate_promotion_gate(
+        target_id="divergences_reverse_kl",
+        candidate_id="cand_rkl_14838",
+        source_path="tandem.jsonl",
+        code=_VALID_FB_CODE,
+        parity_passed=True,
+        speedup_vs_compile=1.433,
+        cand_median_ms=0.3042,
+        prod_baseline={"prod_halo_ms": 0.4049},
+        min_speedup_vs_prod=DEFAULT_MIN_SPEEDUP_VS_PROD,
+    )
+    assert dec_ok.eligible is True
+    assert dec_ok.reason == "PROMOTE"
+    assert dec_ok.speedup_vs_prod == pytest.approx(1.331, abs=1e-3)
+
+    # 2. Forward-only candidate on an F+B target -> REJECT_NO_BACKWARD_PASS.
+    dec_fwd = evaluate_promotion_gate(
+        target_id="muse_spark_residual_gate",
+        candidate_id="cand_18403",
+        source_path="audit.json",
+        code=_FWD_ONLY_CODE,
+        parity_passed=True,
+        speedup_vs_prod=1.799,
+        speedup_vs_compile=1.772,
+    )
+    assert dec_fwd.eligible is False
+    assert dec_fwd.reason == "REJECT_NO_BACKWARD_PASS"
+
+    # 3. Passing F+B candidate below 1.10x threshold -> REJECT_BELOW_MIN_SPEEDUP.
+    dec_slow = evaluate_promotion_gate(
+        target_id="ep_group_limited_topk",
+        candidate_id="cand_marginal",
+        source_path="tandem.jsonl",
+        code=_VALID_FB_CODE,
+        parity_passed=True,
+        speedup_vs_prod=1.04,
+        speedup_vs_compile=1.60,
+    )
+    assert dec_slow.eligible is False
+    assert dec_slow.reason.startswith("REJECT_BELOW_MIN_SPEEDUP")
+
+
+def test_scan_jsonl_and_audit_json_emit_ready_state_delta(tmp_path: Path) -> None:
+    jsonl_path = tmp_path / "tandem_annotated.jsonl"
+    rows = [
+        {
+            "target_id": "divergences_reverse_kl",
+            "candidate_id": "rkl_win",
+            "candidate_code": _VALID_FB_CODE,
+            "passed_parity": True,
+            "speedup_vs_compile": 1.433,
+            "cand_median_ms": 0.3042,
+        },
+        {
+            "target_id": "ep_group_limited_topk",
+            "candidate_id": "ep_win",
+            "candidate_code": _VALID_FB_CODE,
+            "passed_parity": True,
+            "speedup_vs_compile": 1.8148,
+            "cand_median_ms": 0.2640,
+        },
+        {
+            "target_id": "muse_spark_residual_gate",
+            "candidate_id": "muse_fwd_only",
+            "candidate_code": _FWD_ONLY_CODE,
+            "passed_parity": True,
+            "speedup_vs_compile": 1.772,
+            "cand_median_ms": 0.0382,
+        },
+    ]
+    jsonl_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    baselines_path = tmp_path / "prod_baselines.json"
+    baselines_path.write_text(
+        json.dumps(
+            {
+                "divergences_reverse_kl": {"prod_halo_ms": 0.4049},
+                "ep_group_limited_topk": {"prod_halo_ms": 0.3077},
+                "muse_spark_residual_gate": {"prod_halo_ms": 0.0687},
+            }
+        ),
+        encoding="utf-8",
+    )
+    delta_out = tmp_path / "state_delta.json"
+
+    rc = main(
+        [
+            "--scan-artifact",
+            str(jsonl_path),
+            "--prod-baselines-json",
+            str(baselines_path),
+            "--min-speedup-vs-prod",
+            "1.10",
+            "--emit-state-delta-json",
+            str(delta_out),
+        ]
+    )
+    assert rc == 0
+    delta = json.loads(delta_out.read_text(encoding="utf-8"))
+    assert delta["schema_version"] == "rsi.kernel_promotion_gate.v1"
+    assert delta["promoted_count"] == 2
+    assert delta["rejected_count"] == 1
+    assert {d["target_id"] for d in delta["promoted_candidates"]} == {
+        "divergences_reverse_kl",
+        "ep_group_limited_topk",
+    }
+    assert delta["rejected_candidates"][0]["target_id"] == "muse_spark_residual_gate"
+    assert delta["gates_update"][0]["id"] == "G-KERNELS"
+    assert delta["standing_rules_update"][0]["id"] == "R02"
+
+    # Also verify audit-JSON schema directly.
+    audit_path = tmp_path / "e2e_audit.json"
+    audit_path.write_text(
+        json.dumps(
+            {
+                "candidate_kernel_audits": {
+                    "divergences_reverse_kl": {
+                        "candidate_file": "cand_rkl.py",
+                        "parity": {
+                            "bf16": {"cand_vs_ref_fwd": {"max_abs": 3.5e-6, "all_finite": True}},
+                            "fp32": {"cand_vs_ref_fwd": {"max_abs": 3.5e-6, "all_finite": True}},
+                        },
+                        "speed_ms_fb_canonical": {"cand_vs_prod_x": 1.3313, "cand_vs_compile_x": 1.433},
+                    },
+                    "muse_spark_residual_gate": {
+                        "candidate_file": "cand_18403.py",
+                        "parity": {
+                            "bf16": {
+                                "cand_vs_ref_fwd": {"max_abs": float("nan"), "all_finite": False},
+                                "cand_supports_backward": False,
+                            }
+                        },
+                        "speed_ms_bf16": {"fwd_plus_bwd": {"cand_18403_ms": None}},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    audit_decisions = scan_artifact_for_promotions(audit_path)
+    delta2 = build_rsi_promotion_state_delta(audit_decisions, op_id="op_test", commit_sha="abc12345")
+    assert delta2["promoted_count"] == 1
+    assert delta2["rejected_count"] == 1
+    assert delta2["commit_sha"] == "abc12345"
+    assert delta2["ops_update"][0]["id"] == "op_test"
+
+
+def test_theseus_forward_kl_mixture_loss_matches_fused_scaling() -> None:
+    torch.manual_seed(17)
+    s = torch.randn(2, 6, 37, dtype=torch.float32, requires_grad=True)
+    t = torch.randn(2, 6, 37, dtype=torch.float32)
+
+    loss_eager, stats = forward_kl_mixture_loss(s, t, w_t10=0.4, w_t07=0.6)
+    (g_eager,) = torch.autograd.grad(loss_eager, s)
+
+    s2 = s.detach().clone().requires_grad_(True)
+    kl_10 = fused_forward_kl_vocab_sum(s2.reshape(-1, 37), t.reshape(-1, 37), temperature=1.0).mean()
+    kl_07 = (fused_forward_kl_vocab_sum(s2.reshape(-1, 37), t.reshape(-1, 37), temperature=0.7) / (0.7 * 0.7)).mean()
+    loss_fused = 0.4 * kl_10 + 0.6 * kl_07
+    (g_fused,) = torch.autograd.grad(loss_fused, s2)
+
+    torch.testing.assert_close(loss_fused, loss_eager, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(g_fused, g_eager, rtol=1e-5, atol=1e-6)
+    assert stats["kl_t10"] == pytest.approx(float(kl_10.item()), rel=1e-5, abs=1e-6)
+    assert stats["kl_t07"] == pytest.approx(float(kl_07.item()), rel=1e-5, abs=1e-6)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

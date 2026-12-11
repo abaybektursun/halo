@@ -35,13 +35,17 @@ def test_cpu_fallback_matches_eager(norm_topk_prob, use_bias):
     assert torch.allclose(got_w, ref_w, atol=1e-6, rtol=1e-6)
 
 
-def test_opt_in_env_flag_defaults_off(monkeypatch):
+def test_env_flag_defaults_on_and_opt_out(monkeypatch):
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
     monkeypatch.delenv("HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", raising=False)
-    assert fused_cohere2_topk_sigmoid_router_enabled() is False
-    monkeypatch.setenv("HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", "1")
     assert fused_cohere2_topk_sigmoid_router_enabled() is True
     monkeypatch.setenv("HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", "0")
     assert fused_cohere2_topk_sigmoid_router_enabled() is False
+    monkeypatch.delenv("HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", raising=False)
+    monkeypatch.setenv("HALO_FUSED_ALL_PROMOTED", "0")
+    assert fused_cohere2_topk_sigmoid_router_enabled() is False
+    monkeypatch.setenv("HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", "1")
+    assert fused_cohere2_topk_sigmoid_router_enabled() is True
 
 
 def test_empty_and_guard_checks():
@@ -107,14 +111,15 @@ def test_ep_cohere2_dispatch_and_opt_in(monkeypatch):
 
     monkeypatch.setattr(cohere2_mod, "fused_cohere2_topk_sigmoid_router", spy_fused)
 
-    # Default off keeps eager path.
-    monkeypatch.delenv("HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", raising=False)
+    # Explicit opt-out keeps eager path.
+    monkeypatch.setenv("HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", "0")
     off_idx, off_w = layer.route_tokens_to_experts(logits)
     assert torch.equal(off_idx, ref_idx) and torch.allclose(off_w, ref_w)
     assert calls == []
 
-    # Opt-in on routes CUDA sigmoid logits (norm_topk_prob=True, fp32) to fused kernel.
-    monkeypatch.setenv("HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", "1")
+    # Default on routes CUDA sigmoid logits (norm_topk_prob=True, fp32) to fused kernel.
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
+    monkeypatch.delenv("HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", raising=False)
     on_idx, on_w = layer.route_tokens_to_experts(_FakeCudaTensor(logits))
     assert torch.equal(on_idx, ref_idx) and torch.allclose(on_w, ref_w)
     assert calls == [(True, {"top_k": 4, "norm_topk_prob": True, "eps": 0.0})]

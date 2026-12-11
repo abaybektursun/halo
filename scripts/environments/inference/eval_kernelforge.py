@@ -59,6 +59,7 @@ from halo.environments.tasks.kernelforge.trajectory_dataset import (
 )
 from halo.environments.tasks.kernelforge.zygote_verifier import format_zygote_repair_diag
 from halo.inference.openai_client import build_openai_client, chat_completion
+from halo.kernels.fused_profile import fused_profile_status
 from halo.log import configure_cli_logging
 from scripts.cli_arguments import add_openai_endpoint_args
 from scripts.environments.inference.fast_inkling2_decode import FAST_DECODE_MODES
@@ -1943,6 +1944,14 @@ def main() -> None:
     hf_model_obj = None
     hf_tokenizer = None
     model_load_s = 0.0
+    active_fused_profile = fused_profile_status()
+    logger.info(
+        "[KernelForge Eval] Active promoted fused kernels (%d/%d, fast_decode=%s): %s",
+        sum(active_fused_profile.values()),
+        len(active_fused_profile),
+        args.fast_decode,
+        json.dumps(active_fused_profile),
+    )
     try:
         if args.predictions_jsonl or args.mode == "offline":
             preds = {
@@ -1956,6 +1965,8 @@ def main() -> None:
             payload: dict[str, Any] = {
                 "target_arch": arch,
                 "mode": "offline_predictions",
+                "fast_decode": args.fast_decode,
+                "fused_profile_status": active_fused_profile,
                 "allow_tf32": bool(args.allow_tf32),
                 "allow_hybrid_cublas_triton": bool(args.allow_hybrid_cublas_triton),
                 "loop_cd_alpha": loop_cd_alpha,
@@ -2059,6 +2070,8 @@ def main() -> None:
             payload: dict[str, Any] = {
                 "target_arch": arch,
                 "mode": args.mode,
+                "fast_decode": args.fast_decode,
+                "fused_profile_status": active_fused_profile,
                 "allow_tf32": bool(args.allow_tf32),
                 "allow_hybrid_cublas_triton": bool(args.allow_hybrid_cublas_triton),
                 "loop_cd_alpha": loop_cd_alpha,

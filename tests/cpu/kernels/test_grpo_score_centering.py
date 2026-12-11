@@ -51,13 +51,17 @@ def test_cpu_fallback_matches_centered_logps():
     assert torch.allclose(w, ref_m.weight, atol=1e-6, rtol=1e-6)
 
 
-def test_opt_in_env_flag_defaults_off(monkeypatch):
+def test_env_flag_defaults_on_and_opt_out(monkeypatch):
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
     monkeypatch.delenv("HALO_FUSED_GRPO_SCORE_CENTERING", raising=False)
-    assert fused_grpo_score_centering_enabled() is False
-    monkeypatch.setenv("HALO_FUSED_GRPO_SCORE_CENTERING", "1")
     assert fused_grpo_score_centering_enabled() is True
     monkeypatch.setenv("HALO_FUSED_GRPO_SCORE_CENTERING", "0")
     assert fused_grpo_score_centering_enabled() is False
+    monkeypatch.delenv("HALO_FUSED_GRPO_SCORE_CENTERING", raising=False)
+    monkeypatch.setenv("HALO_FUSED_ALL_PROMOTED", "0")
+    assert fused_grpo_score_centering_enabled() is False
+    monkeypatch.setenv("HALO_FUSED_GRPO_SCORE_CENTERING", "1")
+    assert fused_grpo_score_centering_enabled() is True
 
 
 def test_invalid_tis_clip_raises_and_cpu_guard_false():
@@ -91,15 +95,16 @@ def test_centered_logps_dispatch_and_opt_in(monkeypatch):
 
     monkeypatch.setattr(sc_mod, "fused_grpo_score_centering_tis", spy_fused)
 
-    # Default off keeps eager path.
-    monkeypatch.delenv("HALO_FUSED_GRPO_SCORE_CENTERING", raising=False)
+    # Explicit opt-out keeps eager path.
+    monkeypatch.setenv("HALO_FUSED_GRPO_SCORE_CENTERING", "0")
     x_off, _ = centered_logps(
         lp_y, lp_head, q_y, q_head, head_mask, active, weights="tis", tis_clip=2.0, mis_low=0.5, mis_high=2.0
     )
     assert torch.allclose(x_off, ref_x) and calls == []
 
-    # Opt-in on dispatches CUDA TIS calls through fused_grpo_score_centering_tis.
-    monkeypatch.setenv("HALO_FUSED_GRPO_SCORE_CENTERING", "1")
+    # Default on dispatches CUDA TIS calls through fused_grpo_score_centering_tis.
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
+    monkeypatch.delenv("HALO_FUSED_GRPO_SCORE_CENTERING", raising=False)
     x_on, m_on = centered_logps(
         _FakeCudaProxy(lp_y),
         lp_head,

@@ -1,5 +1,5 @@
 """Fused Triton kernel for Cohere2 MoE top-k-then-sigmoid routing (forward + analytical backward),
-gated behind ``HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER=1``."""
+default-on via ``HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER`` (set ``=0`` or ``HALO_FUSED_ALL_PROMOTED=0`` to opt out)."""
 
 from __future__ import annotations
 
@@ -25,8 +25,8 @@ _MAX_EXPERTS = 512
 
 
 def fused_cohere2_topk_sigmoid_router_enabled() -> bool:
-    """Return whether the fused Triton Cohere2 top-k sigmoid router kernel is enabled (opt-in)."""
-    return fused_kernel_enabled("HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", False)
+    """Return whether the fused Triton Cohere2 top-k sigmoid router kernel is enabled."""
+    return fused_kernel_enabled("HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", True)
 
 
 def _next_pow2(n: int) -> int:

@@ -36,13 +36,17 @@ def test_cpu_fallback_parity_with_select_tile(blocks, block_topk, dtype):
     assert torch.equal(got_tied, ref_tied)
 
 
-def test_opt_in_env_flag_defaults_off(monkeypatch):
+def test_env_flag_defaults_on_and_opt_out(monkeypatch):
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
     monkeypatch.delenv("HALO_FUSED_QSA_BLOCK_SCORES", raising=False)
-    assert fused_qsa_block_scores_enabled() is False
-    monkeypatch.setenv("HALO_FUSED_QSA_BLOCK_SCORES", "1")
     assert fused_qsa_block_scores_enabled() is True
     monkeypatch.setenv("HALO_FUSED_QSA_BLOCK_SCORES", "0")
     assert fused_qsa_block_scores_enabled() is False
+    monkeypatch.delenv("HALO_FUSED_QSA_BLOCK_SCORES", raising=False)
+    monkeypatch.setenv("HALO_FUSED_ALL_PROMOTED", "0")
+    assert fused_qsa_block_scores_enabled() is False
+    monkeypatch.setenv("HALO_FUSED_QSA_BLOCK_SCORES", "1")
+    assert fused_qsa_block_scores_enabled() is True
 
 
 def test_empty_queries_and_requires_grad_guard():
@@ -76,15 +80,16 @@ def test_select_tile_dispatch_and_opt_in(monkeypatch):
 
     monkeypatch.setattr(qsa_mod, "fused_qsa_block_scores_select", spy_fused)
 
-    # Default (opt-in off) stays eager.
-    monkeypatch.delenv("HALO_FUSED_QSA_BLOCK_SCORES", raising=False)
+    # Explicit opt-out stays eager.
+    monkeypatch.setenv("HALO_FUSED_QSA_BLOCK_SCORES", "0")
     sel_off, tied_off = _select_tile(queries, pooled, complete, blocks=16, block_topk=4)
     ref_sel, ref_tied = eager_qsa_block_scores_select(queries, pooled, complete, blocks=16, block_topk=4)
     assert torch.equal(sel_off, ref_sel) and torch.equal(tied_off, ref_tied)
     assert calls == []
 
-    # Opt-in on routes CUDA queries to fused_qsa_block_scores_select.
-    monkeypatch.setenv("HALO_FUSED_QSA_BLOCK_SCORES", "1")
+    # Default on routes CUDA queries to fused_qsa_block_scores_select.
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
+    monkeypatch.delenv("HALO_FUSED_QSA_BLOCK_SCORES", raising=False)
     sel_on, tied_on = _select_tile(q_cuda, pooled, complete, blocks=16, block_topk=4)
     assert torch.equal(sel_on, ref_sel) and torch.equal(tied_on, ref_tied)
     assert calls == [(16, 4)]

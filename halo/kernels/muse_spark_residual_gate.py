@@ -1,6 +1,6 @@
 """Fused Triton kernel for Muse Spark's fp32-mixed residual gate
-(``alpha * residual + beta * hidden_states``), gated behind
-``HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE=1``."""
+(``alpha * residual + beta * hidden_states``), default-on via
+``HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE`` (set ``=0`` or ``HALO_FUSED_ALL_PROMOTED=0`` to opt out)."""
 
 from __future__ import annotations
 
@@ -26,8 +26,8 @@ _FWD_ROWS = 16
 
 
 def fused_muse_spark_residual_gate_enabled() -> bool:
-    """Return whether the fused Triton Muse Spark residual gate kernel is enabled (opt-in)."""
-    return fused_kernel_enabled("HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE", False)
+    """Return whether the fused Triton Muse Spark residual gate kernel is enabled."""
+    return fused_kernel_enabled("HALO_FUSED_MUSE_SPARK_RESIDUAL_GATE", True)
 
 
 def eager_muse_spark_residual_gate(

@@ -38,11 +38,21 @@ import hashlib
 import json
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 import torch
+
+DEFAULT_MIN_SPEEDUP_VS_PROD = 1.10
+FORWARD_ONLY_PROMOTION_TARGETS: frozenset[str] = frozenset(
+    {
+        "qsa_block_scores_select",
+        "block_fp8_quant",
+        "lowp_block_fp8_quant",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -77,6 +87,22 @@ class CandidateValidationResult:
     compile_median_ms: float | None
     speedup_vs_compile: float | None
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class PromotionGateDecision:
+    """Automatic RSI promotion-gate verdict for one candidate kernel."""
+
+    target_id: str
+    candidate_id: str
+    source_path: str
+    code_sha256: str
+    eligible: bool
+    reason: str
+    speedup_vs_prod: float | None
+    speedup_vs_compile: float | None
+    parity_passed: bool
+    supports_backward: bool
 
 
 def parse_candidate_arg(raw: str) -> tuple[str, Path, str | None]:
@@ -188,6 +214,300 @@ def static_audit_candidate(spec: CandidateKernelSpec) -> tuple[bool, bool, bool,
     return True, has_model_new, has_triton_jit, None
 
 
+def code_has_backward_support(code: str) -> bool:
+    """Return True when candidate source defines a custom autograd backward or differentiable op hook."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    has_bwd_method = any(isinstance(node, ast.FunctionDef) and node.name == "backward" for node in ast.walk(tree))
+    if has_bwd_method and ("autograd.Function" in code or "Function" in code):
+        return True
+    return "register_autograd" in code
+
+
+def _compute_speedup_vs_prod(
+    *,
+    explicit_vs_prod: float | None,
+    cand_ms: float | None,
+    speedup_vs_compile: float | None,
+    baseline_entry: float | dict[str, Any] | None,
+) -> float | None:
+    if explicit_vs_prod is not None and explicit_vs_prod > 0.0:
+        return round(float(explicit_vs_prod), 4)
+    if isinstance(baseline_entry, (int, float)) and baseline_entry > 0.0 and cand_ms and cand_ms > 0.0:
+        return round(float(baseline_entry) / float(cand_ms), 4)
+    if isinstance(baseline_entry, dict):
+        prod_ms = baseline_entry.get("prod_halo_ms") or baseline_entry.get("prod_median_ms")
+        if prod_ms and cand_ms and float(prod_ms) > 0.0 and float(cand_ms) > 0.0:
+            return round(float(prod_ms) / float(cand_ms), 4)
+        prod_vs_comp = baseline_entry.get("prod_vs_compile_x") or baseline_entry.get("prod_speedup_vs_compile")
+        if prod_vs_comp and speedup_vs_compile and float(prod_vs_comp) > 0.0:
+            return round(float(speedup_vs_compile) / float(prod_vs_comp), 4)
+    return None
+
+
+def evaluate_promotion_gate(
+    *,
+    target_id: str,
+    candidate_id: str,
+    source_path: str,
+    code: str | None = None,
+    parity_passed: bool = False,
+    supports_backward: bool | None = None,
+    speedup_vs_prod: float | None = None,
+    speedup_vs_compile: float | None = None,
+    cand_median_ms: float | None = None,
+    prod_baseline: float | dict[str, Any] | None = None,
+    min_speedup_vs_prod: float = DEFAULT_MIN_SPEEDUP_VS_PROD,
+    forward_only_targets: frozenset[str] = FORWARD_ONLY_PROMOTION_TARGETS,
+) -> PromotionGateDecision:
+    """Apply the RSI kernel promotion gate (>= ``min_speedup_vs_prod`` over prod with full F+B parity)."""
+    code_sha = hashlib.sha256(code.encode("utf-8")).hexdigest() if code else ""
+    ast_ok = True
+    if code is not None and code.strip():
+        ast_ok, has_model_new, has_triton_jit, _ = static_audit_candidate(
+            CandidateKernelSpec(
+                target_id=target_id,
+                source_path=source_path,
+                selector=None,
+                candidate_id=candidate_id,
+                reported_speedup=speedup_vs_compile,
+                code=code,
+                code_sha256=code_sha,
+            )
+        )
+        ast_ok = bool(ast_ok and has_model_new and has_triton_jit)
+
+    bwd_ok = (
+        bool(supports_backward)
+        if supports_backward is not None
+        else (code_has_backward_support(code) if code is not None else False)
+    )
+    eff_vs_prod = _compute_speedup_vs_prod(
+        explicit_vs_prod=speedup_vs_prod,
+        cand_ms=cand_median_ms,
+        speedup_vs_compile=speedup_vs_compile,
+        baseline_entry=prod_baseline,
+    )
+    needs_bwd = target_id not in forward_only_targets
+
+    if not ast_ok:
+        eligible, reason = False, "REJECT_AST_OR_TRITON_INVALID"
+    elif not parity_passed:
+        eligible, reason = False, "REJECT_PARITY_FAILED"
+    elif needs_bwd and not bwd_ok:
+        eligible, reason = False, "REJECT_NO_BACKWARD_PASS"
+    elif eff_vs_prod is None:
+        eligible, reason = False, "REJECT_MISSING_PROD_BASELINE"
+    elif eff_vs_prod < float(min_speedup_vs_prod):
+        eligible, reason = False, f"REJECT_BELOW_MIN_SPEEDUP({eff_vs_prod:.4f}x<{min_speedup_vs_prod:.2f}x)"
+    else:
+        eligible, reason = True, "PROMOTE"
+
+    return PromotionGateDecision(
+        target_id=target_id,
+        candidate_id=candidate_id,
+        source_path=source_path,
+        code_sha256=code_sha,
+        eligible=eligible,
+        reason=reason,
+        speedup_vs_prod=eff_vs_prod,
+        speedup_vs_compile=round(float(speedup_vs_compile), 4) if speedup_vs_compile is not None else None,
+        parity_passed=bool(parity_passed),
+        supports_backward=bool(bwd_ok),
+    )
+
+
+def scan_artifact_for_promotions(
+    artifact_path: Path,
+    *,
+    prod_baselines: dict[str, float | dict[str, Any]] | None = None,
+    min_speedup_vs_prod: float = DEFAULT_MIN_SPEEDUP_VS_PROD,
+    forward_only_targets: frozenset[str] = FORWARD_ONLY_PROMOTION_TARGETS,
+) -> list[PromotionGateDecision]:
+    """Scan a KernelForge/Tandem JSONL or verification JSON artifact and evaluate promotion gates per target."""
+    if not artifact_path.is_file():
+        raise FileNotFoundError(f"Artifact not found: {artifact_path}")
+    baselines = prod_baselines or {}
+    suffix = artifact_path.suffix.lower()
+    decisions: list[PromotionGateDecision] = []
+
+    if suffix == ".jsonl":
+        best_by_target: dict[str, dict[str, Any]] = {}
+        for line in artifact_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            tid = str(row.get("target_id") or row.get("problem_id") or "").strip()
+            if not tid:
+                continue
+            sp = float(row.get("speedup_vs_compile") or row.get("speedup") or 0.0)
+            passed = bool(row.get("passed_parity", row.get("correctness_passed", False)))
+            prev = best_by_target.get(tid)
+            prev_passed = bool(prev.get("passed_parity", prev.get("correctness_passed", False))) if prev else False
+            prev_sp = float(prev.get("speedup_vs_compile") or prev.get("speedup") or -1.0) if prev else -1.0
+            if prev is None or (passed and not prev_passed) or (passed == prev_passed and sp > prev_sp):
+                best_by_target[tid] = row
+
+        for tid in sorted(best_by_target):
+            row = best_by_target[tid]
+            code = str(row.get("candidate_code") or row.get("code") or "") or None
+            cid = str(row.get("candidate_id") or f"{tid}_best")
+            passed = bool(row.get("passed_parity", row.get("correctness_passed", False)))
+            bwd_flag = row.get("supports_backward")
+            cand_ms_raw = row.get("cand_median_ms") or (row.get("candidate_timing") or {}).get("median_ms")
+            cand_ms = float(cand_ms_raw) if cand_ms_raw else None
+            sp_comp_raw = row.get("speedup_vs_compile") or row.get("speedup")
+            sp_comp = float(sp_comp_raw) if sp_comp_raw is not None else None
+            sp_prod_raw = row.get("speedup_vs_prod") or row.get("cand_vs_prod_x")
+            sp_prod = float(sp_prod_raw) if sp_prod_raw is not None else None
+            decisions.append(
+                evaluate_promotion_gate(
+                    target_id=tid,
+                    candidate_id=cid,
+                    source_path=str(artifact_path),
+                    code=code,
+                    parity_passed=passed,
+                    supports_backward=(bool(bwd_flag) if bwd_flag is not None else None),
+                    speedup_vs_prod=sp_prod,
+                    speedup_vs_compile=sp_comp,
+                    cand_median_ms=cand_ms,
+                    prod_baseline=baselines.get(tid),
+                    min_speedup_vs_prod=min_speedup_vs_prod,
+                    forward_only_targets=forward_only_targets,
+                )
+            )
+    elif suffix == ".json":
+        payload = json.loads(artifact_path.read_text(encoding="utf-8"))
+        audits = payload.get("candidate_kernel_audits") if isinstance(payload, dict) else None
+        if isinstance(audits, dict):
+            for tid, entry in sorted(audits.items()):
+                if not isinstance(entry, dict):
+                    continue
+                parity_map = entry.get("parity") or {}
+                bf16_p = parity_map.get("bf16") or {}
+                fp32_p = parity_map.get("fp32") or {}
+                # Check all_finite + no explicit backward failure + idx set match if present.
+                finite_checks = [
+                    sub.get("all_finite", True)
+                    for d in (bf16_p, fp32_p)
+                    for k, sub in d.items()
+                    if k.startswith("cand_vs_ref") and isinstance(sub, dict)
+                ]
+                idx_checks = [
+                    float(d.get("cand_vs_ref_idx_set_match_rate", 1.0)) >= 0.9999
+                    for d in (bf16_p, fp32_p)
+                    if "cand_vs_ref_idx_set_match_rate" in d
+                ]
+                fwd_abs_ok = all(
+                    float(sub.get("max_abs", 0.0)) < 1e-2
+                    for d in (bf16_p, fp32_p)
+                    for k, sub in d.items()
+                    if k in ("cand_vs_ref_fwd", "cand_vs_ref_weights_fwd_sorted") and isinstance(sub, dict)
+                )
+                bwd_supported = (bf16_p.get("cand_supports_backward", True) is not False) and (
+                    fp32_p.get("cand_supports_backward", True) is not False
+                )
+                parity_ok = bool(all(finite_checks) and all(idx_checks) and fwd_abs_ok)
+                fb_speed = (
+                    entry.get("speed_ms_fb_canonical") or (entry.get("speed_ms_bf16") or {}).get("fwd_plus_bwd") or {}
+                )
+                sp_prod = fb_speed.get("cand_vs_prod_x")
+                sp_comp = fb_speed.get("cand_vs_compile_x")
+                decisions.append(
+                    evaluate_promotion_gate(
+                        target_id=tid,
+                        candidate_id=str(entry.get("candidate_file") or tid),
+                        source_path=str(artifact_path),
+                        code=None,
+                        parity_passed=parity_ok,
+                        supports_backward=bwd_supported,
+                        speedup_vs_prod=float(sp_prod) if sp_prod is not None else None,
+                        speedup_vs_compile=float(sp_comp) if sp_comp is not None else None,
+                        prod_baseline=baselines.get(tid),
+                        min_speedup_vs_prod=min_speedup_vs_prod,
+                        forward_only_targets=forward_only_targets,
+                    )
+                )
+    else:
+        raise ValueError(f"Unsupported artifact extension {suffix!r} for {artifact_path}")
+    return decisions
+
+
+def build_rsi_promotion_state_delta(
+    decisions: Sequence[PromotionGateDecision],
+    *,
+    commit_sha: str | None = None,
+    op_id: str | None = None,
+    receipt_path: str | None = None,
+    min_speedup_vs_prod: float = DEFAULT_MIN_SPEEDUP_VS_PROD,
+) -> dict[str, Any]:
+    """Emit a ``STATE_DELTA`` JSON payload ready for ``rsi_state/rsi.py ingest``."""
+    promoted = [asdict(d) for d in decisions if d.eligible]
+    rejected = [asdict(d) for d in decisions if not d.eligible]
+    summary_parts = [
+        f"{d['target_id']}={d['speedup_vs_prod']:.4f}x_vs_prod({d['speedup_vs_compile']}x_vs_compile)"
+        for d in promoted
+        if d.get("speedup_vs_prod") is not None
+    ]
+    delta: dict[str, Any] = {
+        "schema_version": "rsi.kernel_promotion_gate.v1",
+        "min_speedup_vs_prod": float(min_speedup_vs_prod),
+        "promoted_count": len(promoted),
+        "rejected_count": len(rejected),
+        "promoted_candidates": promoted,
+        "rejected_candidates": rejected,
+        "assets_update": {
+            "last_kernel_promotion_gate": {
+                "min_speedup_vs_prod": float(min_speedup_vs_prod),
+                "promoted": promoted,
+                "rejected": rejected,
+                "receipt": receipt_path,
+            }
+        },
+        "gates_update": (
+            [
+                {
+                    "id": "G-KERNELS",
+                    "status": "READY_TO_BAKE",
+                    "unblock": (
+                        f"Promote {len(promoted)} verified F+B kernel(s) (>={min_speedup_vs_prod:.2f}x vs prod): "
+                        + (", ".join(summary_parts) or "see promoted_candidates")
+                    ),
+                    **({"receipt": receipt_path} if receipt_path else {}),
+                }
+            ]
+            if promoted
+            else []
+        ),
+        "standing_rules_update": [
+            {
+                "id": "R02",
+                "status": "OK" if not promoted else "WARN",
+                "note": (
+                    f"Promotion gate scanned {len(decisions)} target(s): "
+                    f"{len(promoted)} eligible (>={min_speedup_vs_prod:.2f}x vs prod, F+B parity), "
+                    f"{len(rejected)} rejected"
+                ),
+            }
+        ],
+    }
+    if commit_sha:
+        delta["commit_sha"] = commit_sha
+    if op_id:
+        delta["ops_update"] = [
+            {
+                "id": op_id,
+                "status": "DONE",
+                "vm_clean": True,
+                "caveats_triaged": True,
+                "receipt": receipt_path or "",
+            }
+        ]
+    return delta
+
+
 def validate_candidate(
     spec: CandidateKernelSpec,
     *,
@@ -295,6 +615,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=[],
         help="Repeatable candidate spec in the form target_id=/path/to/file[:candidate_id].",
     )
+    parser.add_argument(
+        "--scan-artifact",
+        action="append",
+        default=[],
+        type=Path,
+        help="Repeatable KernelForge/Tandem JSONL or audit JSON path to run the automatic RSI promotion gate on.",
+    )
+    parser.add_argument(
+        "--prod-baselines-json",
+        type=Path,
+        default=None,
+        help="Optional JSON mapping target_id -> prod_median_ms or {prod_halo_ms, prod_vs_compile_x}.",
+    )
+    parser.add_argument(
+        "--min-speedup-vs-prod",
+        type=float,
+        default=DEFAULT_MIN_SPEEDUP_VS_PROD,
+        help=f"Minimum F+B speedup over current prod kernel to flag for promotion (default: {DEFAULT_MIN_SPEEDUP_VS_PROD}).",
+    )
+    parser.add_argument(
+        "--emit-state-delta-json",
+        type=Path,
+        default=None,
+        help="Optional destination for a ready-to-ingest rsi_state/rsi.py ingest STATE_DELTA JSON block.",
+    )
     parser.add_argument("--dry-run-cpu", action="store_true", help="Run CPU extraction + static AST audit only.")
     parser.add_argument("--allow-tf32", action="store_true", help="Allow TF32 during CUDA verification/benchmarking.")
     parser.add_argument("--warmup-iters", type=int, default=10)
@@ -305,10 +650,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    if not args.candidate:
-        raise SystemExit("Provide at least one --candidate target_id=path[:selector] argument.")
+    if not args.candidate and not args.scan_artifact:
+        raise SystemExit("Provide at least one --candidate target_id=path[:selector] or --scan-artifact path.")
     t0 = time.monotonic()
+    prod_baselines: dict[str, Any] = {}
+    if args.prod_baselines_json is not None:
+        prod_baselines = json.loads(args.prod_baselines_json.read_text(encoding="utf-8"))
+
     results: list[dict[str, Any]] = []
+    gate_decisions: list[PromotionGateDecision] = []
     for raw in args.candidate:
         target_id, src_path, selector = parse_candidate_arg(raw)
         spec = load_candidate_code(target_id, src_path, selector)
@@ -320,6 +670,39 @@ def main(argv: list[str] | None = None) -> int:
             bench_iters=int(args.bench_iters),
         )
         results.append(asdict(res))
+        if res.gpu_benchmarked:
+            gate_decisions.append(
+                evaluate_promotion_gate(
+                    target_id=res.target_id,
+                    candidate_id=res.candidate_id,
+                    source_path=res.source_path,
+                    code=spec.code,
+                    parity_passed=bool(res.parity_passed),
+                    speedup_vs_compile=res.speedup_vs_compile,
+                    cand_median_ms=res.cand_median_ms,
+                    prod_baseline=prod_baselines.get(res.target_id),
+                    min_speedup_vs_prod=float(args.min_speedup_vs_prod),
+                )
+            )
+
+    for art_path in args.scan_artifact:
+        gate_decisions.extend(
+            scan_artifact_for_promotions(
+                art_path,
+                prod_baselines=prod_baselines,
+                min_speedup_vs_prod=float(args.min_speedup_vs_prod),
+            )
+        )
+
+    state_delta = (
+        build_rsi_promotion_state_delta(
+            gate_decisions,
+            receipt_path=str(args.output_json or (args.scan_artifact[0] if args.scan_artifact else "")),
+            min_speedup_vs_prod=float(args.min_speedup_vs_prod),
+        )
+        if gate_decisions
+        else None
+    )
 
     report = {
         "schema_version": "kernelforge.candidate_kernel_promotions.v1",
@@ -327,11 +710,16 @@ def main(argv: list[str] | None = None) -> int:
         "dry_run_cpu": bool(args.dry_run_cpu),
         "elapsed_s": round(time.monotonic() - t0, 3),
         "candidates": results,
+        "promotion_gate_decisions": [asdict(d) for d in gate_decisions],
+        **({"state_delta": state_delta} if state_delta is not None else {}),
     }
     text = json.dumps(report, indent=2)
     if args.output_json is not None:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
         args.output_json.write_text(text + "\n", encoding="utf-8")
+    if args.emit_state_delta_json is not None and state_delta is not None:
+        args.emit_state_delta_json.parent.mkdir(parents=True, exist_ok=True)
+        args.emit_state_delta_json.write_text(json.dumps(state_delta, indent=2) + "\n", encoding="utf-8")
     print(text)
     return 0 if all(r["ast_valid"] and (r["parity_passed"] is not False) for r in results) else 1
 

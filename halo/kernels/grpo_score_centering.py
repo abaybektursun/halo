@@ -1,5 +1,5 @@
 """Fused Triton kernel for GRPO TIS score centering (forward + analytical backward),
-gated behind ``HALO_FUSED_GRPO_SCORE_CENTERING=1``."""
+default-on via ``HALO_FUSED_GRPO_SCORE_CENTERING`` (set ``=0`` or ``HALO_FUSED_ALL_PROMOTED=0`` to opt out)."""
 
 from __future__ import annotations
 
@@ -26,8 +26,8 @@ _MAX_HEAD_K = 1024
 
 
 def fused_grpo_score_centering_enabled() -> bool:
-    """Return whether the fused Triton GRPO TIS score-centering kernel is enabled (opt-in)."""
-    return fused_kernel_enabled("HALO_FUSED_GRPO_SCORE_CENTERING", False)
+    """Return whether the fused Triton GRPO TIS score-centering kernel is enabled."""
+    return fused_kernel_enabled("HALO_FUSED_GRPO_SCORE_CENTERING", True)
 
 
 @lru_cache(maxsize=64)

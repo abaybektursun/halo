@@ -575,27 +575,19 @@ def test_fused_profile_registry_and_all_promoted_switch(monkeypatch: pytest.Monk
     assert len(FUSED_KERNEL_SPECS) >= 10
     assert len(PROMOTED_FUSED_KERNEL_FLAGS) == len(FUSED_KERNEL_SPECS)
     assert len(DEFAULT_ON_FUSED_KERNEL_FLAGS) + len(OPT_IN_FUSED_KERNEL_FLAGS) == len(FUSED_KERNEL_SPECS)
+    assert len(OPT_IN_FUSED_KERNEL_FLAGS) == 0
     assert get_fused_kernel_spec("HALO_FUSED_DISTILLATION_DIVERGENCES").default_on is True
-    assert get_fused_kernel_spec("HALO_FUSED_BLOCK_FP8_QUANT").default_on is False
+    assert get_fused_kernel_spec("HALO_FUSED_BLOCK_FP8_QUANT").default_on is True
+    assert get_fused_kernel_spec("HALO_FUSED_EP_GROUP_LIMITED_TOPK").default_on is True
+    assert get_fused_kernel_spec("HALO_FUSED_ELASTIC_GGLR_ROUTER").default_on is True
 
     for flag in (ALL_PROMOTED_ENV_VAR, *PROMOTED_FUSED_KERNEL_FLAGS):
         monkeypatch.delenv(flag, raising=False)
 
-    assert all_promoted_fused_kernels_enabled() is False
-    status_default = fused_profile_status()
-    assert all(status_default[f] is True for f in DEFAULT_ON_FUSED_KERNEL_FLAGS)
-    assert all(status_default[f] is False for f in OPT_IN_FUSED_KERNEL_FLAGS)
-    assert fused_muse_spark_residual_gate_enabled() is False
-    assert fused_qsa_block_scores_enabled() is False
-    assert fused_ep_group_limited_topk_enabled() is False
-    assert fused_grpo_score_centering_enabled() is False
-    assert fused_block_fp8_quant_enabled() is False
-    assert fused_cohere2_topk_sigmoid_router_enabled() is False
-
-    # HALO_FUSED_ALL_PROMOTED=1 flips all 6 opt-in kernels on, while explicit 0 overrides a single kernel!
-    monkeypatch.setenv(ALL_PROMOTED_ENV_VAR, "1")
+    # All H200-verified promoted kernels are default-on when unset.
     assert all_promoted_fused_kernels_enabled() is True
-    assert all(fused_profile_status().values())
+    status_default = fused_profile_status()
+    assert all(status_default[f] is True for f in PROMOTED_FUSED_KERNEL_FLAGS)
     assert fused_muse_spark_residual_gate_enabled() is True
     assert fused_qsa_block_scores_enabled() is True
     assert fused_ep_group_limited_topk_enabled() is True
@@ -603,18 +595,40 @@ def test_fused_profile_registry_and_all_promoted_switch(monkeypatch: pytest.Monk
     assert fused_block_fp8_quant_enabled() is True
     assert fused_cohere2_topk_sigmoid_router_enabled() is True
 
+    # HALO_FUSED_ALL_PROMOTED=0 provides a 1-flag global stock opt-out, while explicit 1 re-enables one kernel!
+    monkeypatch.setenv(ALL_PROMOTED_ENV_VAR, "0")
+    assert all_promoted_fused_kernels_enabled() is False
+    assert all(v is False for v in fused_profile_status().values())
+    assert fused_muse_spark_residual_gate_enabled() is False
+    assert fused_qsa_block_scores_enabled() is False
+    assert fused_ep_group_limited_topk_enabled() is False
+    assert fused_grpo_score_centering_enabled() is False
+    assert fused_block_fp8_quant_enabled() is False
+    assert fused_cohere2_topk_sigmoid_router_enabled() is False
+
+    monkeypatch.setenv("HALO_FUSED_EP_GROUP_LIMITED_TOPK", "1")
+    assert fused_ep_group_limited_topk_enabled() is True
+    assert fused_profile_status()["HALO_FUSED_EP_GROUP_LIMITED_TOPK"] is True
+    assert fused_grpo_score_centering_enabled() is False
+    monkeypatch.delenv("HALO_FUSED_EP_GROUP_LIMITED_TOPK", raising=False)
+
+    # HALO_FUSED_ALL_PROMOTED=1 keeps all kernels on, while explicit 0 overrides a single kernel!
+    monkeypatch.setenv(ALL_PROMOTED_ENV_VAR, "1")
+    assert all_promoted_fused_kernels_enabled() is True
+    assert all(fused_profile_status().values())
+
     monkeypatch.setenv("HALO_FUSED_BLOCK_FP8_QUANT", "0")
     assert fused_block_fp8_quant_enabled() is False
     assert fused_profile_status()["HALO_FUSED_BLOCK_FP8_QUANT"] is False
     assert fused_grpo_score_centering_enabled() is True
 
-    # Scoped profile cleanly enables all promoted flags and restores environment on exit.
-    monkeypatch.delenv(ALL_PROMOTED_ENV_VAR, raising=False)
+    # Scoped profile cleanly enables all promoted flags (even from HALO_FUSED_ALL_PROMOTED=0) and restores on exit.
+    monkeypatch.setenv(ALL_PROMOTED_ENV_VAR, "0")
     monkeypatch.delenv("HALO_FUSED_BLOCK_FP8_QUANT", raising=False)
-    with scoped_all_promoted_fused_profile() as active:
+    with scoped_all_promoted_fused_profile(overwrite=True) as active:
         assert all(active.values())
         assert os.environ.get(ALL_PROMOTED_ENV_VAR) == "1"
-    assert ALL_PROMOTED_ENV_VAR not in os.environ
+    assert os.environ.get(ALL_PROMOTED_ENV_VAR) == "0"
     assert fused_block_fp8_quant_enabled() is False
 
     # apply_all_promoted_fused_profile respects explicit 0 unless overwrite=True.

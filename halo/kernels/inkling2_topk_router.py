@@ -12,7 +12,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag
 from halo.kernels.fused_profile import fused_kernel_enabled
 
 try:
@@ -30,14 +29,14 @@ _BIAS_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 
 def fused_topk_router_enabled() -> bool:
-    """``HALO_FUSED_TOPK_ROUTER=0`` forces the eager post-GEMM router tail on CUDA too."""
-    return env_flag("HALO_FUSED_TOPK_ROUTER", True)
+    """``HALO_FUSED_TOPK_ROUTER=0`` (or ``HALO_FUSED_ALL_PROMOTED=0``) forces the eager post-GEMM router tail."""
+    return fused_kernel_enabled("HALO_FUSED_TOPK_ROUTER", True)
 
 
 def fused_elastic_gglr_router_enabled() -> bool:
-    """``HALO_FUSED_ELASTIC_GGLR_ROUTER=1`` (or ``HALO_FUSED_ALL_PROMOTED=1``) enables
-    :class:`FusedElasticGGLRTopKRouter` in Inkling-2 eval/inference routing (opt-in)."""
-    return fused_kernel_enabled("HALO_FUSED_ELASTIC_GGLR_ROUTER", False)
+    """Default-on switch for :class:`FusedElasticGGLRTopKRouter` in Inkling-2 eval/inference routing
+    (set ``HALO_FUSED_ELASTIC_GGLR_ROUTER=0`` or ``HALO_FUSED_ALL_PROMOTED=0`` to opt out)."""
+    return fused_kernel_enabled("HALO_FUSED_ELASTIC_GGLR_ROUTER", True)
 
 
 def _router_block_config(num_rows: int, num_experts: int) -> tuple[int, int, int]:

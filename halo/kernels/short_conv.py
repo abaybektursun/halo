@@ -9,9 +9,9 @@ import torch
 import triton
 import triton.language as tl
 
-from halo.env import env_flag
+from halo.kernels.fused_profile import fused_kernel_enabled
 
-_FUSED_SHORT_CONV_ENABLED = env_flag("HALO_FUSED_SHORT_CONV", True)
+_FUSED_SHORT_CONV_ENABLED = fused_kernel_enabled("HALO_FUSED_SHORT_CONV", True)
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 

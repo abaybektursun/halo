@@ -13,10 +13,10 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag
+from halo.kernels.fused_profile import fused_kernel_enabled
 
-# ``HALO_FUSED_BLOCK_ATTN_RESIDUAL=0`` forces the eager matmul residual path on CUDA too.
-_FUSED_BLOCK_ATTN_RESIDUAL_ENABLED = env_flag("HALO_FUSED_BLOCK_ATTN_RESIDUAL", True)
+# ``HALO_FUSED_BLOCK_ATTN_RESIDUAL=0`` (or ``HALO_FUSED_ALL_PROMOTED=0``) forces the eager matmul residual path.
+_FUSED_BLOCK_ATTN_RESIDUAL_ENABLED = fused_kernel_enabled("HALO_FUSED_BLOCK_ATTN_RESIDUAL", True)
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 

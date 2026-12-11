@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag
+from halo.kernels.fused_profile import fused_kernel_enabled
 
 try:
     import triton
@@ -27,12 +27,19 @@ except ImportError:  # pragma: no cover - CPU-only hosts without Triton
 _MASKED_LOGIT_FLOOR = float(torch.finfo(torch.float32).min)
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 _BWD_BLOCK = 2048
+_RKL_BWD_BLOCK = 1024
 _MAX_INLINE_EXCLUDE_IDS = 4
 
 
 def fused_distillation_divergences_enabled() -> bool:
     """Return whether the fused Triton distillation divergence kernels are enabled."""
-    return env_flag("HALO_FUSED_DISTILLATION_DIVERGENCES", True)
+    return fused_kernel_enabled("HALO_FUSED_DISTILLATION_DIVERGENCES", True)
+
+
+def _rkl_overflow_scale(vocab: int) -> tuple[float, float]:
+    """Exact power-of-two ``(scale, inv_scale)`` with ``scale <= 1 / (2 * vocab)`` to keep fp32 sums finite."""
+    inv_scale = float(1 << (max(int(vocab), 1).bit_length() + 1))
+    return 1.0 / inv_scale, inv_scale
 
 
 def _as_2d_unit_last_stride(x: torch.Tensor) -> torch.Tensor:
@@ -174,10 +181,7 @@ if _HAS_TRITON:
 
     @triton.autotune(
         configs=[
-            triton.Config({"BLOCK": 2048}, num_warps=4, num_stages=3),
-            triton.Config({"BLOCK": 4096}, num_warps=8, num_stages=3),
-            triton.Config({"BLOCK": 8192}, num_warps=8, num_stages=2),
-            triton.Config({"BLOCK": 16384}, num_warps=8, num_stages=2),
+            triton.Config({"BLOCK": 4096}, num_warps=8, num_stages=2),
         ],
         key=["V"],
     )
@@ -192,8 +196,10 @@ if _HAS_TRITON:
         V,
         stride_pr,
         stride_qr,
-        T,
+        inv_T,
         T2,
+        acc_scale,
+        inv_acc_scale,
         excl0,
         excl1,
         excl2,
@@ -201,10 +207,11 @@ if _HAS_TRITON:
         HAS_EXCL: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        """Single-pass KL(p || q) = T^2 * sum_v p_v * (log p_v - log q_v).
+        """Single-pass per-lane vectorized KL(p || q) = T^2 * sum_v p_v * (log p_v - log q_v).
 
-        Uses a normalized online shifted weighted mean so ``sum(p_block) <= 1.0`` at every block,
-        preventing fp32 overflow when ``q`` has >=2 ``-inf`` masked tokens where ``p`` is finite.
+        Maintains per-lane online max/exp/weighted-diff accumulators across the vocab loop so only
+        a single cross-warp reduction runs per row, while scaling ``acc`` by an exact power-of-two
+        ``acc_scale <= 1 / (2 * V)`` so asymmetric teacher ``-inf`` masks never overflow fp32.
         """
         row = tl.program_id(0).to(tl.int64)
         p_base = p_ptr + row * stride_pr
@@ -213,64 +220,56 @@ if _HAS_TRITON:
         NEG_INF = -float("inf")
         FLOOR = -3.4028234663852886e38
 
-        m_p = tl.full([1], NEG_INF, dtype=tl.float32)
-        m_q = tl.full([1], NEG_INF, dtype=tl.float32)
-        z_p = tl.zeros([1], dtype=tl.float32)
-        z_q = tl.zeros([1], dtype=tl.float32)
-        acc = tl.zeros([1], dtype=tl.float32)
+        m_p = tl.zeros([BLOCK], dtype=tl.float32) - float("inf")
+        m_q = tl.zeros([BLOCK], dtype=tl.float32) - float("inf")
+        z_p = tl.zeros([BLOCK], dtype=tl.float32)
+        z_q = tl.zeros([BLOCK], dtype=tl.float32)
+        acc = tl.zeros([BLOCK], dtype=tl.float32)
 
         for start in range(0, V, BLOCK):
             offs = start + tl.arange(0, BLOCK)
-            offs = tl.max_contiguous(tl.multiple_of(offs, BLOCK), BLOCK)
             mask = offs < V
-            s = tl.load(p_base + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32) / T
-            t = tl.load(q_base + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32) / T
+            xs = tl.load(p_base + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32) * inv_T
+            xt = tl.load(q_base + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32) * inv_T
             if HAS_EXCL:
                 is_excl = (offs == excl0) | (offs == excl1) | (offs == excl2) | (offs == excl3)
-                s = tl.where(is_excl, FLOOR, s)
-                t = tl.where(is_excl, FLOOR, t)
-            s = tl.where(s == NEG_INF, FLOOR, s)
-            t = tl.where(t == NEG_INF, FLOOR, t)
+                xs = tl.where(is_excl, FLOOR, xs)
+                xt = tl.where(is_excl, FLOOR, xt)
+            xs = tl.where(xs == NEG_INF, FLOOR, xs)
+            xt = tl.where(xt == NEG_INF, FLOOR, xt)
+            xs = tl.where(mask, xs, NEG_INF)
+            xt = tl.where(mask, xt, NEG_INF)
 
-            bm_p = tl.max(tl.where(mask, s, NEG_INF), axis=0)
-            bm_q = tl.max(tl.where(mask, t, NEG_INF), axis=0)
-            mn_p = tl.maximum(m_p, bm_p)
-            mn_q = tl.maximum(m_q, bm_q)
+            mn_p = tl.maximum(m_p, xs)
+            mn_q = tl.maximum(m_q, xt)
             alpha_p = tl.where(m_p == NEG_INF, 0.0, tl.exp(m_p - mn_p))
             alpha_q = tl.where(m_q == NEG_INF, 0.0, tl.exp(m_q - mn_q))
 
-            w_p = tl.where(mask, tl.exp(s - mn_p), 0.0)
-            w_q = tl.where(mask, tl.exp(t - mn_q), 0.0)
-            bz_p = tl.sum(w_p, axis=0)
-            z_prev_scaled = z_p * alpha_p
-            z_new = z_prev_scaled + bz_p
-            inv_z_new = tl.where(z_new > 0.0, 1.0 / z_new, 0.0)
-            p_block = w_p * inv_z_new
-            live = mask & (p_block > 0.0)
-            d = tl.where(live, (s - mn_p) - (t - mn_q), 0.0)
+            w_p = tl.where(mask, tl.exp(xs - mn_p), 0.0)
+            w_q = tl.where(mask, tl.exp(xt - mn_q), 0.0)
+            contrib = tl.where(w_p > 0.0, (w_p * acc_scale) * (xs - xt), 0.0)
 
-            prev_w = z_prev_scaled * inv_z_new
-            dm_p = tl.where(m_p == NEG_INF, 0.0, m_p - mn_p)
-            dm_q = tl.where(m_q == NEG_INF, 0.0, m_q - mn_q)
-            prev_acc = tl.where(z_prev_scaled > 0.0, (acc + dm_p - dm_q) * prev_w, 0.0)
-            acc = prev_acc + tl.sum(tl.where(live, p_block * d, 0.0), axis=0)
-
-            z_p = z_new
-            z_q = z_q * alpha_q + tl.sum(w_q, axis=0)
+            z_p = z_p * alpha_p + w_p
+            z_q = z_q * alpha_q + w_q
+            acc = acc * alpha_p + contrib
             m_p = mn_p
             m_q = mn_q
 
-        log_zp = tl.log(z_p)
-        log_zq = tl.log(z_q)
-        lse_p = m_p + log_zp
-        lse_q = m_q + log_zq
-        kl = acc - log_zp + log_zq
-        res = kl * T2
+        m_p_f = tl.max(m_p, axis=0)
+        m_q_f = tl.max(m_q, axis=0)
+        scale_p = tl.where(m_p == NEG_INF, 0.0, tl.exp(m_p - m_p_f))
+        scale_q = tl.where(m_q == NEG_INF, 0.0, tl.exp(m_q - m_q_f))
+        z_p_f = tl.sum(z_p * scale_p, axis=0)
+        z_q_f = tl.sum(z_q * scale_q, axis=0)
+        acc_f = tl.sum(acc * scale_p, axis=0)
+        lse_p = m_p_f + tl.log(z_p_f)
+        lse_q = m_q_f + tl.log(z_q_f)
+        kl = (acc_f / z_p_f) * inv_acc_scale - lse_p + lse_q
 
-        tl.store(out_ptr + row, tl.sum(res, axis=0))
-        tl.store(kl_ptr + row, tl.sum(kl, axis=0))
-        tl.store(lse_p_ptr + row, tl.sum(lse_p, axis=0))
-        tl.store(lse_q_ptr + row, tl.sum(lse_q, axis=0))
+        tl.store(out_ptr + row, kl * T2)
+        tl.store(kl_ptr + row, kl)
+        tl.store(lse_p_ptr + row, lse_p)
+        tl.store(lse_q_ptr + row, lse_q)
 
     @triton.jit(do_not_specialize=["V"])
     def _rkl_bwd_kernel(
@@ -285,6 +284,7 @@ if _HAS_TRITON:
         stride_sr,
         stride_tr,
         stride_gr,
+        inv_T,
         T,
         excl0,
         excl1,
@@ -294,43 +294,37 @@ if _HAS_TRITON:
         BLOCK: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
-        cb = tl.program_id(1)
+        s_base = s_ptr + row * stride_sr
+        t_base = t_ptr + row * stride_tr
+        o_base = grad_ptr + row * stride_gr
         NEG_INF = -float("inf")
         FLOOR = -3.4028234663852886e38
 
-        offs = cb * BLOCK + tl.arange(0, BLOCK)
-        offs = tl.max_contiguous(tl.multiple_of(offs, BLOCK), BLOCK)
-        mask = offs < V
-
-        go = tl.load(go_ptr + row).to(tl.float32)
+        coef = tl.load(go_ptr + row).to(tl.float32) * T
         kl = tl.load(kl_ptr + row).to(tl.float32)
         lse_s = tl.load(lse_s_ptr + row)
         lse_t = tl.load(lse_t_ptr + row)
 
-        s_raw = (
-            tl.load(s_ptr + row * stride_sr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            / T
-        )
-        t_raw = (
-            tl.load(t_ptr + row * stride_tr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            / T
-        )
-        s_masked = s_raw == NEG_INF
-        t_masked = t_raw == NEG_INF
-        if HAS_EXCL:
-            is_excl = (offs == excl0) | (offs == excl1) | (offs == excl2) | (offs == excl3)
-            s_masked = s_masked | is_excl
-            t_masked = t_masked | is_excl
-        s = tl.where(s_masked, FLOOR, s_raw)
-        t = tl.where(t_masked, FLOOR, t_raw)
+        for start in range(0, V, BLOCK):
+            offs = start + tl.arange(0, BLOCK)
+            mask = offs < V
+            xs = tl.load(s_base + offs, mask=mask, other=0.0).to(tl.float32) * inv_T
+            xt = tl.load(t_base + offs, mask=mask, other=0.0).to(tl.float32) * inv_T
+            s_masked = xs == NEG_INF
+            t_masked = xt == NEG_INF
+            if HAS_EXCL:
+                is_excl = (offs == excl0) | (offs == excl1) | (offs == excl2) | (offs == excl3)
+                s_masked = s_masked | is_excl
+                t_masked = t_masked | is_excl
+            xs = tl.where(s_masked, FLOOR, xs)
+            xt = tl.where(t_masked, FLOOR, xt)
 
-        ls = s - lse_s
-        lt = t - lse_t
-        p = tl.exp(ls)
-        live = mask & (~s_masked) & (p > 0.0)
-        g = tl.where(live, (go * T) * p * ((ls - lt) - kl), 0.0)
-
-        tl.store(grad_ptr + row * stride_gr + offs, g.to(grad_ptr.dtype.element_ty), mask=mask)
+            lp_s = xs - lse_s
+            lp_t = xt - lse_t
+            p = tl.exp(lp_s)
+            g = coef * p * (lp_s - lp_t - kl)
+            g = tl.where(s_masked | (p == 0.0), 0.0, g)
+            tl.store(o_base + offs, g.to(grad_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(do_not_specialize=["V"])
     def _fkl_bwd_kernel(
@@ -594,7 +588,9 @@ class _ReverseKLFn(torch.autograd.Function):
             lse_t = torch.empty(rows, dtype=torch.float32, device=dev)
 
             temp = float(temperature)
+            inv_temp = 1.0 / temp
             temp2 = temp * temp
+            acc_scale, inv_acc_scale = _rkl_overflow_scale(vocab)
             _rkl_fwd_kernel[(rows,)](
                 s2,
                 t2,
@@ -605,8 +601,10 @@ class _ReverseKLFn(torch.autograd.Function):
                 vocab,
                 s2.stride(0),
                 t2.stride(0),
-                temp,
+                inv_temp,
                 temp2,
+                acc_scale,
+                inv_acc_scale,
                 e0,
                 e1,
                 e2,
@@ -632,8 +630,7 @@ class _ReverseKLFn(torch.autograd.Function):
             rows, vocab = s2.shape
             go = grad_output.reshape(-1).contiguous()
             grad = torch.empty((rows, vocab), dtype=s2.dtype, device=s2.device)
-            grid = (rows, triton.cdiv(vocab, _BWD_BLOCK))
-            _rkl_bwd_kernel[grid](
+            _rkl_bwd_kernel[(rows,)](
                 s2,
                 t2,
                 go,
@@ -645,14 +642,15 @@ class _ReverseKLFn(torch.autograd.Function):
                 s2.stride(0),
                 t2.stride(0),
                 grad.stride(0),
+                1.0 / temp,
                 temp,
                 e0,
                 e1,
                 e2,
                 e3,
                 HAS_EXCL=has_excl,
-                BLOCK=_BWD_BLOCK,
-                num_warps=8,
+                BLOCK=_RKL_BWD_BLOCK,
+                num_warps=4,
             )
         return grad.view(ctx.orig_shape), None, None, None
 
@@ -689,7 +687,9 @@ class _ForwardKLFn(torch.autograd.Function):
             lse_s = torch.empty(rows, dtype=torch.float32, device=dev)
 
             temp = float(temperature)
+            inv_temp = 1.0 / temp
             temp2 = temp * temp
+            acc_scale, inv_acc_scale = _rkl_overflow_scale(vocab)
             # Forward KL(q || p) is identical to Reverse KL with (teacher, student) swapped.
             _rkl_fwd_kernel[(rows,)](
                 t2,
@@ -701,8 +701,10 @@ class _ForwardKLFn(torch.autograd.Function):
                 vocab,
                 t2.stride(0),
                 s2.stride(0),
-                temp,
+                inv_temp,
                 temp2,
+                acc_scale,
+                inv_acc_scale,
                 e0,
                 e1,
                 e2,

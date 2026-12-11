@@ -81,10 +81,11 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
     """The upstream router matmuls fp32 hidden states against a weight transformers pins to fp32; the toolkit trains
     that weight at the run dtype (FSDP2 takes one dtype per shard group), so it is upcast at use."""
     if (
-        fused_elastic_gglr_router_enabled()
-        and _is_sigmoid_score_fn(self.score_fn)
+        not torch.compiler.is_compiling()
         and not self.training
         and not torch.is_grad_enabled()
+        and _is_sigmoid_score_fn(self.score_fn)
+        and fused_elastic_gglr_router_enabled()
     ):
         return _get_or_build_fused_elastic_router(self)(hidden_states)
     flat = hidden_states.float().reshape(-1, self.hidden_dim)

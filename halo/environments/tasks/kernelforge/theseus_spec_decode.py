@@ -427,21 +427,41 @@ def forward_kl_mixture_loss(
     w_t07: float = 0.6,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Forward KL mixture ``w_t10 * KL(p_T(1.0) || p_S(1.0)) + w_t07 * KL(p_T(0.7) || p_S(0.7))``."""
-    zs = student_logits.reshape(-1, student_logits.shape[-1]).float()
-    zt = teacher_logits.detach().reshape(-1, teacher_logits.shape[-1]).float()
+    from halo.kernels.distillation_divergences import (  # noqa: PLC0415
+        fused_distillation_divergences_enabled,
+        fused_forward_kl_vocab_sum,
+    )
 
-    lp_t10 = F.log_softmax(zt, dim=-1)
-    lp_s10 = F.log_softmax(zs, dim=-1)
-    kl_10 = (lp_t10.exp() * (lp_t10 - lp_s10)).sum(dim=-1).mean()
+    zs_raw = student_logits.reshape(-1, student_logits.shape[-1])
+    zt_raw = teacher_logits.detach().reshape(-1, teacher_logits.shape[-1])
 
-    lp_t07 = F.log_softmax(zt / 0.7, dim=-1)
-    lp_s07 = F.log_softmax(zs / 0.7, dim=-1)
-    kl_07 = (lp_t07.exp() * (lp_t07 - lp_s07)).sum(dim=-1).mean()
+    if zs_raw.is_cuda and zt_raw.is_cuda and fused_distillation_divergences_enabled():
+        # fused_forward_kl_vocab_sum scales by T**2; divide by 0.7**2 to match unscaled KL(p_T(0.7) || p_S(0.7)).
+        kl_10 = fused_forward_kl_vocab_sum(zs_raw, zt_raw, temperature=1.0).mean()
+        kl_07 = (fused_forward_kl_vocab_sum(zs_raw, zt_raw, temperature=0.7) / (0.7 * 0.7)).mean()
+        loss = float(w_t10) * kl_10 + float(w_t07) * kl_07
+        with torch.no_grad():
+            zs_f = zs_raw.detach().float()
+            zt_f = zt_raw.float()
+            top1 = float((zs_f.argmax(dim=-1) == zt_f.argmax(dim=-1)).float().mean().item())
+            p_t07 = F.softmax(zt_f / 0.7, dim=-1)
+            p_s07 = F.softmax(zs_f / 0.7, dim=-1)
+            alpha07 = float(torch.minimum(p_t07, p_s07).sum(dim=-1).clamp(0.0, 1.0).mean().item())
+    else:
+        zs = zs_raw.float()
+        zt = zt_raw.float()
+        lp_t10 = F.log_softmax(zt, dim=-1)
+        lp_s10 = F.log_softmax(zs, dim=-1)
+        kl_10 = (lp_t10.exp() * (lp_t10 - lp_s10)).sum(dim=-1).mean()
 
-    loss = float(w_t10) * kl_10 + float(w_t07) * kl_07
-    with torch.no_grad():
-        top1 = float((zs.argmax(dim=-1) == zt.argmax(dim=-1)).float().mean().item())
-        alpha07 = float(torch.minimum(lp_t07.exp(), lp_s07.exp()).sum(dim=-1).clamp(0.0, 1.0).mean().item())
+        lp_t07 = F.log_softmax(zt / 0.7, dim=-1)
+        lp_s07 = F.log_softmax(zs / 0.7, dim=-1)
+        kl_07 = (lp_t07.exp() * (lp_t07 - lp_s07)).sum(dim=-1).mean()
+
+        loss = float(w_t10) * kl_10 + float(w_t07) * kl_07
+        with torch.no_grad():
+            top1 = float((zs.argmax(dim=-1) == zt.argmax(dim=-1)).float().mean().item())
+            alpha07 = float(torch.minimum(lp_t07.exp(), lp_s07.exp()).sum(dim=-1).clamp(0.0, 1.0).mean().item())
     return loss, {
         "kl_t10": float(kl_10.detach().item()),
         "kl_t07": float(kl_07.detach().item()),

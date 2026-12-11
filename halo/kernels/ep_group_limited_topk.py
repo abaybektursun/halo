@@ -1,5 +1,5 @@
 """Fused Triton kernel for DeepSeek-V3 / EP sigmoid group-limited top-k routing (forward + backward),
-gated behind ``HALO_FUSED_EP_GROUP_LIMITED_TOPK=1``."""
+default-on via ``HALO_FUSED_EP_GROUP_LIMITED_TOPK`` (set ``=0`` or ``HALO_FUSED_ALL_PROMOTED=0`` to opt out)."""
 
 from __future__ import annotations
 
@@ -26,13 +26,17 @@ _MAX_EXPERTS = 512
 
 
 def fused_ep_group_limited_topk_enabled() -> bool:
-    """Return whether the fused Triton EP group-limited top-k router kernel is enabled (opt-in)."""
-    return fused_kernel_enabled("HALO_FUSED_EP_GROUP_LIMITED_TOPK", False)
+    """Return whether the fused Triton EP group-limited top-k router kernel is enabled."""
+    return fused_kernel_enabled("HALO_FUSED_EP_GROUP_LIMITED_TOPK", True)
 
 
 def _next_pow2(n: int) -> int:
     n = max(int(n), 1)
     return 1 << (n - 1).bit_length()
+
+
+def _br_for(block_e: int) -> int:
+    return 8 if block_e <= 256 else (4 if block_e <= 1024 else 2)
 
 
 @lru_cache(maxsize=64)
@@ -41,18 +45,14 @@ def _get_fwd_cfg(
     top_k: int,
     n_group: int,
     topk_group: int,
-) -> tuple[int, int, int, int, int, int, int, bool, int]:
+) -> tuple[int, int, int, int, int, int]:
     block_e = _next_pow2(num_experts)
     block_k = _next_pow2(top_k)
-    block_r = max(1, min(8, 1024 // block_e))
-    if n_group > 1:
-        epg = max(num_experts // n_group, 1)
-        ng, tg, cinit = n_group, topk_group, 0
-        block_g = max(2, _next_pow2(n_group))
-    else:
-        epg, ng, tg, cinit = max(num_experts, 1), 0, 0, 1
-        block_g = 2
-    return (block_e, block_k, block_r, epg, ng, tg, cinit, block_e == num_experts, block_g)
+    block_r = _br_for(block_e)
+    ng = n_group if n_group > 1 else 1
+    epg = max(num_experts // ng, 1)
+    tg = topk_group if ng > 1 else 1
+    return (block_e, block_k, block_r, epg, ng, tg)
 
 
 def eager_ep_group_limited_topk(
@@ -152,10 +152,7 @@ if _HAS_TRITON:
         BLOCK_R: tl.constexpr,
         BLOCK_E: tl.constexpr,
         BLOCK_K: tl.constexpr,
-        BLOCK_G: tl.constexpr,
-        CHOSEN_INIT: tl.constexpr,
         NORM: tl.constexpr,
-        E_FULL: tl.constexpr,
         HAS_BIAS: tl.constexpr,
         BIAS_1D: tl.constexpr,
     ):
@@ -163,113 +160,79 @@ if _HAS_TRITON:
         rows = pid * BLOCK_R + tl.arange(0, BLOCK_R)
         cols = tl.arange(0, BLOCK_E)
         kcols = tl.arange(0, BLOCK_K)
-        gcols = tl.arange(0, BLOCK_G)
-        rowv = rows < N
-        # Clamp rows so full-power-of-two expert loads stay unmasked and vectorizable; stores remain masked.
-        rows_c = tl.minimum(rows, N - 1).to(tl.int64)
+        rvalid = rows < N
+        cvalid = cols < E
+        neg_inf = -float("inf")
+
         rows64 = rows.to(tl.int64)
+        cols64 = cols.to(tl.int64)
+        offs = rows64[:, None] * stride_xr + cols64[None, :] * stride_xe
+        lmask = rvalid[:, None] & cvalid[None, :]
+        x = tl.load(x_ptr + offs, mask=lmask, other=0.0).to(tl.float32)
+        s = tl.sigmoid(x)
 
-        neg_inf = float("-inf")
-
-        x_base = x_ptr + rows_c[:, None] * stride_xr
-        x_addr = x_base + cols[None, :] * stride_xe
-
-        if E_FULL:
-            x = tl.load(x_addr).to(tl.float32)
-            s = tl.sigmoid(x)
-            if HAS_BIAS:
-                if BIAS_1D:
-                    b1 = tl.load(b_ptr + cols * stride_be).to(tl.float32)
-                    sel = s + b1[None, :]
-                else:
-                    b2 = tl.load(b_ptr + rows_c[:, None] * stride_br + cols[None, :] * stride_be).to(tl.float32)
-                    sel = s + b2
+        if HAS_BIAS:
+            if BIAS_1D:
+                b = tl.load(b_ptr + cols64 * stride_be, mask=cvalid, other=0.0).to(tl.float32)
+                sfs = s + b[None, :]
             else:
-                sel = s
-            colv = cols < BLOCK_E
+                b = tl.load(
+                    b_ptr + rows64[:, None] * stride_br + cols64[None, :] * stride_be,
+                    mask=lmask,
+                    other=0.0,
+                ).to(tl.float32)
+                sfs = s + b
         else:
-            colv = cols < E
-            lmask = tl.broadcast_to(colv[None, :], [BLOCK_R, BLOCK_E])
-            x = tl.load(x_addr, mask=lmask, other=0.0).to(tl.float32)
-            s = tl.sigmoid(x)
-            if HAS_BIAS:
-                if BIAS_1D:
-                    b1 = tl.load(b_ptr + cols * stride_be, mask=colv, other=0.0).to(tl.float32)
-                    sel = s + b1[None, :]
-                else:
-                    b2 = tl.load(
-                        b_ptr + rows_c[:, None] * stride_br + cols[None, :] * stride_be,
-                        mask=lmask,
-                        other=0.0,
-                    ).to(tl.float32)
-                    sel = s + b2
-            else:
-                sel = s
-            sel = tl.where(lmask, sel, neg_inf)
+            sfs = s
 
-        # Map NaN -> +inf so NaNs win top-k deterministically like torch.topk without poisoning argmax.
-        sel = tl.where(sel != sel, float("inf"), sel)
+        # Map NaN -> +inf so NaNs win top-k deterministically like torch.topk without poisoning max.
+        sfs = tl.where(sfs != sfs, float("inf"), sfs)
+        sfs = tl.where(cvalid[None, :], sfs, neg_inf)
 
-        gid = cols // EPG
+        masked = sfs
+        if N_GROUP > 1:
+            colgs = tl.full([BLOCK_R, BLOCK_E], neg_inf, tl.float32)
+            for g in range(N_GROUP):
+                in_g = (cols >= g * EPG) & (cols < (g + 1) * EPG)
+                xg = tl.where(in_g[None, :], sfs, neg_inf)
+                m1, i1 = tl.max(xg, axis=1, return_indices=True)
+                xg2 = tl.where(cols[None, :] == i1[:, None], neg_inf, xg)
+                m2 = tl.max(xg2, axis=1)
+                gsum = m1 + m2
+                colgs = tl.where(in_g[None, :], gsum[:, None], colgs)
 
-        # Per-group top-2 sum collected into a compact [BLOCK_R, BLOCK_G] tile.
-        gs_tile = tl.full([BLOCK_R, BLOCK_G], neg_inf, tl.float32)
-        for g in range(N_GROUP):
-            ing = ((gid == g) & colv)[None, :]
-            v = tl.where(ing, sel, neg_inf)
-            i1 = tl.argmax(v, axis=1, tie_break_left=True).to(tl.int32)
-            m1 = tl.max(v, axis=1)
-            # If every entry in the group is -inf, tie_break_left picks lane 0 (possibly outside the group);
-            # mask the first in-group lane in that degenerate case so m2 stays in-group.
-            hit1 = ing & (cols[None, :] == i1[:, None])
-            picked_in_g = tl.sum(tl.where(hit1, 1, 0), axis=1) > 0
-            first_in_g = tl.min(tl.where(ing, cols[None, :], BLOCK_E), axis=1)
-            i1 = tl.where(picked_in_g, i1, first_in_g)
-            v2 = tl.where(cols[None, :] == i1[:, None], neg_inf, v)
-            m2 = tl.max(v2, axis=1)
-            gsum = m1 + m2
-            gs_tile = tl.where((gcols == g)[None, :], gsum[:, None], gs_tile)
+            sel = tl.zeros([BLOCK_R, BLOCK_E], tl.int32)
+            colgrp = cols // EPG
+            for _ in range(TOPK_GROUP):
+                cand = tl.where(sel > 0, neg_inf, colgs)
+                _mg, ig = tl.max(cand, axis=1, return_indices=True)
+                gi = ig // EPG
+                pick = (colgrp[None, :] == gi[:, None]) & cvalid[None, :]
+                sel = tl.where(pick, 1, sel)
+            masked = tl.where(sel > 0, sfs, neg_inf)
 
-        # Select topk_group groups via reductions over BLOCK_G lanes only.
-        chosen = tl.full([BLOCK_R, BLOCK_E], CHOSEN_INIT, tl.int32)
-        g_avail = (gcols < N_GROUP)[None, :] & tl.full([BLOCK_R, BLOCK_G], 1, tl.int1)
-        for _ in range(TOPK_GROUP):
-            gcand = tl.where(g_avail, gs_tile, neg_inf)
-            g_sel = tl.argmax(gcand, axis=1, tie_break_left=True).to(tl.int32)
-            g_ok = tl.sum(tl.where(g_avail & (gcols[None, :] == g_sel[:, None]), 1, 0), axis=1) > 0
-            g_first = tl.min(tl.where(g_avail, gcols[None, :], BLOCK_G), axis=1)
-            g_sel = tl.where(g_ok, g_sel, g_first)
-            chosen = tl.where(gid[None, :] == g_sel[:, None], 1, chosen)
-            g_avail = g_avail & (gcols[None, :] != g_sel[:, None])
-
-        avail = (chosen > 0) & colv[None, :]
-
-        # Final sorted top-k over chosen groups (one reduction per k, guaranteed distinct indices).
-        i_tile = tl.zeros([BLOCK_R, BLOCK_K], tl.int32)
+        # Register-resident top-k + weight accumulation (avoids a second HBM/L1 gather and sigmoid).
+        idx_t = tl.zeros([BLOCK_R, BLOCK_K], tl.int32)
+        w_t = tl.zeros([BLOCK_R, BLOCK_K], tl.float32)
+        wsum = tl.zeros([BLOCK_R], tl.float32)
         for k in range(K):
-            cand = tl.where(avail, sel, neg_inf)
-            idx = tl.argmax(cand, axis=1, tie_break_left=True).to(tl.int32)
-            picked_ok = tl.sum(tl.where(avail & (cols[None, :] == idx[:, None]), 1, 0), axis=1) > 0
-            first_avail = tl.min(tl.where(avail, cols[None, :], BLOCK_E), axis=1)
-            idx = tl.where(picked_ok, idx, first_avail)
-            kh = (kcols == k)[None, :]
-            i_tile = tl.where(kh, idx[:, None], i_tile)
-            avail = avail & (cols[None, :] != idx[:, None])
-
-        # Gather unbiased logits at selected indices (L1-hot) and compute normalized weights.
-        kvalid = tl.broadcast_to((kcols < K)[None, :], [BLOCK_R, BLOCK_K])
-        xg = tl.load(x_base + i_tile.to(tl.int64) * stride_xe, mask=kvalid, other=0.0).to(tl.float32)
-        w_tile = tl.where(kvalid, tl.sigmoid(xg), 0.0)
+            _mk, ik = tl.max(masked, axis=1, return_indices=True)
+            hit = cols[None, :] == ik[:, None]
+            w = tl.sum(tl.where(hit, s, 0.0), axis=1)
+            masked = tl.where(hit, neg_inf, masked)
+            ksel = kcols[None, :] == k
+            idx_t = tl.where(ksel, ik[:, None], idx_t)
+            w_t = tl.where(ksel, w[:, None], w_t)
+            wsum += w
 
         if NORM:
-            ssum = tl.sum(w_tile, axis=1)
-            w_tile = w_tile / (ssum + eps)[:, None]
-        w_tile = w_tile * scale
+            w_t = w_t / (wsum[:, None] + eps)
+        w_t = w_t * scale
 
-        o_off = rows64[:, None] * K + kcols[None, :]
-        omask = rowv[:, None] & kvalid
-        tl.store(idx_ptr + o_off, i_tile.to(tl.int64), mask=omask)
-        tl.store(w_ptr + o_off, w_tile.to(w_ptr.dtype.element_ty), mask=omask)
+        o_off = rows64[:, None] * K + kcols.to(tl.int64)[None, :]
+        omask = rvalid[:, None] & (kcols[None, :] < K)
+        tl.store(idx_ptr + o_off, idx_t.to(tl.int64), mask=omask)
+        tl.store(w_ptr + o_off, w_t.to(w_ptr.dtype.element_ty), mask=omask)
 
     @triton.jit(do_not_specialize=["N"])
     def _gl_topk_bwd_kernel(
@@ -349,9 +312,7 @@ def _launch_triton_fwd(
             b = torch.broadcast_to(bias, router_logits.shape).reshape(n_rows, num_experts)
             sbr, sbe, has_bias, bias_1d = b.stride(0), b.stride(1), True, False
 
-        block_e, block_k, block_r, epg, ng, tg, cinit, e_full, block_g = _get_fwd_cfg(
-            num_experts, top_k, n_group, topk_group
-        )
+        block_e, block_k, block_r, epg, ng, tg = _get_fwd_cfg(num_experts, top_k, n_group, topk_group)
         grid = ((n_rows + block_r - 1) // block_r,)
         _gl_topk_fwd_kernel[grid](
             x2,
@@ -373,10 +334,7 @@ def _launch_triton_fwd(
             BLOCK_R=block_r,
             BLOCK_E=block_e,
             BLOCK_K=block_k,
-            BLOCK_G=block_g,
-            CHOSEN_INIT=cinit,
             NORM=bool(norm_topk_prob),
-            E_FULL=e_full,
             HAS_BIAS=has_bias,
             BIAS_1D=bias_1d,
             num_warps=4,

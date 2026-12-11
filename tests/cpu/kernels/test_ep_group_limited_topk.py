@@ -59,13 +59,17 @@ def test_cpu_fallback_matches_eager_and_bare_ep_layer(n_group, topk_group, norm_
     assert torch.allclose(got_w, ref_w, atol=1e-6, rtol=1e-6)
 
 
-def test_opt_in_env_flag_defaults_off(monkeypatch):
+def test_env_flag_defaults_on_and_opt_out(monkeypatch):
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
     monkeypatch.delenv("HALO_FUSED_EP_GROUP_LIMITED_TOPK", raising=False)
-    assert fused_ep_group_limited_topk_enabled() is False
-    monkeypatch.setenv("HALO_FUSED_EP_GROUP_LIMITED_TOPK", "1")
     assert fused_ep_group_limited_topk_enabled() is True
     monkeypatch.setenv("HALO_FUSED_EP_GROUP_LIMITED_TOPK", "0")
     assert fused_ep_group_limited_topk_enabled() is False
+    monkeypatch.delenv("HALO_FUSED_EP_GROUP_LIMITED_TOPK", raising=False)
+    monkeypatch.setenv("HALO_FUSED_ALL_PROMOTED", "0")
+    assert fused_ep_group_limited_topk_enabled() is False
+    monkeypatch.setenv("HALO_FUSED_EP_GROUP_LIMITED_TOPK", "1")
+    assert fused_ep_group_limited_topk_enabled() is True
 
 
 def test_empty_and_guard_checks():
@@ -99,14 +103,15 @@ def test_ep_layer_dispatch_and_opt_in(monkeypatch):
 
     monkeypatch.setattr(sel_mod, "fused_ep_group_limited_topk", spy_fused)
 
-    # Default off keeps eager path even on CUDA.
-    monkeypatch.delenv("HALO_FUSED_EP_GROUP_LIMITED_TOPK", raising=False)
+    # Explicit opt-out keeps eager path even on CUDA.
+    monkeypatch.setenv("HALO_FUSED_EP_GROUP_LIMITED_TOPK", "0")
     got_off_idx, got_off_w = layer.route_tokens_to_experts(logits)
     assert torch.equal(got_off_idx, ref_idx) and torch.allclose(got_off_w, ref_w)
     assert calls == []
 
-    # Opt-in on routes CUDA logits without routing replay to fused kernel.
-    monkeypatch.setenv("HALO_FUSED_EP_GROUP_LIMITED_TOPK", "1")
+    # Default on routes CUDA logits without routing replay to fused kernel.
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
+    monkeypatch.delenv("HALO_FUSED_EP_GROUP_LIMITED_TOPK", raising=False)
     got_on_idx, got_on_w = layer.route_tokens_to_experts(_FakeCudaTensor(logits))
     assert _canonical_sorted_pairs(got_on_idx, got_on_w)[0].equal(_canonical_sorted_pairs(ref_idx, ref_w)[0])
     assert torch.allclose(
