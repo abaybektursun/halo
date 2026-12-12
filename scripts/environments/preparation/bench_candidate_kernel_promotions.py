@@ -37,9 +37,10 @@ import ast
 import hashlib
 import json
 import math
+import statistics
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,7 @@ from typing import Any
 import torch
 
 DEFAULT_MIN_SPEEDUP_VS_PROD = 1.10
+TIMING_MODES: tuple[str, ...] = ("fwd", "fb")
 BF16_FWD_MAX_ABS_TOL = 2e-2
 FP32_FWD_MAX_ABS_TOL = 1e-4
 _BF16_PROD_REF_CAP = 0.25
@@ -92,6 +94,12 @@ class CandidateValidationResult:
     compile_median_ms: float | None
     speedup_vs_compile: float | None
     error: str | None = None
+    timing_mode: str = "fwd"
+    ref_median_ms: float | None = None
+    speedup_vs_ref: float | None = None
+    fwd_cand_median_ms: float | None = None
+    fwd_compile_median_ms: float | None = None
+    fwd_speedup_vs_compile: float | None = None
 
 
 @dataclass(frozen=True)
@@ -553,6 +561,240 @@ def build_rsi_promotion_state_delta(
     return delta
 
 
+def _reduce_differentiable_output(out: Any) -> torch.Tensor | None:
+    """Reduce a model output (Tensor or nested tuple/list/dict) to a scalar differentiable loss."""
+    terms: list[torch.Tensor] = []
+
+    def _collect(obj: Any) -> None:
+        if isinstance(obj, torch.Tensor):
+            if obj.is_floating_point() and obj.requires_grad:
+                terms.append(obj.float().sum())
+        elif isinstance(obj, (tuple, list)):
+            for item in obj:
+                _collect(item)
+        elif isinstance(obj, dict):
+            for val in obj.values():
+                _collect(val)
+
+    _collect(out)
+    if not terms:
+        return None
+    loss = terms[0]
+    for term in terms[1:]:
+        loss = loss + term
+    return loss
+
+
+def _zero_fb_grads(inputs: Sequence[Any], params: Sequence[torch.nn.Parameter] = ()) -> None:
+    """Clear ``.grad`` on all input tensors and module parameters before each F+B iteration."""
+    for item in inputs:
+        if isinstance(item, torch.Tensor) and item.grad is not None:
+            item.grad = None
+    for param in params:
+        if param.grad is not None:
+            param.grad = None
+
+
+def benchmark_fb_l2_flushed(
+    fn: Callable[..., Any],
+    inputs: Sequence[Any],
+    *,
+    params: Sequence[torch.nn.Parameter] = (),
+    l2_flush_buf: torch.Tensor | None = None,
+    warmup: int = 10,
+    iters: int = 50,
+    use_cuda_events: bool | None = None,
+) -> dict[str, float]:
+    """Measure full forward + ``loss.backward()`` median latency with per-iter grad zeroing and L2 flush."""
+    has_cuda = any(isinstance(t, torch.Tensor) and t.is_cuda for t in inputs)
+    if use_cuda_events is None:
+        use_cuda_events = bool(
+            (l2_flush_buf is not None and l2_flush_buf.is_cuda) or (has_cuda and torch.cuda.is_available())
+        )
+
+    for _ in range(max(0, int(warmup))):
+        _zero_fb_grads(inputs, params)
+        out = fn(*inputs)
+        loss = _reduce_differentiable_output(out)
+        if loss is None:
+            raise RuntimeError("Forward output has no differentiable floating-point tensor for F+B timing.")
+        loss.backward()
+        del out, loss
+    if use_cuda_events:
+        torch.cuda.synchronize()
+
+    times: list[float] = []
+    for _ in range(max(1, int(iters))):
+        _zero_fb_grads(inputs, params)
+        if l2_flush_buf is not None:
+            l2_flush_buf.zero_()
+        if use_cuda_events:
+            torch.cuda.synchronize()
+            start_ev = torch.cuda.Event(enable_timing=True)
+            end_ev = torch.cuda.Event(enable_timing=True)
+            start_ev.record()
+            out = fn(*inputs)
+            loss = _reduce_differentiable_output(out)
+            if loss is None:
+                raise RuntimeError("Forward output has no differentiable floating-point tensor for F+B timing.")
+            loss.backward()
+            torch.cuda.synchronize()
+            end_ev.record()
+            end_ev.synchronize()
+            elapsed_ms = float(start_ev.elapsed_time(end_ev))
+        else:
+            t0_ns = time.perf_counter_ns()
+            out = fn(*inputs)
+            loss = _reduce_differentiable_output(out)
+            if loss is None:
+                raise RuntimeError("Forward output has no differentiable floating-point tensor for F+B timing.")
+            loss.backward()
+            elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1e6
+        del out, loss
+        times.append(elapsed_ms)
+
+    times_sorted = sorted(times)
+    n = len(times_sorted)
+    q25 = times_sorted[max(0, (n - 1) // 4)]
+    q75 = times_sorted[min(n - 1, (3 * (n - 1)) // 4)]
+    return {
+        "median_ms": round(float(statistics.median(times_sorted)), 5),
+        "p25_ms": round(q25, 5),
+        "p75_ms": round(q75, 5),
+        "iqr_ms": round(q75 - q25, 5),
+        "min_ms": round(times_sorted[0], 5),
+        "max_ms": round(times_sorted[-1], 5),
+        "iters": n,
+    }
+
+
+def _clone_inputs_for_fb(
+    raw_inputs: Sequence[Any],
+    *,
+    device: torch.device,
+    tensor_args: Sequence[Any] | None = None,
+) -> list[Any]:
+    cloned: list[Any] = []
+    for idx, item in enumerate(raw_inputs):
+        if isinstance(item, torch.Tensor):
+            need_grad = item.is_floating_point()
+            if tensor_args is not None and idx < len(tensor_args):
+                arg_spec = tensor_args[idx]
+                rg = (
+                    arg_spec.get("requires_grad")
+                    if isinstance(arg_spec, dict)
+                    else getattr(arg_spec, "requires_grad", None)
+                )
+                if rg is not None:
+                    need_grad = bool(rg) and item.is_floating_point()
+            t = item.detach().to(device=device).clone()
+            if need_grad:
+                t.requires_grad_(True)
+            cloned.append(t)
+        else:
+            cloned.append(item)
+    return cloned
+
+
+def benchmark_candidate_fb_vs_baselines(
+    ref_code: str,
+    cand_code: str,
+    *,
+    device: torch.device | str | None = None,
+    target_arch: str = "SM90",
+    tensor_args: Sequence[Any] | None = None,
+    warmup_iters: int = 10,
+    bench_iters: int = 50,
+    allow_tf32: bool = False,
+    compile_ref: bool = True,
+    l2_flush_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Benchmark candidate F+B against eager reference and ``torch.compile`` reference with L2 flush & grad zeroing."""
+    dev = torch.device(device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
+    ref_ns: dict[str, Any] = {}
+    cand_ns: dict[str, Any] = {}
+    exec(compile(ref_code, "<halobench_ref>", "exec"), ref_ns)  # noqa: S102
+    exec(compile(cand_code, "<halobench_cand>", "exec"), cand_ns)  # noqa: S102
+
+    init_inputs = list(ref_ns["get_init_inputs"]()) if "get_init_inputs" in ref_ns else []
+    raw_inputs = list(ref_ns["get_inputs"]())
+
+    ref_model = ref_ns["Model"](*init_inputs).to(dev)
+    cand_model = cand_ns["ModelNew"](*init_inputs).to(dev)
+    ref_sd = ref_model.state_dict()
+    if ref_sd:
+        cand_model.load_state_dict(ref_sd, strict=False)
+
+    if l2_flush_bytes is not None:
+        flush_nbytes = max(1, int(l2_flush_bytes))
+    elif dev.type == "cuda":
+        from halo.environments.tasks.kernelforge.search_space import resolve_hardware_spec  # noqa: PLC0415
+
+        flush_nbytes = int(resolve_hardware_spec(target_arch).l2_flush_min_bytes)
+    else:
+        flush_nbytes = 4096
+    l2_flush_buf = torch.empty((flush_nbytes,), dtype=torch.uint8, device=dev)
+
+    prev_matmul_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
+    prev_cudnn_tf32 = bool(torch.backends.cudnn.allow_tf32)
+    torch.backends.cuda.matmul.allow_tf32 = bool(allow_tf32)
+    torch.backends.cudnn.allow_tf32 = bool(allow_tf32)
+    try:
+        cand_inputs = _clone_inputs_for_fb(raw_inputs, device=dev, tensor_args=tensor_args)
+        ref_inputs = _clone_inputs_for_fb(raw_inputs, device=dev, tensor_args=tensor_args)
+        comp_inputs = _clone_inputs_for_fb(raw_inputs, device=dev, tensor_args=tensor_args)
+
+        cand_timing = benchmark_fb_l2_flushed(
+            cand_model,
+            cand_inputs,
+            params=tuple(cand_model.parameters()),
+            l2_flush_buf=l2_flush_buf,
+            warmup=warmup_iters,
+            iters=bench_iters,
+            use_cuda_events=(dev.type == "cuda"),
+        )
+        ref_timing = benchmark_fb_l2_flushed(
+            ref_model,
+            ref_inputs,
+            params=tuple(ref_model.parameters()),
+            l2_flush_buf=l2_flush_buf,
+            warmup=warmup_iters,
+            iters=bench_iters,
+            use_cuda_events=(dev.type == "cuda"),
+        )
+        if compile_ref:
+            torch._dynamo.reset()
+            comp_model = torch.compile(ref_model)
+            compile_timing = benchmark_fb_l2_flushed(
+                comp_model,
+                comp_inputs,
+                params=tuple(ref_model.parameters()),
+                l2_flush_buf=l2_flush_buf,
+                warmup=warmup_iters,
+                iters=bench_iters,
+                use_cuda_events=(dev.type == "cuda"),
+            )
+        else:
+            compile_timing = dict(ref_timing)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+        torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+
+    cand_ms = float(cand_timing["median_ms"]) or None
+    comp_ms = float(compile_timing["median_ms"]) or None
+    ref_ms = float(ref_timing["median_ms"]) or None
+    return {
+        "cand_timing": cand_timing,
+        "compile_timing": compile_timing,
+        "ref_timing": ref_timing,
+        "cand_median_ms": cand_ms,
+        "compile_median_ms": comp_ms,
+        "ref_median_ms": ref_ms,
+        "speedup_vs_compile": round(comp_ms / cand_ms, 4) if (cand_ms and comp_ms) else None,
+        "speedup_vs_ref": round(ref_ms / cand_ms, 4) if (cand_ms and ref_ms) else None,
+    }
+
+
 def validate_candidate(
     spec: CandidateKernelSpec,
     *,
@@ -560,9 +802,13 @@ def validate_candidate(
     allow_tf32: bool = False,
     warmup_iters: int = 10,
     bench_iters: int = 50,
+    timing_mode: str = "fwd",
     env_cls: type | None = None,
+    fb_bench_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> CandidateValidationResult:
     """Run static AST audit and, on CUDA (unless ``dry_run_cpu``), benchmark against HaloBench reference."""
+    if timing_mode not in TIMING_MODES:
+        raise ValueError(f"Unsupported timing_mode={timing_mode!r}; expected one of {TIMING_MODES}")
     ast_valid, has_model_new, has_triton_jit, static_err = static_audit_candidate(spec)
     if not ast_valid or dry_run_cpu or not torch.cuda.is_available():
         return CandidateValidationResult(
@@ -581,6 +827,7 @@ def validate_candidate(
             compile_median_ms=None,
             speedup_vs_compile=None,
             error=static_err,
+            timing_mode=timing_mode,
         )
 
     if env_cls is None:
@@ -611,6 +858,7 @@ def validate_candidate(
             compile_median_ms=None,
             speedup_vs_compile=None,
             error=f"Unknown HaloBench target_id: {spec.target_id!r}",
+            timing_mode=timing_mode,
         )
 
     target = targets[spec.target_id]
@@ -638,9 +886,45 @@ def validate_candidate(
         ver = env.verify_batch_for_specs([(parsed_spec, spec.code)])[0]
     finally:
         env.close()
-    cand_ms = float((ver.get("candidate_timing") or {}).get("median_ms") or 0.0) or None
-    comp_ms = float((ver.get("compile_timing") or {}).get("median_ms") or 0.0) or None
-    sp = (comp_ms / cand_ms) if (cand_ms and comp_ms) else float(ver.get("speedup_vs_compile") or 0.0)
+    fwd_cand_ms = float((ver.get("candidate_timing") or {}).get("median_ms") or 0.0) or None
+    fwd_comp_ms = float((ver.get("compile_timing") or {}).get("median_ms") or 0.0) or None
+    fwd_sp = (
+        (fwd_comp_ms / fwd_cand_ms) if (fwd_cand_ms and fwd_comp_ms) else float(ver.get("speedup_vs_compile") or 0.0)
+    )
+    fwd_sp_rounded = round(fwd_sp, 4) if fwd_sp else None
+
+    parity_ok = bool(ver.get("correctness_passed", False))
+    err = ver.get("error")
+    cand_ms = fwd_cand_ms
+    comp_ms = fwd_comp_ms
+    sp_final = fwd_sp_rounded
+    ref_ms: float | None = None
+    sp_ref: float | None = None
+    eff_timing_mode = timing_mode
+
+    if timing_mode == "fb" and parity_ok:
+        if spec.target_id in FORWARD_ONLY_PROMOTION_TARGETS:
+            eff_timing_mode = "fwd"
+        elif not code_has_backward_support(spec.code):
+            err = err or "Candidate does not define backward support for --timing-mode fb"
+        else:
+            bench_fn = fb_bench_fn or benchmark_candidate_fb_vs_baselines
+            fb_res = bench_fn(
+                target.reference_code,
+                spec.code,
+                device="cuda",
+                target_arch=target_arch,
+                tensor_args=target.operator_spec.tensor_args,
+                warmup_iters=int(warmup_iters),
+                bench_iters=int(bench_iters),
+                allow_tf32=bool(allow_tf32),
+            )
+            cand_ms = fb_res.get("cand_median_ms")
+            comp_ms = fb_res.get("compile_median_ms")
+            ref_ms = fb_res.get("ref_median_ms")
+            sp_final = fb_res.get("speedup_vs_compile")
+            sp_ref = fb_res.get("speedup_vs_ref")
+
     return CandidateValidationResult(
         target_id=spec.target_id,
         candidate_id=spec.candidate_id,
@@ -652,11 +936,17 @@ def validate_candidate(
         has_model_new=has_model_new,
         has_triton_jit=has_triton_jit,
         gpu_benchmarked=True,
-        parity_passed=bool(ver.get("correctness_passed", False)),
+        parity_passed=parity_ok,
         cand_median_ms=cand_ms,
         compile_median_ms=comp_ms,
-        speedup_vs_compile=round(sp, 4) if sp else None,
-        error=ver.get("error"),
+        speedup_vs_compile=sp_final,
+        error=err,
+        timing_mode=eff_timing_mode,
+        ref_median_ms=ref_ms,
+        speedup_vs_ref=sp_ref,
+        fwd_cand_median_ms=fwd_cand_ms if eff_timing_mode == "fb" else None,
+        fwd_compile_median_ms=fwd_comp_ms if eff_timing_mode == "fb" else None,
+        fwd_speedup_vs_compile=fwd_sp_rounded if eff_timing_mode == "fb" else None,
     )
 
 
@@ -695,6 +985,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--dry-run-cpu", action="store_true", help="Run CPU extraction + static AST audit only.")
     parser.add_argument("--allow-tf32", action="store_true", help="Allow TF32 during CUDA verification/benchmarking.")
+    parser.add_argument(
+        "--timing-mode",
+        choices=TIMING_MODES,
+        default="fwd",
+        help="Timing mode for GPU benchmarking: 'fwd' (forward-only, default) or 'fb' (full forward + loss.backward() with L2 flush and grad zeroing).",
+    )
     parser.add_argument("--warmup-iters", type=int, default=10)
     parser.add_argument("--bench-iters", type=int, default=50)
     parser.add_argument("--output-json", type=Path, default=None, help="Optional JSON report destination.")
@@ -721,6 +1017,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_tf32=bool(args.allow_tf32),
             warmup_iters=int(args.warmup_iters),
             bench_iters=int(args.bench_iters),
+            timing_mode=str(args.timing_mode),
         )
         results.append(asdict(res))
         if res.gpu_benchmarked:
@@ -761,6 +1058,7 @@ def main(argv: list[str] | None = None) -> int:
         "schema_version": "kernelforge.candidate_kernel_promotions.v1",
         "cuda_available": bool(torch.cuda.is_available()),
         "dry_run_cpu": bool(args.dry_run_cpu),
+        "timing_mode": str(args.timing_mode),
         "elapsed_s": round(time.monotonic() - t0, 3),
         "candidates": results,
         "promotion_gate_decisions": [asdict(d) for d in gate_decisions],

@@ -77,6 +77,11 @@ def test_env_flags_default_and_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in (ALL_PROMOTED_ENV_VAR, "HALO_FUSED_BLOCK_ATTN_RESIDUAL", "HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED"):
         monkeypatch.delenv(key, raising=False)
     assert fused_block_attn_residual_enabled() is True
+    assert fused_block_attn_residual_compiled_enabled() is False
+
+    # Opt-in HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED=1 enables the custom_op compiled path.
+    monkeypatch.setenv("HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED", "1")
+    assert fused_block_attn_residual_enabled() is True
     assert fused_block_attn_residual_compiled_enabled() is True
 
     monkeypatch.setenv("HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED", "0")
@@ -88,12 +93,23 @@ def test_env_flags_default_and_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
     assert fused_block_attn_residual_enabled() is False
     assert fused_block_attn_residual_compiled_enabled() is False
 
+    # Even explicit compiled opt-in stays off when the base kernel is disabled.
+    monkeypatch.setenv("HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED", "1")
+    assert fused_block_attn_residual_compiled_enabled() is False
+
     monkeypatch.delenv("HALO_FUSED_BLOCK_ATTN_RESIDUAL", raising=False)
+    monkeypatch.delenv("HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED", raising=False)
     monkeypatch.setenv(ALL_PROMOTED_ENV_VAR, "0")
     assert fused_block_attn_residual_enabled() is False
     assert fused_block_attn_residual_compiled_enabled() is False
 
+    # HALO_FUSED_ALL_PROMOTED=1 must not silently enable the compiled custom_op path.
+    monkeypatch.setenv(ALL_PROMOTED_ENV_VAR, "1")
+    assert fused_block_attn_residual_enabled() is True
+    assert fused_block_attn_residual_compiled_enabled() is False
+
     # Explicit per-kernel opt-in overrides global HALO_FUSED_ALL_PROMOTED=0.
+    monkeypatch.setenv(ALL_PROMOTED_ENV_VAR, "0")
     monkeypatch.setenv("HALO_FUSED_BLOCK_ATTN_RESIDUAL", "1")
     assert fused_block_attn_residual_enabled() is True
     assert fused_block_attn_residual_compiled_enabled() is False
@@ -104,11 +120,22 @@ def test_env_flags_default_and_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     ("env_override", "expected"),
     [
-        ({}, (1, 1)),
+        ({}, (1, 0)),
+        ({"HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED": "1"}, (1, 1)),
+        ({"HALO_FUSED_ALL_PROMOTED": "1"}, (1, 0)),
         ({"HALO_FUSED_BLOCK_ATTN_RESIDUAL": "0"}, (0, 0)),
+        ({"HALO_FUSED_BLOCK_ATTN_RESIDUAL": "0", "HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED": "1"}, (0, 0)),
         ({"HALO_FUSED_ALL_PROMOTED": "0"}, (0, 0)),
         ({"HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED": "0"}, (1, 0)),
         ({"HALO_FUSED_ALL_PROMOTED": "0", "HALO_FUSED_BLOCK_ATTN_RESIDUAL": "1"}, (1, 0)),
+        (
+            {
+                "HALO_FUSED_ALL_PROMOTED": "0",
+                "HALO_FUSED_BLOCK_ATTN_RESIDUAL": "1",
+                "HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED": "1",
+            },
+            (1, 1),
+        ),
     ],
 )
 def test_env_flags_subprocess_opt_out(env_override: dict[str, str], expected: tuple[int, int]) -> None:
@@ -570,8 +597,9 @@ def test_triton_interpret_fb_parity_gradcheck_theseus_and_fullgraph_compile() ->
 
 
 def test_compiled_dispatch_routing_and_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify ``fused_block_attention_residual`` routes compiled inference/training through custom_ops when CUDA+enabled,
-    and falls back cleanly to eager when ``HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED=0`` or ``=0``."""
+    """Verify default compiled routing uses native Inductor (0 ``halo_bar`` custom_op nodes),
+    eager & ``grad_enabled`` stay on BlockAttnRes v2 Triton, and opt-in
+    ``HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED=1`` routes through the ``halo_bar`` custom_ops."""
     called: list[str] = []
 
     def _fake_infer(bs, pbs, q, eps):
@@ -583,9 +611,19 @@ def test_compiled_dispatch_routing_and_opt_out(monkeypatch: pytest.MonkeyPatch) 
         out = _eager_block_attention_residual(bs, pbs, q, None, eps)
         return out, out.new_empty(0), out.new_empty(0)
 
+    def _fake_v2_fwd(bs, pbs, q, eps, save_bwd):
+        called.append("v2_eager_fwd" if not save_bwd else "v2_train_fwd")
+        out = _eager_block_attention_residual(bs, pbs, q, None, eps)
+        return out, bs, pbs, q, out.new_empty(0), out.new_empty(0), 0, 0, 0, 0
+
+    def _fake_v2_apply(bs, pbs, q, eps):
+        called.append("v2_autograd_apply")
+        return _eager_block_attention_residual(bs, pbs, q, None, eps)
+
     monkeypatch.setattr(bar_mod, "_bar_v2_custom_infer", _fake_infer)
     monkeypatch.setattr(bar_mod, "_bar_v2_custom_train_fwd", _fake_train)
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    monkeypatch.setattr(bar_mod, "_bar_v2_forward_impl", _fake_v2_fwd)
+    monkeypatch.setattr(bar_mod._FusedBlockAttnResV2, "apply", staticmethod(_fake_v2_apply))
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
     monkeypatch.delenv(ALL_PROMOTED_ENV_VAR, raising=False)
     monkeypatch.delenv("HALO_FUSED_BLOCK_ATTN_RESIDUAL", raising=False)
@@ -594,16 +632,38 @@ def test_compiled_dispatch_routing_and_opt_out(monkeypatch: pytest.MonkeyPatch) 
     bs = torch.randn(1, 5, 4, 64)
     pbs = torch.randn(1, 5, 64)
     q = torch.randn(2, 64)
+    pbs_g = pbs.clone().requires_grad_(True)
 
+    # 1. Default (HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED unset):
+    #    - Compiled no_grad routes to native Inductor (0 halo_bar custom_op calls).
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    with torch.no_grad():
+        _ = fused_block_attention_residual(bs, pbs, q)
+    assert called == []
+
+    #    - Eager no_grad & eager grad_enabled stay on BlockAttnRes v2 Triton!
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    with torch.no_grad():
+        _ = fused_block_attention_residual(bs, pbs, q)
+    assert called == ["v2_eager_fwd"]
+
+    called.clear()
+    _ = fused_block_attention_residual(bs, pbs_g, q)
+    assert called == ["v2_autograd_apply"]
+
+    # 2. Opt-in HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED=1 routes compiled infer & train through custom_ops.
+    monkeypatch.setenv("HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED", "1")
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    called.clear()
     with torch.no_grad():
         _ = fused_block_attention_residual(bs, pbs, q)
     assert called == ["custom_infer"]
 
     called.clear()
-    pbs_g = pbs.clone().requires_grad_(True)
     _ = fused_block_attention_residual(bs, pbs_g, q)
     assert called == ["custom_train"]
 
+    # 3. Disabling compiled or base flag falls back to eager.
     called.clear()
     monkeypatch.setenv("HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED", "0")
     with torch.no_grad():
@@ -611,11 +671,45 @@ def test_compiled_dispatch_routing_and_opt_out(monkeypatch: pytest.MonkeyPatch) 
     assert called == []
 
     called.clear()
-    monkeypatch.delenv("HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED", raising=False)
+    monkeypatch.setenv("HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED", "1")
     monkeypatch.setenv("HALO_FUSED_BLOCK_ATTN_RESIDUAL", "0")
     with torch.no_grad():
         _ = fused_block_attention_residual(bs, pbs, q)
     assert called == []
+
+
+def test_default_compiled_fx_graph_has_zero_halo_bar_custom_ops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under default env (``HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED`` unset), ``torch.compile(fullgraph=True)``
+    emits 0 ``halo_bar`` custom_op nodes and compiles with 0 steady recompiles across dynamic seq lens."""
+    for key in (ALL_PROMOTED_ENV_VAR, "HALO_FUSED_BLOCK_ATTN_RESIDUAL", "HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED"):
+        monkeypatch.delenv(key, raising=False)
+
+    torch._dynamo.reset()
+    captured_graphs: list[torch.fx.GraphModule] = []
+
+    def _capture_backend(gm: torch.fx.GraphModule, _example_inputs):
+        captured_graphs.append(gm)
+        return gm.forward
+
+    @torch.compile(fullgraph=True, dynamic=True, backend=_capture_backend)
+    def _fn(bs: torch.Tensor, pbs: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+        return fused_block_attention_residual(bs, pbs, q)
+
+    q = torch.randn(2, 64)
+    counts: list[int] = []
+    with torch.inference_mode():
+        for seq_len in (1, 5, 8, 16, 1, 5, 8, 16):
+            bs = torch.randn(1, seq_len, 4, 64)
+            pbs = torch.randn(1, seq_len, 64)
+            y = _fn(bs, pbs, q)
+            ref = _reference_block_attn_residual(bs, pbs, q)
+            torch.testing.assert_close(y, ref, rtol=1e-5, atol=1e-6)
+            counts.append(len(captured_graphs))
+
+    assert len(captured_graphs) <= 2
+    assert counts[-4:] == [counts[-5]] * 4, f"Steady-state recompile detected: {counts}"
+    halo_bar_nodes = [node for gm in captured_graphs for node in gm.graph.nodes if "halo_bar" in str(node.target)]
+    assert halo_bar_nodes == [], f"Unexpected halo_bar custom_op nodes in default compiled graph: {halo_bar_nodes}"
 
 
 if __name__ == "__main__":

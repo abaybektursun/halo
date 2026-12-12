@@ -38,6 +38,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.env import env_flag
 from halo.kernels.fused_profile import fused_kernel_enabled
 
 __all__ = [
@@ -60,10 +61,10 @@ def fused_block_attn_residual_enabled() -> bool:
 
 
 def fused_block_attn_residual_compiled_enabled() -> bool:
-    """Return True iff the ``torch.library.custom_op`` path is enabled under ``torch.compile`` (default-on)."""
+    """Return True iff the ``torch.library.custom_op`` path is enabled under ``torch.compile`` (opt-in; default-off)."""
     if not fused_block_attn_residual_enabled():
         return False
-    return fused_kernel_enabled("HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED", True)
+    return env_flag("HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED", False)
 
 
 def _np2(x: int) -> int:

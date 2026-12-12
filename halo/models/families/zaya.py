@@ -11,6 +11,7 @@ import transformers.models.zaya.modeling_zaya as zaya_modeling
 from torch import nn
 
 from halo.kernels.histogram import accumulate_bincount
+from halo.kernels.zaya_cca_conv import fused_zaya_cca_conv_enabled, fused_zaya_doc_causal_cca_conv
 from halo.models.attention.packed_position_ids import get_stashed_position_ids, install_packed_position_ids_injection
 from halo.models.gradient_checkpointing import counts_toward_expert_load, patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -21,6 +22,7 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 _DOCUMENT_ISOLATED_ATTR = "_halo_document_isolated"
+_POSITION_IDS_UNSET = object()
 
 
 def apply_zaya_patches() -> None:
@@ -111,7 +113,13 @@ def _same_document_masks(position_ids: torch.Tensor | None, seq_len: int, max_sh
     return [offsets >= shift for shift in range(1, max_shift + 1)]
 
 
-def _document_causal_cca_conv(projection, qk_states: torch.Tensor, same_document: list) -> torch.Tensor:
+def _document_causal_cca_conv(
+    projection,
+    qk_states: torch.Tensor,
+    same_document: list,
+    *,
+    position_ids: object = _POSITION_IDS_UNSET,
+) -> torch.Tensor:
     """Every tap reaching before its token's document start reads zero. A single depthwise output cannot serve both
     grouped consumers at a boundary, so the pair runs as one grouped map per input shift. The depthwise bias passes
     through every grouped tap, padding included, so it folds into one constant."""
@@ -123,6 +131,18 @@ def _document_causal_cca_conv(projection, qk_states: torch.Tensor, same_document
                 f"stride-1, undilated, unpadded nn.Conv1d; an adapter on the CCA convs (or a changed upstream "
                 f"conv) would be bypassed. Leave conv_qk_depthwise / conv_qk_grouped out of lora_target_modules."
             )
+    if position_ids is not _POSITION_IDS_UNSET and _can_use_fused_zaya_cca_conv(
+        depthwise, grouped, qk_states, position_ids
+    ):
+        return fused_zaya_doc_causal_cca_conv(
+            qk_states,
+            depthwise.weight,
+            depthwise.bias,
+            grouped.weight,
+            grouped.bias,
+            groups=grouped.groups,
+            position_ids=position_ids,
+        )
     batch, seq_len, channels = qk_states.shape
     depth_k, grouped_k = depthwise.kernel_size[0], grouped.kernel_size[0]
     groups = grouped.groups
@@ -149,6 +169,42 @@ def _document_causal_cca_conv(projection, qk_states: torch.Tensor, same_document
     if depthwise.bias is not None:
         out = out + torch.einsum("goi,gi->go", grouped_weight.sum(-1), depthwise.bias.view(groups, width)).reshape(-1)
     return out if grouped.bias is None else out + grouped.bias
+
+
+def _has_conv_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_pre_hooks or module._forward_hooks or module._backward_pre_hooks or module._backward_hooks
+    )
+
+
+def _is_plain_tensor_or_none(tensor: object) -> bool:
+    return tensor is None or (isinstance(tensor, torch.Tensor) and type(tensor.data) is torch.Tensor)
+
+
+def _can_use_fused_zaya_cca_conv(
+    depthwise: nn.Conv1d,
+    grouped: nn.Conv1d,
+    qk_states: torch.Tensor,
+    position_ids: object,
+) -> bool:
+    """Strictly training-gated guard for fused Zaya CCA conv (1.506x F+B; zero inference regression)."""
+    if not (
+        fused_zaya_cca_conv_enabled()
+        and qk_states.is_cuda
+        and torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+    ):
+        return False
+    if type(depthwise) is not nn.Conv1d or type(grouped) is not nn.Conv1d:
+        return False
+    if _has_conv_hooks(depthwise) or _has_conv_hooks(grouped):
+        return False
+    if depthwise.groups != qk_states.shape[-1] or grouped.groups <= 0 or qk_states.shape[-1] % grouped.groups != 0:
+        return False
+    return all(
+        _is_plain_tensor_or_none(t)
+        for t in (depthwise.weight, depthwise.bias, grouped.weight, grouped.bias, qk_states, position_ids)
+    )
 
 
 def _install_document_isolated_cca(projection_cls) -> None:
@@ -179,10 +235,9 @@ def _install_document_isolated_cca(projection_cls) -> None:
             conv_state = F.pad(qk_states.transpose(1, 2), (self.conv_kernel_size, 0))[..., -self.conv_kernel_size :]
             cache.update_conv_state(conv_state, self.layer_idx)
 
-        same_document = _same_document_masks(
-            get_stashed_position_ids(self), input_shape[1], self.conv_kernel_size, hidden_states.device
-        )
-        qk_states = _document_causal_cca_conv(self, qk_states, same_document)
+        position_ids = get_stashed_position_ids(self)
+        same_document = _same_document_masks(position_ids, input_shape[1], self.conv_kernel_size, hidden_states.device)
+        qk_states = _document_causal_cca_conv(self, qk_states, same_document, position_ids=position_ids)
 
         query_hidden_size = query_residual.shape[-2] * query_residual.shape[-1]
         query = qk_states[..., :query_hidden_size].view(*hidden_shape) + query_residual

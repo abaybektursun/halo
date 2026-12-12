@@ -48,8 +48,15 @@ def test_the_patch_is_the_upstream_residual(num_queries, blocks):
 
 
 @pytest.mark.parametrize("blocks", BLOCK_COUNTS)
-def test_block_and_message_residual_fullgraph_compile(blocks):
+@pytest.mark.parametrize("compiled_opt_in", [False, True])
+def test_block_and_message_residual_fullgraph_compile(monkeypatch, blocks, compiled_opt_in):
     apply_inkling2_patches()
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
+    monkeypatch.delenv("HALO_FUSED_BLOCK_ATTN_RESIDUAL", raising=False)
+    if compiled_opt_in:
+        monkeypatch.setenv("HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED", "1")
+    else:
+        monkeypatch.delenv("HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED", raising=False)
     torch._dynamo.reset()
     torch.manual_seed(5)
 
@@ -67,22 +74,48 @@ def test_block_and_message_residual_fullgraph_compile(blocks):
     msg_mod = Inkling2LoopMessageAttentionResidual(msg_cfg).eval()
     torch.nn.init.normal_(msg_mod.query, std=1.0)
 
-    compiled_bar = torch.compile(bar_mod, fullgraph=True, dynamic=True, backend="eager")
-    compiled_msg = torch.compile(msg_mod, fullgraph=True, dynamic=True, backend="eager")
+    bar_graphs: list[torch.fx.GraphModule] = []
+    msg_graphs: list[torch.fx.GraphModule] = []
 
+    def _capture_bar(gm, _example_inputs):
+        bar_graphs.append(gm)
+        return gm.forward
+
+    def _capture_msg(gm, _example_inputs):
+        msg_graphs.append(gm)
+        return gm.forward
+
+    compiled_bar = torch.compile(bar_mod, fullgraph=True, dynamic=True, backend=_capture_bar)
+    compiled_msg = torch.compile(msg_mod, fullgraph=True, dynamic=True, backend=_capture_msg)
+
+    bar_counts: list[int] = []
+    msg_counts: list[int] = []
     with torch.inference_mode():
-        for seq_len in (1, 5, 8, 16):
+        for seq_len in (1, 5, 8, 16, 1, 5, 8, 16):
             bs = torch.randn(1, seq_len, blocks, HIDDEN)
             pbs = torch.randn(1, seq_len, HIDDEN)
             want_bar = bar_mod(bs, pbs)
             got_bar = compiled_bar(bs, pbs)
             for g, w in zip(got_bar, want_bar, strict=True):
                 torch.testing.assert_close(g, w, rtol=1e-5, atol=1e-6)
+            bar_counts.append(len(bar_graphs))
 
             want_msg = msg_mod(bs, pbs, 0)
             got_msg = compiled_msg(bs, pbs, 0)
             assert got_msg.shape == (1, seq_len, 4, HIDDEN)
             torch.testing.assert_close(got_msg, want_msg, rtol=1e-5, atol=1e-6)
+            msg_counts.append(len(msg_graphs))
+
+    assert len(bar_graphs) <= 2, f"Unexpected bar compiles: {bar_counts}"
+    assert len(msg_graphs) <= 2, f"Unexpected msg compiles: {msg_counts}"
+    assert bar_counts[-4:] == [bar_counts[-5]] * 4, f"Steady-state bar recompile: {bar_counts}"
+    assert msg_counts[-4:] == [msg_counts[-5]] * 4, f"Steady-state msg recompile: {msg_counts}"
+
+    if not compiled_opt_in:
+        halo_bar_nodes = [
+            node for gm in (*bar_graphs, *msg_graphs) for node in gm.graph.nodes if "halo_bar" in str(node.target)
+        ]
+        assert halo_bar_nodes == [], f"Default compiled path emitted halo_bar custom_op nodes: {halo_bar_nodes}"
 
 
 def test_apply_installs_the_residual_patch():
