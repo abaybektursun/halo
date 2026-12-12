@@ -7,14 +7,21 @@ A single, publication-ready Lean `v4.36.0` / Mathlib `v4.36.0` formal verificati
 - **49 / 49 `SPEC PASS`**: Every proof declaration is verified definitionally (`Meta.isDefEq`) AND kernel-checked (`example : Spec := Proof`) against its frozen specification in `HaloUnified/Audit/CheckSpecs.lean`.
 - **49 / 49 `AUDIT PASS`**: Every proof depends **strictly** on the standard Lean 4 axiom whitelist `{propext, Classical.choice, Quot.sound}` (with `G3_Claim5_DoubleBufferingRefutation` and `G3_Claim7_UnimodalityRefutation` constructive over `{propext, Quot.sound}` only).
 - **Zero Forbidden Tokens**: Automated static hygiene gate rejects `sorry`, `admit`, `axiom`, `unsafe`, `partial`, `implemented_by`, `native_decide`, `ofReduceBool`, `trustCompiler`, and `sorryAx` across `HaloUnified.lean`, `HaloUnified/Wave1/`, `HaloUnified/Wave2/`, and `HaloUnified/Wave3/`.
-- **Zero Mathlib Rebuild**: `.lake/packages` symlinks directly to the prebuilt Mathlib `v4.36.0` cache via a local prebuilt Mathlib `v4.36.0` cache symlinked at `.lake/packages` (full clean rebuild of all 49 theorems completes in ~45.6 s with zero Mathlib recompilation).
+- **Zero Mathlib Rebuild (Fast-Path + Cold-Clone Fallback)**: If a prebuilt Mathlib `v4.36.0` cache is already linked at `.lake/packages` (or provided via `HALO_LEAN_PACKAGES_CACHE=/path/to/packages`), verification takes the instant local fast-path (~45.6 s full rebuild with zero downloads). On a fresh cold clone where `.lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean` is absent, `./scripts/verify_all.sh` automatically runs `lake exe cache get` to fetch prebuilt Mathlib `v4.36.0` `.olean` artifacts without compiling Mathlib from source.
 - **Epistemic Status**: All 49 declarations carry `halo_contracts` tag `PROVEN_LEAN` in `certificates.json`.
 
 ## Quick Verification
 
+### Local Fast-Path (Pre-Populated `.lake/packages`) or Cold-Clone Judge Run
+
+Requires Lean 4 via [`elan`](https://github.com/leanprover/elan) (which automatically selects `leanprover/lean4:v4.36.0` from `lean-toolchain`):
+
 ```bash
+cd competition/formal_spine
 ./scripts/verify_all.sh
 ```
+
+On a fresh git clone, `./scripts/verify_all.sh` automatically executes `lake exe cache get` before `lake build HaloUnified`. If you maintain a shared local Mathlib `v4.36.0` packages cache directory, export `HALO_LEAN_PACKAGES_CACHE=/path/to/packages` to symlink it directly without re-downloading.
 
 Expected final summary line:
 

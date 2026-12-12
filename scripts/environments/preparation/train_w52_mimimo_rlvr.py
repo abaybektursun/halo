@@ -45,7 +45,7 @@ import re
 import shutil
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -563,6 +563,44 @@ def initialize_w52_from_stock_base(
     }
 
 
+def resolve_total_target_experts(
+    cfg_spec: Mapping[str, Any] | None = None,
+    expert_lora_wrappers: Mapping[int, TargetedExpertLoRA] | None = None,
+) -> int:
+    """Resolve dynamic total target expert count (e.g. 96 or 192) from config spec or live wrappers."""
+    if expert_lora_wrappers:
+        total = sum(len(w.target_expert_ids) for w in expert_lora_wrappers.values())
+        if total > 0:
+            return int(total)
+    if cfg_spec:
+        raw_tot = cfg_spec.get("total_target_experts")
+        if raw_tot is not None and int(raw_tot) > 0:
+            return int(raw_tot)
+        l2e = cfg_spec.get("layer_to_experts")
+        if isinstance(l2e, Mapping):
+            total = sum(len(v) for v in l2e.values())
+            if total > 0:
+                return int(total)
+    return 96
+
+
+def resolve_w52_expert_ckpt_path(ckpt_root: Path, tag: str, total_target_experts: int) -> Path:
+    """Resolve expert LoRA checkpoint path for ``tag``, preferring dynamic ``{N}exp`` with legacy ``96exp`` fallback."""
+    primary = ckpt_root / f"w52_{int(total_target_experts)}exp_{tag}.safetensors"
+    if primary.is_file():
+        return primary
+    legacy_96 = ckpt_root / f"w52_96exp_{tag}.safetensors"
+    if legacy_96.is_file():
+        return legacy_96
+    generic = ckpt_root / f"expert_lora_{tag}.safetensors"
+    if generic.is_file():
+        return generic
+    globbed = sorted(ckpt_root.glob(f"w52_*exp_{tag}.safetensors"))
+    if len(globbed) == 1:
+        return globbed[0]
+    return primary
+
+
 def save_w52_checkpoint_files(
     ckpt_root: Path,
     tag: str,
@@ -590,7 +628,8 @@ def save_w52_checkpoint_files(
         sd_exp[f"{pref}.lora_B_gu"] = w.lora_B_gu.detach().cpu().contiguous()
         sd_exp[f"{pref}.lora_A_dn"] = w.lora_A_dn.detach().cpu().contiguous()
         sd_exp[f"{pref}.lora_B_dn"] = w.lora_B_dn.detach().cpu().contiguous()
-    p_exp = ckpt_root / f"w52_96exp_{tag}.safetensors"
+    total_exp = resolve_total_target_experts(cfg_96, expert_lora_wrappers)
+    p_exp = ckpt_root / f"w52_{total_exp}exp_{tag}.safetensors"
     save_file(sd_exp, str(p_exp))
 
     sd_ctrl = mimimo_ctrl.state_dict_export()
@@ -839,7 +878,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="target_experts_json",
         type=str,
         default=None,
-        help="Path to 96-expert target specification JSON (or resolved from --stage-dir/target_experts_w52_96.json).",
+        help="Path to sparse expert target specification JSON (or auto-resolved from --stage-dir/target_experts_*.json).",
     )
     parser.add_argument(
         "--sst-train-jsonl",
@@ -1095,8 +1134,20 @@ def resolve_w52_paths(args: argparse.Namespace) -> dict[str, Path | None]:
             "(--arm1a-dir, --iter2c-ckpt-dir, --w51b-ckpt-dir)."
         )
 
+    default_target_experts_name = "target_experts_w52_96.json"
+    if (
+        not args.target_experts_json
+        and stage_dir is not None
+        and stage_dir.is_dir()
+        and not (stage_dir / default_target_experts_name).is_file()
+    ):
+        alt_specs = sorted(stage_dir.glob("target_experts_w52_*.json"))
+        if len(alt_specs) == 1:
+            default_target_experts_name = alt_specs[0].name
+        elif (stage_dir / "expert_lora_config.json").is_file():
+            default_target_experts_name = "expert_lora_config.json"
     target_experts_json = _pick(
-        args.target_experts_json, stage_dir, "target_experts_w52_96.json", required=not from_stock_base
+        args.target_experts_json, stage_dir, default_target_experts_name, required=not from_stock_base
     )
     prompt_pool = _pick(args.prompt_pool, stage_dir, "rlvr_prompt_pool_616.jsonl", required=True)
     replay_seed = _pick(args.replay_seed, stage_dir, "replay_seed_w52_clean.jsonl", required=False)
@@ -1902,11 +1953,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         mimimo_ctrl.load_state_dict_export(load_file(str(p_ctrl)), device=device)
 
     # Optional resume (fail-closed if resumed checkpoint is missing)
+    total_target_experts = resolve_total_target_experts(cfg_96, expert_lora_wrappers)
     start_step = 1
     resumed_state_path: Path | None = None
     if args.resume_step > 0:
         tag_r = f"step_{args.resume_step:02d}"
-        pe_r = ckpt_root / f"w52_96exp_{tag_r}.safetensors"
+        pe_r = resolve_w52_expert_ckpt_path(ckpt_root, tag_r, total_target_experts)
         pc_r = ckpt_root / f"w52_control_{tag_r}.safetensors"
         if not pe_r.is_file() or not pc_r.is_file():
             raise FileNotFoundError(f"Resume requested at step {args.resume_step}, but missing {pe_r} or {pc_r}!")
@@ -2284,7 +2336,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         tag_r = f"step_{args.resume_step:02d}"
         last_safe_step = int(args.resume_step)
-        last_safe_exp_ckpt = ckpt_root / f"w52_96exp_{tag_r}.safetensors"
+        last_safe_exp_ckpt = resolve_w52_expert_ckpt_path(ckpt_root, tag_r, total_target_experts)
         last_safe_ctrl_ckpt = ckpt_root / f"w52_control_{tag_r}.safetensors"
         if telemetry_path.is_file():
             prev_t = json.loads(telemetry_path.read_text(encoding="utf-8"))

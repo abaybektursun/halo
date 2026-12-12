@@ -37,6 +37,8 @@ from safetensors.torch import load_file, save_file
 _LAYER_KEY_RE = re.compile(r"^layer_(\d+)\.lora_(A|B)_(gu|dn)$")
 _MAX_BF16_MAG_U32 = 0x7F7F0000
 VALID_EXPERT_MERGE_MODES: tuple[str, ...] = ("bf16_rtn", "bf16_sr", "native_rtn")
+VALID_EXPERT_SR_RNG_MODES: tuple[str, ...] = ("cpu", "cuda_philox")
+_IGNORED_SIDECAR_PREFIXES: tuple[str, ...] = ("mimimo_control", "w52_control", "theseus")
 
 
 def tensor_sha256(tensor: torch.Tensor) -> str:
@@ -173,12 +175,17 @@ def resolve_expert_lora_files(
         elif (parent_dir / "expert_lora_model.safetensors").is_file():
             weights_path = parent_dir / "expert_lora_model.safetensors"
         else:
-            candidates = sorted(parent_dir.glob("*.safetensors"))
+            all_st = sorted(parent_dir.glob("*.safetensors"))
+            candidates = [c for c in all_st if not c.name.lower().startswith(_IGNORED_SIDECAR_PREFIXES)]
+            if len(candidates) > 1:
+                exp_named = [c for c in candidates if ("exp" in c.name.lower() or "expert_lora" in c.name.lower())]
+                if len(exp_named) == 1:
+                    candidates = exp_named
             if len(candidates) == 1:
                 weights_path = candidates[0]
             else:
                 raise FileNotFoundError(
-                    f"Could not locate expert_lora_model.safetensors in {parent_dir} (found {[c.name for c in candidates]})."
+                    f"Could not locate expert_lora_model.safetensors in {parent_dir} (found {[c.name for c in all_st]})."
                 )
     else:
         raise FileNotFoundError(f"Invalid sparse expert LoRA path: {expert_lora_path!r}")
@@ -374,19 +381,26 @@ def fold_sparse_expert_lora_into_model(
     config_path: str | Path | None = None,
     merge_mode: str = "bf16_rtn",
     sr_seed: int = 42,
+    sr_rng: str = "cpu",
     verify_untouched_sha256: bool = True,
     include_routers_in_sha256: bool = True,
     strict_layer_keys: bool = True,
 ) -> dict[str, Any]:
     """Load and fold one or more sparse MoE Expert LoRA checkpoints in-place into ``model``.
 
-    Supports both 48-expert (``Iter 2c C1``) and 72-expert (``Wave 5.1a/b``) checkpoints as well
-    as sequential stacked folding (e.g., folding ``Iter 2c C1`` followed by ``Wave 5.1b``).
+    Supports 48-expert (``Iter 2c C1``), 72-expert (``Wave 5.1a/b``), 96-expert (``Wave 5.2-MiMiMo``),
+    and 192-expert (``Stage 3/4/5``) checkpoints as well as sequential stacked folding.
     When ``verify_untouched_sha256=True``, snapshots and verifies byte-exact SHA-256 invariance
     of every non-target expert slice (and every MoE router) across all decoder layers.
     """
     if merge_mode not in VALID_EXPERT_MERGE_MODES:
         raise ValueError(f"Unsupported merge_mode={merge_mode!r}; expected one of {VALID_EXPERT_MERGE_MODES}")
+    if sr_rng not in VALID_EXPERT_SR_RNG_MODES:
+        raise ValueError(f"Unsupported sr_rng={sr_rng!r}; expected one of {VALID_EXPERT_SR_RNG_MODES}")
+    if merge_mode == "bf16_sr" and sr_rng == "cuda_philox" and not torch.cuda.is_available():
+        raise RuntimeError(
+            "sr_rng='cuda_philox' requires a CUDA GPU to reproduce Philox RNG; pass sr_rng='cpu' on CPU hosts."
+        )
 
     backbone = resolve_moe_backbone(model)
     paths = _normalize_expert_lora_paths(expert_lora_path)
@@ -458,8 +472,9 @@ def fold_sparse_expert_lora_into_model(
                     f"weights have {int(a_gu.shape[0])}."
                 )
 
+            sr_dev = "cuda" if sr_rng == "cuda_philox" else "cpu"
             gen_sr = (
-                torch.Generator(device="cpu").manual_seed(int(sr_seed) + li * 1009)
+                torch.Generator(device=sr_dev).manual_seed(int(sr_seed) + li * 1009)
                 if merge_mode == "bf16_sr"
                 else None
             )
@@ -480,8 +495,16 @@ def fold_sparse_expert_lora_into_model(
                     new_gu = merged_gu_f32.to(torch.bfloat16).to(gu_dtype)
                     new_dn = merged_dn_f32.to(torch.bfloat16).to(dn_dtype)
                 elif merge_mode == "bf16_sr":
-                    new_gu = _stochastic_round_fp32_to_bf16(merged_gu_f32, generator=gen_sr).to(gu_dtype)
-                    new_dn = _stochastic_round_fp32_to_bf16(merged_dn_f32, generator=gen_sr).to(dn_dtype)
+                    if sr_rng == "cuda_philox":
+                        new_gu = _stochastic_round_fp32_to_bf16(merged_gu_f32.to(device="cuda"), generator=gen_sr).to(
+                            device=dev, dtype=gu_dtype
+                        )
+                        new_dn = _stochastic_round_fp32_to_bf16(merged_dn_f32.to(device="cuda"), generator=gen_sr).to(
+                            device=dev, dtype=dn_dtype
+                        )
+                    else:
+                        new_gu = _stochastic_round_fp32_to_bf16(merged_gu_f32, generator=gen_sr).to(gu_dtype)
+                        new_dn = _stochastic_round_fp32_to_bf16(merged_dn_f32, generator=gen_sr).to(dn_dtype)
                 else:
                     new_gu = merged_gu_f32.to(gu_dtype)
                     new_dn = merged_dn_f32.to(dn_dtype)
@@ -523,6 +546,7 @@ def fold_sparse_expert_lora_into_model(
         "unique_target_experts": sum(len(v) for v in union_target_lists.values()),
         "target_layers": sorted(union_target_lists.keys()),
         "merge_mode": merge_mode,
+        "sr_rng": sr_rng,
         "checkpoints": per_ckpt_reports,
         "sha256_drift_audit": sha256_audit,
     }

@@ -233,18 +233,39 @@ def load_local_hf_model_and_tokenizer(
             **load_extra,
         )
         m8_ckpt_dir = _resolve_m8_fast_checkpoint_dir(model_id, revision=cfg_rev)
-        if m8_ckpt_dir is not None:
-            from scripts.environments.preparation.merge_m8_fast import (  # noqa: PLC0415
-                restore_m8_fast_fp32_down_proj_from_checkpoint,
-            )
+        from halo.environments.tasks.kernelforge.option_a_loader import (  # noqa: PLC0415
+            restore_option_a_fp32_down_proj,
+        )
 
-            n_restored = restore_m8_fast_fp32_down_proj_from_checkpoint(model, m8_ckpt_dir)
+        if m8_ckpt_dir is not None:
+            expected_dp: int | None = None
+            meta_file = m8_ckpt_dir / "m8_fast_merge_meta.json"
+            if meta_file.is_file():
+                try:
+                    meta_obj = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if isinstance(meta_obj, dict) and int(meta_obj.get("down_proj_fp32_count", 0)) > 0:
+                        expected_dp = int(meta_obj["down_proj_fp32_count"])
+                except Exception:
+                    expected_dp = None
+            restore_res = restore_option_a_fp32_down_proj(model, m8_ckpt_dir, expected_count=expected_dp)
             logger.info(
-                "Preserved %d M8-Fast float32 *_message_gate.down_proj tensors from %s (resolved=%s)",
-                n_restored,
+                "Preserved %d Option-A float32 *_message_gate.down_proj tensors from %s (resolved=%s, skipped_non_fp32=%d)",
+                restore_res["restored"],
                 model_id,
                 m8_ckpt_dir,
+                restore_res["skipped_non_fp32"],
             )
+        elif model_id:
+            try:
+                restore_res = restore_option_a_fp32_down_proj(model, model_id, revision=cfg_rev)
+                if restore_res["restored"] > 0:
+                    logger.info(
+                        "Preserved %d Option-A float32 *_message_gate.down_proj tensors from %s",
+                        restore_res["restored"],
+                        model_id,
+                    )
+            except FileNotFoundError:
+                pass
         tok_source = model_id
 
     if expert_lora_path:

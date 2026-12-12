@@ -32,6 +32,10 @@ from halo.data.conversation import parse_tool_call_arguments
 from halo.environments.episodes.reasoning_effort import EpisodeEffort
 from halo.environments.rollout_config import RolloutConfig
 from halo.environments.rollouts.episode_loop import TurnGeneration
+from halo.environments.tasks.kernelforge.option_a_loader import (
+    load_inkling2_option_a,
+    restore_option_a_fp32_down_proj,
+)
 from halo.models.inkling2_prefix_cache import ZeroCopyPrefixStaticCache, get_static_cache_full_capacity
 from scripts.environments.inference.fast_inkling2_decode import (
     _resolve_single_special_token_id,
@@ -895,6 +899,8 @@ class InProcessInkling2ToolBackend:
         max_prefix_sessions: int = 32,
         think_cap_tokens: int | None = None,
         guard_unclosed_fence: bool = False,
+        mimimo_control_plane_path: str | None = None,
+        use_option_a_loader: bool = False,
         model: Any = None,
         tokenizer: Any = None,
     ) -> None:
@@ -930,6 +936,8 @@ class InProcessInkling2ToolBackend:
         self.enable_prefix_cache = bool(enable_prefix_cache)
         self.think_cap_tokens: int | None = int(think_cap_tokens) if think_cap_tokens is not None else None
         self.guard_unclosed_fence: bool = bool(guard_unclosed_fence)
+        self.mimimo_control_plane_path: str | None = mimimo_control_plane_path
+        self.use_option_a_loader: bool = bool(use_option_a_loader)
 
         self.model = model
         self.tokenizer = tokenizer
@@ -1342,18 +1350,37 @@ class InProcessInkling2ToolBackend:
                     self.merge_adapter,
                     self.fast_decode,
                 )
-                self.model, self.tokenizer = load_local_hf_model_and_tokenizer(
-                    self.model_id,
-                    revision=self.revision,
-                    adapter_path=self.adapter_path,
-                    merge_adapter=self.merge_adapter,
-                    merge_mode=self.merge_mode,
-                    sr_seed=self.sr_seed,
-                    dtype_name=self.dtype_name,
-                    device=self.device,
-                    fast_decode=self.fast_decode,
-                    loop_cd_alpha=self.loop_cd_alpha,
-                )
+                if self.use_option_a_loader and not self.adapter_path and self.model_id:
+                    from halo.model_loading.dtype import DTYPE_BY_NAME  # noqa: PLC0415
+
+                    self.model, self.tokenizer = load_inkling2_option_a(
+                        self.model_id,
+                        dtype=DTYPE_BY_NAME[self.dtype_name],
+                        device_map=self.device,
+                        revision=self.revision,
+                        attach_control_plane=True,
+                        control_plane_path=self.mimimo_control_plane_path,
+                        verify_option_a_counts=True,
+                        load_tokenizer=True,
+                    )
+                    self.model.eval()
+                else:
+                    self.model, self.tokenizer = load_local_hf_model_and_tokenizer(
+                        self.model_id,
+                        revision=self.revision,
+                        adapter_path=self.adapter_path,
+                        merge_adapter=self.merge_adapter,
+                        merge_mode=self.merge_mode,
+                        sr_seed=self.sr_seed,
+                        dtype_name=self.dtype_name,
+                        device=self.device,
+                        fast_decode=self.fast_decode,
+                        loop_cd_alpha=self.loop_cd_alpha,
+                        mimimo_control_plane_path=self.mimimo_control_plane_path,
+                    )
+                    if not self.adapter_path and self.model_id and isinstance(self.model, torch.nn.Module):
+                        with contextlib.suppress(FileNotFoundError):
+                            restore_option_a_fp32_down_proj(self.model, self.model_id, revision=self.revision)
                 _maybe_enable_fast_decode_for_preloaded(self.model, self.fast_decode)
         return self.model, self.tokenizer
 
@@ -2557,6 +2584,21 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Opt-in UnclosedFenceEOSMaskProcessor to prevent premature EOS inside open code fences (default: False).",
     )
+    parser.add_argument(
+        "--mimimo-control-plane-path",
+        "--mimimo_control_plane_path",
+        dest="mimimo_control_plane_path",
+        default=None,
+        help="Optional MiMiMo pass-untied control plane sidecar path or HF repo ID.",
+    )
+    parser.add_argument(
+        "--use-option-a-loader",
+        "--use_option_a_loader",
+        dest="use_option_a_loader",
+        action="store_true",
+        default=False,
+        help="Load merged Option-A checkpoint directly via load_inkling2_option_a with FP32 down_proj verification.",
+    )
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     parser.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000).")
     return parser.parse_args(argv)
@@ -2584,6 +2626,8 @@ def main() -> None:
         enable_prefix_cache=args.enable_prefix_cache,
         think_cap_tokens=args.think_cap_tokens,
         guard_unclosed_fence=args.guard_unclosed_fence,
+        mimimo_control_plane_path=args.mimimo_control_plane_path,
+        use_option_a_loader=bool(args.use_option_a_loader),
     )
     try:
         serve_http(backend, host=args.host, port=args.port)

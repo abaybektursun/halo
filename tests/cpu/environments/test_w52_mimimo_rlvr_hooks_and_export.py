@@ -511,5 +511,251 @@ def test_export_quantized_base_via_transformers_uses_i2t_and_propagates_sr_rng(
         m8_mod.merge_peft_model_m8_fast(nn.Linear(4, 4), sr_rng="bogus_rng")
 
 
+def test_192e_option_a_export_roundtrip_and_loader_hardening(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full CPU Option-A roundtrip matching the real 192E schema:
+    13 target layers (7..11, 13..20 incl. coda 18..20), rank=32, alpha=64.0,
+    52-key expert_lora_model.safetensors, 222-key mimimo_control_model.safetensors,
+    48/48 FP32 down_proj + 96/96 native FP32 loop gates, 0-byte SHA-256 drift on all
+    2,880/3,072 non-target experts, HF Hub repo-ID resolution, Philox guard, and dynamic 192exp naming.
+    """
+    from halo.environments.tasks.kernelforge.mimimo_control_plane import (  # noqa: PLC0415
+        parse_mimimo_control_state_dict,
+    )
+    from halo.environments.tasks.kernelforge.sparse_expert_lora import (  # noqa: PLC0415
+        resolve_expert_lora_files,
+        tensor_sha256,
+    )
+    from scripts.environments.preparation.train_w52_mimimo_rlvr import (  # noqa: PLC0415
+        resolve_total_target_experts,
+        resolve_w52_expert_ckpt_path,
+    )
+
+    torch.manual_seed(192)
+    num_layers = 24
+    num_experts = 128
+    hidden_dim = 8
+    inter_dim = 4
+    rank = 32
+    alpha = 64.0
+    scaling = alpha / rank
+
+    # Exact 13-layer 192E layout (10 looped + 3 coda = 192 experts)
+    per_layer_counts = {
+        7: 14,
+        8: 16,
+        9: 13,
+        10: 16,
+        11: 16,
+        13: 16,
+        14: 13,
+        15: 16,
+        16: 14,
+        17: 13,
+        18: 15,
+        19: 15,
+        20: 15,
+    }
+    assert sum(per_layer_counts.values()) == 192
+    target_layers = sorted(per_layer_counts.keys())
+    layer_to_experts = {li: list(range(cnt)) for li, cnt in per_layer_counts.items()}
+
+    # 1. Build synthetic 24-layer Option-A base checkpoint with 48 FP32 down_proj, 96 FP32 loop gates, and 24*128 experts.
+    base_dir = tmp_path / "base_24l_128e"
+    base_dir.mkdir()
+    base_sd: dict[str, torch.Tensor] = {}
+    orig_expert_gu: dict[int, torch.Tensor] = {}
+    orig_expert_dn: dict[int, torch.Tensor] = {}
+    expected_fp32_down: dict[str, torch.Tensor] = {}
+
+    for li in range(num_layers):
+        gu = torch.randn((num_experts, 2 * inter_dim, hidden_dim), dtype=torch.bfloat16)
+        dn = torch.randn((num_experts, hidden_dim, inter_dim), dtype=torch.bfloat16)
+        base_sd[f"model.layers.{li}.mlp.experts.gate_up_proj"] = gu
+        base_sd[f"model.layers.{li}.mlp.experts.down_proj"] = dn
+        orig_expert_gu[li] = gu.clone()
+        orig_expert_dn[li] = dn.clone()
+        if 6 <= li < 18:
+            for ctrl_attr in ("q_message_gate", "k_message_gate", "v_message_gate", "mlp_message_gate"):
+                dp_key = f"model.layers.{li}.{ctrl_attr}.down_proj.weight"
+                dp_t = torch.randn((hidden_dim, 4), dtype=torch.float32) + 1.234567e-4
+                base_sd[dp_key] = dp_t
+                expected_fp32_down[dp_key] = dp_t.clone()
+                base_sd[f"model.layers.{li}.{ctrl_attr}.forget_gate_proj.weight"] = torch.randn(
+                    (4, hidden_dim), dtype=torch.float32
+                )
+                base_sd[f"model.layers.{li}.{ctrl_attr}.message_gate_proj.weight"] = torch.randn(
+                    (4, hidden_dim), dtype=torch.float32
+                )
+
+    assert len(expected_fp32_down) == 48
+    save_file(base_sd, str(base_dir / "model.safetensors"))
+    (base_dir / "config.json").write_text(
+        json.dumps({"model_type": "inkling2_loop", "num_hidden_layers": num_layers}) + "\n", encoding="utf-8"
+    )
+
+    # 2. Build 192E 52-key expert LoRA + 222-key mimimo_control_model sidecar in one checkpoint dir.
+    ckpt_192_dir = tmp_path / "stage3_192e_ckpt"
+    ckpt_192_dir.mkdir()
+    exp_sd: dict[str, torch.Tensor] = {}
+    for li in target_layers:
+        n_e = per_layer_counts[li]
+        exp_sd[f"layer_{li:02d}.lora_A_gu"] = torch.randn((n_e, rank, hidden_dim), dtype=torch.float32) * 0.02
+        exp_sd[f"layer_{li:02d}.lora_B_gu"] = torch.randn((n_e, 2 * inter_dim, rank), dtype=torch.float32) * 0.02
+        exp_sd[f"layer_{li:02d}.lora_A_dn"] = torch.randn((n_e, rank, inter_dim), dtype=torch.float32) * 0.02
+        exp_sd[f"layer_{li:02d}.lora_B_dn"] = torch.randn((n_e, hidden_dim, rank), dtype=torch.float32) * 0.02
+    assert len(exp_sd) == 52
+    save_file(exp_sd, str(ckpt_192_dir / "w52_192exp_step_005.safetensors"))
+    (ckpt_192_dir / "expert_lora_config.json").write_text(
+        json.dumps(
+            {
+                "target_layers": target_layers,
+                "looped_core_layers": [li for li in target_layers if li < 18],
+                "coda_layers": [18, 19, 20],
+                "layer_to_experts": {str(k): v for k, v in layer_to_experts.items()},
+                "total_target_experts": 192,
+                "rank": rank,
+                "lora_alpha": alpha,
+                "scaling": scaling,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Build exact 222-key mimimo_control_model.safetensors (30 router keys + 192 pass2_msg_gate keys).
+    ctrl_sd: dict[str, torch.Tensor] = {}
+    for li in [li for li in target_layers if li < 18]:
+        n_e = per_layer_counts[li]
+        ctrl_sd[f"pass_router.{li}.delta_w"] = torch.zeros((3, n_e, hidden_dim), dtype=torch.float32)
+        ctrl_sd[f"pass_router.{li}.delta_b"] = torch.zeros((3, n_e), dtype=torch.float32)
+        ctrl_sd[f"pass_router.{li}.target_idx_tensor"] = torch.tensor(layer_to_experts[li], dtype=torch.long)
+    for li in range(6, 18):
+        for g_attr in ("q_message_gate", "k_message_gate", "v_message_gate", "mlp_message_gate"):
+            for proj_name in ("forget_gate_proj", "message_gate_proj"):
+                ctrl_sd[f"pass2_msg_gate.deltas.L{li:02d}__{g_attr}__{proj_name}.lora_A"] = (
+                    torch.randn((8, hidden_dim), dtype=torch.float32) * 0.01
+                )
+                ctrl_sd[f"pass2_msg_gate.deltas.L{li:02d}__{g_attr}__{proj_name}.lora_B"] = torch.zeros(
+                    (4, 8), dtype=torch.float32
+                )
+    assert len(ctrl_sd) == 222
+    parsed_ctrl = parse_mimimo_control_state_dict(ctrl_sd)
+    assert parsed_ctrl["total_keys"] == 222
+    assert parsed_ctrl["total_router_experts"] == 147
+    save_file(ctrl_sd, str(ckpt_192_dir / "mimimo_control_model.safetensors"))
+    # Also place a w52_control + theseus sidecar in same dir to verify resolve_expert_lora_files ignores sidecars!
+    save_file(ctrl_sd, str(ckpt_192_dir / "w52_control_step_005.safetensors"))
+    save_file({"dummy": torch.zeros(1)}, str(ckpt_192_dir / "theseus2_draft.safetensors"))
+
+    resolved_w, resolved_c = resolve_expert_lora_files(ckpt_192_dir)
+    assert resolved_w.name == "w52_192exp_step_005.safetensors"
+    assert resolved_c.name == "expert_lora_config.json"
+
+    # 3. Run full streaming Option-A 192E export on CPU.
+    out_dir = tmp_path / "exported_192e_option_a"
+    meta = export_merged_w52_mimimo_streaming(
+        base_model=base_dir,
+        output_dir=out_dir,
+        arm1a_adapter=None,
+        expert_lora_paths=[ckpt_192_dir],
+        mimimo_control_plane_path=ckpt_192_dir,
+        mode="m8_fast",
+        expert_lora_merge_mode="bf16_rtn",
+        sr_rng="cpu",
+    )
+    assert meta["down_proj_fp32_count"] == 48
+    assert meta["native_loop_gates_fp32_count"] == 96
+    assert meta["total_loop_gates_fp32_count"] == 144
+    assert meta["expert_slices_folded"] == 192
+    assert meta["expert_tensors_folded"] == 26
+    assert meta["expert_nontarget_sha256_status"] == "PASS_ZERO_DRIFT"
+    assert (out_dir / "mimimo_control_model.safetensors").is_file()
+
+    # 4. Verify 0-byte SHA-256 drift on ALL 2,880/3,072 non-target experts and real delta on all 192 target experts.
+    exported = load_file(str(out_dir / "model.safetensors"))
+    untouched_checked = 0
+    touched_checked = 0
+    for li in range(num_layers):
+        t_set = set(layer_to_experts.get(li, []))
+        non_t = [e for e in range(num_experts) if e not in t_set]
+        exp_gu = exported[f"model.layers.{li}.mlp.experts.gate_up_proj"]
+        exp_dn = exported[f"model.layers.{li}.mlp.experts.down_proj"]
+        assert tensor_sha256(exp_gu[non_t]) == tensor_sha256(orig_expert_gu[li][non_t])
+        assert tensor_sha256(exp_dn[non_t]) == tensor_sha256(orig_expert_dn[li][non_t])
+        untouched_checked += len(non_t)
+        for e_id in sorted(t_set):
+            assert not torch.equal(exp_gu[e_id], orig_expert_gu[li][e_id])
+            assert not torch.equal(exp_dn[e_id], orig_expert_dn[li][e_id])
+            touched_checked += 1
+    assert untouched_checked == 2880
+    assert touched_checked == 192
+
+    # 5. Verify 48/48 FP32 down_proj restoration via both local dir AND mocked HF Hub repo ID!
+    class _Dummy24LayerModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = nn.Module()
+            layers = nn.ModuleDict()
+            for li in range(6, 18):
+                layer = nn.Module()
+                for ctrl_attr in ("q_message_gate", "k_message_gate", "v_message_gate", "mlp_message_gate"):
+                    mg = nn.Module()
+                    mg.down_proj = nn.Linear(4, hidden_dim, bias=False, dtype=torch.bfloat16)
+                    setattr(layer, ctrl_attr, mg)
+                layers[str(li)] = layer
+            self.model.layers = layers
+
+    dummy_local = _Dummy24LayerModel()
+    res_local = restore_option_a_fp32_down_proj(dummy_local, out_dir, expected_count=48)
+    assert res_local == {"restored": 48, "skipped_non_fp32": 0, "missing_modules": []}
+    for li in range(6, 18):
+        for ctrl_attr in ("q_message_gate", "k_message_gate", "v_message_gate", "mlp_message_gate"):
+            w_restored = getattr(dummy_local.model.layers[str(li)], ctrl_attr).down_proj.weight
+            assert w_restored.dtype == torch.float32
+            assert torch.equal(w_restored, expected_fp32_down[f"model.layers.{li}.{ctrl_attr}.down_proj.weight"])
+
+    # Mock HF Hub repo ID resolution
+    import huggingface_hub  # noqa: PLC0415
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda repo_id, **kwargs: str(out_dir))
+    dummy_hub = _Dummy24LayerModel()
+    res_hub = restore_option_a_fp32_down_proj(dummy_hub, "org/inkling2-192e-option-a", expected_count=48)
+    assert res_hub["restored"] == 48
+
+    with pytest.raises(RuntimeError, match="Expected 49 FP32"):
+        restore_option_a_fp32_down_proj(dummy_hub, out_dir, expected_count=49)
+
+    # 6. Verify CAV-SPLITMIX1-POSTHOC guard on Philox-marked Arm 1A adapter.
+    philox_ad = tmp_path / "arm1a_philox"
+    philox_ad.mkdir()
+    (philox_ad / "adapter_config.json").write_text(
+        json.dumps({"r": 2, "lora_alpha": 4.0, "sr_rng": "cuda_philox"}) + "\n", encoding="utf-8"
+    )
+    save_file({}, str(philox_ad / "adapter_model.safetensors"))
+    with pytest.raises(RuntimeError, match="CAV-SPLITMIX1-POSTHOC"):
+        export_merged_w52_mimimo_streaming(
+            base_model=base_dir,
+            output_dir=tmp_path / "out_guarded",
+            arm1a_adapter=philox_ad,
+            mode="m8_fast",
+            sr_rng="cpu",
+        )
+
+    # 7. Verify dynamic 192exp filename helper and legacy 96exp fallback in train_w52_mimimo_rlvr.
+    assert resolve_total_target_experts({"total_target_experts": 192}) == 192
+    resume_dir = tmp_path / "resume_legacy"
+    resume_dir.mkdir()
+    legacy_path = resume_dir / "w52_96exp_step_03.safetensors"
+    legacy_path.write_bytes(b"")
+    assert resolve_w52_expert_ckpt_path(resume_dir, "step_03", 192) == legacy_path
+    dyn_path = resume_dir / "w52_192exp_step_03.safetensors"
+    dyn_path.write_bytes(b"")
+    assert resolve_w52_expert_ckpt_path(resume_dir, "step_03", 192) == dyn_path
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

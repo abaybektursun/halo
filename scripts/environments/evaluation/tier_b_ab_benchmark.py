@@ -979,6 +979,10 @@ def _real_sdpo_worker(payload_path: Path) -> int:
 
     from peft import LoraConfig, get_peft_model  # noqa: PLC0415
 
+    from halo.environments.tasks.kernelforge.option_a_loader import (  # noqa: PLC0415
+        load_inkling2_option_a,
+        restore_option_a_fp32_down_proj,
+    )
     from halo.model_loading.finalization import finalize_loaded_model  # noqa: PLC0415
     from halo.model_loading.model_preparation import (  # noqa: PLC0415
         resolve_and_patch_attn_implementation,
@@ -1002,14 +1006,29 @@ def _real_sdpo_worker(payload_path: Path) -> int:
     build_attn = resolve_and_patch_attn_implementation(build_cfg, None, torch.bfloat16, sinks_policy=SinksPolicy.LIVE)
     model_cls = resolve_auto_model_class(build_cfg)
 
-    load_kwargs: dict[str, Any] = {
-        "dtype": torch.bfloat16,
-        "attn_implementation": build_attn,
-        "device_map": str(device),
-    }
-    if cfg.get("model_revision"):
-        load_kwargs["revision"] = cfg["model_revision"]
-    model = model_cls.from_pretrained(cfg["model_id"], **load_kwargs)
+    if bool(cfg.get("use_option_a_loader", False)):
+        model = load_inkling2_option_a(
+            cfg["model_id"],
+            dtype=torch.bfloat16,
+            device_map=str(device),
+            revision=cfg.get("model_revision"),
+            attn_implementation=build_attn,
+            attach_control_plane=bool(cfg.get("attach_control_plane", False)),
+            verify_option_a_counts=False,
+        )
+    else:
+        load_kwargs: dict[str, Any] = {
+            "dtype": torch.bfloat16,
+            "attn_implementation": build_attn,
+            "device_map": str(device),
+        }
+        if cfg.get("model_revision"):
+            load_kwargs["revision"] = cfg["model_revision"]
+        model = model_cls.from_pretrained(cfg["model_id"], **load_kwargs)
+        import contextlib  # noqa: PLC0415
+
+        with contextlib.suppress(FileNotFoundError):
+            restore_option_a_fp32_down_proj(model, cfg["model_id"], revision=cfg.get("model_revision"))
     finalize_loaded_model(model)
     model.config.use_cache = False
 

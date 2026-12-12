@@ -13,18 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Option-A full merged checkpoint exporter for Wave 5.2-MiMiMo on Inkling-2-Mini.
+"""Option-A full merged checkpoint exporter for Wave 5.2-MiMiMo / 192E on Inkling-2-Mini.
 
 Streams base Inkling-2-Mini shards on CPU (low peak RAM, zero GPU required), folds:
   1. Optional Arm 1A looped-core PEFT LoRA via M8-Fast (FP32 loop gates + FP32 ``down_proj`` +
-     THM-H10 ``splitmix1`` keyed SR BF16 ``self_attn``),
+     keyed SR BF16 ``self_attn``),
   2. Optional stacked sparse MoE Expert LoRA checkpoints (e.g. ``Iter 2c C1`` + ``Wave 5.1b`` +
-     ``Wave 5.2-MiMiMo`` 96-expert LoRA) with SHA-256 zero-drift verification on non-target experts,
-and writes a stock ``AutoModelForCausalLM.from_pretrained``-compatible checkpoint directory
+     ``Wave 5.2-MiMiMo`` 96E / ``192E`` LoRA) with SHA-256 zero-drift verification on non-target experts,
+and writes a stock ``AutoModelForImageTextToText.from_pretrained``-compatible checkpoint directory
 (``config.json``, ``model*.safetensors``, tokenizer, ``m8_fast_merge_meta.json``) plus optional
 root-directory sidecars (``mimimo_control_model.safetensors``, ``w52_config.json``,
-``theseus2_*.safetensors``) so both raw ``from_pretrained`` and ``--mimimo-control-plane-path`` /
-``--theseus-draft-path`` load seamlessly from the exact same directory or HuggingFace repo ID.
+``theseus2_*.safetensors``) so both raw ``from_pretrained`` (followed by
+``restore_option_a_fp32_down_proj``) and ``load_w52_mimimo`` / ``load_inkling2_option_a`` load
+seamlessly from the exact same directory or HuggingFace repo ID.
 """
 
 from __future__ import annotations
@@ -46,6 +47,11 @@ from safetensors.torch import load_file, save_file
 from halo.environments.tasks.kernelforge.mimimo_control_plane import (
     DEFAULT_CONTROL_WEIGHTS_FILENAME,
     resolve_mimimo_control_files,
+)
+from halo.environments.tasks.kernelforge.option_a_loader import (
+    inspect_option_a_fp32_counts,
+    load_inkling2_option_a,
+    restore_option_a_fp32_down_proj,
 )
 from halo.environments.tasks.kernelforge.sparse_expert_lora import (
     VALID_EXPERT_MERGE_MODES,
@@ -142,69 +148,144 @@ def _validate_sr_rng(sr_rng: str) -> str:
     return sr_rng
 
 
-@torch.no_grad()
-def restore_option_a_fp32_down_proj(model: torch.nn.Module, checkpoint_dir: str | Path) -> dict[str, Any]:
-    """Restore any FP32 ``*_message_gate.down_proj`` weights from an Option-A checkpoint after ``from_pretrained``.
-
-    ``Inkling2LoopPreTrainedModel._keep_in_fp32_modules_strict`` omits ``*_message_gate.down_proj``,
-    so calling ``from_pretrained(..., dtype=torch.bfloat16)`` downcasts them to BF16. This helper
-    reads the native FP32 tensors directly from the checkpoint's safetensors shards (handling both
-    HF-style ``*_message_gate.down_proj.weight`` and raw ThinkingMachines
-    ``model.llm.layers.*.controllers.*.down_weight`` keys via ``map_adapter_module_to_base_tensor_key``)
-    and re-binds them in FP32 on the corresponding modules' devices.
-    """
-    ckpt_dir = Path(checkpoint_dir)
-    weight_map, _ = _iter_checkpoint_weight_map(ckpt_dir)
-    target_keys = sorted(k for k in weight_map if classify_lora_module_name(k) == "message_gate_down")
-    if not target_keys:
-        return {"restored": 0, "skipped_non_fp32": 0, "missing_modules": []}
-
-    target_key_set = set(target_keys)
-    mod_map = dict(model.named_modules())
-    key_to_mod: dict[str, torch.nn.Module] = {}
-    for mod_name, mod in mod_map.items():
-        if classify_lora_module_name(mod_name) != "message_gate_down":
-            continue
-        if not hasattr(mod, "weight") or not isinstance(mod.weight, torch.nn.Parameter):
+def _adapter_declares_cuda_philox(ad_dir: Path | None) -> bool:
+    """Return True if an adapter directory's metadata explicitly declares ``cuda_philox`` provenance."""
+    if ad_dir is None or not ad_dir.is_dir():
+        return False
+    for fname in ("m8_fast_merge_meta.json", "adapter_config.json", "merge_meta.json"):
+        cand = ad_dir / fname
+        if not cand.is_file():
             continue
         try:
-            src_key = map_adapter_module_to_base_tensor_key(mod_name, target_key_set)
-        except KeyError:
+            payload = json.loads(cand.read_text(encoding="utf-8"))
+        except Exception:
             continue
-        key_to_mod[src_key] = mod
+        if isinstance(payload, dict) and (
+            payload.get("sr_rng") == "cuda_philox" or payload.get("sr_backend") == "cuda_philox"
+        ):
+            return True
+    return False
 
-    by_shard: dict[Path, list[str]] = {}
-    for k in target_keys:
-        by_shard.setdefault(weight_map[k], []).append(k)
 
-    restored = 0
-    skipped_non_fp32 = 0
-    missing_modules: list[str] = []
-    for shard_path, keys in by_shard.items():
-        with safe_open(str(shard_path), framework="pt") as reader:
-            for k in keys:
-                t = reader.get_tensor(k)
-                if t.dtype != torch.float32:
-                    skipped_non_fp32 += 1
-                    continue
-                mod = key_to_mod.get(k)
-                if mod is None:
-                    mod_name = k[: -len(".weight")] if k.endswith(".weight") else k
-                    mod = mod_map.get(mod_name)
-                    if mod is None and mod_name.startswith("model."):
-                        mod = mod_map.get(mod_name[len("model.") :])
-                if mod is None or not hasattr(mod, "weight"):
-                    missing_modules.append(k)
-                    continue
-                dev = mod.weight.device
-                req_grad = bool(mod.weight.requires_grad)
-                mod.weight = torch.nn.Parameter(t.to(device=dev, dtype=torch.float32), requires_grad=req_grad)
-                restored += 1
-    return {
-        "restored": restored,
-        "skipped_non_fp32": skipped_non_fp32,
-        "missing_modules": missing_modules,
-    }
+def _guard_splitmix1_on_arm1a(
+    *,
+    arm1a_adapter: str | Path | None,
+    mode: str,
+    sr_rng: str,
+    allow_splitmix1_on_philox: bool,
+    fail_on_cuda: bool = False,
+) -> bool:
+    """Guard against ``CAV-SPLITMIX1-POSTHOC`` (-10 pp drift) when folding Arm 1A with ``--sr-rng cpu``.
+
+    Returns True when a loud warning was emitted.
+    """
+    if arm1a_adapter is None or mode not in ("m8_fast", "sr") or sr_rng != "cpu":
+        return False
+    ad_path = Path(arm1a_adapter)
+    philox_marked = _adapter_declares_cuda_philox(ad_path)
+    msg = (
+        "CAV-SPLITMIX1-POSTHOC WARNING: folding an Arm 1A adapter with --sr-rng cpu (THM-H10 splitmix1) "
+        "diverges by 1 BF16 ULP across ~28% of self_attn weights vs legacy CUDA Philox and can cause up to "
+        "-10 pp downstream drift on Philox-trained Arm 1A adapters. Pass --sr-rng cuda_philox on CUDA GPUs, "
+        "or pass --allow-splitmix1-on-philox to explicitly acknowledge splitmix1."
+    )
+    if (philox_marked or (fail_on_cuda and torch.cuda.is_available())) and not allow_splitmix1_on_philox:
+        raise RuntimeError(msg)
+    logger.warning("%s", msg)
+    return True
+
+
+def _has_checkpoint_safetensors(ckpt_dir: Path) -> bool:
+    return (
+        (ckpt_dir / "model.safetensors.index.json").is_file()
+        or (ckpt_dir / "model.safetensors").is_file()
+        or any(ckpt_dir.glob("model-*.safetensors"))
+    )
+
+
+def _audit_saved_fp32_keys(
+    out_dir: Path,
+    model: Any,
+) -> tuple[list[str], list[str], int, int]:
+    """Return ``(down_proj_fp32_keys, loop_gate_fp32_keys, down_proj_fp32_params, loop_gate_fp32_params)``."""
+    down_keys: list[str] = []
+    loop_keys: list[str] = []
+    down_params = 0
+    loop_params = 0
+    if _has_checkpoint_safetensors(out_dir):
+        weight_map, _ = _iter_checkpoint_weight_map(out_dir)
+        by_shard: dict[Path, list[str]] = {}
+        for k in sorted(weight_map):
+            by_shard.setdefault(weight_map[k], []).append(k)
+        for shard_path, keys in by_shard.items():
+            with safe_open(str(shard_path), framework="pt") as reader:
+                for k in keys:
+                    bucket = classify_lora_module_name(k)
+                    if bucket not in ("message_gate_down", "forget_gate_proj", "message_gate_proj"):
+                        continue
+                    sl = reader.get_slice(k)
+                    if sl.get_dtype() != "F32":
+                        continue
+                    numel = 1
+                    for dim in sl.get_shape():
+                        numel *= int(dim)
+                    if bucket == "message_gate_down":
+                        down_keys.append(k)
+                        down_params += numel
+                    else:
+                        loop_keys.append(k)
+                        loop_params += numel
+        return down_keys, loop_keys, down_params, loop_params
+
+    if hasattr(model, "named_modules"):
+        for mod_name, mod in model.named_modules():
+            if not hasattr(mod, "weight") or not isinstance(mod.weight, torch.nn.Parameter):
+                continue
+            if mod.weight.dtype != torch.float32:
+                continue
+            bucket = classify_lora_module_name(mod_name)
+            if bucket == "message_gate_down":
+                down_keys.append(f"{mod_name}.weight")
+                down_params += int(mod.weight.numel())
+            elif bucket in ("forget_gate_proj", "message_gate_proj"):
+                loop_keys.append(f"{mod_name}.weight")
+                loop_params += int(mod.weight.numel())
+    return sorted(down_keys), sorted(loop_keys), down_params, loop_params
+
+
+@torch.no_grad()
+def load_w52_mimimo(
+    checkpoint_dir: str | Path,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    device_map: Any = "auto",
+    revision: str | None = None,
+    attn_implementation: str | None = None,
+    attach_control_plane: bool = True,
+    control_plane_path: str | Path | None = None,
+    verify_option_a_counts: bool = True,
+    expected_down_proj: int | None = None,
+    expected_loop_gates: int | None = None,
+    load_tokenizer: bool = False,
+    trust_remote_code: bool = False,
+    **from_pretrained_kwargs: Any,
+) -> Any:
+    """Unified Option-A Wave 5.2-MiMiMo / 192E loader bundling ``from_pretrained`` + FP32 restore + control plane."""
+    return load_inkling2_option_a(
+        checkpoint_dir,
+        dtype=dtype,
+        device_map=device_map,
+        revision=revision,
+        attn_implementation=attn_implementation,
+        attach_control_plane=attach_control_plane,
+        control_plane_path=control_plane_path,
+        verify_option_a_counts=verify_option_a_counts,
+        expected_down_proj=expected_down_proj,
+        expected_loop_gates=expected_loop_gates,
+        load_tokenizer=load_tokenizer,
+        trust_remote_code=trust_remote_code,
+        **from_pretrained_kwargs,
+    )
 
 
 @torch.no_grad()
@@ -220,9 +301,10 @@ def export_merged_w52_mimimo_streaming(
     expert_lora_merge_mode: str = "bf16_rtn",
     sr_seed: int = 42,
     sr_rng: str = "cpu",
+    allow_splitmix1_on_philox: bool = False,
     max_shard_bytes: int = 4_500_000_000,
 ) -> dict[str, Any]:
-    """Stream-export a stock ``from_pretrained``-compatible Wave 5.2-MiMiMo checkpoint with sidecars."""
+    """Stream-export a stock ``from_pretrained``-compatible Wave 5.2-MiMiMo / 192E checkpoint with sidecars."""
     if mode not in M8_FAST_MODES:
         raise ValueError(f"Unsupported merge mode {mode!r}; expected one of {M8_FAST_MODES}")
     if expert_lora_merge_mode not in VALID_EXPERT_MERGE_MODES:
@@ -230,6 +312,13 @@ def export_merged_w52_mimimo_streaming(
             f"Unsupported expert_lora_merge_mode={expert_lora_merge_mode!r}; expected one of {VALID_EXPERT_MERGE_MODES}"
         )
     sr_rng = _validate_sr_rng(sr_rng)
+    splitmix1_warning = _guard_splitmix1_on_arm1a(
+        arm1a_adapter=arm1a_adapter,
+        mode=mode,
+        sr_rng=sr_rng,
+        allow_splitmix1_on_philox=allow_splitmix1_on_philox,
+        fail_on_cuda=False,
+    )
 
     base_dir = _resolve_base_model_dir(str(base_model))
     out_dir = Path(output_dir)
@@ -389,7 +478,7 @@ def export_merged_w52_mimimo_streaming(
                         if bucket == "self_attn":
                             self_attn_rtn_count += 1
                     tensor = out_t
-                elif ad_dir is None:
+                else:
                     bucket = classify_lora_module_name(key)
                     if bucket == "message_gate_down" and tensor.dtype == torch.float32:
                         down_proj_fp32_keys.append(key)
@@ -552,6 +641,7 @@ def export_merged_w52_mimimo_streaming(
         "merge_recipe": "M8-Fast-H10" if sr_rng == "cpu" else "M8-Fast-CUDA-Philox",
         "sr_rng": sr_rng,
         "sr_backend": "h10_splitmix1" if sr_rng == "cpu" else "cuda_philox",
+        "splitmix1_on_arm1a_warning": bool(splitmix1_warning),
         "mode": mode,
         "expert_lora_merge_mode": expert_lora_merge_mode,
         "sr_seed": int(sr_seed),
@@ -630,9 +720,12 @@ def _export_quantized_base_via_transformers(
     except ValueError:
         model = AutoModelForCausalLM.from_pretrained(str(base_dir), dtype=torch.bfloat16, trust_remote_code=False)
     arm1a_stats: dict[str, Any] = {}
+    down_proj_restore_stats: dict[str, Any] | None = None
     if arm1a_adapter is not None:
         peft_model = PeftModel.from_pretrained(model, str(arm1a_adapter))
         model, arm1a_stats = merge_peft_model_m8_fast(peft_model, mode=mode, sr_seed=sr_seed, sr_rng=sr_rng)
+    elif hasattr(model, "named_modules") and _has_checkpoint_safetensors(base_dir):
+        down_proj_restore_stats = restore_option_a_fp32_down_proj(model, base_dir)
 
     flat_expert_paths = _flatten_expert_paths(expert_lora_paths)
     expert_stats: dict[str, Any] = {}
@@ -642,11 +735,20 @@ def _export_quantized_base_via_transformers(
             flat_expert_paths,
             merge_mode=expert_lora_merge_mode,
             sr_seed=sr_seed,
+            sr_rng=sr_rng,
             verify_untouched_sha256=True,
         )
 
     max_shard_str = f"{max(1, int(max_shard_bytes // 1_000_000))}MB"
     model.save_pretrained(str(out_dir), max_shard_size=max_shard_str, safe_serialization=True)
+    down_proj_fp32_keys, loop_gate_fp32_keys, down_proj_fp32_params, loop_gate_fp32_params = _audit_saved_fp32_keys(
+        out_dir, model
+    )
+    _update_hf_quant_config_for_fp32_keys(
+        base_dir / "hf_quant_config.json",
+        out_dir / "hf_quant_config.json",
+        [*down_proj_fp32_keys, *loop_gate_fp32_keys],
+    )
     tok_src = (
         Path(arm1a_adapter) if (arm1a_adapter and (Path(arm1a_adapter) / "tokenizer.json").is_file()) else base_dir
     )
@@ -678,6 +780,8 @@ def _export_quantized_base_via_transformers(
         _copy_writable_file(theseus_src, dst_theseus)
         sidecars["theseus_draft_weights"] = dst_theseus.name
 
+    live_fp32_counts = inspect_option_a_fp32_counts(model) if hasattr(model, "named_modules") else None
+    down_proj_delta_bytes = down_proj_fp32_params * 2
     meta: dict[str, Any] = {
         "export_recipe": "Option-A-W52-MiMiMo-Dequantized",
         "merge_recipe": "M8-Fast-H10" if sr_rng == "cpu" else "M8-Fast-CUDA-Philox",
@@ -686,6 +790,16 @@ def _export_quantized_base_via_transformers(
         "mode": mode,
         "expert_lora_merge_mode": expert_lora_merge_mode,
         "sr_seed": int(sr_seed),
+        "fp32_down_proj_keys": list(down_proj_fp32_keys),
+        "down_proj_fp32_count": len(down_proj_fp32_keys),
+        "down_proj_fp32_params": int(down_proj_fp32_params),
+        "down_proj_delta_bytes_vs_bf16": int(down_proj_delta_bytes),
+        "down_proj_delta_mb_vs_bf16": round(down_proj_delta_bytes / 1e6, 3),
+        "native_loop_gates_fp32_count": len(loop_gate_fp32_keys),
+        "native_loop_gates_fp32_params": int(loop_gate_fp32_params),
+        "total_loop_gates_fp32_count": len(down_proj_fp32_keys) + len(loop_gate_fp32_keys),
+        "down_proj_restore_stats": down_proj_restore_stats,
+        "live_fp32_counts": live_fp32_counts,
         "option_a_load_helper_note": _OPTION_A_LOAD_HELPER_NOTE,
         "base_model": base_model_label,
         "arm1a_adapter": str(arm1a_adapter) if arm1a_adapter is not None else None,
@@ -789,6 +903,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--allow-splitmix1-on-philox",
+        "--allow_splitmix1_on_philox",
+        dest="allow_splitmix1_on_philox",
+        action="store_true",
+        default=False,
+        help=(
+            "Explicitly permit --sr-rng cpu (THM-H10 splitmix1) when folding an Arm 1A adapter on CUDA "
+            "or Philox-marked adapters (otherwise guarded against CAV-SPLITMIX1-POSTHOC -10 pp drift)."
+        ),
+    )
+    parser.add_argument(
         "--max-shard-gb",
         "--max_shard_gb",
         dest="max_shard_gb",
@@ -808,6 +933,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args = parse_args(argv)
+    _guard_splitmix1_on_arm1a(
+        arm1a_adapter=args.arm1a_adapter,
+        mode=args.mode,
+        sr_rng=args.sr_rng,
+        allow_splitmix1_on_philox=bool(args.allow_splitmix1_on_philox),
+        fail_on_cuda=True,
+    )
     meta = export_merged_w52_mimimo_streaming(
         base_model=args.base_model,
         output_dir=args.output_dir,
@@ -819,6 +951,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         expert_lora_merge_mode=args.expert_lora_merge_mode,
         sr_seed=args.sr_seed,
         sr_rng=args.sr_rng,
+        allow_splitmix1_on_philox=bool(args.allow_splitmix1_on_philox),
         max_shard_bytes=int(float(args.max_shard_gb) * 1e9),
     )
     logger.info("Option-A Wave 5.2-MiMiMo export complete: %s", json.dumps(meta, indent=2))

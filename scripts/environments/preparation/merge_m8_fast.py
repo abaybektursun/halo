@@ -647,34 +647,17 @@ def _iter_checkpoint_weight_map(checkpoint_dir: Path) -> tuple[dict[str, Path], 
 
 
 @torch.no_grad()
-def restore_m8_fast_fp32_down_proj_from_checkpoint(model: nn.Module, checkpoint_dir: Path) -> int:
+def restore_m8_fast_fp32_down_proj_from_checkpoint(model: nn.Module, checkpoint_dir: Path | str) -> int:
     """Restore exact ``float32`` ``*_message_gate.down_proj`` weights from an M8-Fast checkpoint onto ``model``.
 
-    ``transformers``'s ``Inkling2LoopPreTrainedModel._keep_in_fp32_modules_strict`` preserves ``forget_gate_proj``
-    and ``message_gate_proj`` in ``float32``, but would downcast ``down_proj`` when ``dtype=torch.bfloat16`` is
-    requested during ``from_pretrained``. This reloads the exact ``F32`` ``down_proj`` weights onto ``model``.
+    Delegates to :func:`halo.environments.tasks.kernelforge.option_a_loader.restore_option_a_fp32_down_proj`
+    so there is a single canonical restoration implementation that preserves ``requires_grad``, resolves
+    HF Hub repo IDs, and skips non-FP32 tensors cleanly.
     """
-    weight_map, _ = _iter_checkpoint_weight_map(checkpoint_dir)
-    base_keys = set(weight_map.keys())
-    by_shard: dict[Path, list[tuple[str, nn.Module, str]]] = {}
+    from halo.environments.tasks.kernelforge.option_a_loader import restore_option_a_fp32_down_proj  # noqa: PLC0415
 
-    for mod_name, mod in model.named_modules():
-        if classify_lora_module_name(mod_name) != "message_gate_down":
-            continue
-        if not hasattr(mod, "weight") or not isinstance(mod.weight, nn.Parameter):
-            continue
-        src_key = map_adapter_module_to_base_tensor_key(mod_name, base_keys)
-        shard_path = weight_map[src_key]
-        by_shard.setdefault(shard_path, []).append((mod_name, mod, src_key))
-
-    restored = 0
-    for shard_path, items in by_shard.items():
-        with safe_open(str(shard_path), framework="pt") as reader:
-            for _mod_name, mod, src_key in items:
-                t = reader.get_tensor(src_key).to(device=mod.weight.device, dtype=torch.float32)
-                mod.weight = nn.Parameter(t, requires_grad=False)
-                restored += 1
-    return restored
+    res = restore_option_a_fp32_down_proj(model, checkpoint_dir)
+    return int(res["restored"])
 
 
 def _load_adapter_lora_pairs(
