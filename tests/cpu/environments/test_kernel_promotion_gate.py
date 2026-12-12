@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import types
 from pathlib import Path
 
@@ -625,6 +628,98 @@ class ModelNew(nn.Module):
     rep = json.loads(out_json.read_text(encoding="utf-8"))
     assert rep["timing_mode"] == "fb"
     assert rep["candidates"][0]["timing_mode"] == "fb"
+
+
+_TRITON_FB_INTERP_PROBE = r"""
+import torch
+from scripts.environments.preparation.bench_candidate_kernel_promotions import (
+    benchmark_candidate_fb_vs_baselines,
+)
+
+ref_code = '''
+import torch
+import torch.nn as nn
+
+def get_init_inputs():
+    return []
+
+def get_inputs():
+    return [torch.randn(16, dtype=torch.float32)]
+
+class Model(nn.Module):
+    def forward(self, x):
+        return x * 2.0 + 1.0
+'''
+
+cand_code = '''
+import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+@triton.jit
+def _scale_shift_fwd_k(x_ptr, y_ptr, n_elements, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elements
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0)
+    tl.store(y_ptr + offs, x * 2.0 + 1.0, mask=mask)
+
+@triton.jit
+def _scale_shift_bwd_k(dy_ptr, dx_ptr, n_elements, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elements
+    dy = tl.load(dy_ptr + offs, mask=mask, other=0.0)
+    tl.store(dx_ptr + offs, dy * 2.0, mask=mask)
+
+class _ScaleShiftFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        y = torch.empty_like(x)
+        n = x.numel()
+        _scale_shift_fwd_k[(triton.cdiv(n, 16),)](x, y, n, BLOCK=16)
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        dx = torch.empty_like(grad_output)
+        n = grad_output.numel()
+        _scale_shift_bwd_k[(triton.cdiv(n, 16),)](grad_output.contiguous(), dx, n, BLOCK=16)
+        return dx
+
+class ModelNew(nn.Module):
+    def forward(self, x):
+        return _ScaleShiftFn.apply(x)
+'''
+
+res = benchmark_candidate_fb_vs_baselines(
+    ref_code,
+    cand_code,
+    device="cpu",
+    warmup_iters=1,
+    bench_iters=2,
+    compile_ref=False,
+)
+assert res["cand_median_ms"] is not None and res["cand_median_ms"] > 0.0
+assert res["ref_median_ms"] is not None and res["ref_median_ms"] > 0.0
+assert res["speedup_vs_ref"] is not None and res["speedup_vs_ref"] > 0.0
+print("TRITON_FB_PROMOTION_GATE_OK")
+"""
+
+
+def test_benchmark_candidate_fb_vs_baselines_runs_real_triton_jit_under_interpreter() -> None:
+    """Regression test: ``benchmark_candidate_fb_vs_baselines`` must load modules from temp ``.py`` files
+    so ``@triton.jit`` never crashes with ``ValueError: @jit functions should be defined in a Python file``."""
+    env = {**os.environ, "TRITON_INTERPRET": "1"}
+    proc = subprocess.run(
+        [sys.executable, "-c", _TRITON_FB_INTERP_PROBE],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0 and "TRITON_FB_PROMOTION_GATE_OK" in proc.stdout, (
+        f"Triton F+B promotion gate check failed (rc={proc.returncode}):\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )
 
 
 if __name__ == "__main__":

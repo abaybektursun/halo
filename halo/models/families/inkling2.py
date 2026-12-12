@@ -153,14 +153,14 @@ def _softcapped_swiglu_forward(self, gate: torch.Tensor, up: torch.Tensor) -> to
     return (self.gate_softcap(g) * torch.sigmoid(g) * self.up_softcap(u)).to(input_dtype)
 
 
-_MOE_SWIGLU_MIN_INFER_TOKENS = 64
+_MOE_SWIGLU_MIN_INFER_TOKENS = 1
 
 
 def _experts_forward(upstream):
-    """Fused Triton softcapped SwiGLU + grouped/gather GEMM MoE FFN on CUDA (``HALO_FUSED_MOE_SWIGLU=1``)
-    for training and large-token prefill (``M >= 64`` or ``torch.is_grad_enabled()``); keeps small-token
-    eager decode on ``upstream`` (``fast_decode="triton_gather_mm"``) and delegates transparently under
-    ``torch.compile``, EP, FSDP2/DTensor, LoRA/hooked wrappers, mixed-dtype weights, or CPU."""
+    """Fused Triton softcapped SwiGLU + zero-sort/grouped GEMM MoE FFN on CUDA (``HALO_FUSED_MOE_SWIGLU=1``)
+    for eager decode (``1 <= M <= 32``), prefill (``M > 32``), and training (``torch.is_grad_enabled()``);
+    delegates transparently under ``torch.compile`` (``K11``), EP, FSDP2/DTensor, LoRA/hooked wrappers,
+    mixed-dtype weights, or CPU."""
 
     @functools.wraps(upstream)
     def forward(

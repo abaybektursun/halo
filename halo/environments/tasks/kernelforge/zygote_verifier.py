@@ -1501,6 +1501,40 @@ def enforce_compiled_kernel_execution(
     return True, False
 
 
+def gpu_clock_ramp_warmup(
+    *,
+    baseline_cached: bool,
+    device: torch.device | str | None = None,
+    duration_ms: float = 75.0,
+) -> bool:
+    """Run a short (~75 ms) CUDA matmul loop to ramp GPU boost clocks when ``baseline_cached=True``.
+
+    Prevents ``CAV-SM120-CACHED-PSTATE-CONFOUND`` where skipping baseline GPU execution leaves
+    SM120/SM90 GPUs in a cold P-state right before ``candidate_timing``. Returns ``True`` when
+    warmup executed on CUDA, ``False`` otherwise.
+    """
+    if not baseline_cached or not torch.cuda.is_available():
+        return False
+    dev = torch.device(device) if device is not None else torch.device("cuda")
+    if dev.type != "cuda":
+        return False
+    target_s = max(0.05, min(float(duration_ms) / 1000.0, 0.25))
+    with torch.no_grad():
+        a = torch.ones((1024, 1024), device=dev, dtype=torch.float16)
+        b = torch.ones((1024, 1024), device=dev, dtype=torch.float16)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        iters = 0
+        while iters == 0 or (time.perf_counter() - t0) < target_s:
+            _ = a @ b
+            torch.cuda.synchronize()
+            iters += 1
+            if iters >= 4096:
+                break
+        del a, b
+    return True
+
+
 def benchmark_l2_flushed_events(
     fn,
     inputs: list[Any],
@@ -2515,6 +2549,7 @@ def run_tier2_paired_timing_and_hbm(
     warmup: int = 4,
     iters: int = 15,
     cached_baseline_ms: float | None = None,
+    baseline_cached: bool | None = None,
     cached_ref_hbm_bytes: int | None = None,
     pre_import_alloc_bytes: int = 0,
     ref_param_bytes: int = 0,
@@ -2527,6 +2562,10 @@ def run_tier2_paired_timing_and_hbm(
     t0 = time.perf_counter()
     has_cuda = any(isinstance(t, torch.Tensor) and t.is_cuda for t in inputs)
     eff_require_cuda = has_cuda if require_cuda is None else bool(require_cuda)
+    eff_baseline_cached = (cached_baseline_ms is not None) if baseline_cached is None else bool(baseline_cached)
+    if eff_baseline_cached:
+        cuda_dev = next((t.device for t in inputs if isinstance(t, torch.Tensor) and t.is_cuda), None)
+        gpu_clock_ramp_warmup(baseline_cached=True, device=cuda_dev)
 
     # Guard seed_fn with a smoke execution before paired timing so a broken seed never crashes a valid candidate.
     eff_seed_fn = seed_fn
@@ -3206,6 +3245,7 @@ def verify_tiered(
     warmup_iters: int = 4,
     bench_iters: int = 15,
     cached_baseline_ms: float | None = None,
+    baseline_cached: bool | None = None,
     cached_ref_hbm_bytes: int | None = None,
     l2_flush_buf: torch.Tensor | None = None,
     pre_import_alloc_bytes: int = 0,
@@ -3308,6 +3348,7 @@ def verify_tiered(
             warmup=warmup_iters,
             iters=bench_iters,
             cached_baseline_ms=cached_baseline_ms,
+            baseline_cached=baseline_cached,
             cached_ref_hbm_bytes=cached_ref_hbm_bytes,
             pre_import_alloc_bytes=pre_import_alloc_bytes,
             ref_param_bytes=ref_param_bytes,
@@ -4163,6 +4204,7 @@ def _worker_main_loop(
                     warmup_iters=warmup,
                     bench_iters=iters,
                     cached_baseline_ms=ext_base_ms,
+                    baseline_cached=bool(result.get("baseline_cached", False)),
                     cached_ref_hbm_bytes=cached_ref_hbm_t,
                     l2_flush_buf=l2_flush_buf,
                     pre_import_alloc_bytes=pre_import_alloc,
@@ -4350,6 +4392,8 @@ def _worker_main_loop(
                 compiled_ref = compiled_ref_ready
 
             with _gpu_timing_lock(timing_lock_path), _tf32_context(allow_tf32):
+                if not need_baseline:
+                    gpu_clock_ramp_warmup(baseline_cached=True, device=device)
                 cand_timing = benchmark_l2_flushed_events(
                     cand_mod, base_inputs, l2_flush_buf, warmup=warmup, iters=iters
                 )

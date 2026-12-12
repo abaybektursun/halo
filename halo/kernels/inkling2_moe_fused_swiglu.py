@@ -44,7 +44,7 @@ __all__ = [
 
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 _GM_BM, _GM_BN, _GM_BK = 32, 64, 64
-_DEC_BM, _DEC_BK = 16, 128
+_DEC_GRP_BM, _DEC_GRP_BN, _DEC_GRP_BK = 16, 32, 64
 
 
 def fused_moe_swiglu_enabled() -> bool:
@@ -154,105 +154,296 @@ if _HAS_TRITON:
         return tl.where(x < 0, -t, t)
 
     # -------------------------------------------------------------------------
-    # Decode kernels (small M, no grad, bf16): expert-grouped tensor-core tiles
+    # Decode v2 kernels (1 <= M <= 32, no grad, bf16/fp16): 0 B spill
+    #   - M <= 16: zero-sort coalesced decode GEMV + deterministic L2 combine
+    #   - 16 < M <= 32: GPU-sorted fixed-grid grouped decode (zero host syncs)
     # -------------------------------------------------------------------------
-    @triton.jit
-    def _decode_gate_up_swiglu_kernel(
+    @triton.jit(do_not_specialize=["S"])
+    def _decode_gemv_gu_swiglu_k(
         x_ptr,
-        tok_ptr,
         gup_ptr,
+        exp_ptr,
         act_ptr,
-        ts_ptr,
-        te_ptr,
-        tx_ptr,
-        H,
-        INTER,
-        gate_cap,
-        up_cap,
-        BLOCK_M: tl.constexpr,
-        BLOCK_N: tl.constexpr,
-        BLOCK_K: tl.constexpr,
+        S,
+        H: tl.constexpr,
+        INTER: tl.constexpr,
+        K_TOP: tl.constexpr,
+        gate_sc,
+        up_sc,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+        EVEN_K: tl.constexpr,
+        EVEN_N: tl.constexpr,
     ):
-        pid_t = tl.program_id(0)
-        pid_n = tl.program_id(1)
-        s0 = tl.load(ts_ptr + pid_t).to(tl.int64)
-        s1 = tl.load(te_ptr + pid_t).to(tl.int64)
-        e = tl.load(tx_ptr + pid_t).to(tl.int64)
-        offs_m = s0 + tl.arange(0, BLOCK_M)
-        mask_m = offs_m < s1
-        tok = tl.load(tok_ptr + offs_m, mask=mask_m, other=0).to(tl.int64)
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        mask_n = offs_n < INTER
-        w_base = gup_ptr + e * (2 * INTER) * H
-        acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        acc_u = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        for k0 in range(0, H, BLOCK_K):
-            offs_k = k0 + tl.arange(0, BLOCK_K)
-            mask_k = offs_k < H
-            a = tl.load(
-                x_ptr + tok[:, None] * H + offs_k[None, :],
-                mask=mask_m[:, None] & mask_k[None, :],
-                other=0.0,
-            )
-            wm = mask_k[:, None] & mask_n[None, :]
-            wg = tl.load(w_base + offs_n[None, :] * H + offs_k[:, None], mask=wm, other=0.0)
-            wu = tl.load(w_base + (offs_n[None, :] + INTER) * H + offs_k[:, None], mask=wm, other=0.0)
-            acc_g = tl.dot(a, wg, acc_g)
-            acc_u = tl.dot(a, wu, acc_u)
-        g = acc_g.to(act_ptr.dtype.element_ty).to(tl.float32)
-        u = acc_u.to(act_ptr.dtype.element_ty).to(tl.float32)
-        sg = 1.0 / (1.0 + tl.exp(-g))
-        act = (_tanh(g / gate_cap) * gate_cap) * sg * (_tanh(u / up_cap) * up_cap)
-        tl.store(
-            act_ptr + offs_m[:, None] * INTER + offs_n[None, :],
-            act.to(act_ptr.dtype.element_ty),
-            mask=mask_m[:, None] & mask_n[None, :],
-        )
+        slot = tl.program_id(0).to(tl.int64)
+        if slot >= S:
+            return
+        bn_id = tl.program_id(1)
+        e_val = tl.load(exp_ptr + slot).to(tl.int64)
+        tok = slot // K_TOP
+        on = bn_id * BN + tl.arange(0, BN)
+        mn = on < INTER
 
-    @triton.jit
-    def _decode_down_kernel(
+        x_base = x_ptr + tok * H
+        gup_g = gup_ptr + e_val * (2 * INTER * H)
+        gup_u = gup_g + INTER * H
+
+        acc_g = tl.zeros((BN,), dtype=tl.float32)
+        acc_u = tl.zeros((BN,), dtype=tl.float32)
+        for k0 in range(0, H, BK):
+            ok = k0 + tl.arange(0, BK)
+            if EVEN_K:
+                xv = tl.load(x_base + ok, eviction_policy="evict_last").to(tl.float32)
+                if EVEN_N:
+                    wg = tl.load(gup_g + on[:, None] * H + ok[None, :], eviction_policy="evict_first").to(tl.float32)
+                    wu = tl.load(gup_u + on[:, None] * H + ok[None, :], eviction_policy="evict_first").to(tl.float32)
+                else:
+                    wg = tl.load(
+                        gup_g + on[:, None] * H + ok[None, :],
+                        mask=mn[:, None],
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    wu = tl.load(
+                        gup_u + on[:, None] * H + ok[None, :],
+                        mask=mn[:, None],
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+            else:
+                mk = ok < H
+                m2 = mn[:, None] & mk[None, :]
+                xv = tl.load(x_base + ok, mask=mk, other=0.0, eviction_policy="evict_last").to(tl.float32)
+                wg = tl.load(
+                    gup_g + on[:, None] * H + ok[None, :], mask=m2, other=0.0, eviction_policy="evict_first"
+                ).to(tl.float32)
+                wu = tl.load(
+                    gup_u + on[:, None] * H + ok[None, :], mask=m2, other=0.0, eviction_policy="evict_first"
+                ).to(tl.float32)
+            acc_g += tl.sum(wg * xv[None, :], axis=1)
+            acc_u += tl.sum(wu * xv[None, :], axis=1)
+
+        gate = acc_g.to(act_ptr.dtype.element_ty).to(tl.float32)
+        up = acc_u.to(act_ptr.dtype.element_ty).to(tl.float32)
+        tg = 2.0 * tl.sigmoid(2.0 * (gate / gate_sc)) - 1.0
+        tu = 2.0 * tl.sigmoid(2.0 * (up / up_sc)) - 1.0
+        act_val = (tg * gate_sc) * tl.sigmoid(gate) * (tu * up_sc)
+
+        act_base = act_ptr + slot * INTER
+        if EVEN_N:
+            tl.store(act_base + on, act_val.to(act_ptr.dtype.element_ty))
+        else:
+            tl.store(act_base + on, act_val.to(act_ptr.dtype.element_ty), mask=mn)
+
+    @triton.jit(do_not_specialize=["S"])
+    def _decode_gemv_dn_k(
         act_ptr,
         dn_ptr,
+        exp_ptr,
         down_ptr,
-        ts_ptr,
-        te_ptr,
-        tx_ptr,
-        H,
-        INTER,
-        BLOCK_M: tl.constexpr,
-        BLOCK_N: tl.constexpr,
-        BLOCK_K: tl.constexpr,
+        S,
+        H: tl.constexpr,
+        INTER: tl.constexpr,
+        BN_DN: tl.constexpr,
+        BK_DN: tl.constexpr,
+        EVEN_K: tl.constexpr,
+        EVEN_N: tl.constexpr,
     ):
-        pid_t = tl.program_id(0)
-        pid_n = tl.program_id(1)
-        s0 = tl.load(ts_ptr + pid_t).to(tl.int64)
-        s1 = tl.load(te_ptr + pid_t).to(tl.int64)
-        e = tl.load(tx_ptr + pid_t).to(tl.int64)
-        offs_m = s0 + tl.arange(0, BLOCK_M)
-        mask_m = offs_m < s1
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        mask_n = offs_n < H
-        w_base = dn_ptr + e * H * INTER
-        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        for k0 in range(0, INTER, BLOCK_K):
-            offs_k = k0 + tl.arange(0, BLOCK_K)
-            mask_k = offs_k < INTER
-            a = tl.load(
-                act_ptr + offs_m[:, None] * INTER + offs_k[None, :],
-                mask=mask_m[:, None] & mask_k[None, :],
-                other=0.0,
+        slot = tl.program_id(0).to(tl.int64)
+        if slot >= S:
+            return
+        bn_id = tl.program_id(1)
+        e_val = tl.load(exp_ptr + slot).to(tl.int64)
+        on = bn_id * BN_DN + tl.arange(0, BN_DN)
+        mn = on < H
+
+        act_base = act_ptr + slot * INTER
+        dn_base = dn_ptr + e_val * (H * INTER)
+        acc = tl.zeros((BN_DN,), dtype=tl.float32)
+        for k0 in range(0, INTER, BK_DN):
+            ok = k0 + tl.arange(0, BK_DN)
+            if EVEN_K:
+                av = tl.load(act_base + ok, eviction_policy="evict_last").to(tl.float32)
+                if EVEN_N:
+                    wd = tl.load(dn_base + on[:, None] * INTER + ok[None, :], eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                else:
+                    wd = tl.load(
+                        dn_base + on[:, None] * INTER + ok[None, :],
+                        mask=mn[:, None],
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+            else:
+                mk = ok < INTER
+                av = tl.load(act_base + ok, mask=mk, other=0.0, eviction_policy="evict_last").to(tl.float32)
+                wd = tl.load(
+                    dn_base + on[:, None] * INTER + ok[None, :],
+                    mask=mn[:, None] & mk[None, :],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+            acc += tl.sum(wd * av[None, :], axis=1)
+
+        down_base = down_ptr + slot * H
+        if EVEN_N:
+            tl.store(down_base + on, acc.to(down_ptr.dtype.element_ty))
+        else:
+            tl.store(down_base + on, acc.to(down_ptr.dtype.element_ty), mask=mn)
+
+    @triton.jit
+    def _decode_grp_gu_swiglu_k(
+        x_ptr,
+        gup_ptr,
+        order_ptr,
+        inv_ptr,
+        starts_ptr,
+        ends_ptr,
+        act_ptr,
+        H: tl.constexpr,
+        INTER: tl.constexpr,
+        K_TOP: tl.constexpr,
+        gate_sc,
+        up_sc,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+    ):
+        e = tl.program_id(0).to(tl.int64)
+        bn_id = tl.program_id(1)
+        s0 = tl.load(starts_ptr + e)
+        s1 = tl.load(ends_ptr + e)
+        if s0 >= s1:
+            return
+        gup_g = gup_ptr + e * (2 * INTER * H)
+        gup_u = gup_g + INTER * H
+        on = bn_id * BN + tl.arange(0, BN)
+        mn = on < INTER
+        for m0 in range(s0, s1, BM):
+            om = m0 + tl.arange(0, BM)
+            mm = om < s1
+            ord_val = tl.load(order_ptr + om, mask=mm, other=0).to(tl.int64)
+            if bn_id == 0:
+                tl.store(inv_ptr + ord_val, om.to(tl.int32), mask=mm)
+            tok = ord_val // K_TOP
+            acc_g = tl.zeros((BM, BN), dtype=tl.float32)
+            acc_u = tl.zeros((BM, BN), dtype=tl.float32)
+            for k0 in range(0, H, BK):
+                ok = k0 + tl.arange(0, BK)
+                mk = ok < H
+                xv = tl.load(
+                    x_ptr + tok[:, None] * H + ok[None, :],
+                    mask=mm[:, None] & mk[None, :],
+                    other=0.0,
+                    eviction_policy="evict_last",
+                )
+                wm = mn[None, :] & mk[:, None]
+                wg = tl.load(gup_g + on[None, :] * H + ok[:, None], mask=wm, other=0.0, eviction_policy="evict_first")
+                wu = tl.load(gup_u + on[None, :] * H + ok[:, None], mask=wm, other=0.0, eviction_policy="evict_first")
+                acc_g = tl.dot(xv, wg, acc=acc_g)
+                acc_u = tl.dot(xv, wu, acc=acc_u)
+            gate = acc_g.to(act_ptr.dtype.element_ty).to(tl.float32)
+            up = acc_u.to(act_ptr.dtype.element_ty).to(tl.float32)
+            tg = 2.0 * tl.sigmoid(2.0 * (gate / gate_sc)) - 1.0
+            tu = 2.0 * tl.sigmoid(2.0 * (up / up_sc)) - 1.0
+            act_val = (tg * gate_sc) * tl.sigmoid(gate) * (tu * up_sc)
+            tl.store(
+                act_ptr + om[:, None].to(tl.int64) * INTER + on[None, :],
+                act_val.to(act_ptr.dtype.element_ty),
+                mask=mm[:, None] & mn[None, :],
             )
-            w = tl.load(
-                w_base + offs_n[None, :] * INTER + offs_k[:, None],
-                mask=mask_k[:, None] & mask_n[None, :],
-                other=0.0,
+
+    @triton.jit
+    def _decode_grp_dn_k(
+        act_ptr,
+        dn_ptr,
+        starts_ptr,
+        ends_ptr,
+        down_ptr,
+        H: tl.constexpr,
+        INTER: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+    ):
+        e = tl.program_id(0).to(tl.int64)
+        bn_id = tl.program_id(1)
+        s0 = tl.load(starts_ptr + e)
+        s1 = tl.load(ends_ptr + e)
+        if s0 >= s1:
+            return
+        dn_base = dn_ptr + e * (H * INTER)
+        on = bn_id * BN + tl.arange(0, BN)
+        mn = on < H
+        for m0 in range(s0, s1, BM):
+            om = m0 + tl.arange(0, BM)
+            mm = om < s1
+            acc = tl.zeros((BM, BN), dtype=tl.float32)
+            for k0 in range(0, INTER, BK):
+                ok = k0 + tl.arange(0, BK)
+                mk = ok < INTER
+                av = tl.load(
+                    act_ptr + om[:, None].to(tl.int64) * INTER + ok[None, :],
+                    mask=mm[:, None] & mk[None, :],
+                    other=0.0,
+                    eviction_policy="evict_last",
+                )
+                wd = tl.load(
+                    dn_base + on[None, :] * INTER + ok[:, None],
+                    mask=mn[None, :] & mk[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+                acc = tl.dot(av, wd, acc=acc)
+            tl.store(
+                down_ptr + om[:, None].to(tl.int64) * H + on[None, :],
+                acc.to(down_ptr.dtype.element_ty),
+                mask=mm[:, None] & mn[None, :],
             )
-            acc = tl.dot(a, w, acc)
-        tl.store(
-            down_ptr + offs_m[:, None] * H + offs_n[None, :],
-            acc.to(down_ptr.dtype.element_ty),
-            mask=mask_m[:, None] & mask_n[None, :],
-        )
+
+    @triton.jit(do_not_specialize=["M"])
+    def _unpermute_combine_k(
+        src_ptr,
+        inv_ptr,
+        w_ptr,
+        out_ptr,
+        M,
+        H: tl.constexpr,
+        K_TOP: tl.constexpr,
+        BH: tl.constexpr,
+        EVEN_H: tl.constexpr,
+        USE_W: tl.constexpr,
+        USE_INV: tl.constexpr,
+    ):
+        m = tl.program_id(0).to(tl.int64)
+        if m >= M:
+            return
+        bh_id = tl.program_id(1)
+        oh = bh_id * BH + tl.arange(0, BH)
+        mh = oh < H
+        acc = tl.zeros((BH,), dtype=tl.float32)
+        inv_base = inv_ptr + m * K_TOP
+        w_base = w_ptr + m * K_TOP
+        for k in range(K_TOP):
+            if USE_INV:  # noqa: SIM108 - static constexpr branch pruning for Triton JIT
+                p = tl.load(inv_base + k).to(tl.int64)
+            else:
+                p = m * K_TOP + k
+            src_row = src_ptr + p * H
+            if EVEN_H:
+                v = tl.load(src_row + oh, eviction_policy="evict_first").to(tl.float32)
+            else:
+                v = tl.load(src_row + oh, mask=mh, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            if USE_W:
+                acc += v * tl.load(w_base + k).to(tl.float32)
+            else:
+                acc += v
+        out_base = out_ptr + m * H
+        if EVEN_H:
+            tl.store(out_base + oh, acc.to(out_ptr.dtype.element_ty))
+        else:
+            tl.store(out_base + oh, acc.to(out_ptr.dtype.element_ty), mask=mh)
 
     # -------------------------------------------------------------------------
     # Prefill / training kernels
@@ -684,6 +875,16 @@ class _MoESwiGLUFn(torch.autograd.Function):
         return d_hidden, None, d_wts, d_gup, d_dn, None, None
 
 
+def _decode_gemv_bk(dim: int) -> int:
+    if dim >= 256 and dim % 256 == 0:
+        return 256
+    if dim >= 128:
+        return 128
+    if dim >= 64:
+        return 64
+    return max(16, triton.next_power_of_2(dim))
+
+
 def _decode_forward(
     hidden_states: torch.Tensor,
     top_k_index: torch.Tensor,
@@ -701,67 +902,128 @@ def _decode_forward(
         S = M * K
         dev = hidden_states.device
         dtype = hidden_states.dtype
+
         x = hidden_states.contiguous()
         gup = gate_up_proj.contiguous()
         dn = down_proj.contiguous()
-        idx = top_k_index.reshape(-1).to(torch.int64).contiguous()
-        w = top_k_weights.reshape(-1).float().contiguous()
+        flat_e = top_k_index.reshape(-1).to(torch.int32).contiguous()
+        flat_w = top_k_weights.reshape(-1).float().contiguous()
+        BH = 256 if H % 256 == 0 else min(256, max(16, triton.next_power_of_2(H)))
 
-        if M == 1:
-            ar = torch.arange(S, device=dev, dtype=torch.int64)
-            tok = torch.zeros(S, device=dev, dtype=torch.int64)
-            T, ts, te, tx, inv = S, ar, ar + 1, idx, ar
-        else:
-            order = torch.argsort(idx, stable=True)
-            sorted_e = idx[order]
-            tok = (order // K).contiguous()
-            counts = torch.bincount(sorted_e, minlength=E)
-            ends = torch.cumsum(counts, dim=0)
-            starts = ends - counts
-            T, ts, te, tx = _build_tiles(counts, starts, ends, _DEC_BM)
-            inv = torch.empty_like(order)
-            inv[order] = torch.arange(S, device=dev, dtype=order.dtype)
+        if M <= 16:
+            act = torch.empty((S, INTER), device=dev, dtype=dtype)
+            BN = 8 if M == 1 else 16
+            BK = _decode_gemv_bk(H)
+            _decode_gemv_gu_swiglu_k[(S, triton.cdiv(INTER, BN))](
+                x,
+                gup,
+                flat_e,
+                act,
+                S,
+                H,
+                INTER,
+                K,
+                gate_cap,
+                up_cap,
+                BN=BN,
+                BK=BK,
+                EVEN_K=(H % BK == 0),
+                EVEN_N=(INTER % BN == 0),
+                num_warps=4,
+                num_stages=2,
+            )
+            down = torch.empty((S, H), device=dev, dtype=dtype)
+            BN_DN = 8 if M == 1 else 16
+            BK_DN = _decode_gemv_bk(INTER)
+            _decode_gemv_dn_k[(S, triton.cdiv(H, BN_DN))](
+                act,
+                dn,
+                flat_e,
+                down,
+                S,
+                H,
+                INTER,
+                BN_DN=BN_DN,
+                BK_DN=BK_DN,
+                EVEN_K=(INTER % BK_DN == 0),
+                EVEN_N=(H % BN_DN == 0),
+                num_warps=4,
+                num_stages=2,
+            )
+            out = torch.empty((M, H), device=dev, dtype=dtype)
+            _unpermute_combine_k[(M, triton.cdiv(H, BH))](
+                down,
+                flat_e,
+                flat_w,
+                out,
+                M,
+                H,
+                K,
+                BH=BH,
+                EVEN_H=(H % BH == 0),
+                USE_W=True,
+                USE_INV=False,
+                num_warps=4,
+            )
+            return out
 
-        BN = 16 if T <= 16 else 32
+        sorted_e, order64 = torch.sort(flat_e)
+        order = order64.to(torch.int32).contiguous()
+        counts = torch.bincount(sorted_e, minlength=E)
+        ends = torch.cumsum(counts, dim=0, dtype=torch.int32)
+        starts = ends - counts.to(torch.int32)
+        inv = torch.empty(S, device=dev, dtype=torch.int32)
 
         act = torch.empty((S, INTER), device=dev, dtype=dtype)
-        _decode_gate_up_swiglu_kernel[(T, triton.cdiv(INTER, BN))](
+        _decode_grp_gu_swiglu_k[(E, triton.cdiv(INTER, _DEC_GRP_BN))](
             x,
-            tok,
             gup,
+            order,
+            inv,
+            starts,
+            ends,
             act,
-            ts,
-            te,
-            tx,
             H,
             INTER,
+            K,
             gate_cap,
             up_cap,
-            BLOCK_M=_DEC_BM,
-            BLOCK_N=BN,
-            BLOCK_K=_DEC_BK,
+            BM=_DEC_GRP_BM,
+            BN=_DEC_GRP_BN,
+            BK=_DEC_GRP_BK,
             num_warps=4,
+            num_stages=2,
         )
-
         down = torch.empty((S, H), device=dev, dtype=dtype)
-        _decode_down_kernel[(T, triton.cdiv(H, BN))](
+        _decode_grp_dn_k[(E, triton.cdiv(H, _DEC_GRP_BN))](
             act,
             dn,
+            starts,
+            ends,
             down,
-            ts,
-            te,
-            tx,
             H,
             INTER,
-            BLOCK_M=_DEC_BM,
-            BLOCK_N=BN,
-            BLOCK_K=_DEC_BK,
+            BM=_DEC_GRP_BM,
+            BN=_DEC_GRP_BN,
+            BK=_DEC_GRP_BK,
+            num_warps=4,
+            num_stages=2,
+        )
+        out = torch.empty((M, H), device=dev, dtype=dtype)
+        _unpermute_combine_k[(M, triton.cdiv(H, BH))](
+            down,
+            inv,
+            flat_w,
+            out,
+            M,
+            H,
+            K,
+            BH=BH,
+            EVEN_H=(H % BH == 0),
+            USE_W=True,
+            USE_INV=True,
             num_warps=4,
         )
-
-        BH = _row_block(H)
-        out = torch.empty((M, H), device=dev, dtype=dtype)
-        _weighted_unpermute_fwd_kernel[(M, triton.cdiv(H, BH))](down, inv, w, out, H, K, BLOCK_H=BH, num_warps=4)
         return out
 
 
@@ -791,18 +1053,12 @@ def fused_inkling2_moe_swiglu(
             up_softcap=u_cap,
         )
     M = hidden_states.shape[0]
-    needs_grad = torch.is_grad_enabled() and (
-        hidden_states.requires_grad
-        or top_k_weights.requires_grad
-        or gate_up_proj.requires_grad
-        or down_proj.requires_grad
-    )
     if (
-        M <= 32
-        and not needs_grad
-        and hidden_states.dtype == torch.bfloat16
-        and gate_up_proj.dtype == torch.bfloat16
-        and down_proj.dtype == torch.bfloat16
+        1 <= M <= 32
+        and not torch.is_grad_enabled()
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and gate_up_proj.dtype == hidden_states.dtype
+        and down_proj.dtype == hidden_states.dtype
     ):
         return _decode_forward(hidden_states, top_k_index, top_k_weights, gate_up_proj, down_proj, g_cap, u_cap)
     return _MoESwiGLUFn.apply(hidden_states, top_k_index, top_k_weights, gate_up_proj, down_proj, g_cap, u_cap)

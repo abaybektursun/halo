@@ -18,6 +18,8 @@ and its wiring into ``halo.models.families.inkling2``."""
 
 from __future__ import annotations
 
+import ast
+import inspect
 import os
 import subprocess
 import sys
@@ -29,6 +31,7 @@ from transformers.models.inkling2.modeling_inkling2 import Inkling2Experts
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopExperts
 
+import halo.kernels.inkling2_moe_fused_swiglu as moe_mod
 import halo.models.families.inkling2 as inkling2_mod
 from halo.kernels.inkling2_moe_fused_swiglu import (
     _can_use_triton_moe_swiglu,
@@ -221,8 +224,9 @@ def test_inkling2_experts_wiring_dispatch_opt_out_and_guards(monkeypatch: pytest
 
 @pytest.mark.parametrize("is_loop", [False, True])
 def test_inkling2_experts_decode_threshold_dispatch(monkeypatch: pytest.MonkeyPatch, is_loop: bool):
-    """Small-M no-grad decode (M < 64) must stay on upstream fast_decode/triton_gather_mm,
-    while prefill (M >= 64) and training (torch.is_grad_enabled()) route to fused_inkling2_moe_swiglu."""
+    """Eager decode (M >= 1, including 1, 5, 8, 16, 30, 64) and training (torch.is_grad_enabled())
+    route to fused_inkling2_moe_swiglu; torch.compile(fullgraph=True) bypasses per compiler law K11."""
+    assert inkling2_mod._MOE_SWIGLU_MIN_INFER_TOKENS == 1
     apply_inkling2_patches()
     torch.manual_seed(29)
     if is_loop:
@@ -303,34 +307,129 @@ def test_inkling2_experts_decode_threshold_dispatch(monkeypatch: pytest.MonkeyPa
         ref = eager_inkling2_moe_swiglu(x, idx, wts, experts.gate_up_proj, experts.down_proj)
         return _FakeCudaTensor(x), idx, wts, ref
 
-    # 1. Small-M eager decode (no_grad / inference_mode): stays on upstream fast_decode (never fused MoE).
+    # 1. Eager decode across M in (1, 5, 8, 16, 30, 64) under no_grad and inference_mode routes to fused kernel.
     with torch.no_grad():
-        for m_tokens in (1, 8, 30, 63):
+        for m_tokens in (1, 5, 8, 16, 30, 64):
             x_cuda, idx, wts, ref = _make_inputs(m_tokens)
             out = experts(x_cuda, idx, wts)
-            torch.testing.assert_close(out.as_subclass(torch.Tensor), ref, rtol=1e-5, atol=1e-5)
-    assert calls == []
+            torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+    assert calls == [1, 5, 8, 16, 30, 64]
 
     with torch.inference_mode():
         x_cuda, idx, wts, ref = _make_inputs(16)
         out = experts(x_cuda, idx, wts)
-        torch.testing.assert_close(out.as_subclass(torch.Tensor), ref, rtol=1e-5, atol=1e-5)
-    assert calls == []
+        torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+    assert calls == [1, 5, 8, 16, 30, 64, 16]
 
-    # 2. Large-M no-grad prefill (M >= 64): routes through fused_inkling2_moe_swiglu.
-    with torch.no_grad():
-        for m_tokens in (64, 96):
-            x_cuda, idx, wts, ref = _make_inputs(m_tokens)
-            out = experts(x_cuda, idx, wts)
-            torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
-    assert calls == [64, 96]
-
-    # 3. Training (grad enabled) even at small M < 64: routes through fused_inkling2_moe_swiglu.
+    # 2. Training (grad enabled) routes through fused_inkling2_moe_swiglu.
     with torch.enable_grad():
         x_cuda, idx, wts, ref = _make_inputs(4)
         out = experts(x_cuda, idx, wts)
         torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
-    assert calls == [64, 96, 4]
+    assert calls == [1, 5, 8, 16, 30, 64, 16, 4]
+
+    # 3. Opt-out via HALO_FUSED_MOE_SWIGLU=0 and HALO_FUSED_ALL_PROMOTED=0 skips fused kernel even for M=1..30.
+    monkeypatch.setenv("HALO_FUSED_MOE_SWIGLU", "0")
+    with torch.no_grad():
+        x_cuda, idx, wts, ref = _make_inputs(8)
+        out = experts(x_cuda, idx, wts)
+        torch.testing.assert_close(out.as_subclass(torch.Tensor), ref, rtol=1e-5, atol=1e-5)
+    assert len(calls) == 8
+
+    monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU", raising=False)
+    monkeypatch.setenv("HALO_FUSED_ALL_PROMOTED", "0")
+    with torch.no_grad():
+        x_cuda, idx, wts, ref = _make_inputs(1)
+        out = experts(x_cuda, idx, wts)
+        torch.testing.assert_close(out.as_subclass(torch.Tensor), ref, rtol=1e-5, atol=1e-5)
+    assert len(calls) == 8
+
+    # 4. torch.compile(fullgraph=True) bypasses fused kernel cleanly per K11 (zero graph breaks).
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
+    experts.config._experts_implementation = "batched_mm"
+    torch._dynamo.reset()
+    compiled_experts = torch.compile(experts, fullgraph=True, backend="eager")
+    with torch.no_grad():
+        x_plain = torch.randn(4, 32)
+        idx = torch.stack([torch.randperm(4)[:2] for _ in range(4)], dim=0)
+        wts = torch.softmax(torch.randn(4, 2), dim=-1)
+        ref = eager_inkling2_moe_swiglu(x_plain, idx, wts, experts.gate_up_proj, experts.down_proj)
+        out_comp = compiled_experts(x_plain, idx, wts)
+        torch.testing.assert_close(out_comp, ref, rtol=1e-5, atol=1e-5)
+    assert len(calls) == 8
+
+
+def test_fused_moe_swiglu_internal_decode_vs_train_dispatch(monkeypatch: pytest.MonkeyPatch):
+    """Verify internal routing: 1 <= M <= 32 no-grad BF16/FP16 -> _decode_forward; M > 32, grad_enabled, or FP32 -> _MoESwiGLUFn."""
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
+    monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU", raising=False)
+    monkeypatch.setattr(moe_mod, "_can_use_triton_moe_swiglu", lambda *args, **kwargs: True)
+
+    routes: list[tuple[str, int, torch.dtype]] = []
+
+    def spy_decode(x, idx, wts, gup, dn, g_cap, u_cap):
+        routes.append(("decode", int(x.shape[0]), x.dtype))
+        return eager_inkling2_moe_swiglu(x, idx, wts, gup, dn, gate_softcap=g_cap, up_softcap=u_cap)
+
+    def spy_apply(x, idx, wts, gup, dn, g_cap, u_cap):
+        routes.append(("train_fn", int(x.shape[0]), x.dtype))
+        return eager_inkling2_moe_swiglu(x, idx, wts, gup, dn, gate_softcap=g_cap, up_softcap=u_cap)
+
+    monkeypatch.setattr(moe_mod, "_decode_forward", spy_decode)
+    monkeypatch.setattr(moe_mod._MoESwiGLUFn, "apply", staticmethod(spy_apply))
+
+    H, I, E, K = 32, 16, 4, 2
+    for m_tokens in (1, 5, 8, 16, 30, 64):
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            x = torch.randn(m_tokens, H, dtype=dtype)
+            idx = torch.stack([torch.randperm(E)[:K] for _ in range(m_tokens)], dim=0)
+            wts = torch.softmax(torch.randn(m_tokens, K, dtype=torch.float32), dim=-1).to(dtype)
+            gup = torch.randn(E, 2 * I, H, dtype=dtype) * 0.1
+            dn = torch.randn(E, H, I, dtype=dtype) * 0.1
+            with torch.no_grad():
+                fused_inkling2_moe_swiglu(x, idx, wts, gup, dn)
+
+    for m_tokens in (1, 8, 30):
+        x = torch.randn(m_tokens, H, dtype=torch.bfloat16, requires_grad=True)
+        idx = torch.stack([torch.randperm(E)[:K] for _ in range(m_tokens)], dim=0)
+        wts = torch.softmax(torch.randn(m_tokens, K, dtype=torch.float32), dim=-1).to(torch.bfloat16)
+        gup = torch.randn(E, 2 * I, H, dtype=torch.bfloat16) * 0.1
+        dn = torch.randn(E, H, I, dtype=torch.bfloat16) * 0.1
+        with torch.enable_grad():
+            fused_inkling2_moe_swiglu(x, idx, wts, gup, dn)
+
+    expected = []
+    for m_tokens in (1, 5, 8, 16, 30, 64):
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            route = "decode" if (1 <= m_tokens <= 32 and dtype in (torch.bfloat16, torch.float16)) else "train_fn"
+            expected.append((route, m_tokens, dtype))
+    for m_tokens in (1, 8, 30):
+        expected.append(("train_fn", m_tokens, torch.bfloat16))
+    assert routes == expected
+
+
+def test_decode_kernels_do_not_specialize_dynamic_dims():
+    """AST check: all dynamic-dim decode kernels must set do_not_specialize on dynamic S / M args."""
+    src = inspect.getsource(moe_mod)
+    tree = ast.parse(src)
+    expected_dns = {
+        "_decode_gemv_gu_swiglu_k": {"S"},
+        "_decode_gemv_dn_k": {"S"},
+        "_unpermute_combine_k": {"M"},
+    }
+    found: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in expected_dns:
+            for dec in node.decorator_list:
+                if isinstance(dec, ast.Call):
+                    for kw in dec.keywords:
+                        if kw.arg == "do_not_specialize" and isinstance(kw.value, (ast.List, ast.Tuple)):
+                            found[node.name] = {
+                                elt.value
+                                for elt in kw.value.elts
+                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                            }
+    assert found == expected_dns
 
 
 _INTERP_PROBE = r"""
@@ -341,12 +440,25 @@ torch.manual_seed(7)
 H, I, E, K = 64, 32, 6, 2
 gate_cap, up_cap = 4.0, 25.0
 
-# 1. Decode fast path for M=1 (zero-sort fast path) and M=8 (grouped tile path).
-# Note: Triton 3.9's CPU interpreter stores bf16 as raw uint16 inside tl.dot, so exercise
-# _decode_forward in fp32 + fp16 here (CUDA executes hardware bf16 mma) and test full bf16+fp32
-# F+B parity in _MoESwiGLUFn below.
-for M in (1, 8):
-    for dec_dtype, tol in ((torch.float32, 1e-4), (torch.float16, 2e-2)):
+# 1. M=1 vs M=5[0] bit-exact parity across BF16, FP16, and FP32 in v2 zero-sort decode GEMV.
+for dec_dtype in (torch.bfloat16, torch.float16, torch.float32):
+    x5 = torch.randn(5, H, dtype=dec_dtype)
+    idx5 = torch.stack([torch.randperm(E)[:K] for _ in range(5)], dim=0)
+    wts5 = torch.softmax(torch.randn(5, K, dtype=torch.float32), dim=-1).to(dec_dtype)
+    gup = torch.randn(E, 2 * I, H, dtype=dec_dtype) * 0.1
+    dn = torch.randn(E, H, I, dtype=dec_dtype) * 0.1
+    out5 = moe._decode_forward(x5, idx5, wts5, gup, dn, gate_cap, up_cap)
+    out1 = moe._decode_forward(x5[:1], idx5[:1], wts5[:1], gup, dn, gate_cap, up_cap)
+    assert torch.equal(out1[0], out5[0]), f"M=1 vs M=5[0] mismatch for {dec_dtype}"
+
+# 2. Decode v2 forward parity across M in (1, 5, 8, 16, 30):
+#    - M <= 16: zero-sort coalesced decode GEMV (no tl.dot -> BF16, FP16, and FP32 all work in interpreter)
+#    - M = 30: GPU-sorted fixed-grid grouped decode (Triton 3.9 interpreter tl.dot stores bf16 as uint16,
+#      so exercise FP16 + FP32 here and full BF16 + FP32 F+B parity in _MoESwiGLUFn below).
+for M in (1, 5, 8, 16, 30):
+    dtypes = (torch.bfloat16, torch.float16, torch.float32) if M <= 16 else (torch.float16, torch.float32)
+    for dec_dtype in dtypes:
+        tol = 3e-2 if dec_dtype == torch.bfloat16 else (2e-2 if dec_dtype == torch.float16 else 1e-4)
         x = torch.randn(M, H, dtype=dec_dtype)
         idx = torch.stack([torch.randperm(E)[:K] for _ in range(M)], dim=0)
         wts = torch.softmax(torch.randn(M, K, dtype=torch.float32), dim=-1).to(dec_dtype)
@@ -357,8 +469,8 @@ for M in (1, 8):
         out_dec = moe._decode_forward(x, idx, wts, gup, dn, gate_cap, up_cap)
         torch.testing.assert_close(out_dec.float(), out_ref.float(), rtol=tol, atol=tol)
 
-# 2. Full F+B autograd path (_MoESwiGLUFn) across decode (M=1, 8) and training (M=32) shapes.
-for M in (1, 8, 32):
+# 3. Full F+B autograd path (_MoESwiGLUFn) across M in (1, 5, 8, 16, 30, 64), BF16 & FP32.
+for M in (1, 5, 8, 16, 30, 64):
     for dtype in (torch.float32, torch.bfloat16):
         tol = 3e-2 if dtype == torch.bfloat16 else 1e-4
         x = torch.randn(M, H, dtype=dtype)

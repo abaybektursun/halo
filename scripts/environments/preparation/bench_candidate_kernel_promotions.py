@@ -35,11 +35,14 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import importlib.util
 import json
 import math
 import statistics
 import sys
+import tempfile
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -696,6 +699,28 @@ def _clone_inputs_for_fb(
     return cloned
 
 
+def _load_module_from_source(source: str, *, prefix: str) -> tuple[dict[str, Any], Path, str]:
+    """Write ``source`` to a temporary ``.py`` file and load via ``importlib`` so ``@triton.jit`` can inspect source."""
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".py", prefix=f"{prefix}_", encoding="utf-8", delete=False
+    ) as tf:
+        tf.write(source)
+        tmp_path = Path(tf.name)
+    mod_name = f"_{prefix}_{uuid.uuid4().hex}"
+    try:
+        spec = importlib.util.spec_from_file_location(mod_name, tmp_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Failed to create module spec for temporary source file: {tmp_path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        return mod.__dict__, tmp_path, mod_name
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def benchmark_candidate_fb_vs_baselines(
     ref_code: str,
     cand_code: str,
@@ -711,35 +736,36 @@ def benchmark_candidate_fb_vs_baselines(
 ) -> dict[str, Any]:
     """Benchmark candidate F+B against eager reference and ``torch.compile`` reference with L2 flush & grad zeroing."""
     dev = torch.device(device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
-    ref_ns: dict[str, Any] = {}
-    cand_ns: dict[str, Any] = {}
-    exec(compile(ref_code, "<halobench_ref>", "exec"), ref_ns)  # noqa: S102
-    exec(compile(cand_code, "<halobench_cand>", "exec"), cand_ns)  # noqa: S102
-
-    init_inputs = list(ref_ns["get_init_inputs"]()) if "get_init_inputs" in ref_ns else []
-    raw_inputs = list(ref_ns["get_inputs"]())
-
-    ref_model = ref_ns["Model"](*init_inputs).to(dev)
-    cand_model = cand_ns["ModelNew"](*init_inputs).to(dev)
-    ref_sd = ref_model.state_dict()
-    if ref_sd:
-        cand_model.load_state_dict(ref_sd, strict=False)
-
-    if l2_flush_bytes is not None:
-        flush_nbytes = max(1, int(l2_flush_bytes))
-    elif dev.type == "cuda":
-        from halo.environments.tasks.kernelforge.search_space import resolve_hardware_spec  # noqa: PLC0415
-
-        flush_nbytes = int(resolve_hardware_spec(target_arch).l2_flush_min_bytes)
-    else:
-        flush_nbytes = 4096
-    l2_flush_buf = torch.empty((flush_nbytes,), dtype=torch.uint8, device=dev)
-
+    loaded_temp_modules: list[tuple[Path, str]] = []
     prev_matmul_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
     prev_cudnn_tf32 = bool(torch.backends.cudnn.allow_tf32)
-    torch.backends.cuda.matmul.allow_tf32 = bool(allow_tf32)
-    torch.backends.cudnn.allow_tf32 = bool(allow_tf32)
     try:
+        ref_ns, ref_tmp_path, ref_mod_name = _load_module_from_source(ref_code, prefix="halobench_ref")
+        loaded_temp_modules.append((ref_tmp_path, ref_mod_name))
+        cand_ns, cand_tmp_path, cand_mod_name = _load_module_from_source(cand_code, prefix="halobench_cand")
+        loaded_temp_modules.append((cand_tmp_path, cand_mod_name))
+
+        init_inputs = list(ref_ns["get_init_inputs"]()) if "get_init_inputs" in ref_ns else []
+        raw_inputs = list(ref_ns["get_inputs"]())
+
+        ref_model = ref_ns["Model"](*init_inputs).to(dev)
+        cand_model = cand_ns["ModelNew"](*init_inputs).to(dev)
+        ref_sd = ref_model.state_dict()
+        if ref_sd:
+            cand_model.load_state_dict(ref_sd, strict=False)
+
+        if l2_flush_bytes is not None:
+            flush_nbytes = max(1, int(l2_flush_bytes))
+        elif dev.type == "cuda":
+            from halo.environments.tasks.kernelforge.search_space import resolve_hardware_spec  # noqa: PLC0415
+
+            flush_nbytes = int(resolve_hardware_spec(target_arch).l2_flush_min_bytes)
+        else:
+            flush_nbytes = 4096
+        l2_flush_buf = torch.empty((flush_nbytes,), dtype=torch.uint8, device=dev)
+
+        torch.backends.cuda.matmul.allow_tf32 = bool(allow_tf32)
+        torch.backends.cudnn.allow_tf32 = bool(allow_tf32)
         cand_inputs = _clone_inputs_for_fb(raw_inputs, device=dev, tensor_args=tensor_args)
         ref_inputs = _clone_inputs_for_fb(raw_inputs, device=dev, tensor_args=tensor_args)
         comp_inputs = _clone_inputs_for_fb(raw_inputs, device=dev, tensor_args=tensor_args)
@@ -779,6 +805,9 @@ def benchmark_candidate_fb_vs_baselines(
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
         torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+        for tmp_path, mod_name in loaded_temp_modules:
+            sys.modules.pop(mod_name, None)
+            tmp_path.unlink(missing_ok=True)
 
     cand_ms = float(cand_timing["median_ms"]) or None
     comp_ms = float(compile_timing["median_ms"]) or None
