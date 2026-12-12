@@ -351,10 +351,14 @@ class _FusedSigmoidTopKRenormFn(torch.autograd.Function):
         return grad_logits, None, None, None, None
 
 
+def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
+    return t.is_cuda and (type(t) is torch.Tensor or (type(t) is torch.nn.Parameter and type(t.data) is torch.Tensor))
+
+
 def _can_use_triton_router(logits: torch.Tensor, bias: torch.Tensor, top_k: int) -> bool:
     if not _TRITON_AVAILABLE or not fused_topk_router_enabled() or torch.compiler.is_compiling():
         return False
-    if not (logits.is_cuda and bias.is_cuda and logits.device == bias.device):
+    if not (_is_plain_cuda_tensor(logits) and _is_plain_cuda_tensor(bias) and logits.device == bias.device):
         return False
     if logits.dim() != 2 or logits.dtype != torch.float32:
         return False
@@ -728,7 +732,7 @@ def _launch_inv_l2_norm_direct(x: torch.Tensor, eps: float) -> torch.Tensor:
     num_rows, hidden_dim = x.shape
     if num_rows == 0:
         return x.new_empty((0,), dtype=torch.float32)
-    if _TRITON_AVAILABLE and x.is_cuda and x.dtype == torch.float32:
+    if _TRITON_AVAILABLE and _is_plain_cuda_tensor(x) and x.dtype == torch.float32:
         out = torch.empty((num_rows,), device=x.device, dtype=torch.float32)
         block_h = 1024 if hidden_dim >= 1024 else max(64, 1 << (hidden_dim - 1).bit_length())
         num_warps = 4 if block_h <= 1024 else 8
@@ -773,7 +777,14 @@ def _launch_elastic_gglr_fwd_direct(
         )
     if (
         _TRITON_AVAILABLE
-        and logits.is_cuda
+        and _is_plain_cuda_tensor(logits)
+        and (inv_x_norm is None or _is_plain_cuda_tensor(inv_x_norm))
+        and (flat_x is None or _is_plain_cuda_tensor(flat_x))
+        and _is_plain_cuda_tensor(ema_mean)
+        and _is_plain_cuda_tensor(ema_inv_std)
+        and _is_plain_cuda_tensor(sel_bias)
+        and _is_plain_cuda_tensor(gain_scale)
+        and _is_plain_cuda_tensor(gain_bias)
         and logits.dtype == torch.float32
         and 1 <= num_experts <= _MAX_EXPERTS
         and 1 <= top_k <= num_experts
@@ -977,7 +988,14 @@ def _elastic_gglr_topk_renorm_bwd_op(
     has_banks = num_experts > int(base_n_experts)
     if (
         _TRITON_AVAILABLE
-        and logits.is_cuda
+        and _is_plain_cuda_tensor(logits)
+        and _is_plain_cuda_tensor(inv_x_norm)
+        and _is_plain_cuda_tensor(gain_scale)
+        and _is_plain_cuda_tensor(gain_bias)
+        and _is_plain_cuda_tensor(weights)
+        and _is_plain_cuda_tensor(indices)
+        and _is_plain_cuda_tensor(wsum)
+        and _is_plain_cuda_tensor(grad_weights)
         and logits.dtype == torch.float32
         and 1 <= num_experts <= _MAX_EXPERTS
         and 1 <= top_k <= num_experts

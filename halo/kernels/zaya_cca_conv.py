@@ -657,6 +657,10 @@ if _HAS_TRITON:
             return dx, g_dw, g_db, g_gw, g_gb, None, None
 
 
+def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
+    return t.is_cuda and (type(t) is torch.Tensor or (type(t) is torch.nn.Parameter and type(t.data) is torch.Tensor))
+
+
 def _can_use_triton_zaya_cca_conv(
     qk_states: torch.Tensor,
     depthwise_weight: torch.Tensor,
@@ -671,12 +675,12 @@ def _can_use_triton_zaya_cca_conv(
         _HAS_TRITON
         and fused_zaya_cca_conv_enabled()
         and not torch.compiler.is_compiling()
-        and qk_states.is_cuda
+        and _is_plain_cuda_tensor(qk_states)
         and qk_states.ndim == 3
         and qk_states.numel() > 0
         and qk_states.dtype in _TRITON_DTYPES
-        and depthwise_weight.is_cuda
-        and grouped_weight.is_cuda
+        and _is_plain_cuda_tensor(depthwise_weight)
+        and _is_plain_cuda_tensor(grouped_weight)
         and depthwise_weight.device == qk_states.device
         and grouped_weight.device == qk_states.device
         and depthwise_weight.dtype == qk_states.dtype
@@ -698,14 +702,14 @@ def _can_use_triton_zaya_cca_conv(
     if not (1 <= kd <= _MAX_TRITON_KERNEL_SIZE and 1 <= kg <= _MAX_TRITON_KERNEL_SIZE):
         return False
     if depthwise_bias is not None and (
-        not depthwise_bias.is_cuda
+        not _is_plain_cuda_tensor(depthwise_bias)
         or depthwise_bias.device != qk_states.device
         or depthwise_bias.dtype != qk_states.dtype
         or depthwise_bias.shape != (c,)
     ):
         return False
     if grouped_bias is not None and (
-        not grouped_bias.is_cuda
+        not _is_plain_cuda_tensor(grouped_bias)
         or grouped_bias.device != qk_states.device
         or grouped_bias.dtype != qk_states.dtype
         or grouped_bias.shape != (c,)
@@ -714,7 +718,7 @@ def _can_use_triton_zaya_cca_conv(
     if position_ids is not None and cu_seqlens is not None:
         return False
     if position_ids is not None and (
-        not position_ids.is_cuda
+        not _is_plain_cuda_tensor(position_ids)
         or position_ids.device != qk_states.device
         or position_ids.ndim != 2
         or position_ids.shape[1] != t
@@ -722,7 +726,7 @@ def _can_use_triton_zaya_cca_conv(
     ):
         return False
     return cu_seqlens is None or (
-        cu_seqlens.is_cuda
+        _is_plain_cuda_tensor(cu_seqlens)
         and cu_seqlens.device == qk_states.device
         and cu_seqlens.ndim == 1
         and cu_seqlens.numel() >= 2

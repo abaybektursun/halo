@@ -63,6 +63,10 @@ def eager_muse_spark_residual_gate(
     return (alpha * residual + beta * hidden_states).to(residual.dtype)
 
 
+def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
+    return t.is_cuda and (type(t) is torch.Tensor or (type(t) is torch.nn.Parameter and type(t.data) is torch.Tensor))
+
+
 def _can_use_triton_residual_gate(
     residual: torch.Tensor,
     hidden_states: torch.Tensor,
@@ -74,9 +78,9 @@ def _can_use_triton_residual_gate(
         _HAS_TRITON
         and fused_muse_spark_residual_gate_enabled()
         and not torch.compiler.is_compiling()
-        and residual.is_cuda
-        and hidden_states.is_cuda
-        and gate.is_cuda
+        and _is_plain_cuda_tensor(residual)
+        and _is_plain_cuda_tensor(hidden_states)
+        and _is_plain_cuda_tensor(gate)
         and residual.device == hidden_states.device == gate.device
         and residual.dtype in _TRITON_DTYPES
         and hidden_states.dtype in _TRITON_DTYPES

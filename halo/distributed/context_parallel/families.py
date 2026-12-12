@@ -222,7 +222,20 @@ def _resolve_fusable_qk_rms_norms(attn: nn.Module, head_dim: int) -> tuple[torch
     k_norm = getattr(attn, "k_norm", None)
     if q_norm is None or k_norm is None or type(q_norm) is not type(k_norm):
         return None
-    if q_norm._forward_pre_hooks or q_norm._forward_hooks or k_norm._forward_pre_hooks or k_norm._forward_hooks:
+    if (
+        q_norm._forward_pre_hooks
+        or q_norm._forward_hooks
+        or q_norm._backward_hooks
+        or getattr(q_norm, "_backward_pre_hooks", None)
+        or k_norm._forward_pre_hooks
+        or k_norm._forward_hooks
+        or k_norm._backward_hooks
+        or getattr(k_norm, "_backward_pre_hooks", None)
+        or hasattr(q_norm, "_fsdp_state")
+        or hasattr(k_norm, "_fsdp_state")
+        or type(q_norm).__name__.startswith("FSDP")
+        or type(k_norm).__name__.startswith("FSDP")
+    ):
         return None
     qw = getattr(q_norm, "weight", None)
     kw = getattr(k_norm, "weight", None)
@@ -273,10 +286,13 @@ def _can_fuse_ulysses_rope_qk_norm(
         position_embeddings is not None
         and fused_rope_qk_norm_enabled()
         and hidden_states.is_cuda
+        and type(hidden_states) is torch.Tensor
         and not torch.compiler.is_compiling()
     ):
         return False
     cos, sin = position_embeddings
+    if type(cos) is not torch.Tensor or type(sin) is not torch.Tensor:
+        return False
     if cos.shape != sin.shape or cos.shape[-1] != head_dim:
         return False
     if cos.ndim == 2:
@@ -310,8 +326,9 @@ class Qwen3MoeUlyssesAttention(UlyssesAttention):
                 query_raw = attn.q_proj(hidden_states).view(shape)
                 key_raw = attn.k_proj(hidden_states).view(shape)
                 value = attn.v_proj(hidden_states).view(shape)
-                query, key = fused_rope_qk_norm_scale(query_raw, key_raw, cos, sin, q_w, k_w, eps=eps)
-                return query, key, value
+                if type(query_raw) is torch.Tensor and type(key_raw) is torch.Tensor:
+                    query, key = fused_rope_qk_norm_scale(query_raw, key_raw, cos, sin, q_w, k_w, eps=eps)
+                    return query, key, value
         return super()._project_qkv_and_rotary(
             hidden_states, batch_size, local_seq_len, position_embeddings, position_ids
         )
@@ -360,8 +377,9 @@ class Qwen3_5MoeUlyssesAttention(Qwen3MoeUlyssesAttention):
                 shape = (batch_size, local_seq_len, -1, self.head_dim)
                 key_raw = attn.k_proj(hidden_states).view(shape)
                 value = attn.v_proj(hidden_states).view(shape)
-                query, key = fused_rope_qk_norm_scale(query_raw, key_raw, cos, sin, q_w, k_w, eps=eps)
-                return query, key, value, gate
+                if type(query_raw) is torch.Tensor and type(key_raw) is torch.Tensor:
+                    query, key = fused_rope_qk_norm_scale(query_raw, key_raw, cos, sin, q_w, k_w, eps=eps)
+                    return query, key, value, gate
         return UlyssesAttention._project_qkv_and_rotary(
             self, hidden_states, batch_size, local_seq_len, position_embeddings, position_ids
         )

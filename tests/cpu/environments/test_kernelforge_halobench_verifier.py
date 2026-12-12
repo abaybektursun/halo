@@ -2282,14 +2282,13 @@ def test_gpu_clock_ramp_warmup_runs_only_when_baseline_cached(monkeypatch: pytes
     """Regression test for CAV-SM120-CACHED-PSTATE-CONFOUND: clock-ramp warmup runs when
     ``baseline_cached=True`` on CUDA and is skipped when ``baseline_cached=False``."""
     # 1. Direct helper test with monkeypatched CUDA + matmul timer.
-    sync_calls = 0
+    sync_calls: list[object] = []
     ones_calls: list[tuple[tuple[int, ...], object, torch.dtype]] = []
     real_ones = torch.ones
     clock = [0.0]
 
-    def fake_sync():
-        nonlocal sync_calls
-        sync_calls += 1
+    def fake_sync(device=None):
+        sync_calls.append(device)
         clock[0] += 0.04  # advance 40 ms per sync so loop terminates after 2 iterations (~80 ms)
 
     def fake_ones(size, *, device=None, dtype=None, **kwargs):
@@ -2297,31 +2296,34 @@ def test_gpu_clock_ramp_warmup_runs_only_when_baseline_cached(monkeypatch: pytes
         return real_ones((16, 16), device="cpu", dtype=torch.float32)
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
     monkeypatch.setattr(torch.cuda, "synchronize", fake_sync)
     monkeypatch.setattr(zv.torch, "ones", fake_ones)
     monkeypatch.setattr(zv.time, "perf_counter", lambda: clock[0])
 
     # baseline_cached=False -> skipped completely (0 syncs, 0 allocs).
     assert zv.gpu_clock_ramp_warmup(baseline_cached=False, device="cuda") is False
-    assert sync_calls == 0
+    assert sync_calls == []
     assert ones_calls == []
 
-    # baseline_cached=True on CUDA -> runs matmul loop and synchronizes.
-    assert zv.gpu_clock_ramp_warmup(baseline_cached=True, device="cuda", duration_ms=75.0) is True
+    # baseline_cached=True on CUDA -> runs 4096x4096 matmul loop and synchronizes the exact target device.
+    assert zv.gpu_clock_ramp_warmup(baseline_cached=True, device="cuda:1", duration_ms=75.0) is True
     assert len(ones_calls) == 2
-    assert sync_calls >= 2
+    assert ones_calls[0][0] == (4096, 4096)
+    assert len(sync_calls) >= 2
+    assert all(d == torch.device("cuda:1") for d in sync_calls)
 
     # Non-CUDA device -> skipped cleanly.
-    sync_calls = 0
+    sync_calls.clear()
     ones_calls.clear()
     assert zv.gpu_clock_ramp_warmup(baseline_cached=True, device="cpu") is False
-    assert sync_calls == 0
+    assert sync_calls == []
     assert ones_calls == []
 
     # CUDA unavailable -> skipped cleanly.
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert zv.gpu_clock_ramp_warmup(baseline_cached=True, device="cuda") is False
-    assert sync_calls == 0
+    assert sync_calls == []
 
     # 2. Tier-2 timing hook test: warmup invoked iff baseline_cached=True (or cached_baseline_ms is set).
     ramp_calls: list[tuple[bool, object]] = []

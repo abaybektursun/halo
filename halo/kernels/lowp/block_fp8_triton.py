@@ -32,13 +32,17 @@ def _pow2_ge(x: int) -> int:
     return p
 
 
+def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
+    return t.is_cuda and (type(t) is torch.Tensor or (type(t) is torch.nn.Parameter and type(t.data) is torch.Tensor))
+
+
 def can_use_triton_block_fp8(weight: torch.Tensor, block_size: int = 128) -> bool:
     """Whether ``weight`` qualifies for the fused Triton block-FP8 quantizer."""
     return (
         _HAS_TRITON
         and fused_block_fp8_quant_enabled()
         and not torch.compiler.is_compiling()
-        and weight.is_cuda
+        and _is_plain_cuda_tensor(weight)
         and weight.dim() >= 2
         and weight.dtype in _TRITON_DTYPES
         and block_size >= 1

@@ -205,16 +205,6 @@ def test_message_gate_m1_vs_m5_row0_cpu_exact_parity(wd_dtype: torch.dtype, up_d
     assert max_abs == 0.0, f"CPU M=1 vs M=5[0] max_abs={max_abs} for ({wd_dtype}, {up_dtype})"
 
 
-class _FakeCudaTensor(torch.Tensor):
-    @staticmethod
-    def __new__(cls, data: torch.Tensor):
-        return torch.Tensor._make_subclass(cls, data.detach(), require_grad=data.requires_grad)
-
-    @property
-    def is_cuda(self) -> bool:
-        return True
-
-
 def test_inkling2_message_gate_compiled_threshold_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     """In _message_gate_forward, compiled inference with M <= 16 falls through to native PyTorch
     for TorchInductor fusion, while compiled M >= 17, eager decode, and grad-enabled training route
@@ -229,10 +219,11 @@ def test_inkling2_message_gate_compiled_threshold_dispatch(monkeypatch: pytest.M
 
     def spy_fused(h, m, wd, wfg, wmg, *, eps=1e-6):
         calls.append(int(h.numel() // h.shape[-1]))
-        return _ref_message_gate(h.as_subclass(torch.Tensor), m.as_subclass(torch.Tensor), wd, wfg, wmg, eps=eps)
+        return _ref_message_gate(h, m, wd, wfg, wmg, eps=eps)
 
     monkeypatch.setattr(inkling2_mod, "fused_message_gate_enabled", lambda: True)
     monkeypatch.setattr(inkling2_mod, "fused_message_gate", spy_fused)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
 
     # Compiled inference: M <= 16 stays on native PyTorch path; M = 17 and M = 64 route to fused_message_gate.
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
@@ -240,17 +231,17 @@ def test_inkling2_message_gate_compiled_threshold_dispatch(monkeypatch: pytest.M
         for m_rows in (1, 5, 8, 16):
             h = torch.randn(1, m_rows, 64)
             m = torch.randn(1, m_rows, 64)
-            out = gate(_FakeCudaTensor(h), _FakeCudaTensor(m))
+            out = gate(h, m)
             ref = _ref_message_gate(
                 h, m, gate.down_proj.weight, gate.forget_gate_proj.weight, gate.message_gate_proj.weight, eps=1e-6
             )
-            torch.testing.assert_close(out.as_subclass(torch.Tensor), ref, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
         assert calls == []
 
         for m_rows in (17, 64):
             h = torch.randn(1, m_rows, 64)
             m = torch.randn(1, m_rows, 64)
-            out = gate(_FakeCudaTensor(h), _FakeCudaTensor(m))
+            out = gate(h, m)
             ref = _ref_message_gate(
                 h, m, gate.down_proj.weight, gate.forget_gate_proj.weight, gate.message_gate_proj.weight, eps=1e-6
             )
@@ -263,7 +254,7 @@ def test_inkling2_message_gate_compiled_threshold_dispatch(monkeypatch: pytest.M
         for m_rows in (1, 5, 16):
             h = torch.randn(1, m_rows, 64)
             m = torch.randn(1, m_rows, 64)
-            _ = gate(_FakeCudaTensor(h), _FakeCudaTensor(m))
+            _ = gate(h, m)
     assert calls == [17, 64, 1, 5, 16]
 
     # Eager training (grad_enabled): all M (including M <= 16) stay on K11-v3 zero-intermediate F+B.
@@ -272,7 +263,7 @@ def test_inkling2_message_gate_compiled_threshold_dispatch(monkeypatch: pytest.M
         for m_rows in (1, 8, 16, 17, 64):
             h = torch.randn(1, m_rows, 64, requires_grad=True)
             m = torch.randn(1, m_rows, 64, requires_grad=True)
-            _ = gate(_FakeCudaTensor(h), _FakeCudaTensor(m))
+            _ = gate(h, m)
     assert calls == [1, 8, 16, 17, 64]
 
 

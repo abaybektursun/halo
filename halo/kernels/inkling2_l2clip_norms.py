@@ -429,17 +429,18 @@ if _HAS_TRITON:
             ds_base = split_id * (G * D) + g * D
             tl.store(ds_part_ptr + ds_base + offs_d, ds_acc, mask=mask_d)
 
-    @triton.jit(do_not_specialize=["M"])
+    @triton.jit(do_not_specialize=["M", "NUM_SPLITS"])
     def _l2clip_norm_bwd_large_k(
         dy_ptr,
         x_ptr,
         scale_ptr,
         pos_ptr,
         dx_ptr,
-        ds_buf_ptr,
+        ds_part_ptr,
         M,
         G: tl.constexpr,
         D,
+        NUM_SPLITS,
         BLOCK_D: tl.constexpr,
         threshold,
         log_alpha,
@@ -451,108 +452,124 @@ if _HAS_TRITON:
         COMPUTE_DSCALE: tl.constexpr,
         IN_DTYPE: tl.constexpr,
     ):
-        m = tl.program_id(0).to(tl.int64)
+        split_id = tl.program_id(0).to(tl.int64)
         g = tl.program_id(1).to(tl.int64)
-        base = m * G * D + g * D
-        sum_sq = 0.0
-        dot_val = 0.0
-        for start in range(0, D, BLOCK_D):
-            offs_d = start + tl.arange(0, BLOCK_D)
-            mask_d = offs_d < D
-            x = tl.load(x_ptr + base + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-            dy = tl.load(dy_ptr + base + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-            if IS_RMS:
-                sum_sq += tl.sum(x * x, axis=0)
-                if HAS_SCALE:
-                    s = tl.load(scale_ptr + g * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-                    dot_val += tl.sum(dy * s * x, axis=0)
-                else:
-                    dot_val += tl.sum(dy * x, axis=0)
-            else:
-                if HAS_SCALE:
-                    s = tl.load(scale_ptr + g * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-                    u = x * s
-                else:
-                    u = x
-                sum_sq += tl.sum(u * u, axis=0)
-        if IS_RMS:
-            inv_r = tl.rsqrt(sum_sq / D + eps)
-        else:
-            norm = tl.sqrt(sum_sq)
-            clipped = threshold < (norm + eps)
-            c = tl.where(clipped, threshold / (norm + eps), 1.0)
-            if HAS_POS:
-                pos = tl.load(pos_ptr + m).to(tl.float32)
-                ratio = (pos + 1.0) / log_n_floor
-                ratio = tl.maximum(ratio, 1.0)
-                tau = 1.0 + log_alpha * tl.log(ratio)
-        if not IS_RMS:
+        ds_base = split_id * G * D + g * D
+        m = split_id
+        while m < M:
+            base = m * G * D + g * D
+            sum_sq = 0.0
+            dot_val = 0.0
             for start in range(0, D, BLOCK_D):
                 offs_d = start + tl.arange(0, BLOCK_D)
                 mask_d = offs_d < D
+                x = tl.load(x_ptr + base + offs_d, mask=mask_d, other=0.0).to(tl.float32)
                 dy = tl.load(dy_ptr + base + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-                if HAS_SCALE:
-                    u_s = tl.load(scale_ptr + g * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-                    u = tl.load(x_ptr + base + offs_d, mask=mask_d, other=0.0).to(tl.float32) * u_s
+                if IS_RMS:
+                    sum_sq += tl.sum(x * x, axis=0)
+                    if HAS_SCALE:
+                        s = tl.load(scale_ptr + g * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+                        dot_val += tl.sum(dy * s * x, axis=0)
+                    else:
+                        dot_val += tl.sum(dy * x, axis=0)
                 else:
-                    u = tl.load(x_ptr + base + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-                if HAS_POS:  # noqa: SIM108 - static constexpr branch pruning for Triton JIT
-                    g_scaled = dy * tau
-                else:
-                    g_scaled = dy
-                dot_val += tl.sum(g_scaled * u, axis=0)
-        for start in range(0, D, BLOCK_D):
-            offs_d = start + tl.arange(0, BLOCK_D)
-            mask_d = offs_d < D
-            x = tl.load(x_ptr + base + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-            dy = tl.load(dy_ptr + base + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+                    if HAS_SCALE:
+                        s = tl.load(scale_ptr + g * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+                        u = x * s
+                    else:
+                        u = x
+                    sum_sq += tl.sum(u * u, axis=0)
             if IS_RMS:
-                if HAS_SCALE:
-                    s = tl.load(scale_ptr + g * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-                    dy_s = dy * s
-                else:
-                    dy_s = dy
-                d_x = inv_r * (dy_s - (dot_val * inv_r * inv_r / D) * x)
-                if COMPUTE_DSCALE:
-                    ds_val = dy * (x * inv_r)
-                    tl.atomic_add(ds_buf_ptr + g * D + offs_d, ds_val, mask=mask_d)
+                inv_r = tl.rsqrt(sum_sq / D + eps)
             else:
-                if HAS_SCALE:
-                    s = tl.load(scale_ptr + g * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-                    u = x * s
-                else:
-                    u = x
-                if HAS_POS:  # noqa: SIM108 - static constexpr branch pruning for Triton JIT
-                    g_scaled = dy * tau
-                else:
-                    g_scaled = dy
-                denom = tl.where(clipped & (norm > 0.0), norm * (norm + eps), 1.0)
-                d_u = tl.where(clipped, c * (g_scaled - (dot_val / denom) * u), g_scaled)
-                if HAS_SCALE:
-                    d_x = d_u * s
+                norm = tl.sqrt(sum_sq)
+                clipped = threshold < (norm + eps)
+                c = tl.where(clipped, threshold / (norm + eps), 1.0)
+                if HAS_POS:
+                    pos = tl.load(pos_ptr + m).to(tl.float32)
+                    ratio = (pos + 1.0) / log_n_floor
+                    ratio = tl.maximum(ratio, 1.0)
+                    tau = 1.0 + log_alpha * tl.log(ratio)
+                for start in range(0, D, BLOCK_D):
+                    offs_d = start + tl.arange(0, BLOCK_D)
+                    mask_d = offs_d < D
+                    dy = tl.load(dy_ptr + base + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+                    if HAS_SCALE:
+                        u_s = tl.load(scale_ptr + g * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+                        u = tl.load(x_ptr + base + offs_d, mask=mask_d, other=0.0).to(tl.float32) * u_s
+                    else:
+                        u = tl.load(x_ptr + base + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+                    if HAS_POS:  # noqa: SIM108 - static constexpr branch pruning for Triton JIT
+                        g_scaled = dy * tau
+                    else:
+                        g_scaled = dy
+                    dot_val += tl.sum(g_scaled * u, axis=0)
+            for start in range(0, D, BLOCK_D):
+                offs_d = start + tl.arange(0, BLOCK_D)
+                mask_d = offs_d < D
+                x = tl.load(x_ptr + base + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+                dy = tl.load(dy_ptr + base + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+                if IS_RMS:
+                    if HAS_SCALE:
+                        s = tl.load(scale_ptr + g * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+                        dy_s = dy * s
+                    else:
+                        dy_s = dy
+                    d_x = inv_r * (dy_s - (dot_val * inv_r * inv_r / D) * x)
+                    tl.store(dx_ptr + base + offs_d, d_x.to(IN_DTYPE), mask=mask_d)
                     if COMPUTE_DSCALE:
-                        tl.atomic_add(ds_buf_ptr + g * D + offs_d, d_u * x, mask=mask_d)
+                        ds_val = dy * (x * inv_r)
+                        if m == split_id:
+                            tl.store(ds_part_ptr + ds_base + offs_d, ds_val, mask=mask_d)
+                        else:
+                            prev_ds = tl.load(ds_part_ptr + ds_base + offs_d, mask=mask_d, other=0.0)
+                            tl.store(ds_part_ptr + ds_base + offs_d, prev_ds + ds_val, mask=mask_d)
                 else:
-                    d_x = d_u
-            tl.store(dx_ptr + base + offs_d, d_x.to(IN_DTYPE), mask=mask_d)
+                    if HAS_SCALE:
+                        s = tl.load(scale_ptr + g * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+                        u = x * s
+                    else:
+                        u = x
+                    if HAS_POS:  # noqa: SIM108 - static constexpr branch pruning for Triton JIT
+                        g_scaled = dy * tau
+                    else:
+                        g_scaled = dy
+                    denom = tl.where(clipped & (norm > 0.0), norm * (norm + eps), 1.0)
+                    d_u = tl.where(clipped, c * (g_scaled - (dot_val / denom) * u), g_scaled)
+                    if HAS_SCALE:  # noqa: SIM108 - static constexpr branch pruning for Triton JIT
+                        d_x = d_u * s
+                    else:
+                        d_x = d_u
+                    tl.store(dx_ptr + base + offs_d, d_x.to(IN_DTYPE), mask=mask_d)
+                    if HAS_SCALE and COMPUTE_DSCALE:
+                        ds_val = d_u * x
+                        if m == split_id:
+                            tl.store(ds_part_ptr + ds_base + offs_d, ds_val, mask=mask_d)
+                        else:
+                            prev_ds = tl.load(ds_part_ptr + ds_base + offs_d, mask=mask_d, other=0.0)
+                            tl.store(ds_part_ptr + ds_base + offs_d, prev_ds + ds_val, mask=mask_d)
+            m += NUM_SPLITS
 
-    @triton.jit(do_not_specialize=["NUM_SPLITS"])
+    @triton.jit(do_not_specialize=["NUM_SPLITS", "D"])
     def _reduce_dscale_k(
         part_ptr,
         out_ptr,
         NUM_SPLITS,
         G: tl.constexpr,
-        D: tl.constexpr,
+        D,
         BD: tl.constexpr,
     ):
         g = tl.program_id(0).to(tl.int64)
-        offs_d = tl.arange(0, BD)
+        pid_d = tl.program_id(1).to(tl.int64)
+        offs_d = pid_d * BD + tl.arange(0, BD)
         mask_d = offs_d < D
+        gd_stride = tl.full([], G, tl.int64) * D
+        g_base = g * D
         acc = tl.zeros([BD], dtype=tl.float32)
         for i in range(NUM_SPLITS):
-            val = tl.load(part_ptr + g * D + i * (G * D) + offs_d, mask=mask_d, other=0.0)
+            val = tl.load(part_ptr + i * gd_stride + g_base + offs_d, mask=mask_d, other=0.0)
             acc += val
-        tl.store(out_ptr + g * D + offs_d, acc, mask=mask_d)
+        tl.store(out_ptr + g_base + offs_d, acc, mask=mask_d)
 
 
 def _fwd_impl(
@@ -693,7 +710,7 @@ class _FusedL2ClipNormFn(torch.autograd.Function):
                 )
                 if compute_dscale:
                     d_scale_out = torch.empty((g, d), dtype=torch.float32, device=x.device)
-                    _reduce_dscale_k[(g,)](
+                    _reduce_dscale_k[(g, 1)](
                         ds_part,
                         d_scale_out,
                         num_splits,
@@ -707,17 +724,21 @@ class _FusedL2ClipNormFn(torch.autograd.Function):
                     if scale.ndim == 1:
                         d_scale = d_scale.squeeze(0)
             else:
-                ds_buf = torch.zeros((g, d), dtype=torch.float32, device=x.device) if compute_dscale else dx
-                _l2clip_norm_bwd_large_k[(m, g)](
+                num_splits = min(m, 32) if compute_dscale else m
+                ds_part = (
+                    torch.empty((num_splits, g, d), dtype=torch.float32, device=x.device) if compute_dscale else dx
+                )
+                _l2clip_norm_bwd_large_k[(num_splits, g)](
                     dy,
                     x,
                     sc,
                     pos_flat,
                     dx,
-                    ds_buf,
+                    ds_part,
                     m,
                     g,
                     d,
+                    num_splits,
                     _LARGE_BLOCK_D,
                     threshold,
                     log_alpha,
@@ -731,8 +752,18 @@ class _FusedL2ClipNormFn(torch.autograd.Function):
                     num_warps=8,
                 )
                 if compute_dscale:
+                    d_scale_out = torch.empty((g, d), dtype=torch.float32, device=x.device)
+                    _reduce_dscale_k[(g, triton.cdiv(d, _LARGE_BLOCK_D))](
+                        ds_part,
+                        d_scale_out,
+                        num_splits,
+                        g,
+                        d,
+                        _LARGE_BLOCK_D,
+                        num_warps=4,
+                    )
                     assert scale is not None
-                    d_scale = ds_buf.to(scale.dtype)
+                    d_scale = d_scale_out.to(scale.dtype)
                     if scale.ndim == 1:
                         d_scale = d_scale.squeeze(0)
 

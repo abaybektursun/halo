@@ -606,16 +606,6 @@ def test_k12_triton_decode_attn_interpret_parity() -> None:
     assert "K12_TRITON_INTERPRET_OK" in proc.stdout
 
 
-class _FakeCudaEmbeds(torch.Tensor):
-    @staticmethod
-    def __new__(cls, data: torch.Tensor):
-        return torch.Tensor._make_subclass(cls, data.detach(), require_grad=False)
-
-    @property
-    def is_cuda(self) -> bool:
-        return True
-
-
 def test_cav_k12_compile_splitbrain_regression(monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression test for CAV-K12-COMPILE-SPLITBRAIN: when ``HALO_FUSED_CIRCULAR_SWA=1`` is paired
     with ``HALO_FUSED_CIRCULAR_SWA_COMPILED=0``, eager mask creation (``is_compiling()=False``) MUST NOT
@@ -642,14 +632,16 @@ def test_cav_k12_compile_splitbrain_regression(monkeypatch: pytest.MonkeyPatch) 
         _ = model(input_ids=prompt_ids, attention_mask=attn_mask, cache=static_cache, use_cache=True, logits_to_keep=1)
         assert is_circular_cache(static_cache) is False
         sliding_layer = _find_first_sliding_layer(static_cache)
-        fake_embeds = _FakeCudaEmbeds(torch.randn(2, 1, model.config.hidden_size))
+        fake_embeds = torch.randn(2, 1, model.config.hidden_size)
         decode_mask_2d = torch.cat([attn_mask, torch.ones((2, 1), dtype=torch.long)], dim=1)
         pos_ids = torch.full((2, 1), prompt_len, dtype=torch.long)
 
-        assert _can_skip_4d_mask_for_triton(model.config, fake_embeds, {}, layer=sliding_layer) is False
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+            assert _can_skip_4d_mask_for_triton(model.config, fake_embeds, {}, layer=sliding_layer) is False
         built_mask = mu.create_sliding_window_causal_mask(
             config=model.config,
-            inputs_embeds=fake_embeds.as_subclass(torch.Tensor),
+            inputs_embeds=fake_embeds,
             attention_mask=decode_mask_2d,
             cache=static_cache,
             position_ids=pos_ids,
@@ -658,7 +650,9 @@ def test_cav_k12_compile_splitbrain_regression(monkeypatch: pytest.MonkeyPatch) 
 
         # Verify default-on (HALO_FUSED_CIRCULAR_SWA_COMPILED=1) still enables 4D mask skip on CUDA StaticCache!
         monkeypatch.setenv("HALO_FUSED_CIRCULAR_SWA_COMPILED", "1")
-        assert _can_skip_4d_mask_for_triton(model.config, fake_embeds, {}, layer=sliding_layer) is True
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+            assert _can_skip_4d_mask_for_triton(model.config, fake_embeds, {}, layer=sliding_layer) is True
         monkeypatch.setenv("HALO_FUSED_CIRCULAR_SWA_COMPILED", "0")
 
         # 2. End-to-end compiled decode (eager prefill + compiled step) under HALO_FUSED_CIRCULAR_SWA=1 + COMPILED=0
@@ -968,12 +962,14 @@ def test_circular_swa_q5_mask_skip_and_disable_on_cache(monkeypatch: pytest.Monk
         _ = model(input_ids=prompt_ids, cache=cache, use_cache=True, logits_to_keep=1)
         assert is_circular_cache(cache) is True
 
-        fake_q5 = _FakeCudaEmbeds(torch.randn(1, 5, model.config.hidden_size))
+        fake_q5 = torch.randn(1, 5, model.config.hidden_size)
         pos5 = torch.arange(W + 4, W + 9, dtype=torch.long).unsqueeze(0)
         # Active circular cache + CUDA -> returns attention_mask (None) without allocating 4D mask!
-        m_skip = mu.create_sliding_window_causal_mask(
-            config=model.config, inputs_embeds=fake_q5, attention_mask=None, cache=cache, position_ids=pos5
-        )
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+            m_skip = mu.create_sliding_window_causal_mask(
+                config=model.config, inputs_embeds=fake_q5, attention_mask=None, cache=cache, position_ids=pos5
+            )
         assert m_skip is None
 
         # After disable_circular_swa_on_cache (e.g. Theseus StaticCacheRollbackManager), must build 4D mask!
@@ -981,7 +977,7 @@ def test_circular_swa_q5_mask_skip_and_disable_on_cache(monkeypatch: pytest.Monk
         assert is_circular_cache(cache) is False
         m_lin = mu.create_sliding_window_causal_mask(
             config=model.config,
-            inputs_embeds=fake_q5.as_subclass(torch.Tensor),
+            inputs_embeds=fake_q5,
             attention_mask=None,
             cache=cache,
             position_ids=pos5,

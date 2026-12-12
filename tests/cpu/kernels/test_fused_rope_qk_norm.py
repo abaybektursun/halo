@@ -372,15 +372,6 @@ def test_triton_interpreter_full_fb_parity_and_edge_cases() -> None:
     )
 
 
-class _FakeCudaTensorProxy:
-    is_cuda = True
-
-    def __init__(self, shape: tuple[int, ...], dtype: torch.dtype = torch.bfloat16) -> None:
-        self.shape = shape
-        self.ndim = len(shape)
-        self.dtype = dtype
-
-
 def test_qwen4_exp_qsa_wiring_guards_and_numerical_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify QSA's QK-RMSNorm (1 + weight) + full RoPE matches ``fused_rope_qk_norm_scale`` and guards cleanly."""
     torch.manual_seed(7)
@@ -442,25 +433,27 @@ def test_qwen4_exp_qsa_wiring_guards_and_numerical_parity(monkeypatch: pytest.Mo
     ):
         torch.testing.assert_close(got, exp, atol=1e-5, rtol=1e-5)
 
-    # Guard checks with CUDA proxy tensors
+    # Guard checks with CUDA-mocked plain tensors
     monkeypatch.delenv("HALO_FUSED_ROPE_QK_NORM", raising=False)
     monkeypatch.delenv(ALL_PROMOTED_ENV_VAR, raising=False)
-    q_p = _FakeCudaTensorProxy((B, S, hq, D))
-    k_p = _FakeCudaTensorProxy((B, S, hk, D))
-    cos_full = _FakeCudaTensorProxy((B, S, D))
-    cos_partial = _FakeCudaTensorProxy((B, S, D // 2))
-    assert _can_fuse_qsa_rope_qk_norm(mod, q_p, k_p, cos_full, cos_full) is True
-    assert _can_fuse_qsa_rope_qk_norm(mod, q_p, k_p, cos_partial, cos_partial) is False
-    assert _can_fuse_qsa_rope_qk_norm(_MockQSAModule(group_size=16), q_p, k_p, cos_full, cos_full) is False
+    q_p = torch.empty((B, S, hq, D), dtype=torch.bfloat16)
+    k_p = torch.empty((B, S, hk, D), dtype=torch.bfloat16)
+    cos_full = torch.empty((B, S, D), dtype=torch.bfloat16)
+    cos_partial = torch.empty((B, S, D // 2), dtype=torch.bfloat16)
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+        assert _can_fuse_qsa_rope_qk_norm(mod, q_p, k_p, cos_full, cos_full) is True
+        assert _can_fuse_qsa_rope_qk_norm(mod, q_p, k_p, cos_partial, cos_partial) is False
+        assert _can_fuse_qsa_rope_qk_norm(_MockQSAModule(group_size=16), q_p, k_p, cos_full, cos_full) is False
 
-    hook = mod.q_norm.register_forward_hook(lambda _m, _i, o: o)
-    try:
+        hook = mod.q_norm.register_forward_hook(lambda _m, _i, o: o)
+        try:
+            assert _can_fuse_qsa_rope_qk_norm(mod, q_p, k_p, cos_full, cos_full) is False
+        finally:
+            hook.remove()
+
+        mp.setenv("HALO_FUSED_ROPE_QK_NORM", "0")
         assert _can_fuse_qsa_rope_qk_norm(mod, q_p, k_p, cos_full, cos_full) is False
-    finally:
-        hook.remove()
-
-    monkeypatch.setenv("HALO_FUSED_ROPE_QK_NORM", "0")
-    assert _can_fuse_qsa_rope_qk_norm(mod, q_p, k_p, cos_full, cos_full) is False
 
 
 def test_ulysses_qwen3_wiring_guards_and_parity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -502,14 +495,16 @@ def test_ulysses_qwen3_wiring_guards_and_parity(monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.delenv("HALO_FUSED_ROPE_QK_NORM", raising=False)
     monkeypatch.delenv(ALL_PROMOTED_ENV_VAR, raising=False)
-    h_p = _FakeCudaTensorProxy((B, S, 64))
-    cos_full = _FakeCudaTensorProxy((B, S, D))
-    cos_partial = _FakeCudaTensorProxy((B, S, D // 2))
-    assert _can_fuse_ulysses_rope_qk_norm(h_p, (cos_full, cos_full), B, S, D) is True
-    assert _can_fuse_ulysses_rope_qk_norm(h_p, (cos_partial, cos_partial), B, S, D) is False
-    assert _can_fuse_ulysses_rope_qk_norm(h_p, None, B, S, D) is False
-    monkeypatch.setenv(ALL_PROMOTED_ENV_VAR, "0")
-    assert _can_fuse_ulysses_rope_qk_norm(h_p, (cos_full, cos_full), B, S, D) is False
+    h_p = torch.empty((B, S, 64), dtype=torch.bfloat16)
+    cos_full = torch.empty((B, S, D), dtype=torch.bfloat16)
+    cos_partial = torch.empty((B, S, D // 2), dtype=torch.bfloat16)
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+        assert _can_fuse_ulysses_rope_qk_norm(h_p, (cos_full, cos_full), B, S, D) is True
+        assert _can_fuse_ulysses_rope_qk_norm(h_p, (cos_partial, cos_partial), B, S, D) is False
+        assert _can_fuse_ulysses_rope_qk_norm(h_p, None, B, S, D) is False
+        mp.setenv(ALL_PROMOTED_ENV_VAR, "0")
+        assert _can_fuse_ulysses_rope_qk_norm(h_p, (cos_full, cos_full), B, S, D) is False
 
     # Stock CPU parity on both wrappers
     torch.manual_seed(9)

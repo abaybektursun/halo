@@ -201,16 +201,6 @@ def test_compile_and_shape_guards(monkeypatch: pytest.MonkeyPatch):
     assert not _can_use_triton_moe_swiglu(x, idx, wts, gup, dn, 4.0, 25.0)
 
 
-class _FakeCudaTensor(torch.Tensor):
-    @staticmethod
-    def __new__(cls, data: torch.Tensor):
-        return torch.Tensor._make_subclass(cls, data.detach(), require_grad=data.requires_grad)
-
-    @property
-    def is_cuda(self) -> bool:
-        return True
-
-
 @pytest.mark.parametrize("is_loop", [False, True])
 def test_inkling2_experts_wiring_dispatch_opt_out_and_guards(monkeypatch: pytest.MonkeyPatch, is_loop: bool):
     apply_inkling2_patches()
@@ -295,8 +285,9 @@ def test_inkling2_experts_wiring_dispatch_opt_out_and_guards(monkeypatch: pytest
     assert calls == []
 
     # Fake CUDA routes through fused_inkling2_moe_swiglu when enabled.
-    x_cuda = _FakeCudaTensor(x_cpu)
-    out_on = experts(x_cuda, idx, wts)
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+        out_on = experts(x_cpu, idx, wts)
     torch.testing.assert_close(out_on, ref, rtol=1e-5, atol=1e-5)
     assert len(calls) == 1
 
@@ -414,7 +405,9 @@ def test_inkling2_experts_decode_threshold_dispatch(monkeypatch: pytest.MonkeyPa
         idx = torch.stack([torch.randperm(4)[:2] for _ in range(m_tokens)], dim=0)
         wts = torch.softmax(torch.randn(m_tokens, 2), dim=-1)
         ref = eager_inkling2_moe_swiglu(x, idx, wts, experts.gate_up_proj, experts.down_proj)
-        return _FakeCudaTensor(x), idx, wts, ref
+        return x, idx, wts, ref
+
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
 
     # 1. Eager decode across M in (1, 5, 8, 16, 30, 64) under no_grad and inference_mode routes to fused kernel.
     with torch.no_grad():
@@ -442,7 +435,7 @@ def test_inkling2_experts_decode_threshold_dispatch(monkeypatch: pytest.MonkeyPa
     with torch.no_grad():
         x_cuda, idx, wts, ref = _make_inputs(8)
         out = experts(x_cuda, idx, wts)
-        torch.testing.assert_close(out.as_subclass(torch.Tensor), ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
     assert len(calls) == 8
 
     monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU", raising=False)

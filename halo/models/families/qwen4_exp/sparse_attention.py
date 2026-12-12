@@ -384,7 +384,16 @@ def _can_fuse_qsa_rope_qk_norm(
     sin: torch.Tensor,
 ) -> bool:
     """Return True when QSA Q/K RMSNorm + full rotate-half RoPE can run in ``fused_rope_qk_norm_scale``."""
-    if not (fused_rope_qk_norm_enabled() and query.is_cuda and key.is_cuda and not torch.compiler.is_compiling()):
+    if not (
+        fused_rope_qk_norm_enabled()
+        and query.is_cuda
+        and key.is_cuda
+        and type(query) is torch.Tensor
+        and type(key) is torch.Tensor
+        and type(cos) is torch.Tensor
+        and type(sin) is torch.Tensor
+        and not torch.compiler.is_compiling()
+    ):
         return False
     q_norm = getattr(module, "q_norm", None)
     k_norm = getattr(module, "k_norm", None)
@@ -399,8 +408,16 @@ def _can_fuse_qsa_rope_qk_norm(
         or q_norm.eps != k_norm.eps
         or q_norm._forward_pre_hooks
         or q_norm._forward_hooks
+        or q_norm._backward_hooks
+        or getattr(q_norm, "_backward_pre_hooks", None)
         or k_norm._forward_pre_hooks
         or k_norm._forward_hooks
+        or k_norm._backward_hooks
+        or getattr(k_norm, "_backward_pre_hooks", None)
+        or hasattr(q_norm, "_fsdp_state")
+        or hasattr(k_norm, "_fsdp_state")
+        or type(q_norm).__name__.startswith("FSDP")
+        or type(k_norm).__name__.startswith("FSDP")
         or type(q_norm.weight) is not nn.Parameter
         or type(k_norm.weight) is not nn.Parameter
         or type(q_norm.weight.data) is not torch.Tensor

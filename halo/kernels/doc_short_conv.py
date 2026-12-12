@@ -75,6 +75,10 @@ def eager_doc_short_conv(
     return F.silu(out.to(hidden_states.dtype))
 
 
+def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
+    return t.is_cuda and (type(t) is torch.Tensor or (type(t) is torch.nn.Parameter and type(t.data) is torch.Tensor))
+
+
 def _can_use_triton_doc_short_conv(
     hidden_states: torch.Tensor,
     conv_weight: torch.Tensor,
@@ -85,8 +89,8 @@ def _can_use_triton_doc_short_conv(
         _HAS_TRITON
         and fused_doc_short_conv_enabled()
         and not torch.compiler.is_compiling()
-        and hidden_states.is_cuda
-        and conv_weight.is_cuda
+        and _is_plain_cuda_tensor(hidden_states)
+        and _is_plain_cuda_tensor(conv_weight)
         and hidden_states.device == conv_weight.device
         and hidden_states.ndim == 3
         and conv_weight.ndim == 3
@@ -99,7 +103,9 @@ def _can_use_triton_doc_short_conv(
     ):
         return False
     return starts is None or (
-        starts.is_cuda and starts.device == hidden_states.device and starts.shape == hidden_states.shape[:2]
+        _is_plain_cuda_tensor(starts)
+        and starts.device == hidden_states.device
+        and starts.shape == hidden_states.shape[:2]
     )
 
 
@@ -118,7 +124,7 @@ def _tiles(T: int, C: int) -> tuple[int, int]:
 
 if _HAS_TRITON:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["T"])
     def _doc_conv_fwd_kernel(
         x_ptr,
         w_ptr,
@@ -177,7 +183,7 @@ if _HAS_TRITON:
             d = sig * (1.0 + pf * (1.0 - sig))
             tl.store(d_ptr + optr, d.to(d_ptr.dtype.element_ty), mask=om)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["T", "NT"])
     def _doc_conv_bwd_kernel(
         gy_ptr,
         d_ptr,
@@ -238,7 +244,7 @@ if _HAS_TRITON:
         if NEED_X:
             tl.store(gx_ptr + sptr, gx.to(gx_ptr.dtype.element_ty), mask=smask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["R"])
     def _doc_conv_reduce_kernel(
         part_ptr,
         gw_ptr,

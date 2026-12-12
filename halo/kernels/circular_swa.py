@@ -215,22 +215,23 @@ def _circular_swa_gqa3_splitk_kernel(
     q_idx = pid0 - bhkv * Q
     b = bhkv // H_kv
     hkv = bhkv - b * H_kv
-    hq0 = hkv * 3
-    hq1 = hq0 + 1
-    hq2 = hq0 + 2
+    b64 = b.to(tl.int64)
+    hkv64 = hkv.to(tl.int64)
+    q_idx64 = q_idx.to(tl.int64)
+    hq0_64 = hkv64 * 3
 
     d_offs = tl.arange(0, D)
 
-    q_base = q_ptr + b * stride_qb + q_idx * stride_qq
-    q0 = tl.load(q_base + hq0 * stride_qh + d_offs).to(tl.float32) * scaling
-    q1 = tl.load(q_base + hq1 * stride_qh + d_offs).to(tl.float32) * scaling
-    q2 = tl.load(q_base + hq2 * stride_qh + d_offs).to(tl.float32) * scaling
+    q_base = q_ptr + b64 * stride_qb + q_idx64 * stride_qq + hq0_64 * stride_qh
+    q0 = tl.load(q_base + d_offs).to(tl.float32) * scaling
+    q1 = tl.load(q_base + stride_qh + d_offs).to(tl.float32) * scaling
+    q2 = tl.load(q_base + 2 * stride_qh + d_offs).to(tl.float32) * scaling
 
     if HAS_SINKS and sp_pid == 0:
-        s_base = sink_ptr + b * stride_sb + q_idx * stride_sq
-        m0 = tl.load(s_base + hq0 * stride_sh).to(tl.float32)
-        m1 = tl.load(s_base + hq1 * stride_sh).to(tl.float32)
-        m2 = tl.load(s_base + hq2 * stride_sh).to(tl.float32)
+        s_base = sink_ptr + b64 * stride_sb + q_idx64 * stride_sq + hq0_64 * stride_sh
+        m0 = tl.load(s_base).to(tl.float32)
+        m1 = tl.load(s_base + stride_sh).to(tl.float32)
+        m2 = tl.load(s_base + 2 * stride_sh).to(tl.float32)
         l0 = 1.0
         l1 = 1.0
         l2 = 1.0
@@ -266,8 +267,8 @@ def _circular_swa_gqa3_splitk_kernel(
     if s_end > eff_W:
         s_end = eff_W
 
-    kv_base = b * stride_kb + hkv * stride_kh
-    vv_base = b * stride_vb + hkv * stride_vh
+    k_base = k_ptr + b64 * stride_kb + hkv64 * stride_kh
+    v_base = v_ptr + b64 * stride_vb + hkv64 * stride_vh
 
     for s0 in range(s_start, s_end, BLOCK_KV):
         s_offs = s0 + tl.arange(0, BLOCK_KV)
@@ -288,10 +289,10 @@ def _circular_swa_gqa3_splitk_kernel(
         if HAS_PAD_MASK:
             safe_pos = tl.maximum(kv_pos, 0)
             in_bounds = kv_pos < mask_len
-            pm = tl.load(pad_mask_ptr + b * stride_pmb + safe_pos, mask=valid & in_bounds, other=0)
+            pm = tl.load(pad_mask_ptr + b.to(tl.int64) * stride_pmb + safe_pos, mask=valid & in_bounds, other=0)
             valid = valid & in_bounds & (pm != 0)
 
-        k_ptrs = k_ptr + kv_base + s_offs[:, None] * stride_kw + d_offs[None, :]
+        k_ptrs = k_base + s_offs[:, None].to(tl.int64) * stride_kw + d_offs[None, :]
         if PIN_KV_L2:
             k_tile = tl.load(k_ptrs, mask=valid[:, None], other=0.0, eviction_policy="evict_last").to(tl.float32)
         else:
@@ -304,15 +305,15 @@ def _circular_swa_gqa3_splitk_kernel(
         if HAS_REL_BIAS:
             in_rel = valid & (dist_q < E)
             safe_dq = tl.where(in_rel, dist_q, 0)
-            rb0 = tl.load(
-                rel_ptr + b * stride_rb + hq0 * stride_rh + q_idx * stride_rq + safe_dq, mask=in_rel, other=0.0
-            ).to(tl.float32)
-            rb1 = tl.load(
-                rel_ptr + b * stride_rb + hq1 * stride_rh + q_idx * stride_rq + safe_dq, mask=in_rel, other=0.0
-            ).to(tl.float32)
-            rb2 = tl.load(
-                rel_ptr + b * stride_rb + hq2 * stride_rh + q_idx * stride_rq + safe_dq, mask=in_rel, other=0.0
-            ).to(tl.float32)
+            rel_b = (
+                rel_ptr
+                + b.to(tl.int64) * stride_rb
+                + (hkv.to(tl.int64) * 3) * stride_rh
+                + q_idx.to(tl.int64) * stride_rq
+            )
+            rb0 = tl.load(rel_b + safe_dq, mask=in_rel, other=0.0).to(tl.float32)
+            rb1 = tl.load(rel_b + stride_rh + safe_dq, mask=in_rel, other=0.0).to(tl.float32)
+            rb2 = tl.load(rel_b + 2 * stride_rh + safe_dq, mask=in_rel, other=0.0).to(tl.float32)
             qk0 = qk0 + rb0
             qk1 = qk1 + rb1
             qk2 = qk2 + rb2
@@ -339,7 +340,7 @@ def _circular_swa_gqa3_splitk_kernel(
         l2 = l2 * a2 + tl.sum(p2, axis=0)
         m2 = m2_new
 
-        v_ptrs = v_ptr + vv_base + s_offs[:, None] * stride_vw + d_offs[None, :]
+        v_ptrs = v_base + s_offs[:, None].to(tl.int64) * stride_vw + d_offs[None, :]
         if PIN_KV_L2:
             v_tile = tl.load(v_ptrs, mask=valid[:, None], other=0.0, eviction_policy="evict_last").to(tl.float32)
         else:
@@ -349,24 +350,28 @@ def _circular_swa_gqa3_splitk_kernel(
         acc1 = acc1 * a1 + tl.sum(p1[:, None] * v_tile, axis=0)
         acc2 = acc2 * a2 + tl.sum(p2[:, None] * v_tile, axis=0)
 
-    row_base = (b * Q + q_idx) * H_q
+    b64_out = b.to(tl.int64)
+    q_idx64_out = q_idx.to(tl.int64)
+    hq0_out = hkv.to(tl.int64) * 3
     if SPLIT_KV == 1:
-        o_base = out_ptr + b * stride_ob + q_idx * stride_oq
+        o_base = out_ptr + b64_out * stride_ob + q_idx64_out * stride_oq + hq0_out * stride_oh
         if HAS_SINKS:
-            tl.store(o_base + hq0 * stride_oh + d_offs, (acc0 / l0).to(out_ptr.dtype.element_ty))
-            tl.store(o_base + hq1 * stride_oh + d_offs, (acc1 / l1).to(out_ptr.dtype.element_ty))
-            tl.store(o_base + hq2 * stride_oh + d_offs, (acc2 / l2).to(out_ptr.dtype.element_ty))
+            tl.store(o_base + d_offs, (acc0 / l0).to(out_ptr.dtype.element_ty))
+            tl.store(o_base + stride_oh + d_offs, (acc1 / l1).to(out_ptr.dtype.element_ty))
+            tl.store(o_base + 2 * stride_oh + d_offs, (acc2 / l2).to(out_ptr.dtype.element_ty))
         else:
             o0 = tl.where(l0 > 0.0, acc0 / tl.where(l0 > 0.0, l0, 1.0), 0.0)
             o1 = tl.where(l1 > 0.0, acc1 / tl.where(l1 > 0.0, l1, 1.0), 0.0)
             o2 = tl.where(l2 > 0.0, acc2 / tl.where(l2 > 0.0, l2, 1.0), 0.0)
-            tl.store(o_base + hq0 * stride_oh + d_offs, o0.to(out_ptr.dtype.element_ty))
-            tl.store(o_base + hq1 * stride_oh + d_offs, o1.to(out_ptr.dtype.element_ty))
-            tl.store(o_base + hq2 * stride_oh + d_offs, o2.to(out_ptr.dtype.element_ty))
+            tl.store(o_base + d_offs, o0.to(out_ptr.dtype.element_ty))
+            tl.store(o_base + stride_oh + d_offs, o1.to(out_ptr.dtype.element_ty))
+            tl.store(o_base + 2 * stride_oh + d_offs, o2.to(out_ptr.dtype.element_ty))
     else:
-        p0_idx = (row_base + hq0) * SPLIT_KV + sp_pid
-        p1_idx = (row_base + hq1) * SPLIT_KV + sp_pid
-        p2_idx = (row_base + hq2) * SPLIT_KV + sp_pid
+        sp_pid64 = sp_pid.to(tl.int64)
+        row_base = (b64_out * Q + q_idx64_out) * H_q
+        p0_idx = (row_base + hq0_out) * SPLIT_KV + sp_pid64
+        p1_idx = (row_base + hq0_out + 1) * SPLIT_KV + sp_pid64
+        p2_idx = (row_base + hq0_out + 2) * SPLIT_KV + sp_pid64
         tl.store(part_out_ptr + p0_idx * D + d_offs, acc0)
         tl.store(part_out_ptr + p1_idx * D + d_offs, acc1)
         tl.store(part_out_ptr + p2_idx * D + d_offs, acc2)
@@ -443,13 +448,18 @@ def _circular_swa_general_splitk_kernel(
     b = bhq // H_q
     hq = bhq - b * H_q
     hkv = hq // G
+    b64 = b.to(tl.int64)
+    hq64 = hq.to(tl.int64)
+    hkv64 = hkv.to(tl.int64)
+    q_idx64 = q_idx.to(tl.int64)
+    sp_pid64 = sp_pid.to(tl.int64)
 
     d_offs = tl.arange(0, D)
-    q_base = q_ptr + b * stride_qb + hq * stride_qh + q_idx * stride_qq
+    q_base = q_ptr + b64 * stride_qb + hq64 * stride_qh + q_idx64 * stride_qq
     q_vec = tl.load(q_base + d_offs).to(tl.float32) * scaling
 
     if HAS_SINKS and sp_pid == 0:
-        m_val = tl.load(sink_ptr + b * stride_sb + hq * stride_sh + q_idx * stride_sq).to(tl.float32)
+        m_val = tl.load(sink_ptr + b64 * stride_sb + hq64 * stride_sh + q_idx64 * stride_sq).to(tl.float32)
         l_val = 1.0
     else:
         m_val = -1e38
@@ -477,8 +487,10 @@ def _circular_swa_general_splitk_kernel(
     if s_end > eff_W:
         s_end = eff_W
 
-    kv_base = b * stride_kb + hkv * stride_kh
-    vv_base = b * stride_vb + hkv * stride_vh
+    kv_base = b64 * stride_kb + hkv64 * stride_kh
+    vv_base = b64 * stride_vb + hkv64 * stride_vh
+    stride_kw64 = tl.cast(stride_kw, tl.int64)
+    stride_vw64 = tl.cast(stride_vw, tl.int64)
 
     for s0 in range(s_start, s_end, BLOCK_KV):
         s_offs = s0 + tl.arange(0, BLOCK_KV)
@@ -497,12 +509,12 @@ def _circular_swa_general_splitk_kernel(
             valid = s_in & (kv_pos >= 0) & (dist_last < valid_len) & (dist_q >= 0)
 
         if HAS_PAD_MASK:
-            safe_pos = tl.maximum(kv_pos, 0)
+            safe_pos = tl.maximum(kv_pos, 0).to(tl.int64)
             in_bounds = kv_pos < mask_len
-            pm = tl.load(pad_mask_ptr + b * stride_pmb + safe_pos, mask=valid & in_bounds, other=0)
+            pm = tl.load(pad_mask_ptr + b64 * stride_pmb + safe_pos, mask=valid & in_bounds, other=0)
             valid = valid & in_bounds & (pm != 0)
 
-        k_ptrs = k_ptr + kv_base + s_offs[:, None] * stride_kw + d_offs[None, :]
+        k_ptrs = k_ptr + kv_base + s_offs[:, None] * stride_kw64 + d_offs[None, :]
         if PIN_KV_L2:
             k_tile = tl.load(k_ptrs, mask=valid[:, None], other=0.0, eviction_policy="evict_last").to(tl.float32)
         else:
@@ -512,9 +524,9 @@ def _circular_swa_general_splitk_kernel(
 
         if HAS_REL_BIAS:
             in_rel = valid & (dist_q < E)
-            safe_dq = tl.where(in_rel, dist_q, 0)
+            safe_dq = tl.where(in_rel, dist_q, 0).to(tl.int64)
             rb = tl.load(
-                rel_ptr + b * stride_rb + hq * stride_rh + q_idx * stride_rq + safe_dq, mask=in_rel, other=0.0
+                rel_ptr + b64 * stride_rb + hq64 * stride_rh + q_idx64 * stride_rq + safe_dq, mask=in_rel, other=0.0
             ).to(tl.float32)
             qk = qk + rb
 
@@ -525,7 +537,7 @@ def _circular_swa_general_splitk_kernel(
         l_val = l_val * alpha + tl.sum(p, axis=0)
         m_val = m_new
 
-        v_ptrs = v_ptr + vv_base + s_offs[:, None] * stride_vw + d_offs[None, :]
+        v_ptrs = v_ptr + vv_base + s_offs[:, None] * stride_vw64 + d_offs[None, :]
         if PIN_KV_L2:
             v_tile = tl.load(v_ptrs, mask=valid[:, None], other=0.0, eviction_policy="evict_last").to(tl.float32)
         else:
@@ -533,16 +545,16 @@ def _circular_swa_general_splitk_kernel(
 
         acc = acc * alpha + tl.sum(p[:, None] * v_tile, axis=0)
 
-    row_base = (b * Q + q_idx) * H_q + hq
+    row_base = (b64 * Q + q_idx64) * H_q + hq64
     if SPLIT_KV == 1:
-        o_base = out_ptr + b * stride_ob + q_idx * stride_oq + hq * stride_oh
+        o_base = out_ptr + b64 * stride_ob + q_idx64 * stride_oq + hq64 * stride_oh
         if HAS_SINKS:
             tl.store(o_base + d_offs, (acc / l_val).to(out_ptr.dtype.element_ty))
         else:
             out_v = tl.where(l_val > 0.0, acc / tl.where(l_val > 0.0, l_val, 1.0), 0.0)
             tl.store(o_base + d_offs, out_v.to(out_ptr.dtype.element_ty))
     else:
-        p_idx = row_base * SPLIT_KV + sp_pid
+        p_idx = row_base * SPLIT_KV + sp_pid64
         tl.store(part_out_ptr + p_idx * D + d_offs, acc)
         tl.store(part_m_ptr + p_idx, m_val)
         tl.store(part_l_ptr + p_idx, l_val)
@@ -558,7 +570,7 @@ def _circular_swa_splitk_reduce_kernel(
     D: tl.constexpr,
     SPLIT_KV: tl.constexpr,
 ):
-    row_pid = tl.program_id(0)
+    row_pid = tl.program_id(0).to(tl.int64)
     d_offs = tl.arange(0, D)
 
     m_global = -1e38
@@ -1322,7 +1334,12 @@ def _can_skip_4d_mask_for_triton(
     kwargs: dict[str, Any],
     layer: Any = None,
 ) -> bool:
-    if not (circular_swa_triton_attn_enabled() and inputs_embeds.is_cuda and not torch.is_grad_enabled()):
+    if not (
+        circular_swa_triton_attn_enabled()
+        and inputs_embeds.is_cuda
+        and type(inputs_embeds) is torch.Tensor
+        and not torch.is_grad_enabled()
+    ):
         return False
     if layer is not None and not _is_circular_layer(layer):
         return False
@@ -1409,10 +1426,13 @@ def wrap_circular_sliding_attention_forward(upstream):
                 use_triton = (
                     circular_swa_triton_attn_enabled()
                     and hidden_states.is_cuda
+                    and type(hidden_states) is torch.Tensor
+                    and (key_hidden_states is None or type(key_hidden_states) is torch.Tensor)
+                    and (value_hidden_states is None or type(value_hidden_states) is torch.Tensor)
                     and not self.training
                     and not torch.is_grad_enabled()
                     and not kwargs.get("output_attentions", False)
-                    and (attention_mask is None or attention_mask.ndim == 2)
+                    and (attention_mask is None or (type(attention_mask) is torch.Tensor and attention_mask.ndim == 2))
                 )
                 if use_triton:
                     k_in = hidden_states if key_hidden_states is None else key_hidden_states

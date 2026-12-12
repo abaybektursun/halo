@@ -17,8 +17,14 @@ from halo.kernels.fused_profile import fused_kernel_enabled
 
 logger = logging.getLogger(__name__)
 
-# ``HALO_FUSED_GLU=0`` (or ``HALO_FUSED_ALL_PROMOTED=0``) runs every combine eagerly on CUDA too.
-_FUSED_GLU_ENABLED = fused_kernel_enabled("HALO_FUSED_GLU", True)
+# Optional programmatic override (used by tests); when ``None``, resolved live from ``HALO_FUSED_GLU``
+# / ``HALO_FUSED_ALL_PROMOTED`` so runtime opt-outs take effect immediately after import.
+_FUSED_GLU_ENABLED: bool | None = None
+
+
+def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
+    return t.is_cuda and (type(t) is torch.Tensor or (type(t) is torch.nn.Parameter and type(t.data) is torch.Tensor))
+
 
 _SILU = 0
 _GELU_TANH = 1
@@ -320,7 +326,9 @@ class _FusedPackedGLU(torch.autograd.Function):
 
 
 def fused_glu_enabled() -> bool:
-    return _FUSED_GLU_ENABLED
+    if _FUSED_GLU_ENABLED is not None:
+        return bool(_FUSED_GLU_ENABLED)
+    return fused_kernel_enabled("HALO_FUSED_GLU", True)
 
 
 @dataclass(frozen=True)
@@ -368,12 +376,24 @@ class GluCombine:
         return "silu_then_clamp" if self.clamp_activated else "clamped_silu"
 
     def __call__(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        if gate.is_cuda and not torch.compiler.is_compiling() and fused_glu_enabled():
+        if (
+            _is_plain_cuda_tensor(gate)
+            and _is_plain_cuda_tensor(up)
+            and gate.numel() > 0
+            and up.numel() > 0
+            and not torch.compiler.is_compiling()
+            and fused_glu_enabled()
+        ):
             return _FusedGLU.apply(gate, up, self)
         return self._eager(gate, up)
 
     def packed(self, gate_up: torch.Tensor) -> torch.Tensor:
-        if gate_up.is_cuda and not torch.compiler.is_compiling() and fused_glu_enabled():
+        if (
+            _is_plain_cuda_tensor(gate_up)
+            and gate_up.numel() > 0
+            and not torch.compiler.is_compiling()
+            and fused_glu_enabled()
+        ):
             return _FusedPackedGLU.apply(gate_up, self)
         return self._eager(*gate_up.chunk(2, dim=-1))
 

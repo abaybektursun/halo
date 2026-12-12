@@ -313,9 +313,22 @@ class StaticCacheRollbackManager:
         self._pre_cum_lin: dict[int, int] = {}
         self._draft_steps_captured: int = 0
 
+    def _ensure_linear_swa_scratch(self) -> None:
+        """Lazily allocate full-window linear SWA scratch buffers for any non-circular sliding layer."""
+        for li, layer in enumerate(self.cache.layers):
+            if (
+                getattr(layer, "is_initialized", False)
+                and getattr(layer, "is_sliding", False)
+                and not getattr(layer, "_circular_layout_active", False)
+                and li not in self._swa_scratch_k
+            ):
+                self._swa_scratch_k[li] = torch.empty_like(layer.keys)
+                self._swa_scratch_v[li] = torch.empty_like(layer.values)
+
     def ensure_allocated(self) -> None:
         """Allocate pre-sized scratch buffers matching initialized layers in ``self.cache``."""
         if self._allocated:
+            self._ensure_linear_swa_scratch()
             return
         k_max = self.max_round_tokens
         if self.mode == "draft_stepwise":
@@ -1030,12 +1043,13 @@ class CompiledTheseusSpecDecoder:
             use_circular_swa = theseus_circular_swa_enabled(device=prompt_ids.device)
             if self._t_cache is None:
                 self._t_cache = StaticCache(config=backbone.config, max_cache_len=self.max_cache_len)
-                if not use_circular_swa:
-                    disable_circular_swa_on_cache(self._t_cache)
             else:
                 reset_static_cache_preserving_addresses(self._t_cache)
-                if not use_circular_swa:
-                    disable_circular_swa_on_cache(self._t_cache)
+            if use_circular_swa:
+                for layer in self._t_cache.layers:
+                    layer._disable_circular_swa = False
+            else:
+                disable_circular_swa_on_cache(self._t_cache)
 
             adapter.set_mode("target")
             out_t = model(input_ids=prompt_ids, cache=self._t_cache, use_cache=True, logits_to_keep=1)
@@ -1047,16 +1061,19 @@ class CompiledTheseusSpecDecoder:
                     mode="verify_ring",
                     allow_circular_swa=use_circular_swa,
                 )
+            else:
+                self._t_rb.allow_circular_swa = use_circular_swa
             self._t_rb.ensure_allocated()
 
             if self._d_cache is None:
                 self._d_cache = StaticCache(config=backbone.config, max_cache_len=self.max_cache_len)
-                if not use_circular_swa:
-                    disable_circular_swa_on_cache(self._d_cache)
             else:
                 reset_static_cache_preserving_addresses(self._d_cache)
-                if not use_circular_swa:
-                    disable_circular_swa_on_cache(self._d_cache)
+            if use_circular_swa:
+                for layer in self._d_cache.layers:
+                    layer._disable_circular_swa = False
+            else:
+                disable_circular_swa_on_cache(self._d_cache)
 
             adapter.set_mode(self.draft_mode)
             _ = forward_draft_any_cache(
@@ -1074,6 +1091,8 @@ class CompiledTheseusSpecDecoder:
                     mode="draft_stepwise",
                     allow_circular_swa=use_circular_swa,
                 )
+            else:
+                self._d_rb.allow_circular_swa = use_circular_swa
             self._d_rb.ensure_allocated()
             return self._t_cache, self._d_cache, out_t.logits[0, -1]
 

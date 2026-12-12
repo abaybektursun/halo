@@ -110,11 +110,25 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
         and not torch.is_grad_enabled()
         and _is_sigmoid_score_fn(self.score_fn)
         and fused_elastic_gglr_router_enabled()
+        and type(hidden_states) is torch.Tensor
+        and not hasattr(self, "_fsdp_state")
+        and not type(self).__name__.startswith("FSDP")
+        and not self._forward_hooks
+        and not self._forward_pre_hooks
+        and not self._backward_hooks
+        and not getattr(self, "_backward_pre_hooks", None)
+        and type(self.weight.data) is torch.Tensor
+        and type(self.e_score_correction_bias.data) is torch.Tensor
     ):
         return _get_or_build_fused_elastic_router(self)(hidden_states)
     flat = hidden_states.float().reshape(-1, self.hidden_dim)
     logits = F.linear(flat, self.weight.float())
-    if _is_sigmoid_score_fn(self.score_fn) and logits.is_cuda:
+    if (
+        _is_sigmoid_score_fn(self.score_fn)
+        and logits.is_cuda
+        and type(logits) is torch.Tensor
+        and type(self.e_score_correction_bias.data) is torch.Tensor
+    ):
         weights, indices = fused_sigmoid_topk_renormalize(
             logits,
             self.e_score_correction_bias,
@@ -135,9 +149,21 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     ``torch.compile(fullgraph=True)`` via custom_op), plain matmuls on CPU."""
     hidden_size = partial_block_states.shape[-1]
     queries = self.query.view(-1, hidden_size)
-    if partial_block_states.is_cuda:
+    norm_weight = getattr(self.norm, "weight", None)
+    if (
+        partial_block_states.is_cuda
+        and type(block_states) is torch.Tensor
+        and type(partial_block_states) is torch.Tensor
+        and type(self.query.data) is torch.Tensor
+        and (norm_weight is None or type(norm_weight.data) is torch.Tensor)
+        and not hasattr(self.norm, "_fsdp_state")
+        and not type(self.norm).__name__.startswith("FSDP")
+        and not getattr(self.norm, "_forward_hooks", None)
+        and not getattr(self.norm, "_forward_pre_hooks", None)
+        and not getattr(self.norm, "_backward_hooks", None)
+        and not getattr(self.norm, "_backward_pre_hooks", None)
+    ):
         eps = getattr(self.norm, "eps", getattr(self.norm, "variance_epsilon", 1e-6))
-        norm_weight = getattr(self.norm, "weight", None)
         return fused_block_attention_residual(
             block_states, partial_block_states, queries, norm_weight=norm_weight, eps=eps
         ).unbind(-2)
@@ -158,10 +184,20 @@ def _softcapped_swiglu_forward(self, gate: torch.Tensor, up: torch.Tensor) -> to
     up_cap = getattr(self.up_softcap, "softcap", self.up_softcap)
     if (
         gate.is_cuda
+        and type(gate) is torch.Tensor
+        and type(up) is torch.Tensor
         and not torch.compiler.is_compiling()
         and fused_glu_enabled()
         and _is_positive_number(gate_cap)
         and _is_positive_number(up_cap)
+        and not getattr(self.gate_softcap, "_forward_hooks", None)
+        and not getattr(self.gate_softcap, "_forward_pre_hooks", None)
+        and not getattr(self.gate_softcap, "_backward_hooks", None)
+        and not getattr(self.gate_softcap, "_backward_pre_hooks", None)
+        and not getattr(self.up_softcap, "_forward_hooks", None)
+        and not getattr(self.up_softcap, "_forward_pre_hooks", None)
+        and not getattr(self.up_softcap, "_backward_hooks", None)
+        and not getattr(self.up_softcap, "_backward_pre_hooks", None)
     ):
         return SoftcappedSwiGLUCombine(gate_cap, up_cap)(gate, up)
     input_dtype = gate.dtype
@@ -195,14 +231,27 @@ def _experts_forward(upstream):
             and not getattr(self, "_is_expert_parallel", False)
             and not hasattr(self, "_fsdp_state")
             and not type(self).__name__.startswith("FSDP")
+            and not hasattr(self, "base_layer")
+            and not hasattr(self, "lora_A")
+            and not self._forward_hooks
+            and not self._forward_pre_hooks
+            and not self._backward_hooks
+            and not getattr(self, "_backward_pre_hooks", None)
             and hasattr(self, "gate_up_proj")
             and hasattr(self, "down_proj")
             and isinstance(self.gate_up_proj, torch.Tensor)
             and isinstance(self.down_proj, torch.Tensor)
             and type(self.gate_up_proj.data) is torch.Tensor
             and type(self.down_proj.data) is torch.Tensor
+            and type(hidden_states) is torch.Tensor
+            and type(top_k_index) is torch.Tensor
+            and type(top_k_weights) is torch.Tensor
             and hidden_states.dtype == self.gate_up_proj.dtype == self.down_proj.dtype
             and hasattr(self, "act_fn")
+            and not getattr(self.act_fn, "_forward_hooks", None)
+            and not getattr(self.act_fn, "_forward_pre_hooks", None)
+            and not getattr(self.act_fn, "_backward_hooks", None)
+            and not getattr(self.act_fn, "_backward_pre_hooks", None)
         ):
             gate_sc = getattr(self.act_fn, "gate_softcap", None)
             up_sc = getattr(self.act_fn, "up_softcap", None)
@@ -555,8 +604,16 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     if (
         fused_message_gate_enabled()
         and getattr(self.norm, "weight", None) is None
+        and not hasattr(self.norm, "_fsdp_state")
+        and not type(self.norm).__name__.startswith("FSDP")
+        and not getattr(self.norm, "_forward_hooks", None)
+        and not getattr(self.norm, "_forward_pre_hooks", None)
+        and not getattr(self.norm, "_backward_hooks", None)
+        and not getattr(self.norm, "_backward_pre_hooks", None)
         and hidden_states.is_cuda
         and message.is_cuda
+        and type(hidden_states) is torch.Tensor
+        and type(message) is torch.Tensor
         and hidden_states.device == message.device
         and hidden_states.dtype in _TRITON_DTYPES
         and message.dtype in _TRITON_DTYPES
@@ -612,9 +669,21 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     """Inkling-2-Mini's messages: zero-stack Triton v2 on CUDA (including ``torch.compile(fullgraph=True)``
     via custom_op), plain matmuls on CPU."""
     queries = self.query[loop_layer_idx]
-    if partial_block_states.is_cuda:
+    norm_weight = getattr(self.norm, "weight", None)
+    if (
+        partial_block_states.is_cuda
+        and type(block_states) is torch.Tensor
+        and type(partial_block_states) is torch.Tensor
+        and type(self.query.data) is torch.Tensor
+        and (norm_weight is None or type(norm_weight.data) is torch.Tensor)
+        and not hasattr(self.norm, "_fsdp_state")
+        and not type(self.norm).__name__.startswith("FSDP")
+        and not getattr(self.norm, "_forward_hooks", None)
+        and not getattr(self.norm, "_forward_pre_hooks", None)
+        and not getattr(self.norm, "_backward_hooks", None)
+        and not getattr(self.norm, "_backward_pre_hooks", None)
+    ):
         eps = getattr(self.norm, "eps", getattr(self.norm, "variance_epsilon", 1e-6))
-        norm_weight = getattr(self.norm, "weight", None)
         return fused_block_attention_residual(
             block_states, partial_block_states, queries, norm_weight=norm_weight, eps=eps
         )
@@ -827,6 +896,7 @@ def _can_use_triton_short_conv(convolution, hidden_states: torch.Tensor, cache) 
         and fused_short_conv_enabled()
         and cache is None
         and hidden_states.is_cuda
+        and type(hidden_states) is torch.Tensor
         and hidden_states.dtype in _TRITON_DTYPES
         and convolution.conv_kernel_size in (3, 4, 5)
     )
@@ -1019,6 +1089,7 @@ def _short_convolution_forward(upstream):
             and conv_mask is None
             and hidden_states.shape[1] > 1
             and hidden_states.is_cuda
+            and type(hidden_states) is torch.Tensor
             and not torch.compiler.is_compiling()
             and fused_short_conv_enabled()
             and hidden_states.dtype in _TRITON_DTYPES
@@ -1027,6 +1098,10 @@ def _short_convolution_forward(upstream):
             and type(conv) is nn.Conv1d
             and not hasattr(conv, "_fsdp_state")
             and type(conv.weight.data) is torch.Tensor
+            and not conv._forward_hooks
+            and not conv._forward_pre_hooks
+            and not conv._backward_hooks
+            and not getattr(conv, "_backward_pre_hooks", None)
             and hasattr(cache, "layers")
             and not getattr(cache.layers[self.layer_idx + cache_offset], "record_past", False)
             and not getattr(cache.layers[self.layer_idx + cache_offset], "_verify_conv_patched", False)
@@ -1119,6 +1194,7 @@ def _dynamic_short_convolution_forward(upstream):
             and conv_mask is None
             and hidden_states.shape[1] > 1
             and hidden_states.is_cuda
+            and type(hidden_states) is torch.Tensor
             and not torch.compiler.is_compiling()
             and fused_short_conv_enabled()
             and hidden_states.dtype in _TRITON_DTYPES

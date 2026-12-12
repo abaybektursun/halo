@@ -55,6 +55,10 @@ def eager_qsa_block_scores_select(
     return selected, sparse & (values[:, block_topk - 1] == values[:, block_topk])
 
 
+def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
+    return t.is_cuda and (type(t) is torch.Tensor or (type(t) is torch.nn.Parameter and type(t.data) is torch.Tensor))
+
+
 def _can_use_triton_qsa_block_scores(
     queries: torch.Tensor,
     pooled: torch.Tensor,
@@ -66,9 +70,9 @@ def _can_use_triton_qsa_block_scores(
         _HAS_TRITON
         and fused_qsa_block_scores_enabled()
         and not torch.compiler.is_compiling()
-        and queries.is_cuda
-        and pooled.is_cuda
-        and complete.is_cuda
+        and _is_plain_cuda_tensor(queries)
+        and _is_plain_cuda_tensor(pooled)
+        and _is_plain_cuda_tensor(complete)
         and queries.device == pooled.device == complete.device
         and queries.dim() >= 2
         and pooled.dim() == 2
@@ -86,7 +90,7 @@ def _can_use_triton_qsa_block_scores(
 
 if _HAS_TRITON:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["B", "stride_qn", "stride_on"])
     def _qsa_fused_kernel(
         q_ptr,
         p_ptr,
@@ -189,9 +193,11 @@ if _HAS_TRITON:
             tied = sparse & ((last >> 32) == (nxt >> 32))
             tl.store(tied_ptr + qi, tied.to(tl.uint8))
 
-    @triton.jit
-    def _qsa_dense_kernel(complete_ptr, sel_ptr, tied_ptr, TOPK: tl.constexpr):
+    @triton.jit(do_not_specialize=["N"])
+    def _qsa_dense_kernel(complete_ptr, sel_ptr, tied_ptr, N, TOPK: tl.constexpr):
         q = tl.program_id(0).to(tl.int64)
+        if q >= N:
+            return
         c = tl.load(complete_ptr + q)
         for j in range(0, TOPK):
             j64 = c * 0 + j
@@ -224,7 +230,7 @@ def _launch_triton_qsa_block_scores_select(
         return selected.reshape(out_shape + (k,)), tied_u8.view(torch.bool).reshape(out_shape)
 
     if b_count <= k:
-        _qsa_dense_kernel[(n_queries,)](comp, selected, tied_u8, TOPK=k)
+        _qsa_dense_kernel[(n_queries,)](comp, selected, tied_u8, n_queries, TOPK=k)
         return selected.reshape(out_shape + (k,)), tied_u8.view(torch.bool).reshape(out_shape)
 
     heads, head_dim = queries.shape[-2], queries.shape[-1]

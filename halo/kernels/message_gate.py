@@ -33,8 +33,6 @@ __all__ = [
     "fused_tanh_gate_mix",
 ]
 
-# ``HALO_FUSED_MESSAGE_GATE=0`` (or ``HALO_FUSED_ALL_PROMOTED=0``) forces the eager message-gate path on CUDA too.
-_FUSED_MESSAGE_GATE_ENABLED = fused_kernel_enabled("HALO_FUSED_MESSAGE_GATE", True)
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 _SUPERFUSED_WEIGHT_DTYPES = (torch.float32, torch.bfloat16)
 _SINGLE_TILE_MAX_H = 4096
@@ -46,8 +44,12 @@ _K11_COMPILED_MAX_NATIVE_ROWS = 16
 _decode_scratch_cache: dict[tuple[str, int], torch.Tensor] = {}
 
 
+def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
+    return t.is_cuda and (type(t) is torch.Tensor or (type(t) is torch.nn.Parameter and type(t.data) is torch.Tensor))
+
+
 def fused_message_gate_enabled() -> bool:
-    return _FUSED_MESSAGE_GATE_ENABLED
+    return fused_kernel_enabled("HALO_FUSED_MESSAGE_GATE", True)
 
 
 def _get_decode_scratch(device: torch.device, min_floats: int) -> torch.Tensor:
@@ -626,11 +628,11 @@ def _can_use_k11_triton(
 ) -> bool:
     return (
         fused_message_gate_enabled()
-        and hidden.is_cuda
-        and message.is_cuda
-        and w_down.is_cuda
-        and w_fg.is_cuda
-        and w_mg.is_cuda
+        and _is_plain_cuda_tensor(hidden)
+        and _is_plain_cuda_tensor(message)
+        and _is_plain_cuda_tensor(w_down)
+        and _is_plain_cuda_tensor(w_fg)
+        and _is_plain_cuda_tensor(w_mg)
         and hidden.device == message.device == w_down.device == w_fg.device == w_mg.device
         and hidden.dtype in _TRITON_DTYPES
         and message.dtype in _TRITON_DTYPES
@@ -1037,8 +1039,8 @@ def fused_dual_rmsnorm_cat(
     can_fuse = (
         not torch.compiler.is_compiling()
         and fused_message_gate_enabled()
-        and hidden.is_cuda
-        and message.is_cuda
+        and _is_plain_cuda_tensor(hidden)
+        and _is_plain_cuda_tensor(message)
         and hidden.device == message.device
         and hidden.dtype in _TRITON_DTYPES
         and message.dtype in _TRITON_DTYPES
@@ -1084,12 +1086,14 @@ def fused_tanh_gate_mix(
     can_fuse = (
         not torch.compiler.is_compiling()
         and fused_message_gate_enabled()
-        and hidden.is_cuda
-        and message.is_cuda
+        and _is_plain_cuda_tensor(hidden)
+        and _is_plain_cuda_tensor(message)
         and hidden.device == message.device
         and hidden.dtype in _TRITON_DTYPES
         and message.dtype in _TRITON_DTYPES
-        and all(t.is_cuda and t.device == hidden.device and t.dtype in _TRITON_DTYPES for t in gate_tensors)
+        and all(
+            _is_plain_cuda_tensor(t) and t.device == hidden.device and t.dtype in _TRITON_DTYPES for t in gate_tensors
+        )
     )
     if not can_fuse:
         if gates_2h is not None:

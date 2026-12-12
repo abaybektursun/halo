@@ -159,13 +159,17 @@ def _eager_generalized_jsd_vocab_sum(
     return ((beta * teacher_term + (1.0 - beta) * student_term) * (temperature**2)).sum(-1)
 
 
+def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
+    return t.is_cuda and (type(t) is torch.Tensor or (type(t) is torch.nn.Parameter and type(t.data) is torch.Tensor))
+
+
 def _can_use_triton(student_logits: torch.Tensor, teacher_logits: torch.Tensor, temperature: float) -> bool:
     return (
         _HAS_TRITON
         and fused_distillation_divergences_enabled()
         and not torch.compiler.is_compiling()
-        and student_logits.is_cuda
-        and teacher_logits.is_cuda
+        and _is_plain_cuda_tensor(student_logits)
+        and _is_plain_cuda_tensor(teacher_logits)
         and student_logits.device == teacher_logits.device
         and student_logits.shape == teacher_logits.shape
         and student_logits.dim() >= 1

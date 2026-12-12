@@ -47,13 +47,15 @@ __all__ = [
     "fused_block_attn_residual_enabled",
 ]
 
-# ``HALO_FUSED_BLOCK_ATTN_RESIDUAL=0`` (or ``HALO_FUSED_ALL_PROMOTED=0``) forces the eager matmul residual path.
-_FUSED_BLOCK_ATTN_RESIDUAL_ENABLED = fused_kernel_enabled("HALO_FUSED_BLOCK_ATTN_RESIDUAL", True)
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 _SPLIT_H_MAX_TOKENS = 64
 _SPLIT_H_MIN_HIDDEN = 256
 _MAX_FUSED_KP1 = 64
 _MAX_FUSED_Q_PAD = 16
+
+
+def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
+    return t.is_cuda and (type(t) is torch.Tensor or (type(t) is torch.nn.Parameter and type(t.data) is torch.Tensor))
 
 
 def fused_block_attn_residual_enabled() -> bool:
@@ -1118,7 +1120,9 @@ def fused_block_attention_residual(
     common_ok = (
         fused_block_attn_residual_enabled()
         and q_pad <= _MAX_FUSED_Q_PAD
-        and partial_block_states.is_cuda
+        and _is_plain_cuda_tensor(partial_block_states)
+        and _is_plain_cuda_tensor(block_states)
+        and _is_plain_cuda_tensor(queries)
         and block_states.device == dev
         and queries.device == dev
         and partial_block_states.dtype in _TRITON_DTYPES
@@ -1146,6 +1150,7 @@ def fused_block_attention_residual(
 
     if (
         norm_weight is not None
+        and _is_plain_cuda_tensor(norm_weight)
         and not torch.compiler.is_compiling()
         and kp1 <= 16
         and norm_weight.device == dev

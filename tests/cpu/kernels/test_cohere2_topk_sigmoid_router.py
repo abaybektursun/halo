@@ -93,7 +93,8 @@ class _StubCohere2Layer(EPCohere2MoELayer):
 def test_perf_guard_dispatch_predicate(monkeypatch, dtype, requires_grad, norm_topk_prob, expected):
     monkeypatch.setenv("HALO_FUSED_COHERE2_TOPK_SIGMOID_ROUTER", "1")
     monkeypatch.setattr(cohere2_kernel_mod, "_HAS_TRITON", True)
-    logits = _FakeCudaTensor(torch.randn(16, 32, dtype=dtype, requires_grad=requires_grad))
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+    logits = torch.randn(16, 32, dtype=dtype, requires_grad=requires_grad)
     assert _can_use_triton_cohere2_router(logits, None, top_k=4, norm_topk_prob=norm_topk_prob, eps=0.0) is expected
 
 

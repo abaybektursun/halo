@@ -155,7 +155,19 @@ def resolve_hardware_spec(arch: str | tuple[int, int] | list[int]) -> HardwareSp
             key = "SM89"
         elif norm in ("H100", "H100!", "H200", "HOPPER", "SM90", "SM90A"):
             key = "SM90"
-        elif norm in ("B100", "B200", "GB200", "BLACKWELL", "SM100", "SM100A", "SM103", "SM103A"):
+        elif norm in (
+            "B100",
+            "B200",
+            "B300",
+            "B300SXM",
+            "GB200",
+            "GB300",
+            "BLACKWELL",
+            "SM100",
+            "SM100A",
+            "SM103",
+            "SM103A",
+        ):
             key = "SM100"
         else:
             key = norm

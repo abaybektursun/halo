@@ -71,6 +71,10 @@ def eager_grpo_score_centering_tis(
     return centered, correction.detach(), mass_p, mass_q, rho, weight
 
 
+def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
+    return t.is_cuda and (type(t) is torch.Tensor or (type(t) is torch.nn.Parameter and type(t.data) is torch.Tensor))
+
+
 def _can_use_triton_grpo_score_centering(
     lp_y: torch.Tensor,
     lp_head: torch.Tensor,
@@ -85,7 +89,12 @@ def _can_use_triton_grpo_score_centering(
     if not _HAS_TRITON or not fused_grpo_score_centering_enabled() or torch.compiler.is_compiling():
         return False
     if not (
-        lp_y.is_cuda and lp_head.is_cuda and q_y.is_cuda and q_head.is_cuda and head_mask.is_cuda and active.is_cuda
+        _is_plain_cuda_tensor(lp_y)
+        and _is_plain_cuda_tensor(lp_head)
+        and _is_plain_cuda_tensor(q_y)
+        and _is_plain_cuda_tensor(q_head)
+        and _is_plain_cuda_tensor(head_mask)
+        and _is_plain_cuda_tensor(active)
     ):
         return False
     dev = lp_y.device

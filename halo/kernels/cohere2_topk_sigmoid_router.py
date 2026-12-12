@@ -54,6 +54,10 @@ def eager_cohere2_topk_sigmoid_router(
     return indices, weights
 
 
+def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
+    return t.is_cuda and (type(t) is torch.Tensor or (type(t) is torch.nn.Parameter and type(t.data) is torch.Tensor))
+
+
 def _can_use_triton_cohere2_router(
     router_logits: torch.Tensor,
     balancing_bias: torch.Tensor | None,
@@ -64,14 +68,18 @@ def _can_use_triton_cohere2_router(
 ) -> bool:
     if not _HAS_TRITON or not fused_cohere2_topk_sigmoid_router_enabled() or torch.compiler.is_compiling():
         return False
-    if not router_logits.is_cuda or router_logits.dtype not in _TRITON_DTYPES or router_logits.dim() < 2:
+    if (
+        not _is_plain_cuda_tensor(router_logits)
+        or router_logits.dtype not in _TRITON_DTYPES
+        or router_logits.dim() < 2
+    ):
         return False
     # Perf guard: fused dispatch stays active only for norm_topk_prob=True with fp32 or
     # non-grad inference so low-precision backward and norm_topk_prob=False fall back to eager.
     if not norm_topk_prob or (router_logits.dtype != torch.float32 and router_logits.requires_grad):
         return False
     if balancing_bias is not None and (
-        not balancing_bias.is_cuda
+        not _is_plain_cuda_tensor(balancing_bias)
         or balancing_bias.device != router_logits.device
         or balancing_bias.dtype not in _TRITON_DTYPES
     ):

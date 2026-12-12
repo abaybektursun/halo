@@ -171,6 +171,10 @@ def eager_rope_qk_norm_scale(
     return _apply(q, q_norm_weight), _apply(k, k_norm_weight)
 
 
+def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
+    return t.is_cuda and (type(t) is torch.Tensor or (type(t) is torch.nn.Parameter and type(t.data) is torch.Tensor))
+
+
 def _can_use_triton_rope_qk_norm(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -185,12 +189,12 @@ def _can_use_triton_rope_qk_norm(
         _HAS_TRITON
         and fused_rope_qk_norm_enabled()
         and not torch.compiler.is_compiling()
-        and q.is_cuda
-        and k.is_cuda
-        and cos.is_cuda
-        and sin.is_cuda
-        and q_norm_weight.is_cuda
-        and k_norm_weight.is_cuda
+        and _is_plain_cuda_tensor(q)
+        and _is_plain_cuda_tensor(k)
+        and _is_plain_cuda_tensor(cos)
+        and _is_plain_cuda_tensor(sin)
+        and _is_plain_cuda_tensor(q_norm_weight)
+        and _is_plain_cuda_tensor(k_norm_weight)
         and q.device == k.device == cos.device == sin.device == q_norm_weight.device == k_norm_weight.device
         and q.ndim == 4
         and k.ndim == 4

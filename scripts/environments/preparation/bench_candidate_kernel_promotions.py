@@ -733,6 +733,7 @@ def benchmark_candidate_fb_vs_baselines(
     allow_tf32: bool = False,
     compile_ref: bool = True,
     l2_flush_bytes: int | None = None,
+    seed: int = 0,
 ) -> dict[str, Any]:
     """Benchmark candidate F+B against eager reference and ``torch.compile`` reference with L2 flush & grad zeroing."""
     dev = torch.device(device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -745,12 +746,16 @@ def benchmark_candidate_fb_vs_baselines(
         cand_ns, cand_tmp_path, cand_mod_name = _load_module_from_source(cand_code, prefix="halobench_cand")
         loaded_temp_modules.append((cand_tmp_path, cand_mod_name))
 
+        torch.manual_seed(int(seed))
+        if dev.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.manual_seed_all(int(seed))
+
         init_inputs = list(ref_ns["get_init_inputs"]()) if "get_init_inputs" in ref_ns else []
         raw_inputs = list(ref_ns["get_inputs"]())
 
         ref_model = ref_ns["Model"](*init_inputs).to(dev)
         cand_model = cand_ns["ModelNew"](*init_inputs).to(dev)
-        ref_sd = ref_model.state_dict()
+        ref_sd = {k: v.detach().clone() for k, v in ref_model.state_dict().items()}
         if ref_sd:
             cand_model.load_state_dict(ref_sd, strict=False)
 
@@ -769,6 +774,11 @@ def benchmark_candidate_fb_vs_baselines(
         cand_inputs = _clone_inputs_for_fb(raw_inputs, device=dev, tensor_args=tensor_args)
         ref_inputs = _clone_inputs_for_fb(raw_inputs, device=dev, tensor_args=tensor_args)
         comp_inputs = _clone_inputs_for_fb(raw_inputs, device=dev, tensor_args=tensor_args)
+
+        if dev.type == "cuda":
+            from halo.environments.tasks.kernelforge.zygote_verifier import gpu_clock_ramp_warmup  # noqa: PLC0415
+
+            gpu_clock_ramp_warmup(baseline_cached=True, device=dev)
 
         cand_timing = benchmark_fb_l2_flushed(
             cand_model,
@@ -790,11 +800,14 @@ def benchmark_candidate_fb_vs_baselines(
         )
         if compile_ref:
             torch._dynamo.reset()
-            comp_model = torch.compile(ref_model)
+            comp_ref_model = ref_ns["Model"](*init_inputs).to(dev)
+            if ref_sd:
+                comp_ref_model.load_state_dict(ref_sd, strict=False)
+            comp_model = torch.compile(comp_ref_model)
             compile_timing = benchmark_fb_l2_flushed(
                 comp_model,
                 comp_inputs,
-                params=tuple(ref_model.parameters()),
+                params=tuple(comp_ref_model.parameters()),
                 l2_flush_buf=l2_flush_buf,
                 warmup=warmup_iters,
                 iters=bench_iters,

@@ -95,8 +95,8 @@ def test_do_not_specialize_ast() -> None:
         "_l2clip_norm_fwd_small_k": {"M"},
         "_l2clip_norm_fwd_large_k": {"M"},
         "_l2clip_norm_bwd_small_k": {"M", "NUM_SPLITS"},
-        "_l2clip_norm_bwd_large_k": {"M"},
-        "_reduce_dscale_k": {"NUM_SPLITS"},
+        "_l2clip_norm_bwd_large_k": {"M", "NUM_SPLITS"},
+        "_reduce_dscale_k": {"NUM_SPLITS", "D"},
     }
     found: dict[str, set[str]] = {}
     for node in ast.walk(tree):
@@ -204,9 +204,10 @@ def test_sm90_ptxas_zero_spill() -> None:
                 "scale_ptr": "*bf16",
                 "pos_ptr": "*bf16",
                 "dx_ptr": "*bf16",
-                "ds_buf_ptr": "*fp32",
+                "ds_part_ptr": "*fp32",
                 "M": "i32",
                 "D": "i32",
+                "NUM_SPLITS": "i32",
                 "threshold": "fp32",
                 "log_alpha": "fp32",
                 "log_n_floor": "fp32",
@@ -225,9 +226,15 @@ def test_sm90_ptxas_zero_spill() -> None:
         ),
         (
             "_reduce_dscale_k",
-            {"part_ptr": "*fp32", "out_ptr": "*fp32", "NUM_SPLITS": "i32"},
-            {"G": 32, "D": 128, "BD": 128},
+            {"part_ptr": "*fp32", "out_ptr": "*fp32", "NUM_SPLITS": "i32", "D": "i32"},
+            {"G": 32, "BD": 128},
             2,
+        ),
+        (
+            "_reduce_dscale_k",
+            {"part_ptr": "*fp32", "out_ptr": "*fp32", "NUM_SPLITS": "i32", "D": "i32"},
+            {"G": 1, "BD": 512},
+            4,
         ),
     ]
     for name, sig, consts, nw in specs:

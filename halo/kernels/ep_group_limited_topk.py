@@ -97,6 +97,10 @@ def eager_ep_group_limited_topk(
     return topk_indices.reshape(*lead, top_k), topk_weights.reshape(*lead, top_k)
 
 
+def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
+    return t.is_cuda and (type(t) is torch.Tensor or (type(t) is torch.nn.Parameter and type(t.data) is torch.Tensor))
+
+
 def _can_use_triton_ep_group_limited_topk(
     router_logits: torch.Tensor,
     bias: torch.Tensor | None,
@@ -109,10 +113,14 @@ def _can_use_triton_ep_group_limited_topk(
 ) -> bool:
     if not _HAS_TRITON or not fused_ep_group_limited_topk_enabled() or torch.compiler.is_compiling():
         return False
-    if not router_logits.is_cuda or router_logits.dtype not in _TRITON_DTYPES or router_logits.dim() < 2:
+    if (
+        not _is_plain_cuda_tensor(router_logits)
+        or router_logits.dtype not in _TRITON_DTYPES
+        or router_logits.dim() < 2
+    ):
         return False
     if bias is not None and (
-        not bias.is_cuda or bias.device != router_logits.device or bias.dtype not in _TRITON_DTYPES
+        not _is_plain_cuda_tensor(bias) or bias.device != router_logits.device or bias.dtype not in _TRITON_DTYPES
     ):
         return False
     num_experts = router_logits.shape[-1]

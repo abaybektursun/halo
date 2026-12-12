@@ -115,7 +115,19 @@ def resolve_verifier_hardware_spec(arch: str | tuple[int, int] | list[int]) -> H
             key = "SM89"
         elif norm in ("H100", "H100!", "H200", "HOPPER", "SM90", "SM90A"):
             key = "SM90"
-        elif norm in ("B100", "B200", "GB200", "BLACKWELL", "SM100", "SM100A", "SM103", "SM103A"):
+        elif norm in (
+            "B100",
+            "B200",
+            "B300",
+            "B300SXM",
+            "GB200",
+            "GB300",
+            "BLACKWELL",
+            "SM100",
+            "SM100A",
+            "SM103",
+            "SM103A",
+        ):
             key = "SM100"
         elif norm in ("RTX5090", "RTXPRO6000", "G4", "SM120", "SM120A", "SM121", "SM121A"):
             key = "SM120"
@@ -1519,17 +1531,19 @@ def gpu_clock_ramp_warmup(
     if dev.type != "cuda":
         return False
     target_s = max(0.05, min(float(duration_ms) / 1000.0, 0.25))
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     with torch.no_grad():
-        a = torch.ones((1024, 1024), device=dev, dtype=torch.float16)
-        b = torch.ones((1024, 1024), device=dev, dtype=torch.float16)
-        torch.cuda.synchronize()
+        a = torch.ones((4096, 4096), device=dev, dtype=dtype)
+        b = torch.ones((4096, 4096), device=dev, dtype=dtype)
+        torch.cuda.synchronize(dev)
         t0 = time.perf_counter()
         iters = 0
         while iters == 0 or (time.perf_counter() - t0) < target_s:
-            _ = a @ b
-            torch.cuda.synchronize()
+            for _ in range(4):
+                _ = a @ b
+            torch.cuda.synchronize(dev)
             iters += 1
-            if iters >= 4096:
+            if iters >= 1024:
                 break
         del a, b
     return True

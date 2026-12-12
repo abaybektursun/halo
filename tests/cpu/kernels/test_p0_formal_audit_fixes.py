@@ -543,32 +543,19 @@ def test_block_fp8_triton_inf_matches_eager_without_wiping_block() -> None:
 # ---------------------------------------------------------------------------
 
 
-class _FakeCudaTensorProxy:
-    """Minimal proxy matching ``_can_use_triton_grpo_score_centering`` attribute checks without a GPU."""
-
-    is_cuda = True
-
-    def __init__(self, dtype: torch.dtype, shape: tuple[int, ...], device: str = "cuda:0") -> None:
-        self.dtype = dtype
-        self.shape = shape
-        self.device = device
-
-    def dim(self) -> int:
-        return len(self.shape)
-
-
 def test_grpo_score_centering_mixed_dtype_dispatch_guard(monkeypatch) -> None:
     monkeypatch.setenv("HALO_FUSED_GRPO_SCORE_CENTERING", "1")
-    hm = _FakeCudaTensorProxy(torch.bool, (4, 8))
-    act = _FakeCudaTensorProxy(torch.bool, (4,))
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+    hm = torch.ones((4, 8), dtype=torch.bool)
+    act = torch.ones((4,), dtype=torch.bool)
 
     # Homogeneous dtypes qualify for Triton dispatch.
     for dt in (torch.float32, torch.bfloat16, torch.float16):
         assert grpo_sc_mod._can_use_triton_grpo_score_centering(
-            _FakeCudaTensorProxy(dt, (4,)),
-            _FakeCudaTensorProxy(dt, (4, 8)),
-            _FakeCudaTensorProxy(dt, (4,)),
-            _FakeCudaTensorProxy(dt, (4, 8)),
+            torch.zeros((4,), dtype=dt),
+            torch.zeros((4, 8), dtype=dt),
+            torch.zeros((4,), dtype=dt),
+            torch.zeros((4, 8), dtype=dt),
             hm,
             act,
             tis_clip=2.0,
@@ -585,10 +572,10 @@ def test_grpo_score_centering_mixed_dtype_dispatch_guard(monkeypatch) -> None:
     ]
     for d_lpy, d_lph, d_qy, d_qh in mixed_cases:
         assert not grpo_sc_mod._can_use_triton_grpo_score_centering(
-            _FakeCudaTensorProxy(d_lpy, (4,)),
-            _FakeCudaTensorProxy(d_lph, (4, 8)),
-            _FakeCudaTensorProxy(d_qy, (4,)),
-            _FakeCudaTensorProxy(d_qh, (4, 8)),
+            torch.zeros((4,), dtype=d_lpy),
+            torch.zeros((4, 8), dtype=d_lph),
+            torch.zeros((4,), dtype=d_qy),
+            torch.zeros((4, 8), dtype=d_qh),
             hm,
             act,
             tis_clip=2.0,

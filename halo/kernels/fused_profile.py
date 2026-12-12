@@ -23,12 +23,12 @@ class FusedKernelFlagSpec:
 
 
 FUSED_KERNEL_SPECS: tuple[FusedKernelFlagSpec, ...] = (
-    FusedKernelFlagSpec("HALO_FUSED_GLU", "halo.kernels.fused_glu", default_on=True, read_at_import=True),
+    FusedKernelFlagSpec("HALO_FUSED_GLU", "halo.kernels.fused_glu", default_on=True, read_at_import=False),
     FusedKernelFlagSpec(
         "HALO_FUSED_BLOCK_ATTN_RESIDUAL", "halo.kernels.block_attn_residual", default_on=True, read_at_import=False
     ),
-    FusedKernelFlagSpec("HALO_FUSED_MESSAGE_GATE", "halo.kernels.message_gate", default_on=True, read_at_import=True),
-    FusedKernelFlagSpec("HALO_FUSED_SHORT_CONV", "halo.kernels.short_conv", default_on=True, read_at_import=True),
+    FusedKernelFlagSpec("HALO_FUSED_MESSAGE_GATE", "halo.kernels.message_gate", default_on=True, read_at_import=False),
+    FusedKernelFlagSpec("HALO_FUSED_SHORT_CONV", "halo.kernels.short_conv", default_on=True, read_at_import=False),
     FusedKernelFlagSpec("HALO_FUSED_TOPK_ROUTER", "halo.kernels.inkling2_topk_router", default_on=True),
     FusedKernelFlagSpec(
         "HALO_FUSED_DISTILLATION_DIVERGENCES", "halo.kernels.distillation_divergences", default_on=True

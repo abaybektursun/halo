@@ -11,12 +11,15 @@ import triton.language as tl
 
 from halo.kernels.fused_profile import fused_kernel_enabled
 
-_FUSED_SHORT_CONV_ENABLED = fused_kernel_enabled("HALO_FUSED_SHORT_CONV", True)
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 
+def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
+    return t.is_cuda and (type(t) is torch.Tensor or (type(t) is torch.nn.Parameter and type(t.data) is torch.Tensor))
+
+
 def fused_short_conv_enabled() -> bool:
-    return _FUSED_SHORT_CONV_ENABLED
+    return fused_kernel_enabled("HALO_FUSED_SHORT_CONV", True)
 
 
 @triton.jit(do_not_specialize=["B_batch", "S"])

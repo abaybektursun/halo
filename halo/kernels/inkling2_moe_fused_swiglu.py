@@ -145,6 +145,12 @@ def _is_cuda_tensor(tensor: torch.Tensor) -> bool:
     return tensor.is_cuda
 
 
+def _is_plain_cuda_tensor(tensor: torch.Tensor) -> bool:
+    return _is_cuda_tensor(tensor) and (
+        type(tensor) is torch.Tensor or (type(tensor) is torch.nn.Parameter and type(tensor.data) is torch.Tensor)
+    )
+
+
 def eager_inkling2_moe_swiglu(
     hidden_states: torch.Tensor,
     top_k_index: torch.Tensor,
@@ -194,11 +200,11 @@ def _valid_triton_moe_swiglu_inputs(
 ) -> bool:
     if not (
         _HAS_TRITON
-        and _is_cuda_tensor(hidden_states)
-        and _is_cuda_tensor(top_k_index)
-        and _is_cuda_tensor(top_k_weights)
-        and _is_cuda_tensor(gate_up_proj)
-        and _is_cuda_tensor(down_proj)
+        and _is_plain_cuda_tensor(hidden_states)
+        and _is_plain_cuda_tensor(top_k_index)
+        and _is_plain_cuda_tensor(top_k_weights)
+        and _is_plain_cuda_tensor(gate_up_proj)
+        and _is_plain_cuda_tensor(down_proj)
         and hidden_states.device
         == top_k_index.device
         == top_k_weights.device
@@ -577,7 +583,7 @@ if _HAS_TRITON:
     # -------------------------------------------------------------------------
     # Prefill / training kernels
     # -------------------------------------------------------------------------
-    @triton.jit
+    @triton.jit(do_not_specialize=["H"])
     def _gather_tokens_kernel(x_ptr, tok_ptr, out_ptr, H, BLOCK_H: tl.constexpr):
         p = tl.program_id(0).to(tl.int64)
         offs = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
@@ -586,7 +592,7 @@ if _HAS_TRITON:
         v = tl.load(x_ptr + tok * H + offs, mask=mask)
         tl.store(out_ptr + p * H + offs, v, mask=mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["INTER"])
     def _softcapped_swiglu_fwd_kernel(gu_ptr, act_ptr, INTER, gate_cap, up_cap, BLOCK: tl.constexpr):
         p = tl.program_id(0).to(tl.int64)
         offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -598,7 +604,7 @@ if _HAS_TRITON:
         a = (_tanh(g / gate_cap) * gate_cap) * sg * (_tanh(u / up_cap) * up_cap)
         tl.store(act_ptr + p * INTER + offs, a.to(act_ptr.dtype.element_ty), mask=mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["INTER"])
     def _softcapped_swiglu_bwd_kernel(gu_ptr, dact_ptr, dgu_ptr, INTER, gate_cap, up_cap, BLOCK: tl.constexpr):
         p = tl.program_id(0).to(tl.int64)
         offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -618,7 +624,7 @@ if _HAS_TRITON:
         tl.store(obase + offs, dg.to(dgu_ptr.dtype.element_ty), mask=mask)
         tl.store(obase + INTER + offs, du.to(dgu_ptr.dtype.element_ty), mask=mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["H", "K"])
     def _weighted_unpermute_fwd_kernel(down_ptr, inv_ptr, w_ptr, out_ptr, H, K, BLOCK_H: tl.constexpr):
         m = tl.program_id(0).to(tl.int64)
         offs = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
@@ -631,7 +637,7 @@ if _HAS_TRITON:
             acc += d * wt
         tl.store(out_ptr + m * H + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["H", "K"])
     def _weighted_unpermute_bwd_kernel(
         gout_ptr, down_ptr, w_ptr, order_ptr, ddown_ptr, dw_ptr, H, K, BLOCK_H: tl.constexpr
     ):
@@ -649,7 +655,7 @@ if _HAS_TRITON:
             tl.store(ddown_ptr + p * H + offs, (g * wt).to(ddown_ptr.dtype.element_ty), mask=mask)
         tl.store(dw_ptr + flat, tl.sum(acc, axis=0))
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["H", "K"])
     def _scatter_tokens_bwd_kernel(dx_ptr, inv_ptr, out_ptr, H, K, BLOCK_H: tl.constexpr):
         m = tl.program_id(0).to(tl.int64)
         offs = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
@@ -799,7 +805,7 @@ if _HAS_TRITON:
     # -------------------------------------------------------------------------
     # Triton grouped GEMM kernels (used when F.grouped_mm does not apply)
     # -------------------------------------------------------------------------
-    @triton.jit
+    @triton.jit(do_not_specialize=["KD", "N", "w_se", "w_sk", "w_sn"])
     def _grouped_mm_kernel(
         a_ptr,
         w_ptr,
@@ -847,7 +853,7 @@ if _HAS_TRITON:
             mask=mask_m[:, None] & mask_n[None, :],
         )
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["N", "KD"])
     def _grouped_outer_kernel(
         g_ptr,
         x_ptr,
@@ -1000,12 +1006,16 @@ class _MoESwiGLUFn(torch.autograd.Function):
             gup = gate_up_proj.contiguous()
             dn = down_proj.contiguous()
             flat_e = top_k_index.reshape(-1).to(torch.int64)
-            flat_w = top_k_weights.reshape(-1).float().contiguous()
+            flat_w_raw = top_k_weights.reshape(-1).float()
+            valid_mask = (flat_e >= 0) & (flat_e < E)
+            clamped_e = torch.where(valid_mask, flat_e, E)
+            flat_w = torch.where(valid_mask, flat_w_raw, 0.0).contiguous()
 
-            order = torch.argsort(flat_e, stable=True).contiguous()
-            sorted_e = flat_e[order]
+            order = torch.argsort(clamped_e, stable=True).contiguous()
+            sorted_e = clamped_e[order]
+            sorted_valid = sorted_e < E
             tok_ids = (order // K).contiguous()
-            counts = torch.bincount(sorted_e, minlength=E)
+            counts = torch.bincount(sorted_e, minlength=E + 1)[:E]
             ends64 = torch.cumsum(counts, dim=0)
             offs = ends64.to(torch.int32)
             starts64 = ends64 - counts
@@ -1045,6 +1055,7 @@ class _MoESwiGLUFn(torch.autograd.Function):
             else:
                 assert tiles is not None
                 down = _triton_grouped_mm(act, dn, tiles, H, INTER, H * INTER, 1, INTER, mid_dtype)
+            down = torch.where(sorted_valid[:, None], down, 0.0)
 
             out = torch.empty((M, H), device=dev, dtype=dtype)
             _weighted_unpermute_fwd_kernel[(M, triton.cdiv(H, BH))](
@@ -1065,6 +1076,8 @@ class _MoESwiGLUFn(torch.autograd.Function):
             ctx.ends32 = offs.contiguous()
             ctx.tiles = tiles
             ctx.flat_w = flat_w
+            ctx.valid_mask = valid_mask
+            ctx.sorted_valid = sorted_valid
             ctx.top_k_weights_dtype = top_k_weights.dtype
             ctx.use_gmm = use_gmm
             ctx.mid_dtype = mid_dtype
@@ -1198,6 +1211,7 @@ class _MoESwiGLUFn(torch.autograd.Function):
                         else:
                             assert tiles is not None
                             d_xs = _triton_grouped_mm(d_gu, gup, tiles, H, 2 * INTER, 2 * INTER * H, H, 1, dtype)
+                        d_xs = torch.where(ctx.sorted_valid[:, None], d_xs, 0.0)
                         d_hidden = torch.empty((M, H), device=dev, dtype=dtype)
                         _scatter_tokens_bwd_kernel[(M, triton.cdiv(H, BH))](
                             d_xs, ctx.inv, d_hidden, H, K, BLOCK_H=BH, num_warps=4
@@ -1225,6 +1239,7 @@ class _MoESwiGLUFn(torch.autograd.Function):
                         d_dn = _triton_grouped_outer(d_down, act_tmp, ctx.starts32, ctx.ends32, E, H, INTER, dn.dtype)
                     del act_tmp
 
+                d_w = torch.where(ctx.valid_mask, d_w, 0.0)
                 d_wts = d_w.view(M, K).to(ctx.top_k_weights_dtype) if need_w else None
                 return d_hidden, None, d_wts, d_gup, d_dn, None, None
 
@@ -1268,11 +1283,13 @@ class _MoESwiGLUFn(torch.autograd.Function):
                     else:
                         assert tiles is not None
                         d_xs = _triton_grouped_mm(d_gu, gup, tiles, H, 2 * INTER, 2 * INTER * H, H, 1, dtype)
+                    d_xs = torch.where(ctx.sorted_valid[:, None], d_xs, 0.0)
                     d_hidden = torch.empty((M, H), device=dev, dtype=dtype)
                     _scatter_tokens_bwd_kernel[(M, triton.cdiv(H, BH))](
                         d_xs, ctx.inv, d_hidden, H, K, BLOCK_H=BH, num_warps=4
                     )
 
+            d_w = torch.where(ctx.valid_mask, d_w, 0.0)
             d_wts = d_w.view(M, K).to(ctx.top_k_weights_dtype) if need_w else None
         return d_hidden, None, d_wts, d_gup, d_dn, None, None
 
@@ -1308,11 +1325,13 @@ def _decode_forward(
         x = hidden_states.contiguous()
         gup = gate_up_proj.contiguous()
         dn = down_proj.contiguous()
-        flat_e = top_k_index.reshape(-1).to(torch.int32).contiguous()
-        flat_w = top_k_weights.reshape(-1).float().contiguous()
+        flat_e_raw = top_k_index.reshape(-1).to(torch.int32)
+        valid_mask = (flat_e_raw >= 0) & (flat_e_raw < E)
+        flat_w = torch.where(valid_mask, top_k_weights.reshape(-1).float(), 0.0).contiguous()
         BH = 256 if H % 256 == 0 else min(256, max(16, triton.next_power_of_2(H)))
 
         if M <= 16:
+            flat_e = torch.where(valid_mask, flat_e_raw, 0).contiguous()
             act = torch.empty((S, INTER), device=dev, dtype=dtype)
             BN = 8 if M == 1 else 16
             BK = _decode_gemv_bk(H)
@@ -1369,12 +1388,13 @@ def _decode_forward(
             )
             return out
 
-        sorted_e, order64 = torch.sort(flat_e)
+        clamped_e = torch.where(valid_mask, flat_e_raw, E).contiguous()
+        sorted_e, order64 = torch.sort(clamped_e)
         order = order64.to(torch.int32).contiguous()
-        counts = torch.bincount(sorted_e, minlength=E)
+        counts = torch.bincount(sorted_e, minlength=E + 1)[:E]
         ends = torch.cumsum(counts, dim=0, dtype=torch.int32)
         starts = ends - counts.to(torch.int32)
-        inv = torch.empty(S, device=dev, dtype=torch.int32)
+        inv = torch.zeros(S, device=dev, dtype=torch.int32)
 
         act = torch.empty((S, INTER), device=dev, dtype=dtype)
         _decode_grp_gu_swiglu_k[(E, triton.cdiv(INTER, _DEC_GRP_BN))](
@@ -1396,7 +1416,7 @@ def _decode_forward(
             num_warps=4,
             num_stages=2,
         )
-        down = torch.empty((S, H), device=dev, dtype=dtype)
+        down = torch.zeros((S, H), device=dev, dtype=dtype)
         _decode_grp_dn_k[(E, triton.cdiv(H, _DEC_GRP_BN))](
             act,
             dn,
