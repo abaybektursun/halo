@@ -865,53 +865,83 @@ def _cached_triton_short_conv_state_update(
     return prev_k_minus_1
 
 
-def _compiled_short_conv_q1_step(
+_COMPILED_SHORT_CONV_MAX_Q_LEN = 8
+
+
+def _compiled_short_conv_small_q_step(
     hidden_states: torch.Tensor,
     conv_state: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
     conv_mask: torch.Tensor | None,
     kernel_size: int,
+    verify_conv_ring: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Inductor-fusable unrolled 1-step depthwise conv for compiled ``q_len == 1`` cached decode.
+    """Inductor-fusable unrolled depthwise conv for compiled ``1 <= q_len <= 8`` cached decode/verify.
 
-    Replaces ``F.conv1d`` (``conv_depthwise2d``) with explicit ``K``-tap pointwise multiply-adds
-    while preserving exact in-place ``conv_state.copy_`` static-address mutation and numerical
-    parity with upstream ``causal_conv1d_update`` + residual scaling.
+    Replaces ``F.conv1d`` (``conv_depthwise2d``) with explicit left-to-right ``K``-tap pointwise
+    multiply-adds across every position ``t in range(q_len)``. Running the identical arithmetic
+    sequence for ``q_len == 1`` decode, ``q_len == 2`` draft, and ``q_len == 5`` Theseus verify
+    eliminates ``conv_depthwise2d`` 1-ULP BF16 divergence so ``q_len × (step 1)`` and ``1 × (step q_len)``
+    are bit-exact (``max_abs == 0.0``), while preserving static-address in-place ``conv_state.copy_``
+    and optional ``CompiledTheseusSpecDecoder`` verify-ring recording.
     """
     input_dtype = hidden_states.dtype
     residual = hidden_states.float()
     masked = inkling2_modeling.apply_mask_to_padding_states(residual, conv_mask)
     w = weight.squeeze(1)
     w_dtype = w.dtype
-    taps = [conv_state[:, :, i].to(w_dtype) for i in range(1, kernel_size)]
-    taps.append(masked[:, 0, :].to(w_dtype))
-    new_state = torch.stack(taps, dim=-1)
-    acc = new_state[:, :, 0].float() * w[:, 0].float()
-    for i in range(1, kernel_size):
-        acc = acc + new_state[:, :, i].float() * w[:, i].float()
-    if bias is not None:
-        acc = acc + bias.float()
-    conv_state.copy_(new_state)
-    out = (acc.to(w_dtype).float() + residual[:, 0, :]) / math.sqrt(kernel_size + 1)
-    return out.unsqueeze(1).to(input_dtype)
+    q_len = hidden_states.shape[1]
+
+    masked_for_state = masked if conv_state.dtype == masked.dtype else masked.to(conv_state.dtype)
+    all_taps = [conv_state[:, :, i].to(w_dtype) for i in range(kernel_size)]
+    all_taps.extend(masked_for_state[:, t, :].to(w_dtype) for t in range(q_len))
+
+    w_f = [w[:, i].float() for i in range(kernel_size)]
+    bias_f = bias.float() if bias is not None else None
+    scale = math.sqrt(kernel_size + 1)
+
+    outs: list[torch.Tensor] = []
+    for t in range(q_len):
+        acc = all_taps[t + 1].float() * w_f[0]
+        for i in range(1, kernel_size):
+            acc = acc + all_taps[t + 1 + i].float() * w_f[i]
+        if bias_f is not None:
+            acc = acc + bias_f
+        outs.append(((acc.to(w_dtype).float() + residual[:, t, :]) / scale).to(input_dtype))
+
+    if verify_conv_ring is not None and verify_conv_ring.shape[-1] == kernel_size + q_len:
+        full_state = torch.stack(all_taps, dim=-1)
+        verify_conv_ring.copy_(full_state)
+        conv_state.copy_(full_state[..., q_len:])
+    else:
+        conv_state.copy_(torch.stack(all_taps[q_len:], dim=-1))
+
+    if q_len == 1:
+        return outs[0].unsqueeze(1)
+    return torch.stack(outs, dim=1)
+
+
+_compiled_short_conv_q1_step = _compiled_short_conv_small_q_step
 
 
 def _short_convolution_forward(upstream):
     """On CUDA without cache: zero-sync Triton short convolution (eliminating eager fp32 intermediates and packed-row
-    host syncs). Under ``torch.compile`` inference with ``q_len == 1`` cached decode: Inductor-fusable unrolled K-tap
-    multiply-add avoiding ``conv_depthwise2d``. Eager CPU / other cache paths preserve upstream and crossing-tap
-    subtraction."""
+    host syncs). Under ``torch.compile`` inference with ``1 <= q_len <= 8`` cached decode/verify: Inductor-fusable
+    unrolled K-tap multiply-add avoiding ``conv_depthwise2d`` with bit-exact ``q_len=1`` vs ``q_len=5`` parity.
+    Eager CPU / other cache paths preserve upstream and crossing-tap subtraction."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         conv = self.conv1d
+        q_len = hidden_states.shape[1]
         if (
             torch.compiler.is_compiling()
             and not torch.is_grad_enabled()
             and fused_short_conv_enabled()
             and cache is not None
-            and hidden_states.shape[1] == 1
+            and isinstance(q_len, int)
+            and 1 <= q_len <= _COMPILED_SHORT_CONV_MAX_Q_LEN
             and kwargs.get("seq_idx") is None
             and type(conv) is nn.Conv1d
             and not hasattr(conv, "_fsdp_state")
@@ -929,11 +959,24 @@ def _short_convolution_forward(upstream):
             if (
                 conv_state is not None
                 and not cache.is_recording_past(cache_layer_idx)
+                and conv_state.shape[0] == hidden_states.shape[0]
+                and conv_state.shape[1] == hidden_states.shape[-1]
                 and conv_state.shape[-1] == kernel_size
                 and 1 <= kernel_size <= 8
             ):
-                return _compiled_short_conv_q1_step(
-                    hidden_states, conv_state, conv.weight, conv.bias, conv_mask, kernel_size
+                verify_conv_ring = None
+                if hasattr(cache, "layers"):
+                    ring_map = getattr(cache.layers[cache_layer_idx], "_verify_conv_ring", None)
+                    if ring_map is not None:
+                        verify_conv_ring = ring_map.get(self.conv_idx)
+                return _compiled_short_conv_small_q_step(
+                    hidden_states,
+                    conv_state,
+                    conv.weight,
+                    conv.bias,
+                    conv_mask,
+                    kernel_size,
+                    verify_conv_ring=verify_conv_ring,
                 )
 
         if (
