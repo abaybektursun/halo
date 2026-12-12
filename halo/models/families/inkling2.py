@@ -14,10 +14,16 @@ import transformers.masking_utils as masking_utils
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+import halo.kernels.inkling2_moe_fused_swiglu as _moe_swiglu_mod
 from halo.kernels.block_attn_residual import fused_block_attention_residual
 from halo.kernels.circular_swa import install_circular_swa_patches, wrap_circular_sliding_attention_forward
 from halo.kernels.fused_glu import SoftcappedSwiGLUCombine, fused_glu_enabled
-from halo.kernels.inkling2_moe_fused_swiglu import fused_inkling2_moe_swiglu, fused_moe_swiglu_enabled
+from halo.kernels.inkling2_moe_fused_swiglu import (
+    _MOE_SWIGLU_MAX_DECODE_TOKENS,
+    fused_inkling2_moe_swiglu,
+    fused_moe_swiglu_compiled_enabled,
+    fused_moe_swiglu_enabled,
+)
 from halo.kernels.inkling2_topk_router import (
     FusedElasticGGLRTopKRouter,
     build_elastic_gglr_router_methods,
@@ -159,8 +165,9 @@ _MOE_SWIGLU_MIN_INFER_TOKENS = 1
 def _experts_forward(upstream):
     """Fused Triton softcapped SwiGLU + zero-sort/grouped GEMM MoE FFN on CUDA (``HALO_FUSED_MOE_SWIGLU=1``)
     for eager decode (``1 <= M <= 32``), prefill (``M > 32``), and training (``torch.is_grad_enabled()``);
-    delegates transparently under ``torch.compile`` (``K11``), EP, FSDP2/DTensor, LoRA/hooked wrappers,
-    mixed-dtype weights, or CPU."""
+    opt-in ``HALO_FUSED_MOE_SWIGLU_COMPILED=1`` dispatches ``torch.compile`` no-grad decode (``1 <= M <= 32``,
+    BF16/FP16) through ``halo_moe::inkling2_moe_swiglu_decode``; delegates transparently under default
+    ``torch.compile`` (``K11``), EP, FSDP2/DTensor, LoRA/hooked wrappers, mixed-dtype weights, or CPU."""
 
     @functools.wraps(upstream)
     def forward(
@@ -185,6 +192,64 @@ def _experts_forward(upstream):
             and type(self.down_proj.data) is torch.Tensor
             and hidden_states.dtype == self.gate_up_proj.dtype == self.down_proj.dtype
             and hasattr(self, "act_fn")
+        ):
+            gate_sc = getattr(self.act_fn, "gate_softcap", None)
+            up_sc = getattr(self.act_fn, "up_softcap", None)
+            gate_cap = getattr(gate_sc, "softcap", gate_sc)
+            up_cap = getattr(up_sc, "softcap", up_sc)
+            if _is_positive_number(gate_cap) and _is_positive_number(up_cap):
+                return fused_inkling2_moe_swiglu(
+                    hidden_states,
+                    top_k_index,
+                    top_k_weights,
+                    self.gate_up_proj,
+                    self.down_proj,
+                    gate_softcap=float(gate_cap),
+                    up_softcap=float(up_cap),
+                )
+        if (
+            torch.compiler.is_compiling()
+            and not torch.is_grad_enabled()
+            and fused_moe_swiglu_enabled()
+            and fused_moe_swiglu_compiled_enabled()
+            and _moe_swiglu_mod._is_cuda_tensor(hidden_states)
+            and _moe_swiglu_mod._is_cuda_tensor(top_k_index)
+            and _moe_swiglu_mod._is_cuda_tensor(top_k_weights)
+            and hidden_states.ndim == 2
+            and 1 <= hidden_states.shape[0] <= _MOE_SWIGLU_MAX_DECODE_TOKENS
+            and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and top_k_weights.dtype in _TRITON_DTYPES
+            and not getattr(self, "_is_expert_parallel", False)
+            and not hasattr(self, "_fsdp_state")
+            and not type(self).__name__.startswith("FSDP")
+            and not hasattr(self, "base_layer")
+            and not hasattr(self, "lora_A")
+            and not self._forward_hooks
+            and not self._forward_pre_hooks
+            and not self._backward_hooks
+            and not getattr(self, "_backward_pre_hooks", None)
+            and hasattr(self, "gate_up_proj")
+            and hasattr(self, "down_proj")
+            and isinstance(self.gate_up_proj, torch.Tensor)
+            and isinstance(self.down_proj, torch.Tensor)
+            and _moe_swiglu_mod._is_cuda_tensor(self.gate_up_proj)
+            and _moe_swiglu_mod._is_cuda_tensor(self.down_proj)
+            and type(self.gate_up_proj.data) is torch.Tensor
+            and type(self.down_proj.data) is torch.Tensor
+            and type(hidden_states) is torch.Tensor
+            and type(top_k_index) is torch.Tensor
+            and type(top_k_weights) is torch.Tensor
+            and hidden_states.device
+            == top_k_index.device
+            == top_k_weights.device
+            == self.gate_up_proj.device
+            == self.down_proj.device
+            and hidden_states.dtype == self.gate_up_proj.dtype == self.down_proj.dtype
+            and hasattr(self, "act_fn")
+            and not getattr(self.act_fn, "_forward_hooks", None)
+            and not getattr(self.act_fn, "_forward_pre_hooks", None)
+            and not getattr(self.act_fn, "_backward_hooks", None)
+            and not getattr(self.act_fn, "_backward_pre_hooks", None)
         ):
             gate_sc = getattr(self.act_fn, "gate_softcap", None)
             up_sc = getattr(self.act_fn, "up_softcap", None)

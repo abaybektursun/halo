@@ -13,7 +13,8 @@
 # limitations under the License.
 
 """Fused zero-spill Triton Inkling-2 MoE softcapped SwiGLU + grouped/gather GEMM kernel (full F+B),
-default-on via ``HALO_FUSED_MOE_SWIGLU`` (set ``=0`` or ``HALO_FUSED_ALL_PROMOTED=0`` to opt out)."""
+default-on via ``HALO_FUSED_MOE_SWIGLU`` (set ``=0`` or ``HALO_FUSED_ALL_PROMOTED=0`` to opt out),
+plus opt-in ``HALO_FUSED_MOE_SWIGLU_COMPILED=1`` for ``torch.compile(fullgraph=True)`` decode."""
 
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ import torch
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
+from halo.env import env_flag
 from halo.hardware import supports_grouped_mm
 from halo.kernels.fused_profile import fused_kernel_enabled
 
@@ -39,10 +41,13 @@ except ImportError:  # pragma: no cover - CPU-only hosts without Triton
 __all__ = [
     "eager_inkling2_moe_swiglu",
     "fused_inkling2_moe_swiglu",
+    "fused_moe_swiglu_compiled_enabled",
     "fused_moe_swiglu_enabled",
 ]
 
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+_DECODE_DTYPES = (torch.bfloat16, torch.float16)
+_MOE_SWIGLU_MAX_DECODE_TOKENS = 32
 _GM_BM, _GM_BN, _GM_BK = 32, 64, 64
 _DEC_GRP_BM, _DEC_GRP_BN, _DEC_GRP_BK = 16, 32, 64
 
@@ -50,6 +55,17 @@ _DEC_GRP_BM, _DEC_GRP_BN, _DEC_GRP_BK = 16, 32, 64
 def fused_moe_swiglu_enabled() -> bool:
     """Return whether the fused Triton Inkling-2 MoE SwiGLU kernel is enabled."""
     return fused_kernel_enabled("HALO_FUSED_MOE_SWIGLU", True)
+
+
+def fused_moe_swiglu_compiled_enabled() -> bool:
+    """Return whether the opt-in ``torch.library.custom_op`` decode path is enabled under ``torch.compile``."""
+    if not fused_moe_swiglu_enabled():
+        return False
+    return env_flag("HALO_FUSED_MOE_SWIGLU_COMPILED", False)
+
+
+def _is_cuda_tensor(tensor: torch.Tensor) -> bool:
+    return tensor.is_cuda
 
 
 def eager_inkling2_moe_swiglu(
@@ -90,7 +106,7 @@ def eager_inkling2_moe_swiglu(
     return final_hidden_states.to(hidden_states.dtype)
 
 
-def _can_use_triton_moe_swiglu(
+def _valid_triton_moe_swiglu_inputs(
     hidden_states: torch.Tensor,
     top_k_index: torch.Tensor,
     top_k_weights: torch.Tensor,
@@ -101,13 +117,11 @@ def _can_use_triton_moe_swiglu(
 ) -> bool:
     if not (
         _HAS_TRITON
-        and fused_moe_swiglu_enabled()
-        and not torch.compiler.is_compiling()
-        and hidden_states.is_cuda
-        and top_k_index.is_cuda
-        and top_k_weights.is_cuda
-        and gate_up_proj.is_cuda
-        and down_proj.is_cuda
+        and _is_cuda_tensor(hidden_states)
+        and _is_cuda_tensor(top_k_index)
+        and _is_cuda_tensor(top_k_weights)
+        and _is_cuda_tensor(gate_up_proj)
+        and _is_cuda_tensor(down_proj)
         and hidden_states.device
         == top_k_index.device
         == top_k_weights.device
@@ -138,10 +152,48 @@ def _can_use_triton_moe_swiglu(
         and gate_up_proj.dtype == hidden_states.dtype
         and down_proj.dtype == hidden_states.dtype
         and top_k_weights.dtype in _TRITON_DTYPES
-        and math.isfinite(gate_softcap)
-        and gate_softcap > 0.0
-        and math.isfinite(up_softcap)
-        and up_softcap > 0.0
+        and 0.0 < gate_softcap < math.inf
+        and 0.0 < up_softcap < math.inf
+    )
+
+
+def _can_use_triton_moe_swiglu(
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+    gate_up_proj: torch.Tensor,
+    down_proj: torch.Tensor,
+    gate_softcap: float,
+    up_softcap: float,
+) -> bool:
+    return (
+        fused_moe_swiglu_enabled()
+        and not torch.compiler.is_compiling()
+        and _valid_triton_moe_swiglu_inputs(
+            hidden_states, top_k_index, top_k_weights, gate_up_proj, down_proj, gate_softcap, up_softcap
+        )
+    )
+
+
+def _can_use_compiled_moe_swiglu_decode(
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+    gate_up_proj: torch.Tensor,
+    down_proj: torch.Tensor,
+    gate_softcap: float,
+    up_softcap: float,
+) -> bool:
+    return (
+        torch.compiler.is_compiling()
+        and not torch.is_grad_enabled()
+        and fused_moe_swiglu_enabled()
+        and fused_moe_swiglu_compiled_enabled()
+        and _valid_triton_moe_swiglu_inputs(
+            hidden_states, top_k_index, top_k_weights, gate_up_proj, down_proj, gate_softcap, up_softcap
+        )
+        and 1 <= hidden_states.shape[0] <= _MOE_SWIGLU_MAX_DECODE_TOKENS
+        and hidden_states.dtype in _DECODE_DTYPES
     )
 
 
@@ -1027,6 +1079,41 @@ def _decode_forward(
         return out
 
 
+@torch.library.custom_op("halo_moe::inkling2_moe_swiglu_decode", mutates_args=())
+def _moe_swiglu_decode_custom(
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+    gate_up_proj: torch.Tensor,
+    down_proj: torch.Tensor,
+    gate_softcap: float,
+    up_softcap: float,
+) -> torch.Tensor:
+    return _decode_forward(
+        hidden_states,
+        top_k_index,
+        top_k_weights,
+        gate_up_proj,
+        down_proj,
+        float(gate_softcap),
+        float(up_softcap),
+    )
+
+
+@_moe_swiglu_decode_custom.register_fake
+def _moe_swiglu_decode_custom_fake(
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+    gate_up_proj: torch.Tensor,
+    down_proj: torch.Tensor,
+    gate_softcap: float,
+    up_softcap: float,
+) -> torch.Tensor:
+    del top_k_index, top_k_weights, gate_up_proj, down_proj, gate_softcap, up_softcap
+    return hidden_states.new_empty(hidden_states.shape)
+
+
 def fused_inkling2_moe_swiglu(
     hidden_states: torch.Tensor,
     top_k_index: torch.Tensor,
@@ -1040,6 +1127,22 @@ def fused_inkling2_moe_swiglu(
     """Compute Inkling-2 MoE softcapped SwiGLU FFN using fused Triton decode/prefill/training kernels on CUDA."""
     g_cap = float(gate_softcap)
     u_cap = float(up_softcap)
+    if torch.compiler.is_compiling():
+        if _can_use_compiled_moe_swiglu_decode(
+            hidden_states, top_k_index, top_k_weights, gate_up_proj, down_proj, g_cap, u_cap
+        ):
+            return _moe_swiglu_decode_custom(
+                hidden_states, top_k_index, top_k_weights, gate_up_proj, down_proj, g_cap, u_cap
+            )
+        return eager_inkling2_moe_swiglu(
+            hidden_states,
+            top_k_index,
+            top_k_weights,
+            gate_up_proj,
+            down_proj,
+            gate_softcap=g_cap,
+            up_softcap=u_cap,
+        )
     if not _can_use_triton_moe_swiglu(
         hidden_states, top_k_index, top_k_weights, gate_up_proj, down_proj, g_cap, u_cap
     ):
@@ -1054,9 +1157,9 @@ def fused_inkling2_moe_swiglu(
         )
     M = hidden_states.shape[0]
     if (
-        1 <= M <= 32
+        1 <= M <= _MOE_SWIGLU_MAX_DECODE_TOKENS
         and not torch.is_grad_enabled()
-        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and hidden_states.dtype in _DECODE_DTYPES
         and gate_up_proj.dtype == hidden_states.dtype
         and down_proj.dtype == hidden_states.dtype
     ):
