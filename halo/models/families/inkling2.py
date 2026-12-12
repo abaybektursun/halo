@@ -115,10 +115,11 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states: zero-stack Triton on CUDA, plain matmuls on CPU."""
+    """Each position's queries attend over its block states: zero-stack Triton v2 on CUDA (including
+    ``torch.compile(fullgraph=True)`` via custom_op), plain matmuls on CPU."""
     hidden_size = partial_block_states.shape[-1]
     queries = self.query.view(-1, hidden_size)
-    if partial_block_states.is_cuda and not torch.compiler.is_compiling():
+    if partial_block_states.is_cuda:
         eps = getattr(self.norm, "eps", getattr(self.norm, "variance_epsilon", 1e-6))
         norm_weight = getattr(self.norm, "weight", None)
         return fused_block_attention_residual(
@@ -365,9 +366,10 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
-    """Inkling-2-Mini's messages: zero-stack Triton on CUDA, plain matmuls on CPU."""
+    """Inkling-2-Mini's messages: zero-stack Triton v2 on CUDA (including ``torch.compile(fullgraph=True)``
+    via custom_op), plain matmuls on CPU."""
     queries = self.query[loop_layer_idx]
-    if partial_block_states.is_cuda and not torch.compiler.is_compiling():
+    if partial_block_states.is_cuda:
         eps = getattr(self.norm, "eps", getattr(self.norm, "variance_epsilon", 1e-6))
         norm_weight = getattr(self.norm, "weight", None)
         return fused_block_attention_residual(

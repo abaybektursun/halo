@@ -6,11 +6,15 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch._dynamo
 from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
+from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopMessageAttentionResidual
 
 from halo.models.families.inkling2 import (
     UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD,
     _block_attention_residual_forward,
+    _message_attention_residual_forward,
     apply_inkling2_patches,
 )
 
@@ -27,7 +31,7 @@ def _scored(forward, module, block_states, partial):
     return outputs.detach(), block_states.grad.clone(), partial.grad.clone()
 
 
-@pytest.mark.parametrize("num_queries", [1, 3])
+@pytest.mark.parametrize("num_queries", [1, 2, 3])
 @pytest.mark.parametrize("blocks", BLOCK_COUNTS)
 def test_the_patch_is_the_upstream_residual(num_queries, blocks):
     torch.manual_seed(0)
@@ -43,9 +47,48 @@ def test_the_patch_is_the_upstream_residual(num_queries, blocks):
         torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize("blocks", BLOCK_COUNTS)
+def test_block_and_message_residual_fullgraph_compile(blocks):
+    apply_inkling2_patches()
+    torch._dynamo.reset()
+    torch.manual_seed(5)
+
+    bar_cfg = SimpleNamespace(hidden_size=HIDDEN, _attn_implementation="eager")
+    bar_mod = Inkling2BlockAttentionResidual(bar_cfg, num_queries=2).eval()
+    torch.nn.init.normal_(bar_mod.query, std=1.0)
+
+    msg_cfg = Inkling2LoopTextConfig(
+        hidden_size=HIDDEN,
+        n_layers_per_attn_res_block=1,
+        loop_layer_index_start=1,
+        loop_layer_index_end=3,
+        _attn_implementation="eager",
+    )
+    msg_mod = Inkling2LoopMessageAttentionResidual(msg_cfg).eval()
+    torch.nn.init.normal_(msg_mod.query, std=1.0)
+
+    compiled_bar = torch.compile(bar_mod, fullgraph=True, dynamic=True, backend="eager")
+    compiled_msg = torch.compile(msg_mod, fullgraph=True, dynamic=True, backend="eager")
+
+    with torch.inference_mode():
+        for seq_len in (1, 5, 8, 16):
+            bs = torch.randn(1, seq_len, blocks, HIDDEN)
+            pbs = torch.randn(1, seq_len, HIDDEN)
+            want_bar = bar_mod(bs, pbs)
+            got_bar = compiled_bar(bs, pbs)
+            for g, w in zip(got_bar, want_bar, strict=True):
+                torch.testing.assert_close(g, w, rtol=1e-5, atol=1e-6)
+
+            want_msg = msg_mod(bs, pbs, 0)
+            got_msg = compiled_msg(bs, pbs, 0)
+            assert got_msg.shape == (1, seq_len, 4, HIDDEN)
+            torch.testing.assert_close(got_msg, want_msg, rtol=1e-5, atol=1e-6)
+
+
 def test_apply_installs_the_residual_patch():
     apply_inkling2_patches()
     assert Inkling2BlockAttentionResidual.forward is _block_attention_residual_forward
+    assert Inkling2LoopMessageAttentionResidual.forward is _message_attention_residual_forward
 
 
 if __name__ == "__main__":

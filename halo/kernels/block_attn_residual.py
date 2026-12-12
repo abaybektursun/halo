@@ -1,8 +1,33 @@
-"""Zero-stack Triton kernels for Inkling 2's BlockAttentionResidual and MessageAttentionResidual.
+# Copyright 2026 Halo Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Zero-stack Triton v2 kernels for Inkling 2's BlockAttentionResidual and MessageAttentionResidual.
 
 Operates directly on ``block_states [..., K, H]`` and ``partial_block_states [..., H]`` without materializing
-the ``[..., K + 1, H]`` fp32 concatenated tensor in HBM. Supports unweighted (Inkling 2's ``UnweightedRMSNorm``) and
-optional weighted RMSNorm, mixed bf16/fp32 inputs, ``K == 0`` early layers, and zero-atomic LoRA backward."""
+the ``[..., K + 1, H]`` fp32 concatenated tensor in HBM.
+
+For Inkling 2's unweighted ``UnweightedRMSNorm`` path (``norm_weight is None``), uses the promoted 0-spill
+55-reg v2 kernel suite:
+- 2-kernel Split-H register-softmax decode (``_decode_stage1_k`` + ``_decode_stage2_combine_k``) for
+  ``n <= 64`` and ``H >= 256`` (token-independent so ``M=1`` and ``M=5[0]`` are bit-exact);
+- Register-tiled forward (``_train_fwd_k``) with dynamic ``Q_PAD=next_pow2(Q)`` and ``K_PAD=next_pow2(K+1)``;
+- Zero-spill, zero-atomic 3-kernel split backward (``_train_bwd_scalars_k`` + ``_train_bwd_apply_k`` +
+  ``_dq_reduce_k``);
+- ``torch.library.custom_op`` wrappers enabling ``torch.compile(fullgraph=True)`` inference and training.
+
+Optional weighted RMSNorm (``norm_weight is not None``) remains supported via the legacy weighted Triton
+kernels and exact eager fallback."""
 
 from __future__ import annotations
 
@@ -15,13 +40,769 @@ from torch.autograd.function import once_differentiable
 
 from halo.kernels.fused_profile import fused_kernel_enabled
 
+__all__ = [
+    "fused_block_attention_residual",
+    "fused_block_attn_residual_compiled_enabled",
+    "fused_block_attn_residual_enabled",
+]
+
 # ``HALO_FUSED_BLOCK_ATTN_RESIDUAL=0`` (or ``HALO_FUSED_ALL_PROMOTED=0``) forces the eager matmul residual path.
 _FUSED_BLOCK_ATTN_RESIDUAL_ENABLED = fused_kernel_enabled("HALO_FUSED_BLOCK_ATTN_RESIDUAL", True)
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+_SPLIT_H_MAX_TOKENS = 64
+_SPLIT_H_MIN_HIDDEN = 256
+_MAX_FUSED_KP1 = 64
+_MAX_FUSED_Q_PAD = 16
 
 
 def fused_block_attn_residual_enabled() -> bool:
-    return _FUSED_BLOCK_ATTN_RESIDUAL_ENABLED
+    return fused_kernel_enabled("HALO_FUSED_BLOCK_ATTN_RESIDUAL", True)
+
+
+def fused_block_attn_residual_compiled_enabled() -> bool:
+    """Return True iff the ``torch.library.custom_op`` path is enabled under ``torch.compile`` (default-on)."""
+    if not fused_block_attn_residual_enabled():
+        return False
+    return fused_kernel_enabled("HALO_FUSED_BLOCK_ATTN_RESIDUAL_COMPILED", True)
+
+
+def _np2(x: int) -> int:
+    return max(2, 1 << (max(int(x), 1) - 1).bit_length())
+
+
+# =============================================================================
+# Promoted v2 Unweighted Kernels (0 B spill, 55 max regs, fullgraph=True)
+# =============================================================================
+
+
+@triton.jit(do_not_specialize=["n_tokens"])
+def _decode_stage1_k(
+    BS,
+    PBS,
+    QP,
+    PARTIALS,
+    n_tokens,
+    K,
+    KP1,
+    Q,
+    H,
+    HS,
+    BLOCK_H: tl.constexpr,
+    Q_PAD: tl.constexpr,
+):
+    t = tl.program_id(0).to(tl.int64)
+    hb = tl.program_id(1)
+    if t >= n_tokens:
+        return
+    ho = hb * BLOCK_H + tl.arange(0, BLOCK_H)
+    hm = ho < H
+    qo = tl.arange(0, Q_PAD)
+    qm = qo < Q
+    qv = tl.load(QP + qo[:, None] * H + ho[None, :], mask=qm[:, None] & hm[None, :], other=0.0).to(tl.float32)
+    stride_slot = (Q + 1) * KP1
+    base = (t * HS + hb) * stride_slot
+    for k in range(K):
+        s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        tl.store(PARTIALS + base + k, tl.sum(s * s, axis=0))
+        tl.store(PARTIALS + base + (1 + qo) * KP1 + k, tl.sum(qv * s[None, :], axis=1), mask=qm)
+    s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
+    tl.store(PARTIALS + base + K, tl.sum(s * s, axis=0))
+    tl.store(PARTIALS + base + (1 + qo) * KP1 + K, tl.sum(qv * s[None, :], axis=1), mask=qm)
+
+
+@triton.jit(do_not_specialize=["n_tokens"])
+def _decode_stage2_combine_k(
+    BS,
+    PBS,
+    PARTIALS,
+    OUT,
+    n_tokens,
+    K,
+    KP1,
+    Q,
+    H,
+    HS,
+    inv_h,
+    eps,
+    scale,
+    BLOCK_H: tl.constexpr,
+    HS_PAD: tl.constexpr,
+    K_PAD: tl.constexpr,
+    Q_PAD: tl.constexpr,
+    W_SAVE=None,
+    RSTD_SAVE=None,
+    SAVE_BWD: tl.constexpr = False,
+):
+    t = tl.program_id(0).to(tl.int64)
+    hb = tl.program_id(1)
+    if t >= n_tokens:
+        return
+    inv_h_f32 = tl.cast(inv_h, tl.float32)
+    eps_f32 = tl.cast(eps, tl.float32)
+    scale_f32 = tl.cast(scale, tl.float32)
+
+    hs = tl.arange(0, HS_PAD)
+    ko = tl.arange(0, K_PAD)
+    qo = tl.arange(0, Q_PAD)
+    km = ko < KP1
+    qm = qo < Q
+    m_hk = (hs[:, None] < HS) & km[None, :]
+    stride_slot = (Q + 1) * KP1
+    row_base = (t * HS + hs) * stride_slot
+
+    ss = tl.sum(tl.load(PARTIALS + row_base[:, None] + ko[None, :], mask=m_hk, other=0.0), axis=0)
+    rstd = tl.where(km, tl.rsqrt((ss * inv_h_f32 + eps_f32).to(tl.float32)), 0.0).to(tl.float32)
+    if SAVE_BWD:  # noqa: SIM102
+        if hb == 0:
+            tl.store(RSTD_SAVE + t * KP1 + ko, rstd, mask=km)
+
+    wr_all = tl.zeros([Q_PAD, K_PAD], dtype=tl.float32)
+    for q in range(Q):
+        d_q = tl.sum(
+            tl.load(PARTIALS + row_base[:, None] + (1 + q) * KP1 + ko[None, :], mask=m_hk, other=0.0),
+            axis=0,
+        )
+        lg = tl.where(km, (d_q * rstd * scale_f32).to(tl.float32), -3.0e38)
+        ex = tl.where(km, tl.exp(lg - tl.max(lg, axis=0)), 0.0)
+        wq = ex / tl.sum(ex, axis=0)
+        if SAVE_BWD:  # noqa: SIM102
+            if hb == 0:
+                tl.store(W_SAVE + (t * KP1 + ko) * Q + q, wq, mask=km)
+        wr_all = tl.where(qo[:, None] == q, (wq * rstd)[None, :], wr_all)
+
+    ho = hb * BLOCK_H + tl.arange(0, BLOCK_H)
+    hm = ho < H
+    acc = tl.zeros([Q_PAD, BLOCK_H], dtype=tl.float32)
+    for k in range(K):
+        s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        wr_k = tl.sum(tl.where((ko == k)[None, :], wr_all, 0.0), axis=1)
+        acc += wr_k[:, None] * s[None, :]
+    s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    wr_last = tl.sum(tl.where((ko == K)[None, :], wr_all, 0.0), axis=1)
+    acc += wr_last[:, None] * s[None, :]
+    tl.store(OUT + (t * Q + qo)[:, None] * H + ho[None, :], acc, mask=qm[:, None] & hm[None, :])
+
+
+@triton.jit(do_not_specialize=["n_tokens"])
+def _train_fwd_k(
+    BS,
+    PBS,
+    QP,
+    OUT,
+    W_SAVE,
+    RSTD_SAVE,
+    n_tokens,
+    K,
+    KP1,
+    Q,
+    H,
+    inv_h,
+    eps,
+    scale,
+    BLOCK_H: tl.constexpr,
+    K_PAD: tl.constexpr,
+    Q_PAD: tl.constexpr,
+    SAVE_BWD: tl.constexpr,
+):
+    t = tl.program_id(0).to(tl.int64)
+    if t >= n_tokens:
+        return
+    inv_h_f32 = tl.cast(inv_h, tl.float32)
+    eps_f32 = tl.cast(eps, tl.float32)
+    scale_f32 = tl.cast(scale, tl.float32)
+
+    ko = tl.arange(0, K_PAD)
+    qo = tl.arange(0, Q_PAD)
+    km = ko < KP1
+    qm = qo < Q
+    valid_2d = km[:, None] & qm[None, :]
+
+    sum_sq = tl.zeros([K_PAD], dtype=tl.float32)
+    dots = tl.zeros([K_PAD, Q_PAD], dtype=tl.float32)
+    for h0 in range(0, H, BLOCK_H):
+        ho = h0 + tl.arange(0, BLOCK_H)
+        hm = ho < H
+        qv = tl.load(QP + qo[:, None] * H + ho[None, :], mask=qm[:, None] & hm[None, :], other=0.0).to(tl.float32)
+        for k in range(KP1):
+            if k < K:
+                s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            else:
+                s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            ss_k = tl.sum(s * s, axis=0)
+            dot_k = tl.sum(qv * s[None, :], axis=1)
+            k_is = ko == k
+            sum_sq += tl.where(k_is, ss_k, 0.0)
+            dots += tl.where(k_is[:, None], dot_k[None, :], 0.0)
+
+    rstd = tl.where(km, tl.rsqrt((sum_sq * inv_h_f32 + eps_f32).to(tl.float32)), 0.0).to(tl.float32)
+    scores = (dots * (rstd[:, None] * scale_f32)).to(tl.float32)
+    scores_m = tl.where(valid_2d, scores, -3.0e38)
+    mx = tl.where(qm, tl.max(scores_m, axis=0), 0.0)
+    ex = tl.where(valid_2d, tl.exp(scores_m - mx[None, :]), 0.0)
+    se = tl.sum(ex, axis=0)
+    inv_se = tl.where(qm, 1.0 / tl.where(qm, se, 1.0), 0.0)
+    w = (ex * inv_se[None, :]).to(tl.float32)
+
+    if SAVE_BWD:
+        tl.store(RSTD_SAVE + t * KP1 + ko, rstd, mask=km)
+        tl.store(W_SAVE + (t * KP1 + ko[:, None]) * Q + qo[None, :], w, mask=valid_2d)
+
+    w_rstd = (w * rstd[:, None]).to(tl.float32)
+    for h0 in range(0, H, BLOCK_H):
+        ho = h0 + tl.arange(0, BLOCK_H)
+        hm = ho < H
+        acc = tl.zeros([Q_PAD, BLOCK_H], dtype=tl.float32)
+        for k in range(KP1):
+            if k < K:
+                s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+            else:
+                s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            wr_k = tl.sum(tl.where((ko == k)[:, None], w_rstd, 0.0), axis=0)
+            acc += wr_k[:, None] * s[None, :]
+        tl.store(OUT + (t * Q + qo)[:, None] * H + ho[None, :], acc, mask=qm[:, None] & hm[None, :])
+
+
+@triton.jit(do_not_specialize=["n_tokens"])
+def _train_bwd_scalars_k(
+    BS,
+    PBS,
+    QP,
+    G,
+    W_SAVE,
+    RSTD_SAVE,
+    A_OUT,
+    B_OUT,
+    E_OUT,
+    n_tokens,
+    K,
+    KP1,
+    Q,
+    H,
+    inv_h,
+    scale,
+    BLOCK_H: tl.constexpr,
+    K_PAD: tl.constexpr,
+    Q_PAD: tl.constexpr,
+):
+    t = tl.program_id(0).to(tl.int64)
+    if t >= n_tokens:
+        return
+    inv_h_f32 = tl.cast(inv_h, tl.float32)
+    scale_f32 = tl.cast(scale, tl.float32)
+
+    ko = tl.arange(0, K_PAD)
+    qo = tl.arange(0, Q_PAD)
+    km = ko < KP1
+    qm = qo < Q
+    valid_2d = km[:, None] & qm[None, :]
+
+    s_dout = tl.zeros([K_PAD, Q_PAD], dtype=tl.float32)
+    s_q = tl.zeros([K_PAD, Q_PAD], dtype=tl.float32)
+    for h0 in range(0, H, BLOCK_H):
+        ho = h0 + tl.arange(0, BLOCK_H)
+        hm = ho < H
+        m2 = qm[:, None] & hm[None, :]
+        gv = tl.load(G + (t * Q + qo)[:, None] * H + ho[None, :], mask=m2, other=0.0, eviction_policy="evict_last").to(
+            tl.float32
+        )
+        qv = tl.load(QP + qo[:, None] * H + ho[None, :], mask=m2, other=0.0).to(tl.float32)
+        for k in range(KP1):
+            if k < K:
+                s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            else:
+                s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            d_g = tl.sum(gv * s[None, :], axis=1)
+            d_q = tl.sum(qv * s[None, :], axis=1)
+            k_is = ko == k
+            s_dout += tl.where(k_is[:, None], d_g[None, :], 0.0)
+            s_q += tl.where(k_is[:, None], d_q[None, :], 0.0)
+
+    rstd = tl.load(RSTD_SAVE + t * KP1 + ko, mask=km, other=0.0)
+    w = tl.load(W_SAVE + (t * KP1 + ko[:, None]) * Q + qo[None, :], mask=valid_2d, other=0.0)
+    dw = (rstd[:, None] * s_dout).to(tl.float32)
+    dot_wdw = tl.sum(w * dw, axis=0).to(tl.float32)
+    dscore = (w * (dw - dot_wdw[None, :]) * scale_f32).to(tl.float32)
+    c = (rstd * rstd * inv_h_f32 * tl.sum(w * s_dout + dscore * s_q, axis=1)).to(tl.float32)
+
+    # Store pre-scaled coefficients: A[t, q, k] = w*rstd, B[t, q, k] = dscore*rstd, E[t, k] = -c*rstd
+    tl.store(A_OUT + (t * Q + qo[None, :]) * KP1 + ko[:, None], (w * rstd[:, None]).to(tl.float32), mask=valid_2d)
+    tl.store(B_OUT + (t * Q + qo[None, :]) * KP1 + ko[:, None], (dscore * rstd[:, None]).to(tl.float32), mask=valid_2d)
+    tl.store(E_OUT + t * KP1 + ko, (-c * rstd).to(tl.float32), mask=km)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "chunk_size"])
+def _train_bwd_apply_k(
+    BS,
+    PBS,
+    QP,
+    G,
+    A_IN,
+    B_IN,
+    E_IN,
+    DBS,
+    DPBS,
+    DQP,
+    n_tokens,
+    chunk_size,
+    K,
+    KP1,
+    Q,
+    H,
+    BLOCK_H: tl.constexpr,
+    Q_PAD: tl.constexpr,
+    NEEDS_DB: tl.constexpr,
+    NEEDS_DP: tl.constexpr,
+    NEEDS_DQ: tl.constexpr,
+):
+    cta = tl.program_id(0)
+    cta64 = cta.to(tl.int64)
+    ho = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    hm = ho < H
+    qo = tl.arange(0, Q_PAD)
+    qm = qo < Q
+    m2 = qm[:, None] & hm[None, :]
+    qv = tl.load(QP + qo[:, None] * H + ho[None, :], mask=m2, other=0.0).to(tl.float32)
+    dq = tl.zeros([Q_PAD, BLOCK_H], dtype=tl.float32)
+
+    t0 = cta * chunk_size
+    t1 = tl.minimum(t0 + chunk_size, n_tokens)
+    for ti in range(t0, t1):
+        t = tl.cast(ti, tl.int64)
+        gv = tl.load(
+            G + (t * Q + qo)[:, None] * H + ho[None, :], mask=m2, other=0.0, eviction_policy="evict_first"
+        ).to(tl.float32)
+        arow = (t * Q + qo) * KP1
+        for k in range(KP1):
+            if k < K:
+                s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+            else:
+                s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            a = tl.load(A_IN + arow + k, mask=qm, other=0.0)
+            b = tl.load(B_IN + arow + k, mask=qm, other=0.0)
+            e = tl.load(E_IN + t * KP1 + k)
+            ds = tl.sum(a[:, None] * gv + b[:, None] * qv, axis=0) + e * s
+            if k < K:
+                if NEEDS_DB:
+                    tl.store(DBS + (t * K + k) * H + ho, ds.to(DBS.dtype.element_ty), mask=hm)
+            else:
+                if NEEDS_DP:
+                    tl.store(DPBS + t * H + ho, ds.to(DPBS.dtype.element_ty), mask=hm)
+            if NEEDS_DQ:
+                dq += b[:, None] * s[None, :]
+    if NEEDS_DQ:
+        tl.store(DQP + (cta64 * Q + qo)[:, None] * H + ho[None, :], dq, mask=m2)
+
+
+@triton.jit(do_not_specialize=["n_cta"])
+def _dq_reduce_k(DQP, DQ, n_cta, Q, H, BLOCK_H: tl.constexpr):
+    q = tl.program_id(0).to(tl.int64)
+    ho = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    hm = ho < H
+    acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+    for c in range(n_cta):
+        acc += tl.load(DQP + (c * Q + q) * H + ho, mask=hm, other=0.0)
+    tl.store(DQ + q * H + ho, acc.to(DQ.dtype.element_ty), mask=hm)
+
+
+def _bar_v2_prep(
+    block_states: torch.Tensor,
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int, int]:
+    pbs = partial_block_states.detach().contiguous()
+    bs = block_states.detach().contiguous()
+    h = pbs.shape[-1]
+    k = bs.shape[-2]
+    qf = queries.detach().contiguous().view(-1, h)
+    q = qf.shape[0]
+    n = pbs.numel() // h
+    return bs, pbs, qf, n, k, q, h
+
+
+def _bar_v2_forward_impl(
+    block_states: torch.Tensor,
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+    eps: float,
+    save_bwd: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int, int, int]:
+    bs, pbs, qf, n, k, q, h = _bar_v2_prep(block_states, partial_block_states, queries)
+    kp1 = k + 1
+    out = torch.empty((*pbs.shape[:-1], q, h), device=pbs.device, dtype=torch.float32)
+    w_save = torch.empty((n, kp1, q), device=pbs.device, dtype=torch.float32) if save_bwd else pbs.new_empty(0)
+    rstd_save = torch.empty((n, kp1), device=pbs.device, dtype=torch.float32) if save_bwd else pbs.new_empty(0)
+    if n > 0 and q > 0:
+        bs_p = bs if k > 0 else pbs
+        inv_h = 1.0 / float(h)
+        scale = float(h) ** -0.5
+        q_pad = _np2(q)
+        k_pad = _np2(kp1)
+        if n <= _SPLIT_H_MAX_TOKENS and h >= _SPLIT_H_MIN_HIDDEN:
+            bh = 128
+            hs = triton.cdiv(h, bh)
+            partials = torch.empty((n, hs, (q + 1) * kp1), device=pbs.device, dtype=torch.float32)
+            _decode_stage1_k[(n, hs)](
+                bs_p,
+                pbs,
+                qf,
+                partials,
+                n,
+                k,
+                kp1,
+                q,
+                h,
+                hs,
+                BLOCK_H=bh,
+                Q_PAD=q_pad,
+                num_warps=4,
+            )
+            _decode_stage2_combine_k[(n, hs)](
+                bs_p,
+                pbs,
+                partials,
+                out,
+                n,
+                k,
+                kp1,
+                q,
+                h,
+                hs,
+                inv_h,
+                float(eps),
+                scale,
+                BLOCK_H=bh,
+                HS_PAD=_np2(hs),
+                K_PAD=k_pad,
+                Q_PAD=q_pad,
+                W_SAVE=w_save if save_bwd else partials,
+                RSTD_SAVE=rstd_save if save_bwd else partials,
+                SAVE_BWD=save_bwd,
+                num_warps=4,
+            )
+        else:
+            bh = 256 if h >= 256 else 128
+            nw = 8 if bh >= 256 else 4
+            _train_fwd_k[(n,)](
+                bs_p,
+                pbs,
+                qf,
+                out,
+                w_save if save_bwd else pbs,
+                rstd_save if save_bwd else pbs,
+                n,
+                k,
+                kp1,
+                q,
+                h,
+                inv_h,
+                float(eps),
+                scale,
+                BLOCK_H=bh,
+                K_PAD=k_pad,
+                Q_PAD=q_pad,
+                SAVE_BWD=save_bwd,
+                num_warps=nw,
+                num_stages=2,
+            )
+    return out, bs, pbs, qf, w_save, rstd_save, n, k, q, h
+
+
+def _bar_v2_backward_impl(
+    bs: torch.Tensor,
+    pbs: torch.Tensor,
+    qf: torch.Tensor,
+    w_save: torch.Tensor,
+    rstd_save: torch.Tensor,
+    grad: torch.Tensor,
+    bs_shape: tuple[int, ...],
+    pbs_shape: tuple[int, ...],
+    q_shape: tuple[int, ...],
+    n: int,
+    k: int,
+    q: int,
+    h: int,
+    need_db: bool,
+    need_dp: bool,
+    need_dq: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    need_db_nz = bool(need_db and k > 0)
+    dbs = torch.empty_like(bs) if need_db else None
+    dpbs = torch.empty_like(pbs) if need_dp else None
+    dq = torch.zeros_like(qf) if need_dq else None
+    if n > 0 and q > 0 and (need_db_nz or need_dp or need_dq):
+        kp1 = k + 1
+        q_pad = _np2(q)
+        k_pad = _np2(kp1)
+        g_flat = grad.detach().contiguous().float().view(n, q, h)
+        bs_p = bs if k > 0 else pbs
+        bh = 256 if h >= 256 else 128
+        hs = triton.cdiv(h, bh)
+        nw = 8 if bh >= 256 else 4
+        a_buf = torch.empty((n, q, kp1), device=pbs.device, dtype=torch.float32)
+        b_buf = torch.empty((n, q, kp1), device=pbs.device, dtype=torch.float32)
+        e_buf = torch.empty((n, kp1), device=pbs.device, dtype=torch.float32)
+        _train_bwd_scalars_k[(n,)](
+            bs_p,
+            pbs,
+            qf,
+            g_flat,
+            w_save,
+            rstd_save,
+            a_buf,
+            b_buf,
+            e_buf,
+            n,
+            k,
+            kp1,
+            q,
+            h,
+            1.0 / float(h),
+            float(h) ** -0.5,
+            BLOCK_H=bh,
+            K_PAD=k_pad,
+            Q_PAD=q_pad,
+            num_warps=nw,
+            num_stages=2,
+        )
+        n_cta = min(n, max(1, 2112 // max(1, hs)))
+        chunk = triton.cdiv(n, n_cta)
+        n_cta = triton.cdiv(n, chunk)
+        dqp = torch.empty((n_cta, q, h), device=pbs.device, dtype=torch.float32) if need_dq else pbs
+        _train_bwd_apply_k[(n_cta, hs)](
+            bs_p,
+            pbs,
+            qf,
+            g_flat,
+            a_buf,
+            b_buf,
+            e_buf,
+            dbs if need_db_nz else pbs,
+            dpbs if need_dp else pbs,
+            dqp,
+            n,
+            chunk,
+            k,
+            kp1,
+            q,
+            h,
+            BLOCK_H=bh,
+            Q_PAD=q_pad,
+            NEEDS_DB=need_db_nz,
+            NEEDS_DP=bool(need_dp),
+            NEEDS_DQ=bool(need_dq),
+            num_warps=4,
+            num_stages=2,
+        )
+        if need_dq:
+            _dq_reduce_k[(q, hs)](dqp, dq, n_cta, q, h, BLOCK_H=bh, num_warps=4)
+    return (
+        None if dbs is None else dbs.view(bs_shape),
+        None if dpbs is None else dpbs.view(pbs_shape),
+        None if dq is None else dq.view(q_shape),
+    )
+
+
+@torch.library.custom_op("halo_bar::fused_block_attn_res_infer", mutates_args=())
+def _bar_v2_custom_infer(
+    block_states: torch.Tensor,
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    with torch.autocast(partial_block_states.device.type, enabled=False):
+        out, *_ = _bar_v2_forward_impl(block_states, partial_block_states, queries, float(eps), save_bwd=False)
+    return out
+
+
+@_bar_v2_custom_infer.register_fake
+def _bar_v2_custom_infer_fake(
+    block_states: torch.Tensor,
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    del block_states, eps
+    h = partial_block_states.shape[-1]
+    q = queries.shape[0] if queries.ndim == 2 else queries.numel() // h
+    return partial_block_states.new_empty((*partial_block_states.shape[:-1], q, h), dtype=torch.float32)
+
+
+@torch.library.custom_op("halo_bar::fused_block_attn_res_train_fwd", mutates_args=())
+def _bar_v2_custom_train_fwd(
+    block_states: torch.Tensor,
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with torch.autocast(partial_block_states.device.type, enabled=False):
+        out, _, _, _, w_save, rstd_save, *_ = _bar_v2_forward_impl(
+            block_states, partial_block_states, queries, float(eps), save_bwd=True
+        )
+    return out, w_save, rstd_save
+
+
+@_bar_v2_custom_train_fwd.register_fake
+def _bar_v2_custom_train_fwd_fake(
+    block_states: torch.Tensor,
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    del eps
+    h = partial_block_states.shape[-1]
+    kp1 = block_states.shape[-2] + 1
+    q = queries.shape[0] if queries.ndim == 2 else queries.numel() // h
+    n = partial_block_states.numel() // h
+    out = partial_block_states.new_empty((*partial_block_states.shape[:-1], q, h), dtype=torch.float32)
+    w_save = partial_block_states.new_empty((n, kp1, q), dtype=torch.float32)
+    rstd_save = partial_block_states.new_empty((n, kp1), dtype=torch.float32)
+    return out, w_save, rstd_save
+
+
+@torch.library.custom_op("halo_bar::fused_block_attn_res_bwd", mutates_args=())
+def _bar_v2_custom_bwd(
+    block_states: torch.Tensor,
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+    w_save: torch.Tensor,
+    rstd_save: torch.Tensor,
+    grad_out: torch.Tensor,
+    need_db: bool,
+    need_dp: bool,
+    need_dq: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with torch.autocast(partial_block_states.device.type, enabled=False):
+        bs, pbs, qf, n, k, q, h = _bar_v2_prep(block_states, partial_block_states, queries)
+        dbs, dpbs, dq = _bar_v2_backward_impl(
+            bs,
+            pbs,
+            qf,
+            w_save.detach().contiguous(),
+            rstd_save.detach().contiguous(),
+            grad_out,
+            tuple(block_states.shape),
+            tuple(partial_block_states.shape),
+            tuple(queries.shape),
+            n,
+            k,
+            q,
+            h,
+            bool(need_db),
+            bool(need_dp),
+            bool(need_dq),
+        )
+    return (
+        dbs if dbs is not None else block_states.new_empty(0),
+        dpbs if dpbs is not None else partial_block_states.new_empty(0),
+        dq if dq is not None else queries.new_empty(0),
+    )
+
+
+@_bar_v2_custom_bwd.register_fake
+def _bar_v2_custom_bwd_fake(
+    block_states: torch.Tensor,
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+    w_save: torch.Tensor,
+    rstd_save: torch.Tensor,
+    grad_out: torch.Tensor,
+    need_db: bool,
+    need_dp: bool,
+    need_dq: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    del w_save, rstd_save, grad_out
+    return (
+        block_states.new_empty(block_states.shape) if need_db else block_states.new_empty(0),
+        partial_block_states.new_empty(partial_block_states.shape) if need_dp else partial_block_states.new_empty(0),
+        queries.new_empty(queries.shape) if need_dq else queries.new_empty(0),
+    )
+
+
+def _bar_v2_setup_train_context(ctx, inputs, output) -> None:
+    block_states, partial_block_states, queries, _eps = inputs
+    _out, w_save, rstd_save = output
+    ctx.save_for_backward(block_states, partial_block_states, queries, w_save, rstd_save)
+
+
+def _bar_v2_train_backward(ctx, grad_out, _grad_w, _grad_rstd):
+    bs, pbs, queries, w_save, rstd_save = ctx.saved_tensors
+    need_db, need_dp, need_dq = ctx.needs_input_grad[:3]
+    dbs, dpbs, dq = _bar_v2_custom_bwd(
+        bs,
+        pbs,
+        queries,
+        w_save,
+        rstd_save,
+        grad_out,
+        bool(need_db),
+        bool(need_dp),
+        bool(need_dq),
+    )
+    return (
+        dbs if need_db else None,
+        dpbs if need_dp else None,
+        dq if need_dq else None,
+        None,
+    )
+
+
+_bar_v2_custom_train_fwd.register_autograd(_bar_v2_train_backward, setup_context=_bar_v2_setup_train_context)
+
+
+class _FusedBlockAttnResV2(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        block_states: torch.Tensor,
+        partial_block_states: torch.Tensor,
+        queries: torch.Tensor,
+        eps: float,
+    ) -> torch.Tensor:
+        save_bwd = bool(any(ctx.needs_input_grad[:3]))
+        with torch.autocast(partial_block_states.device.type, enabled=False):
+            out, bs, pbs, qf, w_save, rstd_save, n, k, q, h = _bar_v2_forward_impl(
+                block_states, partial_block_states, queries, float(eps), save_bwd=save_bwd
+            )
+        if save_bwd:
+            ctx.save_for_backward(bs, pbs, qf, w_save, rstd_save)
+            ctx.meta = (tuple(block_states.shape), tuple(partial_block_states.shape), tuple(queries.shape), n, k, q, h)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad: torch.Tensor):
+        bs, pbs, qf, w_save, rstd_save = ctx.saved_tensors
+        bs_shape, pbs_shape, q_shape, n, k, q, h = ctx.meta
+        need_db, need_dp, need_dq = ctx.needs_input_grad[:3]
+        with torch.autocast(pbs.device.type, enabled=False):
+            dbs, dpbs, dq = _bar_v2_backward_impl(
+                bs,
+                pbs,
+                qf,
+                w_save,
+                rstd_save,
+                grad,
+                bs_shape,
+                pbs_shape,
+                q_shape,
+                n,
+                k,
+                q,
+                h,
+                need_db,
+                need_dp,
+                need_dq,
+            )
+        return dbs, dpbs, dq, None
+
+
+# =============================================================================
+# Legacy Weighted RMSNorm Kernels (``norm_weight is not None``)
+# =============================================================================
 
 
 @triton.jit
@@ -127,7 +908,6 @@ def _block_attn_res_bwd_fused_kernel(
     q_mask = q_offs < Q_NUM
     valid_2d = k_mask[:, None] & q_mask[None, :]
 
-    # Pass 1: h0 outer, k inner -> S_dout[K_PAD, Q_PAD] and S_q[K_PAD, Q_PAD] in registers.
     s_dout = tl.zeros([K_PAD, Q_PAD], dtype=tl.float32)
     s_q = tl.zeros([K_PAD, Q_PAD], dtype=tl.float32)
     for h0 in range(0, H, BLOCK_H):
@@ -156,7 +936,6 @@ def _block_attn_res_bwd_fused_kernel(
     dscore = (w * (dw - dot_wdw[None, :]) * inv_sqrt_h_f32).to(tl.float32)
     c = (rstd * rstd * inv_h * tl.sum(w * s_dout + dscore * s_q, axis=1)).to(tl.float32)
 
-    # Pass 2: h0 outer, k inner -> hoisted dout_t/q_tile/nw, single atomic per (n, h0), store db/dp.
     for h0 in range(0, H, BLOCK_H):
         offs = h0 + tl.arange(0, BLOCK_H)
         h_mask = offs < H
@@ -222,7 +1001,8 @@ def _eager_block_attention_residual(block_states, partial, queries, norm_weight,
     normed = stacked * torch.rsqrt(stacked.square().mean(dim=-1, keepdim=True) + eps)
     if norm_weight is not None:
         normed = normed * norm_weight.float()
-    weights = (normed @ queries.float().T * normed.shape[-1] ** -0.5).softmax(dim=-2)
+    q2d = queries.float().view(-1, partial.shape[-1])
+    weights = (normed @ q2d.T * normed.shape[-1] ** -0.5).softmax(dim=-2)
     return weights.transpose(-1, -2) @ normed
 
 
@@ -314,9 +1094,11 @@ def fused_block_attention_residual(
     eps: float = 1e-6,
 ) -> torch.Tensor:
     """Fused zero-stack attention over ``[block_states, partial_block_states]`` returning ``[..., Q, H]`` fp32."""
-    if partial_block_states.numel() == 0 or queries.shape[0] == 0:
+    hidden_size = partial_block_states.shape[-1]
+    n_queries = queries.shape[0] if queries.ndim == 2 else (queries.numel() // hidden_size if hidden_size > 0 else 0)
+    if partial_block_states.numel() == 0 or n_queries == 0:
         out = partial_block_states.new_zeros(
-            (*partial_block_states.shape[:-1], queries.shape[0], partial_block_states.shape[-1]),
+            (*partial_block_states.shape[:-1], n_queries, hidden_size),
             dtype=torch.float32,
         )
         if torch.is_grad_enabled():
@@ -328,22 +1110,45 @@ def fused_block_attention_residual(
             if terms:
                 out = out + sum(t.reshape(-1)[:1].sum().float() * 0.0 for t in terms)
         return out
+
     kp1 = block_states.shape[-2] + 1
-    q_pad = max(4, triton.next_power_of_2(queries.shape[0]))
+    q_pad = _np2(n_queries)
     dev = partial_block_states.device
-    can_fuse = (
-        not torch.compiler.is_compiling()
-        and fused_block_attn_residual_enabled()
-        and kp1 <= 16
-        and q_pad <= 16
+    common_ok = (
+        fused_block_attn_residual_enabled()
+        and q_pad <= _MAX_FUSED_Q_PAD
         and partial_block_states.is_cuda
         and block_states.device == dev
         and queries.device == dev
         and partial_block_states.dtype in _TRITON_DTYPES
         and block_states.dtype in _TRITON_DTYPES
         and queries.dtype in _TRITON_DTYPES
-        and (norm_weight is None or (norm_weight.device == dev and norm_weight.dtype in _TRITON_DTYPES))
     )
-    if not can_fuse:
+    if not common_ok:
         return _eager_block_attention_residual(block_states, partial_block_states, queries, norm_weight, eps)
-    return _FusedBlockAttnResidual.apply(block_states, partial_block_states, queries, norm_weight, float(eps))
+
+    if norm_weight is None and kp1 <= _MAX_FUSED_KP1:
+        needs_grad = torch.is_grad_enabled() and (
+            block_states.requires_grad or partial_block_states.requires_grad or queries.requires_grad
+        )
+        if torch.compiler.is_compiling():
+            if not fused_block_attn_residual_compiled_enabled():
+                return _eager_block_attention_residual(block_states, partial_block_states, queries, norm_weight, eps)
+            if needs_grad:
+                return _bar_v2_custom_train_fwd(block_states, partial_block_states, queries, float(eps))[0]
+            return _bar_v2_custom_infer(block_states, partial_block_states, queries, float(eps))
+        if needs_grad:
+            return _FusedBlockAttnResV2.apply(block_states, partial_block_states, queries, float(eps))
+        with torch.autocast(dev.type, enabled=False):
+            out, *_ = _bar_v2_forward_impl(block_states, partial_block_states, queries, float(eps), save_bwd=False)
+        return out
+
+    if (
+        norm_weight is not None
+        and not torch.compiler.is_compiling()
+        and kp1 <= 16
+        and norm_weight.device == dev
+        and norm_weight.dtype in _TRITON_DTYPES
+    ):
+        return _FusedBlockAttnResidual.apply(block_states, partial_block_states, queries, norm_weight, float(eps))
+    return _eager_block_attention_residual(block_states, partial_block_states, queries, norm_weight, eps)
