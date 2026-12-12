@@ -518,6 +518,48 @@ for H_q, H_kv in ((6, 2), (4, 2)):
         max_abs = float((y1[:, 0] - y5[:, 0]).abs().max().item())
         assert max_abs == 0.0, f"M=1 vs M=5[0] drift {max_abs} for H_q={H_q} rpos={rpos}"
 
+# 4b. Split-K W=256 > BLOCK_KV=64 BF16 Parity Guard (split_kv=16 for BOTH Q=1 and Q=5!):
+#     Guards against Q-dependent split_kv or eff_W causing 1-ULP BF16 reduction tree mismatch on row 0.
+W_bf16 = 256
+torch.manual_seed(5555)
+k_bf16 = (torch.randn(1, 2, W_bf16, D) * 0.5).to(torch.bfloat16)
+v_bf16 = (torch.randn(1, 2, W_bf16, D) * 0.5).to(torch.bfloat16)
+q5_bf16 = (torch.randn(1, 6, 5, D) * 0.5).to(torch.bfloat16)
+rel5_bf16 = (torch.randn(1, 6, 5, 64) * 0.25).to(torch.bfloat16)
+sinks5_bf16 = (torch.randn(1, 6, 5, 1) * 0.3).to(torch.bfloat16)
+for rpos, v1, v5 in ((62, 63, 67), (110, 111, 115), (W_bf16 - 3, W_bf16 - 4, W_bf16), (W_bf16 + 50, W_bf16 - 4, W_bf16)):
+    for use_t in (False, True):
+        qp = torch.tensor([rpos], dtype=torch.long) if use_t else rpos
+        y1 = circular_swa_decode_attn(
+            q5_bf16[:, :, :1, :], k_bf16, v_bf16, rel5_bf16[:, :, :1, :], sinks5_bf16[:, :, :1, :],
+            qp, None, scaling, valid_len=v1,
+        )
+        y5 = circular_swa_decode_attn(
+            q5_bf16, k_bf16, v_bf16, rel5_bf16, sinks5_bf16,
+            qp, None, scaling, valid_len=v5,
+        )
+        max_abs = float((y1[:, 0] - y5[:, 0]).abs().max().item())
+        assert max_abs == 0.0, f"W=256 BF16 M=1 vs M=5[0] drift {max_abs} at rpos={rpos} tensor={use_t}"
+
+# Also verify production head count (B=1, H_q=24, H_kv=8 -> n_base=8 -> split_kv=16 for Q=1 & Q=5)
+k_prod = (torch.randn(1, 8, W_bf16, D) * 0.5).to(torch.bfloat16)
+v_prod = (torch.randn(1, 8, W_bf16, D) * 0.5).to(torch.bfloat16)
+q5_prod = (torch.randn(1, 24, 5, D) * 0.5).to(torch.bfloat16)
+rel5_prod = (torch.randn(1, 24, 5, 64) * 0.25).to(torch.bfloat16)
+sinks5_prod = (torch.randn(1, 24, 5, 1) * 0.3).to(torch.bfloat16)
+for rpos, v1, v5 in ((110, 111, 115), (W_bf16 + 50, W_bf16 - 4, W_bf16)):
+    qp = torch.tensor([rpos], dtype=torch.long)
+    y1 = circular_swa_decode_attn(
+        q5_prod[:, :, :1, :], k_prod, v_prod, rel5_prod[:, :, :1, :], sinks5_prod[:, :, :1, :],
+        qp, None, scaling, valid_len=v1,
+    )
+    y5 = circular_swa_decode_attn(
+        q5_prod, k_prod, v_prod, rel5_prod, sinks5_prod,
+        qp, None, scaling, valid_len=v5,
+    )
+    max_abs = float((y1[:, 0] - y5[:, 0]).abs().max().item())
+    assert max_abs == 0.0, f"W=256 H_q=24 BF16 M=1 vs M=5[0] drift {max_abs} at rpos={rpos}"
+
 # 5. torch.compile(fullgraph=True, dynamic=True) — 0 graph breaks, 0 steady recompiles across dynamic B, ring_pos, valid_len!
 torch._dynamo.reset()
 
@@ -778,12 +820,15 @@ def test_circular_swa_sm90_ptxas_zero_spill() -> None:
         "stride_oh": "i32",
     }
 
-    # G=3 matrix: sp=1 & sp=8, rel ON/OFF, pad ON/OFF, Q=1 & Q=5, ring & linear
+    # G=3 matrix: sp=1, 4, 8, 16, rel ON/OFF, pad ON/OFF, Q=1 & Q=5, ring & linear
     g3_cases = [
         (64, 4, 1, True, True, False, True, True, False),
         (64, 4, 1, True, False, True, False, False, False),
         (64, 4, 8, True, True, False, True, True, False),
         (64, 4, 8, True, True, True, True, True, False),
+        (64, 4, 16, True, True, False, True, True, False),
+        (64, 4, 16, False, True, False, True, True, False),
+        (64, 4, 16, False, True, True, True, True, True),
         (64, 4, 4, False, True, False, True, True, False),
         (64, 4, 4, False, True, True, True, True, True),
         (128, 8, 1, True, True, False, True, True, False),

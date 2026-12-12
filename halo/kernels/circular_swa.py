@@ -253,12 +253,13 @@ def _circular_swa_gqa3_splitk_kernel(
 
     q_last = r_pos + (Q - 1)
     q_delta = (Q - 1) - q_idx
+    q_pos_i = r_pos + q_idx
     if IS_LINEAR:
         eff_W = W
     else:
         eff_W = W
-        if q_last + 1 < W:
-            eff_W = q_last + 1
+        if q_pos_i + 1 < W:
+            eff_W = q_pos_i + 1
     chunk = tl.cdiv(eff_W, SPLIT_KV)
     s_start = sp_pid * chunk
     s_end = s_start + chunk
@@ -463,12 +464,13 @@ def _circular_swa_general_splitk_kernel(
 
     q_last = r_pos + (Q - 1)
     q_delta = (Q - 1) - q_idx
+    q_pos_i = r_pos + q_idx
     if IS_LINEAR:
         eff_W = W
     else:
         eff_W = W
-        if q_last + 1 < W:
-            eff_W = q_last + 1
+        if q_pos_i + 1 < W:
+            eff_W = q_pos_i + 1
     chunk = tl.cdiv(eff_W, SPLIT_KV)
     s_start = sp_pid * chunk
     s_end = s_start + chunk
@@ -617,24 +619,25 @@ def _circular_swa_decode_attn_op(
         qpos_c = q_pos_t.reshape(1).to(dtype=torch.int64, device=q_c.device)
         r_pos_arg = 0
         v_len_arg = W if valid_len <= 0 else valid_len
-        host_eff_W = W
     else:
         qpos_c = q_c
         r_pos_arg = ring_pos
         v_len_arg = (W if is_linear else min(W, ring_pos + Q)) if valid_len <= 0 else valid_len
-        host_eff_W = W if is_linear else min(W, ring_pos + Q)
 
     use_g3 = G == 3
-    n_groups = (B * H_kv * Q) if use_g3 else (B * H_q * Q)
+    # Choose block_kv and split_kv solely from (B, H_kv/H_q, W) — NEVER Q or ring_pos —
+    # so Q=1 decode and Q=gamma+1 verify share the exact same Split-K reduction tree and
+    # stay bit-exact (max_abs == 0.0 in BF16) on row 0 across all W (including W=256..1024).
+    n_base = (B * H_kv) if use_g3 else (B * H_q)
 
-    block_kv: int = 128 if n_groups >= 64 else 64
-    if host_eff_W <= block_kv:
+    block_kv: int = 128 if n_base >= 64 else 64
+    if block_kv >= W:
         split_kv = 1
-    elif n_groups <= 8:
+    elif n_base <= 8:
         split_kv = 16
-    elif n_groups <= 16:
+    elif n_base <= 16:
         split_kv = 8
-    elif n_groups <= 48:
+    elif n_base <= 48:
         split_kv = 4
     else:
         split_kv = 1
@@ -945,6 +948,56 @@ def _build_circular_additive_mask(
     return torch.where(valid[:, None, None, :], zero, neg_inf)
 
 
+def _build_circular_verify_additive_mask(
+    layer: Any,
+    batch_size: int,
+    q_len: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    attention_mask: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """Build compile-safe 4D additive mask for ``1 < q_len < W`` circular ``StaticSlidingWindowLayer``
+    in Regime 1 (``cur >= W``) and Regime 3 (``cur + q_len <= W``); return ``None`` for Regime 2
+    so caller falls back to upstream crossing-window mask."""
+    W = int(layer.max_cache_len)
+    if not torch.compiler.is_compiling():
+        layer.cumulative_length_int = int(layer.cumulative_length.item())
+    cur_int = layer.cumulative_length_int
+    if cur_int >= W:
+        kv_len = W + q_len - 1
+        q_rel = torch.arange(q_len, device=device, dtype=torch.long) + (W - 1)
+        kv_rel = torch.arange(kv_len, device=device, dtype=torch.long)
+        dist = q_rel[:, None] - kv_rel[None, :]
+        valid = (dist >= 0) & (dist < W)
+        if attention_mask is not None and attention_mask.ndim == 2:
+            _, qpos = _get_ring_window_and_qpos(layer, device)
+            kv_abs = (qpos - (W - 1)) + kv_rel
+            mask_len = attention_mask.shape[1]
+            safe_pos = kv_abs.clamp(min=0, max=mask_len - 1)
+            pad_ok = (kv_abs >= 0).unsqueeze(0) & (kv_abs < mask_len).unsqueeze(0) & attention_mask[:, safe_pos].bool()
+            valid_4d = valid[None, None, :, :] & pad_ok[:, None, None, :]
+        else:
+            valid_4d = valid[None, None, :, :].expand(batch_size, 1, q_len, kv_len)
+    elif cur_int + q_len <= W:
+        _, qpos = _get_ring_window_and_qpos(layer, device)
+        q_abs = torch.arange(q_len, device=device, dtype=torch.long) + qpos
+        kv_abs = torch.arange(W, device=device, dtype=torch.long)
+        dist = q_abs[:, None] - kv_abs[None, :]
+        valid = (dist >= 0) & (dist < W)
+        if attention_mask is not None and attention_mask.ndim == 2:
+            mask_len = attention_mask.shape[1]
+            safe_pos = kv_abs.clamp(min=0, max=mask_len - 1)
+            pad_ok = (kv_abs < mask_len).unsqueeze(0) & attention_mask[:, safe_pos].bool()
+            valid_4d = valid[None, None, :, :] & pad_ok[:, None, None, :]
+        else:
+            valid_4d = valid[None, None, :, :].expand(batch_size, 1, q_len, W)
+    else:
+        return None
+    zero = torch.zeros((), dtype=dtype, device=device)
+    neg_inf = torch.full((), torch.finfo(dtype).min, dtype=dtype, device=device)
+    return torch.where(valid_4d, zero, neg_inf)
+
+
 def _unrotate_static_layer_to_linear(layer: Any) -> None:
     """Convert an eager circular ``StaticSlidingWindowLayer`` back to stock linear layout in-place."""
     if not getattr(layer, "_circular_layout_active", False):
@@ -1006,6 +1059,53 @@ def _circular_static_swa_update(self, key_states: torch.Tensor, value_states: to
 
     if not self.is_initialized:
         self.lazy_initialization(key_states, value_states)
+
+    # Compile-safe O(kv_length) circular path for already-active circular layers with kv_length < W
+    # (e.g. compiled Theseus verify_q with q=gamma+1 or draft_q2 with q=2):
+    # All ring indexing and length updates use ONLY the static-address tensor self.cumulative_length
+    # (zero Python-int arange/fill_ constants -> 0 graph breaks and 0 steady-state recompiles).
+    if getattr(self, "_circular_layout_active", False) and kv_length < W:
+        if not torch.compiler.is_compiling():
+            self.cumulative_length_int = int(self.cumulative_length.item())
+        current_length = self.cumulative_length_int
+        is_full = current_length >= W
+        self.cumulative_length_int = current_length + kv_length
+
+        if is_full:
+            prev_slots = torch.remainder(
+                self.cumulative_length + torch.arange(-(W - 1), 0, device=self.device, dtype=torch.long), W
+            )
+            prev_k = self.keys.index_select(2, prev_slots)
+            prev_v = self.values.index_select(2, prev_slots)
+            full_k = torch.cat((prev_k, key_states), dim=-2)
+            full_v = torch.cat((prev_v, value_states), dim=-2)
+            write_slots = torch.remainder(
+                self.cumulative_length + torch.arange(kv_length, device=self.device, dtype=torch.long), W
+            )
+            self.keys.index_copy_(2, write_slots, key_states)
+            self.values.index_copy_(2, write_slots, value_states)
+            self.cumulative_length.add_(kv_length)
+            return full_k, full_v
+
+        if current_length + kv_length <= W:
+            write_slots = self.cumulative_length + torch.arange(kv_length, device=self.device, dtype=torch.long)
+            self.keys.index_copy_(2, write_slots, key_states)
+            self.values.index_copy_(2, write_slots, value_states)
+            self.cumulative_length.add_(kv_length)
+            return self.keys, self.values
+
+        # Regime 2 (single window-crossing update: 0 < current_length < W < current_length + kv_length).
+        prev_k = self.keys[:, :, :current_length, :]
+        prev_v = self.values[:, :, :current_length, :]
+        full_k = torch.cat((prev_k, key_states), dim=-2)
+        full_v = torch.cat((prev_v, value_states), dim=-2)
+        write_slots = torch.remainder(
+            self.cumulative_length + torch.arange(kv_length, device=self.device, dtype=torch.long), W
+        )
+        self.keys.index_copy_(2, write_slots, key_states)
+        self.values.index_copy_(2, write_slots, value_states)
+        self.cumulative_length.add_(kv_length)
+        return full_k, full_v
 
     start = int(self.cumulative_length_int) if torch.compiler.is_compiling() else int(self.cumulative_length.item())
     end = start + kv_length
@@ -1073,6 +1173,12 @@ def _circular_static_get_mask_sizes(self, query_length: int) -> tuple[int, int]:
         and not getattr(self, "_disable_circular_swa", False)
     ):
         return self.max_cache_len, 0
+    if (
+        not torch.compiler.is_compiling()
+        and getattr(self, "_circular_layout_active", False)
+        and getattr(self, "is_initialized", False)
+    ):
+        self.cumulative_length_int = int(self.cumulative_length.item())
     return _ORIG_STATIC_GET_MASK_SIZES(self, query_length)
 
 
@@ -1176,12 +1282,35 @@ def _circular_dynamic_reset(self) -> None:
 def _circular_get_relative_distance(upstream):
     @functools.wraps(upstream)
     def get_relative_distance(inputs_embeds: torch.Tensor, cache, is_sliding: bool) -> torch.Tensor:
-        if is_sliding and cache is not None and inputs_embeds.shape[1] == 1:
+        q_len = inputs_embeds.shape[1]
+        if is_sliding and cache is not None and 1 <= q_len <= _MAX_FUSED_VERIFY_Q_LEN:
             layer = _find_first_sliding_layer(cache)
             if _is_circular_layer(layer):
-                W, qpos = _get_ring_window_and_qpos(layer, inputs_embeds.device)
-                slots = torch.arange(W, device=inputs_embeds.device, dtype=torch.long)
-                return torch.remainder(qpos - slots, W).unsqueeze(0)
+                if q_len == 1:
+                    W, qpos = _get_ring_window_and_qpos(layer, inputs_embeds.device)
+                    slots = torch.arange(W, device=inputs_embeds.device, dtype=torch.long)
+                    return torch.remainder(qpos - slots, W).unsqueeze(0)
+                if (
+                    hasattr(layer, "max_cache_len")
+                    and getattr(layer, "is_initialized", False)
+                    and getattr(layer, "_circular_layout_active", False)
+                    and q_len < int(layer.max_cache_len)
+                ):
+                    W = int(layer.max_cache_len)
+                    if not torch.compiler.is_compiling():
+                        layer.cumulative_length_int = int(layer.cumulative_length.item())
+                    cur_int = layer.cumulative_length_int
+                    dev = inputs_embeds.device
+                    if cur_int >= W:
+                        kv_len = W + q_len - 1
+                        q_rel = torch.arange(q_len, device=dev, dtype=torch.long) + (W - 1)
+                        kv_rel = torch.arange(kv_len, device=dev, dtype=torch.long)
+                        return q_rel[:, None] - kv_rel[None, :]
+                    if cur_int + q_len <= W:
+                        _, qpos = _get_ring_window_and_qpos(layer, dev)
+                        q_abs = torch.arange(q_len, device=dev, dtype=torch.long) + qpos
+                        kv_abs = torch.arange(W, device=dev, dtype=torch.long)
+                        return q_abs[:, None] - kv_abs[None, :]
         return upstream(inputs_embeds, cache, is_sliding)
 
     return get_relative_distance
@@ -1227,6 +1356,23 @@ def _circular_create_sliding_window_causal_mask(upstream):
                     return _build_circular_additive_mask(
                         layer, inputs_embeds.shape[0], inputs_embeds.device, inputs_embeds.dtype, attention_mask
                     )
+                if (
+                    hasattr(layer, "max_cache_len")
+                    and getattr(layer, "is_initialized", False)
+                    and getattr(layer, "_circular_layout_active", False)
+                    and (attention_mask is None or attention_mask.ndim == 2)
+                    and q_len < int(layer.max_cache_len)
+                ):
+                    verify_mask = _build_circular_verify_additive_mask(
+                        layer,
+                        inputs_embeds.shape[0],
+                        q_len,
+                        inputs_embeds.device,
+                        inputs_embeds.dtype,
+                        attention_mask,
+                    )
+                    if verify_mask is not None:
+                        return verify_mask
         return upstream(
             config=config,
             inputs_embeds=inputs_embeds,

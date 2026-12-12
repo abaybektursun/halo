@@ -32,16 +32,13 @@ import torch._dynamo
 import torch._dynamo.utils
 import torch.nn as nn
 import torch.nn.functional as F
+import transformers.masking_utils as masking_utils
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache, StaticCache
-from transformers.masking_utils import (
-    create_causal_mask,
-    create_recurrent_attention_mask,
-    create_sliding_window_causal_mask,
-)
 
+from halo.env import env_flag
 from halo.environments.tasks.kernelforge.theseus_spec_decode import (
     SpeculativeGenerationResult,
     TheseusDraftAdapter,
@@ -53,7 +50,7 @@ from halo.environments.tasks.kernelforge.theseus_spec_decode import (
     crop_inkling_cache,
     verify_draft_tokens_exact,
 )
-from halo.kernels.circular_swa import disable_circular_swa_on_cache
+from halo.kernels.circular_swa import circular_swa_compiled_enabled, disable_circular_swa_on_cache
 
 __all__ = [
     "CompiledBenchmarkStats",
@@ -66,7 +63,17 @@ __all__ = [
     "install_compile_safe_causal_conv1d_fn",
     "install_static_verify_conv_recorder",
     "reset_static_cache_preserving_addresses",
+    "theseus_circular_swa_enabled",
 ]
+
+
+def theseus_circular_swa_enabled() -> bool:
+    """Return True iff lossless ``O(k_max)`` CircularSWA ring rollback is enabled for Theseus ``StaticCache``.
+
+    Defaults to ``True`` whenever compiled CircularSWA is enabled (``HALO_FUSED_CIRCULAR_SWA=1`` and
+    ``HALO_FUSED_CIRCULAR_SWA_COMPILED=1``), with explicit opt-out via ``HALO_THESEUS_CIRCULAR_SWA=0``.
+    """
+    return circular_swa_compiled_enabled() and env_flag("HALO_THESEUS_CIRCULAR_SWA", True)
 
 
 def _configure_dynamo_cache_limits() -> None:
@@ -216,23 +223,33 @@ class StaticCacheRollbackManager:
     ``values``, ``cumulative_length``, ``conv_states[si]``, ``cumulative_length_linear``)
     so TorchDynamo graphs and CUDA graphs remain valid with ZERO recompiles across rollbacks.
 
-    Handles all 3 sliding-window regimes seamlessly:
-      - Regime 1 (``pre_int >= sw``, steady state): snapshots only the leftmost ``k_max`` SWA
-        slots into pre-allocated scratch buffers and shifts back in-place on rollback.
-      - Regime 2 (``pre_int < sw < pre_int + k_max``, single window-crossing round): snapshots
-        full SWA buffer once and reconstructs exact pre- or post-window state.
-      - Regime 3 (``pre_int + k_max <= sw``, below window, e.g. GSM8K): zero KV copies; decrements
-        ``cumulative_length`` / ``cumulative_length_int`` in-place.
+    Supports both active CircularSWA ring caches and stock linear SWA caches:
+      - CircularSWA ring mode (``_circular_layout_active == True``): uniform ``O(k_max)``
+        lossless ring snapshot/restore of ONLY the ``k_max`` slots ``(pre_int + 0 .. k_max - 1) % sw``
+        across pre-wrap, window-crossing, and post-wrap regimes (zero full-buffer copies).
+      - Stock linear mode (``HALO_THESEUS_CIRCULAR_SWA=0`` or unpatched caches): handles all
+        3 sliding-window regimes (steady-state prefix shift, crossing clone, below-window decrement).
       - Full-Attention layers: zero KV copies; decrements ``cumulative_length`` in-place.
       - Quiet-9 bypassed layers (``is_initialized == False``): skips KV, rolls back ONLY
         initialized ``conv_states`` (``post_mlp_convolution``).
     """
 
-    def __init__(self, cache: StaticCache, *, max_round_tokens: int, mode: str) -> None:
+    def __init__(
+        self,
+        cache: StaticCache,
+        *,
+        max_round_tokens: int,
+        mode: str,
+        allow_circular_swa: bool | None = None,
+    ) -> None:
         if mode not in ("draft_stepwise", "verify_ring"):
             raise ValueError(f"mode must be 'draft_stepwise' or 'verify_ring', got {mode!r}")
         self.cache = cache
-        disable_circular_swa_on_cache(cache)
+        self.allow_circular_swa = (
+            theseus_circular_swa_enabled() if allow_circular_swa is None else bool(allow_circular_swa)
+        )
+        if not self.allow_circular_swa:
+            disable_circular_swa_on_cache(cache)
         self.max_round_tokens = int(max_round_tokens)
         self.mode = mode
 
@@ -249,6 +266,7 @@ class StaticCacheRollbackManager:
         # Per-round transient metadata
         self._pre_swa_int: dict[int, int] = {}
         self._pre_swa_regime: dict[int, int] = {}
+        self._pre_swa_circular: dict[int, bool] = {}
         self._crossing_full_k: dict[int, torch.Tensor] = {}
         self._crossing_full_v: dict[int, torch.Tensor] = {}
         self._pre_cum_lin: dict[int, int] = {}
@@ -276,8 +294,9 @@ class StaticCacheRollbackManager:
                 self._swa_evict_v[li] = torch.empty(
                     (v_shape[0], v_shape[1], k_max, v_shape[3]), dtype=layer.values.dtype, device=layer.values.device
                 )
-                self._swa_scratch_k[li] = torch.empty_like(layer.keys)
-                self._swa_scratch_v[li] = torch.empty_like(layer.values)
+                if not getattr(layer, "_circular_layout_active", False):
+                    self._swa_scratch_k[li] = torch.empty_like(layer.keys)
+                    self._swa_scratch_v[li] = torch.empty_like(layer.values)
 
             if self.mode == "draft_stepwise" and hasattr(layer, "conv_states"):
                 for s in range(k_max + 1):
@@ -290,11 +309,12 @@ class StaticCacheRollbackManager:
         self._allocated = True
 
     def begin_round(self) -> None:
-        """Snapshot pre-round SWA eviction prefix (if needed) and conv state slot 0 (if draft)."""
+        """Snapshot pre-round SWA ring slots (circular) or eviction prefix (linear) and conv state slot 0 (draft)."""
         self.ensure_allocated()
         k_max = self.max_round_tokens
         self._pre_swa_int.clear()
         self._pre_swa_regime.clear()
+        self._pre_swa_circular.clear()
         self._crossing_full_k.clear()
         self._crossing_full_v.clear()
         self._pre_cum_lin.clear()
@@ -303,18 +323,39 @@ class StaticCacheRollbackManager:
         for li, layer in enumerate(self.cache.layers):
             if getattr(layer, "is_initialized", False) and getattr(layer, "is_sliding", False):
                 sw = int(layer.max_cache_len)
-                pre_int = int(layer.cumulative_length_int)
-                self._pre_swa_int[li] = pre_int
-                if pre_int >= sw:
-                    self._pre_swa_regime[li] = 1
-                    self._swa_evict_k[li].copy_(layer.keys[:, :, :k_max, :])
-                    self._swa_evict_v[li].copy_(layer.values[:, :, :k_max, :])
-                elif pre_int + k_max > sw:
-                    self._pre_swa_regime[li] = 2
-                    self._crossing_full_k[li] = layer.keys.clone()
-                    self._crossing_full_v[li] = layer.values.clone()
+                if getattr(layer, "_circular_layout_active", False):
+                    pre_int = int(layer.cumulative_length.item())
+                    layer.cumulative_length_int = pre_int
+                    self._pre_swa_int[li] = pre_int
+                    self._pre_swa_circular[li] = True
+                    # O(k_max) lossless ring snapshot of the k_max slots (pre_int + 0 .. k_max - 1) % sw
+                    # that can be overwritten during this round (uniform across pre-wrap, crossing, post-wrap).
+                    s0 = pre_int % sw
+                    evict_k = self._swa_evict_k[li]
+                    evict_v = self._swa_evict_v[li]
+                    if s0 + k_max <= sw:
+                        evict_k.copy_(layer.keys[:, :, s0 : s0 + k_max, :])
+                        evict_v.copy_(layer.values[:, :, s0 : s0 + k_max, :])
+                    else:
+                        n1 = sw - s0
+                        evict_k[:, :, :n1, :].copy_(layer.keys[:, :, s0:, :])
+                        evict_k[:, :, n1:, :].copy_(layer.keys[:, :, : k_max - n1, :])
+                        evict_v[:, :, :n1, :].copy_(layer.values[:, :, s0:, :])
+                        evict_v[:, :, n1:, :].copy_(layer.values[:, :, : k_max - n1, :])
                 else:
-                    self._pre_swa_regime[li] = 3
+                    pre_int = int(layer.cumulative_length_int)
+                    self._pre_swa_int[li] = pre_int
+                    self._pre_swa_circular[li] = False
+                    if pre_int >= sw:
+                        self._pre_swa_regime[li] = 1
+                        self._swa_evict_k[li].copy_(layer.keys[:, :, :k_max, :])
+                        self._swa_evict_v[li].copy_(layer.values[:, :, :k_max, :])
+                    elif pre_int + k_max > sw:
+                        self._pre_swa_regime[li] = 2
+                        self._crossing_full_k[li] = layer.keys.clone()
+                        self._crossing_full_v[li] = layer.values.clone()
+                    else:
+                        self._pre_swa_regime[li] = 3
 
             if self.mode == "draft_stepwise":
                 slot0 = self._draft_conv_snaps[0].get(li)
@@ -345,6 +386,10 @@ class StaticCacheRollbackManager:
             raise ValueError(f"Invalid rollback bounds: k_keep={k_k}, k_written={k_w}, max={self.max_round_tokens}")
         n_rem = k_w - k_k
         if n_rem == 0:
+            for li, is_circ in self._pre_swa_circular.items():
+                if is_circ:
+                    layer = self.cache.layers[li]
+                    layer.cumulative_length_int = int(layer.cumulative_length.item())
             return
 
         for li, layer in enumerate(self.cache.layers):
@@ -378,17 +423,43 @@ class StaticCacheRollbackManager:
                 layer.cumulative_length.sub_(n_rem)
                 continue
 
-            # Sliding Window Attention StaticSlidingWindowLayer: 3 exact regimes.
             sw = int(layer.max_cache_len)
             pre_int = self._pre_swa_int[li]
-            regime = self._pre_swa_regime[li]
             new_int = pre_int + k_k
+
+            if self._pre_swa_circular.get(li, False):
+                # CircularSWA O(n_rem) lossless ring restore: keep accepted slots [0 .. k_k - 1]
+                # untouched and restore ONLY rejected slots (pre_int + k_k .. pre_int + k_w - 1) % sw.
+                evict_k = self._swa_evict_k[li]
+                evict_v = self._swa_evict_v[li]
+                r0 = (pre_int + k_k) % sw
+                if r0 + n_rem <= sw:
+                    layer.keys[:, :, r0 : r0 + n_rem, :].copy_(evict_k[:, :, k_k:k_w, :])
+                    layer.values[:, :, r0 : r0 + n_rem, :].copy_(evict_v[:, :, k_k:k_w, :])
+                else:
+                    n1 = sw - r0
+                    layer.keys[:, :, r0:, :].copy_(evict_k[:, :, k_k : k_k + n1, :])
+                    layer.keys[:, :, : n_rem - n1, :].copy_(evict_k[:, :, k_k + n1 : k_w, :])
+                    layer.values[:, :, r0:, :].copy_(evict_v[:, :, k_k : k_k + n1, :])
+                    layer.values[:, :, : n_rem - n1, :].copy_(evict_v[:, :, k_k + n1 : k_w, :])
+                layer.cumulative_length.fill_(new_int)
+                layer.cumulative_length_int = new_int
+                continue
+
+            # Stock linear Sliding Window Attention StaticSlidingWindowLayer: 3 exact regimes.
+            regime = self._pre_swa_regime[li]
 
             if regime == 1:
                 evict_k = self._swa_evict_k[li]
                 evict_v = self._swa_evict_v[li]
-                scratch_k = self._swa_scratch_k[li]
-                scratch_v = self._swa_scratch_v[li]
+                scratch_k = self._swa_scratch_k.get(li)
+                if scratch_k is None:
+                    scratch_k = torch.empty_like(layer.keys)
+                    self._swa_scratch_k[li] = scratch_k
+                scratch_v = self._swa_scratch_v.get(li)
+                if scratch_v is None:
+                    scratch_v = torch.empty_like(layer.values)
+                    self._swa_scratch_v[li] = scratch_v
                 scratch_k[:, :, :n_rem, :].copy_(evict_k[:, :, k_k:k_w, :])
                 scratch_k[:, :, n_rem:, :].copy_(layer.keys[:, :, : sw - n_rem, :])
                 layer.keys.copy_(scratch_k)
@@ -456,9 +527,9 @@ def _build_draft_masks_and_rel_dist(
         "position_ids": position_ids,
     }
     causal_mask_mapping = {
-        "full_attention": create_causal_mask(**mask_kwargs),
-        "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
-        "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
+        "full_attention": masking_utils.create_causal_mask(**mask_kwargs),
+        "sliding_attention": masking_utils.create_sliding_window_causal_mask(**mask_kwargs),
+        "linear_attention": masking_utils.create_recurrent_attention_mask(**mask_kwargs),
     }
     relative_distance_mapping = {
         "full_attention": inkling2_loop_modeling.get_relative_distance(inputs_embeds, cache, is_sliding=False),
@@ -890,12 +961,19 @@ class CompiledTheseusSpecDecoder:
         """Return True iff the next ``q_len`` write to ``cache`` would straddle ``sliding_window`` (Regime 2)."""
         if self.cache_type != "static":
             return False
+        crossing = False
+        q_i = int(q_len)
         for layer in cache.layers:
             if getattr(layer, "is_initialized", False) and getattr(layer, "is_sliding", False):
                 sw = int(layer.max_cache_len)
-                pre_int = int(layer.cumulative_length_int)
-                return pre_int < sw and (pre_int + int(q_len)) > sw
-        return False
+                if getattr(layer, "_circular_layout_active", False):
+                    pre_int = int(layer.cumulative_length.item())
+                    layer.cumulative_length_int = pre_int
+                else:
+                    pre_int = int(layer.cumulative_length_int)
+                if pre_int < sw and (pre_int + q_i) > sw:
+                    crossing = True
+        return crossing
 
     def _is_verify_crossing_swa(self, t_cache: Cache) -> bool:
         """Return True iff the next ``q_verify`` write would straddle ``sliding_window`` (Regime 2)."""
@@ -908,26 +986,36 @@ class CompiledTheseusSpecDecoder:
         backbone = adapter.backbone
 
         if self.cache_type == "static":
+            use_circular_swa = theseus_circular_swa_enabled()
             if self._t_cache is None:
                 self._t_cache = StaticCache(config=backbone.config, max_cache_len=self.max_cache_len)
-                disable_circular_swa_on_cache(self._t_cache)
+                if not use_circular_swa:
+                    disable_circular_swa_on_cache(self._t_cache)
             else:
                 reset_static_cache_preserving_addresses(self._t_cache)
+                if not use_circular_swa:
+                    disable_circular_swa_on_cache(self._t_cache)
 
             adapter.set_mode("target")
             out_t = model(input_ids=prompt_ids, cache=self._t_cache, use_cache=True, logits_to_keep=1)
             install_static_verify_conv_recorder(self._t_cache, self.q_verify)
             if self._t_rb is None:
                 self._t_rb = StaticCacheRollbackManager(
-                    self._t_cache, max_round_tokens=self.q_verify, mode="verify_ring"
+                    self._t_cache,
+                    max_round_tokens=self.q_verify,
+                    mode="verify_ring",
+                    allow_circular_swa=use_circular_swa,
                 )
             self._t_rb.ensure_allocated()
 
             if self._d_cache is None:
                 self._d_cache = StaticCache(config=backbone.config, max_cache_len=self.max_cache_len)
-                disable_circular_swa_on_cache(self._d_cache)
+                if not use_circular_swa:
+                    disable_circular_swa_on_cache(self._d_cache)
             else:
                 reset_static_cache_preserving_addresses(self._d_cache)
+                if not use_circular_swa:
+                    disable_circular_swa_on_cache(self._d_cache)
 
             adapter.set_mode(self.draft_mode)
             _ = forward_draft_any_cache(
@@ -940,7 +1028,10 @@ class CompiledTheseusSpecDecoder:
             )
             if self._d_rb is None:
                 self._d_rb = StaticCacheRollbackManager(
-                    self._d_cache, max_round_tokens=self.gamma + 1, mode="draft_stepwise"
+                    self._d_cache,
+                    max_round_tokens=self.gamma + 1,
+                    mode="draft_stepwise",
+                    allow_circular_swa=use_circular_swa,
                 )
             self._d_rb.ensure_allocated()
             return self._t_cache, self._d_cache, out_t.logits[0, -1]
