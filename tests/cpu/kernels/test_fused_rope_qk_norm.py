@@ -101,17 +101,20 @@ def test_do_not_specialize_ast_and_triton_metadata() -> None:
                         if kw.arg == "do_not_specialize" and isinstance(kw.value, (ast.List, ast.Tuple)):
                             found[node.name] = [elt.value for elt in kw.value.elts if isinstance(elt, ast.Constant)]
 
-    assert found == {
-        "_fwd_kernel": ["N", "S", "ROWS"],
-        "_bwd_kernel": ["N", "S", "ROWS", "NB"],
+    expected = {
+        "_fwd_kernel": ["S"],
+        "_bwd_kernel": ["N", "S"],
         "_reduce_kernel": ["NB"],
     }
+    assert found == expected
     if rope_mod._HAS_TRITON:
+        assert rope_mod._fwd_kernel_autotuned.fn is rope_mod._fwd_kernel
+        assert rope_mod._bwd_kernel_autotuned.fn is rope_mod._bwd_kernel
         for kname, expected_dns in found.items():
             kern = getattr(rope_mod, kname)
             dns_params = [p.name for p in kern.params if p.do_not_specialize]
             assert dns_params == expected_dns, f"{kname} mismatch: {dns_params} vs {expected_dns}"
-            for static_name in ("D", "HALF", "BH", "HT"):
+            for static_name in ("D", "HALF", "BLOCK_HALF", "BLOCK_H", "BLOCK_D", "BLOCK_C"):
                 matches = [p for p in kern.params if p.name == static_name]
                 if matches:
                     assert matches[0].is_constexpr and not matches[0].do_not_specialize
@@ -190,12 +193,13 @@ torch.manual_seed(2026)
 cases = [
     (48, 4, 4, torch.float32, 0.0613, "2d_half"),
     (48, 6, 2, torch.bfloat16, 0.0613, "2d_half"),
-    (64, 4, 4, torch.bfloat16, None, "3d_full"),
+    (64, 4, 4, torch.float16, None, "3d_full"),
     (96, 5, 3, torch.float32, 0.125, "3d_half"),
     (96, 6, 2, torch.bfloat16, 0.125, "2d_full"),
     (128, 4, 2, torch.bfloat16, None, "3d_full"),
     (192, 4, 4, torch.float32, 0.0613, "2d_half"),
     (192, 6, 2, torch.bfloat16, 0.0613, "3d_full"),
+    (256, 4, 2, torch.float16, 0.0613, "2d_half"),
 ]
 
 for D, hq, hk, dt, scale, cs_mode in cases:
@@ -226,7 +230,7 @@ for D, hq, hk, dt, scale, cs_mode in cases:
     oq_t, ok_t = _run_triton_rope_qk_norm_scale(q_t, k_t, cos, sin, qw_t, kw_t, eps=2e-6, scale=scale)
 
     assert oq_t.dtype == dt and ok_t.dtype == dt
-    tol = 1e-4 if dt == torch.float32 else 2e-2
+    tol = 1e-4 if dt == torch.float32 else (5e-3 if dt == torch.float16 else 2e-2)
     torch.testing.assert_close(oq_t.float(), oq_r.float(), atol=tol, rtol=tol)
     torch.testing.assert_close(ok_t.float(), ok_r.float(), atol=tol, rtol=tol)
 
@@ -305,6 +309,54 @@ oq_e, ok_e = _run_triton_rope_qk_norm_scale(q_e, k_e, cos_e, sin_e, qw_e, kw_e)
 assert oq_e.shape == q_e.shape and ok_e.shape == k_e.shape
 (oq_e.sum() + ok_e.sum()).backward()
 assert torch.all(qw_e.grad == 0.0) and torch.all(kw_e.grad == 0.0)
+
+# 4. Zero-copy strided last-dim-contiguous Q/K (exact Qwen3.5 / QSA chunked Q+gate layout, ALL_CONTIG=False)
+#    plus mixed-dtype BF16 Q/K with FP32 norm weights and non-last-dim-contiguous fallback.
+from halo.kernels.fused_rope_qk_norm import _ensure_last_dim_contiguous
+
+B_s, S_s, hq_s, hk_s, D_s = 2, 5, 6, 2, 96
+q_packed_r = torch.randn(B_s, S_s, hq_s, D_s * 2, dtype=torch.bfloat16, requires_grad=True)
+q_packed_t = q_packed_r.detach().clone().requires_grad_(True)
+q_strided_r, _ = torch.chunk(q_packed_r, 2, dim=-1)
+q_strided_t, _ = torch.chunk(q_packed_t, 2, dim=-1)
+assert not q_strided_t.is_contiguous() and q_strided_t.stride(-1) == 1
+assert _ensure_last_dim_contiguous(q_strided_t) is q_strided_t
+
+k_strided_r = torch.randn(B_s, S_s, hk_s, D_s, dtype=torch.bfloat16, requires_grad=True)
+k_strided_t = k_strided_r.detach().clone().requires_grad_(True)
+qw_fp32_r = torch.randn(D_s, dtype=torch.float32, requires_grad=True)
+kw_fp32_r = torch.randn(D_s, dtype=torch.float32, requires_grad=True)
+qw_fp32_t = qw_fp32_r.detach().clone().requires_grad_(True)
+kw_fp32_t = kw_fp32_r.detach().clone().requires_grad_(True)
+ch_s = torch.randn(B_s, S_s, D_s // 2, dtype=torch.bfloat16)
+sh_s = torch.randn(B_s, S_s, D_s // 2, dtype=torch.bfloat16)
+cos_s = torch.cat([ch_s, ch_s], dim=-1)
+sin_s = torch.cat([sh_s, sh_s], dim=-1)
+
+oq_sr, ok_sr = eager_rope_qk_norm_scale(q_strided_r, k_strided_r, cos_s, sin_s, qw_fp32_r, kw_fp32_r, eps=2e-6, scale=0.0613)
+oq_st, ok_st = _run_triton_rope_qk_norm_scale(q_strided_t, k_strided_t, cos_s, sin_s, qw_fp32_t, kw_fp32_t, eps=2e-6, scale=0.0613)
+torch.testing.assert_close(oq_st.float(), oq_sr.float(), atol=2e-2, rtol=2e-2)
+torch.testing.assert_close(ok_st.float(), ok_sr.float(), atol=2e-2, rtol=2e-2)
+
+# Non-contiguous grad_oq (stride(-1) == 1) in backward as well
+gq_packed = torch.randn(B_s, S_s, hq_s, D_s * 2, dtype=torch.bfloat16)
+gq_strided = gq_packed[..., :D_s]
+gk_strided = torch.randn_like(ok_sr)
+((oq_sr * gq_strided).sum() + (ok_sr * gk_strided).sum()).backward()
+((oq_st * gq_strided).sum() + (ok_st * gk_strided).sum()).backward()
+torch.testing.assert_close(q_packed_t.grad.float(), q_packed_r.grad.float(), atol=2e-2, rtol=2e-2)
+torch.testing.assert_close(k_strided_t.grad.float(), k_strided_r.grad.float(), atol=2e-2, rtol=2e-2)
+torch.testing.assert_close(qw_fp32_t.grad.float(), qw_fp32_r.grad.float(), atol=2e-2, rtol=2e-2)
+torch.testing.assert_close(kw_fp32_t.grad.float(), kw_fp32_r.grad.float(), atol=2e-2, rtol=2e-2)
+
+# Non-last-dim-contiguous tensor (stride(-1) != 1)
+q_tlast_r = torch.randn(B_s, S_s, D_s, hq_s, dtype=torch.float32).transpose(2, 3).requires_grad_(True)
+q_tlast_t = q_tlast_r.detach().clone().requires_grad_(True)
+assert q_tlast_t.stride(-1) != 1
+oq_tr, ok_tr = eager_rope_qk_norm_scale(q_tlast_r, k_strided_r.detach().float(), cos_s.float(), sin_s.float(), qw_fp32_r.detach(), kw_fp32_r.detach())
+oq_tt, ok_tt = _run_triton_rope_qk_norm_scale(q_tlast_t, k_strided_r.detach().float(), cos_s.float(), sin_s.float(), qw_fp32_r.detach(), kw_fp32_r.detach())
+torch.testing.assert_close(oq_tt, oq_tr, atol=1e-4, rtol=1e-4)
+torch.testing.assert_close(ok_tt, ok_tr, atol=1e-4, rtol=1e-4)
 
 print("FUSED_ROPE_QK_NORM_INTERP_OK")
 """
@@ -494,6 +546,29 @@ def test_ulysses_qwen3_wiring_guards_and_parity(monkeypatch: pytest.MonkeyPatch)
     )
     torch.testing.assert_close(q_f5, q_s5, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(k_f5, k_s5, atol=1e-5, rtol=1e-5)
+
+
+def test_zero_copy_strided_and_prune_configs_contracts() -> None:
+    """Verify zero-copy strided layout helper, CPU SM fallback, and large-D autotune pruning."""
+    packed = torch.randn(2, 4, 6, 192, dtype=torch.bfloat16)
+    q_chunk, _gate = torch.chunk(packed, 2, dim=-1)
+    assert not q_chunk.is_contiguous() and q_chunk.stride(-1) == 1
+    assert rope_mod._ensure_last_dim_contiguous(q_chunk) is q_chunk
+
+    q_tlast = packed[..., :96].transpose(2, 3)
+    assert q_tlast.stride(-1) != 1
+    q_fixed = rope_mod._ensure_last_dim_contiguous(q_tlast)
+    assert q_fixed.is_contiguous() and torch.equal(q_fixed, q_tlast)
+
+    assert rope_mod._get_num_sms(torch.device("cpu")) == 1
+    assert rope_mod._use_autotuned_launch(torch.device("cpu")) is False
+
+    if rope_mod._HAS_TRITON:
+        assert len(rope_mod._prune_head_configs(rope_mod._FWD_CONFIGS, {"D": 256})) == len(rope_mod._FWD_CONFIGS)
+        pruned_512 = rope_mod._prune_head_configs(rope_mod._FWD_CONFIGS, {"D": 512})
+        assert pruned_512 and all(c.kwargs["BLOCK_H"] <= 4 for c in pruned_512)
+        pruned_1024 = rope_mod._prune_head_configs(rope_mod._BWD_CONFIGS, {"D": 1024})
+        assert pruned_1024 and all(c.kwargs["BLOCK_H"] <= 2 for c in pruned_1024)
 
 
 if __name__ == "__main__":
