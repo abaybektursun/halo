@@ -23,13 +23,18 @@ import inspect
 import os
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 import torch
+import triton
 from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
 from transformers.models.inkling2.modeling_inkling2 import Inkling2Experts
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopExperts
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
 import halo.kernels.inkling2_moe_fused_swiglu as moe_mod
 import halo.models.families.inkling2 as inkling2_mod
@@ -40,6 +45,7 @@ from halo.kernels.inkling2_moe_fused_swiglu import (
     fused_inkling2_moe_swiglu,
     fused_moe_swiglu_compiled_enabled,
     fused_moe_swiglu_enabled,
+    fused_moe_swiglu_recompute_act_enabled,
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
 
@@ -73,36 +79,47 @@ def test_env_flag_defaults_on_and_opt_out(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
     monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU", raising=False)
     monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU_COMPILED", raising=False)
+    monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU_RECOMPUTE_ACT", raising=False)
     assert fused_moe_swiglu_enabled() is True
     assert fused_moe_swiglu_compiled_enabled() is False
+    assert fused_moe_swiglu_recompute_act_enabled() is False
     assert "HALO_FUSED_MOE_SWIGLU_COMPILED" not in PROMOTED_FUSED_KERNEL_FLAGS
+    assert "HALO_FUSED_MOE_SWIGLU_RECOMPUTE_ACT" not in PROMOTED_FUSED_KERNEL_FLAGS
 
-    # Strict opt-in: HALO_FUSED_ALL_PROMOTED=1 must NOT enable HALO_FUSED_MOE_SWIGLU_COMPILED.
+    # Strict opt-in: HALO_FUSED_ALL_PROMOTED=1 must NOT enable HALO_FUSED_MOE_SWIGLU_COMPILED or RECOMPUTE_ACT.
     monkeypatch.setenv("HALO_FUSED_ALL_PROMOTED", "1")
     assert fused_moe_swiglu_enabled() is True
     assert fused_moe_swiglu_compiled_enabled() is False
+    assert fused_moe_swiglu_recompute_act_enabled() is False
 
-    # Explicit opt-in enables compiled custom_op path.
+    # Explicit opt-in enables compiled custom_op and recompute_act paths independently.
     monkeypatch.setenv("HALO_FUSED_MOE_SWIGLU_COMPILED", "1")
     assert fused_moe_swiglu_compiled_enabled() is True
+    assert fused_moe_swiglu_recompute_act_enabled() is False
+
+    monkeypatch.setenv("HALO_FUSED_MOE_SWIGLU_RECOMPUTE_ACT", "1")
+    assert fused_moe_swiglu_recompute_act_enabled() is True
 
     monkeypatch.setenv("HALO_FUSED_MOE_SWIGLU_COMPILED", "0")
     assert fused_moe_swiglu_compiled_enabled() is False
 
-    # Disabling base kernel overrides compiled opt-in.
+    # Disabling base kernel overrides both opt-ins.
     monkeypatch.setenv("HALO_FUSED_MOE_SWIGLU_COMPILED", "1")
     monkeypatch.setenv("HALO_FUSED_MOE_SWIGLU", "0")
     assert fused_moe_swiglu_enabled() is False
     assert fused_moe_swiglu_compiled_enabled() is False
+    assert fused_moe_swiglu_recompute_act_enabled() is False
 
     monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU", raising=False)
     monkeypatch.setenv("HALO_FUSED_ALL_PROMOTED", "0")
     assert fused_moe_swiglu_enabled() is False
     assert fused_moe_swiglu_compiled_enabled() is False
+    assert fused_moe_swiglu_recompute_act_enabled() is False
 
     monkeypatch.setenv("HALO_FUSED_MOE_SWIGLU", "1")
     assert fused_moe_swiglu_enabled() is True
     assert fused_moe_swiglu_compiled_enabled() is True
+    assert fused_moe_swiglu_recompute_act_enabled() is True
 
 
 def test_compile_and_shape_guards(monkeypatch: pytest.MonkeyPatch):
@@ -441,6 +458,8 @@ def test_decode_kernels_do_not_specialize_dynamic_dims():
         "_decode_gemv_gu_swiglu_k": {"S"},
         "_decode_gemv_dn_k": {"S"},
         "_unpermute_combine_k": {"M"},
+        "_swiglu_recompute_k": {"S"},
+        "_weighted_unpermute_bwd_2d_k": {"M"},
     }
     found: dict[str, set[str]] = {}
     for node in ast.walk(tree):
@@ -676,6 +695,117 @@ def test_compiled_opt_in_emits_custom_op_zero_breaks_zero_steady_recompiles(
         act_handle.remove()
 
 
+def test_sm90_ptxas_zero_spill_recompute_kernels() -> None:
+    """Offline SM90 ptxas-blackwell check: 0 B stack/spill on _swiglu_recompute_k and _weighted_unpermute_bwd_2d_k."""
+    target = GPUTarget("cuda", 90, 32)
+    ptxas_bin = Path(triton.__file__).resolve().parent / "backends" / "nvidia" / "bin" / "ptxas-blackwell"
+    assert ptxas_bin.is_file(), f"ptxas-blackwell not found at {ptxas_bin}"
+
+    specs = [
+        (
+            "_swiglu_recompute_k",
+            {
+                "gu_ptr": "*bf16",
+                "io_ptr": "*bf16",
+                "d_gu_ptr": "*bf16",
+                "act_out_ptr": "*bf16",
+                "S": "i32",
+                "gate_sc": "fp32",
+                "up_sc": "fp32",
+            },
+            {"INTER": 1152, "BI": 128, "EVEN_I": True, "IS_BWD": True, "RECOMP_ACT": True},
+            4,
+        ),
+        (
+            "_swiglu_recompute_k",
+            {
+                "gu_ptr": "*bf16",
+                "io_ptr": "*bf16",
+                "d_gu_ptr": "*bf16",
+                "act_out_ptr": "*bf16",
+                "S": "i32",
+                "gate_sc": "fp32",
+                "up_sc": "fp32",
+            },
+            {"INTER": 1152, "BI": 128, "EVEN_I": True, "IS_BWD": False, "RECOMP_ACT": False},
+            4,
+        ),
+        (
+            "_weighted_unpermute_bwd_2d_k",
+            {
+                "g_out_ptr": "*bf16",
+                "down_ptr": "*bf16",
+                "w_ptr": "*fp32",
+                "inv_ptr": "*i64",
+                "d_down_ptr": "*bf16",
+                "dw_part_ptr": "*fp32",
+                "d_w_ptr": "*fp32",
+                "M": "i32",
+            },
+            {
+                "H": 2048,
+                "K_TOP": 8,
+                "BH": 256,
+                "N_TILES_H": 8,
+                "NT_PAD": 8,
+                "EVEN_H": True,
+                "REDUCE_ONLY": False,
+            },
+            4,
+        ),
+        (
+            "_weighted_unpermute_bwd_2d_k",
+            {
+                "g_out_ptr": "*bf16",
+                "down_ptr": "*bf16",
+                "w_ptr": "*fp32",
+                "inv_ptr": "*i64",
+                "d_down_ptr": "*bf16",
+                "dw_part_ptr": "*fp32",
+                "d_w_ptr": "*fp32",
+                "M": "i32",
+            },
+            {
+                "H": 2048,
+                "K_TOP": 8,
+                "BH": 256,
+                "N_TILES_H": 8,
+                "NT_PAD": 8,
+                "EVEN_H": True,
+                "REDUCE_ONLY": True,
+            },
+            2,
+        ),
+    ]
+    for name, sig, consts, nw in specs:
+        compiled = triton.compile(
+            ASTSource(fn=getattr(moe_mod, name), signature=sig, constexprs=consts),
+            target=target,
+            options={"num_warps": nw, "num_stages": 3},
+        )
+        assert compiled.asm.get("ptx")
+        with (
+            tempfile.NamedTemporaryFile(suffix=".ptx", mode="w") as ptx_f,
+            tempfile.NamedTemporaryFile(suffix=".cubin") as cubin_f,
+        ):
+            ptx_f.write(compiled.asm["ptx"])
+            ptx_f.flush()
+            proc = subprocess.run(
+                [str(ptxas_bin), "-arch=sm_90a", "-v", ptx_f.name, "-o", cubin_f.name],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=60,
+            )
+            assert Path(cubin_f.name).stat().st_size > 0
+            assert "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" in proc.stderr, (
+                f"{name} ({consts}) spilled:\n{proc.stderr}"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Triton interpreter probe
+# ---------------------------------------------------------------------------
 _INTERP_PROBE = r"""
 import os
 import torch
@@ -795,28 +925,61 @@ finally:
     moe._is_cuda_tensor = orig_is_cuda
     os.environ.pop("HALO_FUSED_MOE_SWIGLU_COMPILED", None)
 
-# 4. Full F+B autograd path (_MoESwiGLUFn) across M in (1, 5, 8, 16, 30, 64), BF16 & FP32.
-for M in (1, 5, 8, 16, 30, 64):
-    for dtype in (torch.float32, torch.bfloat16):
-        tol = 3e-2 if dtype == torch.bfloat16 else 1e-4
-        x = torch.randn(M, H, dtype=dtype)
-        idx = torch.stack([torch.randperm(E)[:K] for _ in range(M)], dim=0)
-        wts = torch.softmax(torch.randn(M, K, dtype=torch.float32), dim=-1).to(dtype)
-        gup = torch.randn(E, 2 * I, H, dtype=dtype) * 0.1
-        dn = torch.randn(E, H, I, dtype=dtype) * 0.1
-        gout = torch.randn(M, H, dtype=dtype)
+# 4. Full F+B autograd path (_MoESwiGLUFn) across M in (1, 5, 8, 16, 30, 64), BF16 & FP32
+#    for BOTH default (RECOMPUTE_ACT=0) and opt-in VRAM saver (RECOMPUTE_ACT=1).
+for recompute_flag in ("0", "1"):
+    os.environ["HALO_FUSED_MOE_SWIGLU_RECOMPUTE_ACT"] = recompute_flag
+    for M in (1, 5, 8, 16, 30, 64):
+        for dtype in (torch.float32, torch.bfloat16):
+            tol = 3e-2 if dtype == torch.bfloat16 else 1e-4
+            x = torch.randn(M, H, dtype=dtype)
+            idx = torch.stack([torch.randperm(E)[:K] for _ in range(M)], dim=0)
+            wts = torch.softmax(torch.randn(M, K, dtype=torch.float32), dim=-1).to(dtype)
+            gup = torch.randn(E, 2 * I, H, dtype=dtype) * 0.1
+            dn = torch.randn(E, H, I, dtype=dtype) * 0.1
+            gout = torch.randn(M, H, dtype=dtype)
 
-        x_r, w_r, gu_r, dn_r = (t.clone().requires_grad_(True) for t in (x, wts, gup, dn))
-        y_r = moe.eager_inkling2_moe_swiglu(x_r, idx, w_r, gu_r, dn_r, gate_softcap=gate_cap, up_softcap=up_cap)
-        gr_r = torch.autograd.grad(y_r, (x_r, w_r, gu_r, dn_r), gout)
+            x_r, w_r, gu_r, dn_r = (t.clone().requires_grad_(True) for t in (x, wts, gup, dn))
+            y_r = moe.eager_inkling2_moe_swiglu(x_r, idx, w_r, gu_r, dn_r, gate_softcap=gate_cap, up_softcap=up_cap)
+            gr_r = torch.autograd.grad(y_r, (x_r, w_r, gu_r, dn_r), gout)
 
-        x_t, w_t, gu_t, dn_t = (t.clone().requires_grad_(True) for t in (x, wts, gup, dn))
-        y_t = moe._MoESwiGLUFn.apply(x_t, idx, w_t, gu_t, dn_t, gate_cap, up_cap)
-        gr_t = torch.autograd.grad(y_t, (x_t, w_t, gu_t, dn_t), gout)
+            x_t, w_t, gu_t, dn_t = (t.clone().requires_grad_(True) for t in (x, wts, gup, dn))
+            y_t = moe._MoESwiGLUFn.apply(x_t, idx, w_t, gu_t, dn_t, gate_cap, up_cap)
+            # Verify RECOMPUTE_ACT=1 drops `act` from ctx.saved_tensors (5 saved tensors vs 6)!
+            saved_n = len(y_t.grad_fn.saved_tensors)
+            assert saved_n == (5 if recompute_flag == "1" else 6), f"Expected saved_tensors={5 if recompute_flag == '1' else 6}, got {saved_n}"
+            gr_t = torch.autograd.grad(y_t, (x_t, w_t, gu_t, dn_t), gout)
 
-        torch.testing.assert_close(y_t.float(), y_r.float(), rtol=tol, atol=tol)
-        for gt, gr in zip(gr_t, gr_r, strict=True):
-            torch.testing.assert_close(gt.float(), gr.float(), rtol=tol, atol=tol)
+            torch.testing.assert_close(y_t.float(), y_r.float(), rtol=tol, atol=tol)
+            for gt, gr in zip(gr_t, gr_r, strict=True):
+                torch.testing.assert_close(gt.float(), gr.float(), rtol=tol, atol=tol)
+
+# 5. Partial needs_input_grad with RECOMPUTE_ACT=1 (only down_proj requires_grad -> elif need_dn branch,
+#    and only hidden_states requires_grad -> RECOMP_ACT=False branch, plus multi-tile H=300 for 2D reduce).
+os.environ["HALO_FUSED_MOE_SWIGLU_RECOMPUTE_ACT"] = "1"
+H_big, I_big = 300, 48
+x_b = torch.randn(6, H_big, dtype=torch.float32)
+idx_b = torch.stack([torch.randperm(E)[:K] for _ in range(6)], dim=0)
+wts_b = torch.softmax(torch.randn(6, K, dtype=torch.float32), dim=-1)
+gup_b = torch.randn(E, 2 * I_big, H_big, dtype=torch.float32) * 0.1
+dn_b = torch.randn(E, H_big, I_big, dtype=torch.float32) * 0.1
+gout_b = torch.randn(6, H_big, dtype=torch.float32)
+
+# 5a. Only down_proj requires_grad
+dn_r = dn_b.clone().requires_grad_(True)
+(gd_r,) = torch.autograd.grad(moe.eager_inkling2_moe_swiglu(x_b, idx_b, wts_b, gup_b, dn_r, gate_softcap=gate_cap, up_softcap=up_cap), (dn_r,), gout_b)
+dn_t = dn_b.clone().requires_grad_(True)
+(gd_t,) = torch.autograd.grad(moe._MoESwiGLUFn.apply(x_b, idx_b, wts_b, gup_b, dn_t, gate_cap, up_cap), (dn_t,), gout_b)
+torch.testing.assert_close(gd_t, gd_r, rtol=1e-4, atol=1e-4)
+
+# 5b. Only hidden_states + weights require_grad (multi-tile H=300 exercises 2D dw_part reduction!)
+x_r2, w_r2 = x_b.clone().requires_grad_(True), wts_b.clone().requires_grad_(True)
+gx_r2, gw_r2 = torch.autograd.grad(moe.eager_inkling2_moe_swiglu(x_r2, idx_b, w_r2, gup_b, dn_b, gate_softcap=gate_cap, up_softcap=up_cap), (x_r2, w_r2), gout_b)
+x_t2, w_t2 = x_b.clone().requires_grad_(True), wts_b.clone().requires_grad_(True)
+gx_t2, gw_t2 = torch.autograd.grad(moe._MoESwiGLUFn.apply(x_t2, idx_b, w_t2, gup_b, dn_b, gate_cap, up_cap), (x_t2, w_t2), gout_b)
+torch.testing.assert_close(gx_t2, gx_r2, rtol=1e-4, atol=1e-4)
+torch.testing.assert_close(gw_t2, gw_r2, rtol=1e-4, atol=1e-4)
+os.environ.pop("HALO_FUSED_MOE_SWIGLU_RECOMPUTE_ACT", None)
 
 print("INKLING2_MOE_SWIGLU_INTERP_OK")
 """

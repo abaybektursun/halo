@@ -14,7 +14,9 @@
 
 """Fused zero-spill Triton Inkling-2 MoE softcapped SwiGLU + grouped/gather GEMM kernel (full F+B),
 default-on via ``HALO_FUSED_MOE_SWIGLU`` (set ``=0`` or ``HALO_FUSED_ALL_PROMOTED=0`` to opt out),
-plus opt-in ``HALO_FUSED_MOE_SWIGLU_COMPILED=1`` for ``torch.compile(fullgraph=True)`` decode."""
+plus opt-in ``HALO_FUSED_MOE_SWIGLU_COMPILED=1`` for ``torch.compile(fullgraph=True)`` decode and
+opt-in ``HALO_FUSED_MOE_SWIGLU_RECOMPUTE_ACT=1`` to drop ``act`` from ``ctx.save_for_backward`` and
+recompute it inside backward with 2D-tiled weighted unpermute backward."""
 
 from __future__ import annotations
 
@@ -43,6 +45,7 @@ __all__ = [
     "fused_inkling2_moe_swiglu",
     "fused_moe_swiglu_compiled_enabled",
     "fused_moe_swiglu_enabled",
+    "fused_moe_swiglu_recompute_act_enabled",
 ]
 
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
@@ -62,6 +65,13 @@ def fused_moe_swiglu_compiled_enabled() -> bool:
     if not fused_moe_swiglu_enabled():
         return False
     return env_flag("HALO_FUSED_MOE_SWIGLU_COMPILED", False)
+
+
+def fused_moe_swiglu_recompute_act_enabled() -> bool:
+    """Return whether the opt-in activation-recompute MoE SwiGLU backward (saving ``act`` VRAM) is enabled."""
+    if not fused_moe_swiglu_enabled():
+        return False
+    return env_flag("HALO_FUSED_MOE_SWIGLU_RECOMPUTE_ACT", False)
 
 
 def _is_cuda_tensor(tensor: torch.Tensor) -> bool:
@@ -584,6 +594,142 @@ if _HAS_TRITON:
         tl.store(out_ptr + m * H + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
 
     # -------------------------------------------------------------------------
+    # Opt-in v3 VRAM-saver backward kernels (HALO_FUSED_MOE_SWIGLU_RECOMPUTE_ACT=1)
+    # -------------------------------------------------------------------------
+    @triton.jit(do_not_specialize=["S"])
+    def _swiglu_recompute_k(
+        gu_ptr,
+        io_ptr,
+        d_gu_ptr,
+        act_out_ptr,
+        S,
+        INTER: tl.constexpr,
+        gate_sc,
+        up_sc,
+        BI: tl.constexpr,
+        EVEN_I: tl.constexpr,
+        IS_BWD: tl.constexpr,
+        RECOMP_ACT: tl.constexpr,
+    ):
+        p = tl.program_id(0).to(tl.int64)
+        if p >= S:
+            return
+        bi_id = tl.program_id(1)
+        oi = bi_id * BI + tl.arange(0, BI)
+        mi = oi < INTER
+        gu_base = gu_ptr + p * (2 * INTER)
+        if EVEN_I:
+            g_raw = tl.load(gu_base + oi, eviction_policy="evict_first").to(tl.float32)
+            u_raw = tl.load(gu_base + oi + INTER, eviction_policy="evict_first").to(tl.float32)
+        else:
+            g_raw = tl.load(gu_base + oi, mask=mi, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            u_raw = tl.load(gu_base + oi + INTER, mask=mi, other=0.0, eviction_policy="evict_first").to(tl.float32)
+
+        tg = 2.0 * tl.sigmoid(2.0 * (g_raw / gate_sc)) - 1.0
+        tu = 2.0 * tl.sigmoid(2.0 * (u_raw / up_sc)) - 1.0
+        sg = tl.sigmoid(g_raw)
+        act_g = tg * gate_sc
+        act_u = tu * up_sc
+        io_base = io_ptr + p * INTER
+        if IS_BWD:
+            if EVEN_I:
+                d_act = tl.load(io_base + oi, eviction_policy="evict_first").to(tl.float32)
+            else:
+                d_act = tl.load(io_base + oi, mask=mi, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            d_g = d_act * ((1.0 - tg * tg) * sg + act_g * sg * (1.0 - sg)) * act_u
+            d_u = d_act * (act_g * sg) * (1.0 - tu * tu)
+            d_gu_base = d_gu_ptr + p * (2 * INTER)
+            if EVEN_I:
+                tl.store(d_gu_base + oi, d_g.to(d_gu_ptr.dtype.element_ty), eviction_policy="evict_first")
+                tl.store(d_gu_base + oi + INTER, d_u.to(d_gu_ptr.dtype.element_ty), eviction_policy="evict_first")
+            else:
+                tl.store(d_gu_base + oi, d_g.to(d_gu_ptr.dtype.element_ty), mask=mi, eviction_policy="evict_first")
+                tl.store(
+                    d_gu_base + oi + INTER, d_u.to(d_gu_ptr.dtype.element_ty), mask=mi, eviction_policy="evict_first"
+                )
+            if RECOMP_ACT:
+                act_val = act_g * sg * act_u
+                act_out_base = act_out_ptr + p * INTER
+                if EVEN_I:
+                    tl.store(
+                        act_out_base + oi, act_val.to(act_out_ptr.dtype.element_ty), eviction_policy="evict_first"
+                    )
+                else:
+                    tl.store(
+                        act_out_base + oi,
+                        act_val.to(act_out_ptr.dtype.element_ty),
+                        mask=mi,
+                        eviction_policy="evict_first",
+                    )
+        else:
+            act_val = act_g * sg * act_u
+            if EVEN_I:
+                tl.store(io_base + oi, act_val.to(io_ptr.dtype.element_ty), eviction_policy="evict_first")
+            else:
+                tl.store(io_base + oi, act_val.to(io_ptr.dtype.element_ty), mask=mi, eviction_policy="evict_first")
+
+    @triton.jit(do_not_specialize=["M"])
+    def _weighted_unpermute_bwd_2d_k(
+        g_out_ptr,
+        down_ptr,
+        w_ptr,
+        inv_ptr,
+        d_down_ptr,
+        dw_part_ptr,
+        d_w_ptr,
+        M,
+        H: tl.constexpr,
+        K_TOP: tl.constexpr,
+        BH: tl.constexpr,
+        N_TILES_H: tl.constexpr,
+        NT_PAD: tl.constexpr,
+        EVEN_H: tl.constexpr,
+        REDUCE_ONLY: tl.constexpr,
+    ):
+        if REDUCE_ONLY:
+            s = tl.program_id(0).to(tl.int64)
+            if s >= M:
+                return
+            ot = tl.arange(0, NT_PAD)
+            mt = ot < N_TILES_H
+            vals = tl.load(dw_part_ptr + s * N_TILES_H + ot, mask=mt, other=0.0)
+            tl.store(d_w_ptr + s, tl.sum(vals, axis=0))
+            return
+        m = tl.program_id(0).to(tl.int64)
+        if m >= M:
+            return
+        bh_id = tl.program_id(1)
+        oh = bh_id * BH + tl.arange(0, BH)
+        mh = oh < H
+        g_base = g_out_ptr + m * H
+        if EVEN_H:
+            go = tl.load(g_base + oh, eviction_policy="evict_last").to(tl.float32)
+        else:
+            go = tl.load(g_base + oh, mask=mh, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        for k in range(K_TOP):
+            flat = m * K_TOP + k
+            slot = tl.load(inv_ptr + flat).to(tl.int64)
+            wt = tl.load(w_ptr + flat).to(tl.float32)
+            dn_base = down_ptr + slot * H
+            if EVEN_H:
+                dn = tl.load(dn_base + oh, eviction_policy="evict_first").to(tl.float32)
+                tl.store(
+                    d_down_ptr + slot * H + oh,
+                    (go * wt).to(d_down_ptr.dtype.element_ty),
+                    eviction_policy="evict_first",
+                )
+            else:
+                dn = tl.load(dn_base + oh, mask=mh, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                tl.store(
+                    d_down_ptr + slot * H + oh,
+                    (go * wt).to(d_down_ptr.dtype.element_ty),
+                    mask=mh,
+                    eviction_policy="evict_first",
+                )
+            partial_dw = tl.sum(go * dn, axis=0)
+            tl.store(dw_part_ptr + flat * N_TILES_H + bh_id, partial_dw)
+
+    # -------------------------------------------------------------------------
     # Triton grouped GEMM kernels (used when F.grouped_mm does not apply)
     # -------------------------------------------------------------------------
     @triton.jit
@@ -839,7 +985,12 @@ class _MoESwiGLUFn(torch.autograd.Function):
             )
 
         if any(ctx.needs_input_grad[:5]):
-            ctx.save_for_backward(x_sorted, gu, act, down, gate_up_proj, down_proj)
+            recompute_act = fused_moe_swiglu_recompute_act_enabled()
+            if recompute_act:
+                ctx.save_for_backward(x_sorted, gu, down, gate_up_proj, down_proj)
+            else:
+                ctx.save_for_backward(x_sorted, gu, act, down, gate_up_proj, down_proj)
+            ctx.recompute_act = recompute_act
             ctx.order = order
             ctx.inv = inv
             ctx.offs = offs
@@ -861,7 +1012,12 @@ class _MoESwiGLUFn(torch.autograd.Function):
         if not (need_x or need_w or need_gup or need_dn):
             return None, None, None, None, None, None, None
 
-        x_sorted, gu, act, down, gate_up_proj, down_proj = ctx.saved_tensors
+        recompute_act = bool(getattr(ctx, "recompute_act", False))
+        if recompute_act:
+            x_sorted, gu, down, gate_up_proj, down_proj = ctx.saved_tensors
+            act = None
+        else:
+            x_sorted, gu, act, down, gate_up_proj, down_proj = ctx.saved_tensors
         M, H, K, E, INTER = ctx.dims
         S = M * K
         gate_cap, up_cap = ctx.caps
@@ -879,12 +1035,139 @@ class _MoESwiGLUFn(torch.autograd.Function):
 
             d_down = torch.empty((S, H), device=dev, dtype=mid_dtype)
             d_w = torch.empty((S,), device=dev, dtype=torch.float32)
+
+            if recompute_act:
+                bh_2d = 256 if H % 256 == 0 else min(256, max(16, triton.next_power_of_2(H)))
+                bi_v3 = 128 if INTER % 128 == 0 else min(128, max(16, triton.next_power_of_2(INTER)))
+                n_tiles_h = triton.cdiv(H, bh_2d)
+                nt_pad = max(8, triton.next_power_of_2(n_tiles_h))
+                dw_part = torch.empty((S, n_tiles_h), device=dev, dtype=torch.float32)
+                _weighted_unpermute_bwd_2d_k[(M, n_tiles_h)](
+                    g_out_c,
+                    down,
+                    ctx.flat_w,
+                    ctx.inv,
+                    d_down,
+                    dw_part,
+                    d_w,
+                    M,
+                    H,
+                    K,
+                    BH=bh_2d,
+                    N_TILES_H=n_tiles_h,
+                    NT_PAD=nt_pad,
+                    EVEN_H=(H % bh_2d == 0),
+                    REDUCE_ONLY=False,
+                    num_warps=4,
+                )
+                _weighted_unpermute_bwd_2d_k[(S,)](
+                    g_out_c,
+                    down,
+                    ctx.flat_w,
+                    ctx.inv,
+                    d_down,
+                    dw_part,
+                    d_w,
+                    S,
+                    H,
+                    K,
+                    BH=bh_2d,
+                    N_TILES_H=n_tiles_h,
+                    NT_PAD=nt_pad,
+                    EVEN_H=(H % bh_2d == 0),
+                    REDUCE_ONLY=True,
+                    num_warps=2,
+                )
+
+                d_dn = None
+                d_gup = None
+                d_hidden = None
+
+                if need_x or need_gup:
+                    if use_gmm:
+                        d_act = F.grouped_mm(d_down, dn, offs=offs).contiguous()
+                    else:
+                        assert tiles is not None
+                        d_act = _triton_grouped_mm(d_down, dn, tiles, INTER, H, H * INTER, INTER, 1, dtype)
+
+                    act_tmp = torch.empty((S, INTER), device=dev, dtype=dtype) if need_dn else d_act
+                    d_gu = torch.empty((S, 2 * INTER), device=dev, dtype=mid_dtype)
+                    _swiglu_recompute_k[(S, triton.cdiv(INTER, bi_v3))](
+                        gu,
+                        d_act,
+                        d_gu,
+                        act_tmp,
+                        S,
+                        INTER,
+                        gate_cap,
+                        up_cap,
+                        BI=bi_v3,
+                        EVEN_I=(INTER % bi_v3 == 0),
+                        IS_BWD=True,
+                        RECOMP_ACT=bool(need_dn),
+                        num_warps=4,
+                    )
+
+                    if need_dn:
+                        if use_gmm:
+                            d_dn = F.grouped_mm(d_down.t(), act_tmp, offs=offs)
+                        else:
+                            d_dn = _triton_grouped_outer(
+                                d_down, act_tmp, ctx.starts32, ctx.ends32, E, H, INTER, dn.dtype
+                            )
+                        del act_tmp
+
+                    if need_gup:
+                        if use_gmm:
+                            d_gup = F.grouped_mm(d_gu.t(), x_sorted, offs=offs)
+                        else:
+                            d_gup = _triton_grouped_outer(
+                                d_gu, x_sorted, ctx.starts32, ctx.ends32, E, 2 * INTER, H, gup.dtype
+                            )
+
+                    if need_x:
+                        if use_gmm:
+                            d_xs = F.grouped_mm(d_gu, gup, offs=offs).contiguous()
+                        else:
+                            assert tiles is not None
+                            d_xs = _triton_grouped_mm(d_gu, gup, tiles, H, 2 * INTER, 2 * INTER * H, H, 1, dtype)
+                        d_hidden = torch.empty((M, H), device=dev, dtype=dtype)
+                        _scatter_tokens_bwd_kernel[(M, triton.cdiv(H, BH))](
+                            d_xs, ctx.inv, d_hidden, H, K, BLOCK_H=BH, num_warps=4
+                        )
+                elif need_dn:
+                    act_tmp = torch.empty((S, INTER), device=dev, dtype=dtype)
+                    _swiglu_recompute_k[(S, triton.cdiv(INTER, bi_v3))](
+                        gu,
+                        act_tmp,
+                        act_tmp,
+                        act_tmp,
+                        S,
+                        INTER,
+                        gate_cap,
+                        up_cap,
+                        BI=bi_v3,
+                        EVEN_I=(INTER % bi_v3 == 0),
+                        IS_BWD=False,
+                        RECOMP_ACT=False,
+                        num_warps=4,
+                    )
+                    if use_gmm:
+                        d_dn = F.grouped_mm(d_down.t(), act_tmp, offs=offs)
+                    else:
+                        d_dn = _triton_grouped_outer(d_down, act_tmp, ctx.starts32, ctx.ends32, E, H, INTER, dn.dtype)
+                    del act_tmp
+
+                d_wts = d_w.view(M, K).to(ctx.top_k_weights_dtype) if need_w else None
+                return d_hidden, None, d_wts, d_gup, d_dn, None, None
+
             _weighted_unpermute_bwd_kernel[(S,)](
                 g_out_c, down, ctx.flat_w, ctx.order, d_down, d_w, H, K, BLOCK_H=BH, num_warps=4
             )
 
             d_dn = None
             if need_dn:
+                assert act is not None
                 if use_gmm:
                     d_dn = F.grouped_mm(d_down.t(), act, offs=offs)
                 else:

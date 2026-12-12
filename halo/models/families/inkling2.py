@@ -14,10 +14,20 @@ import transformers.masking_utils as masking_utils
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+import halo.kernels.inkling2_gated_out_proj as _gated_out_proj_mod
+import halo.kernels.inkling2_l2clip_norms as _l2clip_norms_mod
 import halo.kernels.inkling2_moe_fused_swiglu as _moe_swiglu_mod
 from halo.kernels.block_attn_residual import fused_block_attention_residual
 from halo.kernels.circular_swa import install_circular_swa_patches, wrap_circular_sliding_attention_forward
 from halo.kernels.fused_glu import SoftcappedSwiGLUCombine, fused_glu_enabled
+from halo.kernels.inkling2_gated_out_proj import fused_gated_out_proj_act, fused_gated_out_proj_enabled
+from halo.kernels.inkling2_l2clip_norms import (
+    fused_inkling2_rmsnorm,
+    fused_l2clip,
+    fused_l2clip_norms_enabled,
+    fused_log_scaled_l2clip,
+    fused_scaled_l2clip,
+)
 from halo.kernels.inkling2_moe_fused_swiglu import (
     _MOE_SWIGLU_MAX_DECODE_TOKENS,
     fused_inkling2_moe_swiglu,
@@ -299,6 +309,173 @@ def _unweighted_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Ten
     """Fused ATen RMSNorm for Inkling 2's weightless ``UnweightedRMSNorm`` (``v_norm`` in every attention layer)."""
     eps = getattr(self, "eps", getattr(self, "variance_epsilon", 1e-6))
     return F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, eps)
+
+
+def _gated_output_projection_forward(upstream):
+    """Fused zero-spill Triton gated output projection activation on CUDA (``HALO_FUSED_GATED_OUT_PROJ=1``)
+    for eager decode and SDPO training; bypassed under ``torch.compile`` (``K11``) so TorchInductor keeps
+    vertical fusion with zero custom-op boundaries. Calls ``self.gate_proj`` and ``self.linear`` directly so
+    FSDP2, PEFT LoRA, and module hooks are preserved."""
+
+    @functools.wraps(upstream)
+    def forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            not torch.compiler.is_compiling()
+            and fused_gated_out_proj_enabled()
+            and _gated_out_proj_mod._is_cuda_tensor(attn_output)
+            and type(attn_output) is torch.Tensor
+            and attn_output.dtype in _TRITON_DTYPES
+            and attn_output.numel() > 0
+        ):
+            gate_logits = self.gate_proj(hidden_states)
+            if (
+                _gated_out_proj_mod._is_cuda_tensor(gate_logits)
+                and type(gate_logits) is torch.Tensor
+                and gate_logits.device == attn_output.device
+                and gate_logits.shape == attn_output.shape
+                and gate_logits.dtype in _TRITON_DTYPES
+            ):
+                attn_output = fused_gated_out_proj_act(attn_output, gate_logits)
+            else:
+                gate = torch.sigmoid(gate_logits.float())
+                attn_output = (attn_output.float() * gate).to(attn_output.dtype)
+            return self.linear(attn_output)
+        return upstream(self, attn_output, hidden_states)
+
+    return forward
+
+
+def _l2_clip_forward(upstream):
+    """Fused zero-spill Triton ``L2Clip`` on CUDA (``HALO_FUSED_L2CLIP_NORMS=1``); bypassed under
+    ``torch.compile`` (``K11``) and CPU."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            not torch.compiler.is_compiling()
+            and fused_l2clip_norms_enabled()
+            and _l2clip_norms_mod._is_cuda_tensor(hidden_states)
+            and type(hidden_states) is torch.Tensor
+            and hidden_states.ndim >= 2
+            and hidden_states.numel() > 0
+            and hidden_states.dtype in _TRITON_DTYPES
+            and _is_positive_number(self.threshold)
+        ):
+            return fused_l2clip(hidden_states, float(self.threshold), eps=1e-6)
+        return upstream(self, hidden_states)
+
+    return forward
+
+
+def _scaled_l2_clip_forward(upstream):
+    """Fused zero-spill Triton ``ScaledL2Clip`` on CUDA (``HALO_FUSED_L2CLIP_NORMS=1``); bypassed under
+    ``torch.compile`` (``K11``), FSDP2/DTensor, or CPU."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None) -> torch.Tensor:
+        if (
+            not torch.compiler.is_compiling()
+            and fused_l2clip_norms_enabled()
+            and _l2clip_norms_mod._is_cuda_tensor(hidden_states)
+            and type(hidden_states) is torch.Tensor
+            and hidden_states.ndim >= 3
+            and hidden_states.numel() > 0
+            and hidden_states.dtype in _TRITON_DTYPES
+            and not hasattr(self, "_fsdp_state")
+            and not type(self).__name__.startswith("FSDP")
+            and isinstance(self.scale, torch.Tensor)
+            and _l2clip_norms_mod._is_cuda_tensor(self.scale)
+            and type(self.scale.data) is torch.Tensor
+            and self.scale.device == hidden_states.device
+            and self.scale.dtype in _TRITON_DTYPES
+            and tuple(self.scale.shape) == tuple(hidden_states.shape[-2:])
+            and _is_positive_number(self.threshold)
+        ):
+            return fused_scaled_l2clip(hidden_states, self.scale, float(self.threshold), eps=1e-6)
+        return upstream(self, hidden_states, position_ids)
+
+    return forward
+
+
+def _log_scaled_l2_clip_forward(upstream):
+    """Fused zero-spill Triton ``LogScaledL2Clip`` on CUDA (``HALO_FUSED_L2CLIP_NORMS=1``); bypassed under
+    ``torch.compile`` (``K11``), FSDP2/DTensor, hooked submodules, or CPU."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        if (
+            not torch.compiler.is_compiling()
+            and fused_l2clip_norms_enabled()
+            and _l2clip_norms_mod._is_cuda_tensor(hidden_states)
+            and _l2clip_norms_mod._is_cuda_tensor(position_ids)
+            and type(hidden_states) is torch.Tensor
+            and type(position_ids) is torch.Tensor
+            and hidden_states.ndim >= 3
+            and hidden_states.numel() > 0
+            and hidden_states.dtype in _TRITON_DTYPES
+            and position_ids.device == hidden_states.device
+            and not hasattr(self, "_fsdp_state")
+            and not type(self).__name__.startswith("FSDP")
+            and isinstance(self.scale, torch.Tensor)
+            and _l2clip_norms_mod._is_cuda_tensor(self.scale)
+            and type(self.scale.data) is torch.Tensor
+            and self.scale.device == hidden_states.device
+            and self.scale.dtype in _TRITON_DTYPES
+            and tuple(self.scale.shape) == tuple(hidden_states.shape[-2:])
+            and not self.l2_clip._forward_hooks
+            and not self.l2_clip._forward_pre_hooks
+            and not self.l2_clip._backward_hooks
+            and not getattr(self.l2_clip, "_backward_pre_hooks", None)
+            and not self.log_scale._forward_hooks
+            and not self.log_scale._forward_pre_hooks
+            and not self.log_scale._backward_hooks
+            and not getattr(self.log_scale, "_backward_pre_hooks", None)
+            and _is_positive_number(self.l2_clip.threshold)
+            and _is_positive_number(self.log_scale.log_scaling_n_floor)
+        ):
+            return fused_log_scaled_l2clip(
+                hidden_states,
+                self.scale,
+                position_ids,
+                float(self.l2_clip.threshold),
+                float(self.log_scale.log_scaling_alpha),
+                float(self.log_scale.log_scaling_n_floor),
+                eps=1e-6,
+            )
+        return upstream(self, hidden_states, position_ids)
+
+    return forward
+
+
+def _rms_norm_forward(upstream):
+    """Fused zero-spill Triton ``RMSNorm`` on CUDA (``HALO_FUSED_L2CLIP_NORMS=1``) with Gemma fp32 weight
+    multiply; bypassed under ``torch.compile`` (``K11``), FSDP2/DTensor, or CPU."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            not torch.compiler.is_compiling()
+            and fused_l2clip_norms_enabled()
+            and _l2clip_norms_mod._is_cuda_tensor(hidden_states)
+            and type(hidden_states) is torch.Tensor
+            and hidden_states.ndim >= 2
+            and hidden_states.numel() > 0
+            and hidden_states.dtype in _TRITON_DTYPES
+            and not hasattr(self, "_fsdp_state")
+            and not type(self).__name__.startswith("FSDP")
+            and isinstance(self.weight, torch.Tensor)
+            and _l2clip_norms_mod._is_cuda_tensor(self.weight)
+            and type(self.weight.data) is torch.Tensor
+            and self.weight.device == hidden_states.device
+            and self.weight.dtype in _TRITON_DTYPES
+            and self.weight.ndim == 1
+            and self.weight.shape[0] == hidden_states.shape[-1]
+        ):
+            eps = float(getattr(self, "variance_epsilon", getattr(self, "eps", 1e-6)))
+            return fused_inkling2_rmsnorm(hidden_states, self.weight, eps=eps)
+        return upstream(self, hidden_states)
+
+    return forward
 
 
 def _is_plain_unhooked_linear(module: nn.Module) -> bool:
@@ -1034,12 +1211,47 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "hidden_states"),
         "_unweighted_rms_norm_forward",
     )
+    gated_out_proj_cls = cls("GatedOutputProjection")
+    verify_upstream_parameters(
+        gated_out_proj_cls.forward,
+        ("self", "attn_output", "hidden_states"),
+        "_gated_output_projection_forward",
+    )
+    l2_clip_cls = cls("L2Clip")
+    verify_upstream_parameters(
+        l2_clip_cls.forward,
+        ("self", "hidden_states"),
+        "_l2_clip_forward",
+    )
+    scaled_l2_clip_cls = cls("ScaledL2Clip")
+    verify_upstream_parameters(
+        scaled_l2_clip_cls.forward,
+        ("self", "hidden_states", "position_ids"),
+        "_scaled_l2_clip_forward",
+    )
+    log_scaled_l2_clip_cls = cls("LogScaledL2Clip")
+    verify_upstream_parameters(
+        log_scaled_l2_clip_cls.forward,
+        ("self", "hidden_states", "position_ids"),
+        "_log_scaled_l2_clip_forward",
+    )
+    rms_norm_cls = cls("RMSNorm")
+    verify_upstream_parameters(
+        rms_norm_cls.forward,
+        ("self", "hidden_states"),
+        "_rms_norm_forward",
+    )
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
     patch_layer_forward(cls("SoftcappedSwiGLU"), _softcapped_swiglu_forward)
     patch_layer_forward(experts_cls, _experts_forward(experts_cls.forward))
     patch_layer_forward(cls("UnweightedRMSNorm"), _unweighted_rms_norm_forward)
+    patch_layer_forward(gated_out_proj_cls, _gated_output_projection_forward(gated_out_proj_cls.forward))
+    patch_layer_forward(l2_clip_cls, _l2_clip_forward(l2_clip_cls.forward))
+    patch_layer_forward(scaled_l2_clip_cls, _scaled_l2_clip_forward(scaled_l2_clip_cls.forward))
+    patch_layer_forward(log_scaled_l2_clip_cls, _log_scaled_l2_clip_forward(log_scaled_l2_clip_cls.forward))
+    patch_layer_forward(rms_norm_cls, _rms_norm_forward(rms_norm_cls.forward))
     patch_layer_forward(
         cls("RelativePositionBias"), _relative_position_bias_forward(upstream["relative_position_bias"])
     )
