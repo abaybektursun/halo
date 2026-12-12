@@ -14,19 +14,21 @@
 
 """Fused zero-spill Triton Inkling-2 MoE softcapped SwiGLU + grouped/gather GEMM kernel (full F+B),
 default-on via ``HALO_FUSED_MOE_SWIGLU`` (set ``=0`` or ``HALO_FUSED_ALL_PROMOTED=0`` to opt out),
-plus opt-in ``HALO_FUSED_MOE_SWIGLU_COMPILED=1`` for ``torch.compile(fullgraph=True)`` decode and
+plus arch-aware ``HALO_FUSED_MOE_SWIGLU_COMPILED`` (auto-enabled on Blackwell ``major >= 10`` and
+off on Hopper/older unless explicitly overridden) for ``torch.compile(fullgraph=True)`` decode and
 opt-in ``HALO_FUSED_MOE_SWIGLU_RECOMPUTE_ACT=1`` to drop ``act`` from ``ctx.save_for_backward`` and
 recompute it inside backward with 2D-tiled weighted unpermute backward."""
 
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag
+from halo.env import env_flag, parse_flag
 from halo.hardware import supports_grouped_mm
 from halo.kernels.fused_profile import fused_kernel_enabled
 
@@ -55,16 +57,81 @@ _GM_BM, _GM_BN, _GM_BK = 32, 64, 64
 _DEC_GRP_BM, _DEC_GRP_BN, _DEC_GRP_BK = 16, 32, 64
 
 
+_ORIG_CUDA_IS_AVAILABLE = torch.cuda.is_available
+_ORIG_GET_DEVICE_CAPABILITY = torch.cuda.get_device_capability
+_CUDA_MAJOR_CAPABILITY_CACHE: dict[int, int] = {}
+_MOE_SWIGLU_COMPILED_MIN_CUDA_MAJOR = 10
+
+
+def _cuda_device_major(device: torch.device | int | str | None = None) -> int | None:
+    """Return CUDA compute capability major version for ``device``, or ``None`` on CPU / unavailable CUDA."""
+    if not torch.cuda.is_available():
+        return None
+    cache_key: int | None = None
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            return None
+        cache_key = device.index
+    elif isinstance(device, str):
+        parsed = torch.device(device)
+        if parsed.type != "cuda":
+            return None
+        cache_key = parsed.index
+    elif isinstance(device, int) and not isinstance(device, bool):
+        cache_key = device
+    elif device is not None:
+        return None
+
+    use_cache = (
+        torch.cuda.is_available is _ORIG_CUDA_IS_AVAILABLE
+        and torch.cuda.get_device_capability is _ORIG_GET_DEVICE_CAPABILITY
+    )
+    if use_cache:
+        if cache_key is None:
+            try:
+                cache_key = int(torch.cuda.current_device())
+            except (AssertionError, RuntimeError):
+                return None
+        cached = _CUDA_MAJOR_CAPABILITY_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    try:
+        major = int(torch.cuda.get_device_capability(device)[0])
+    except (AssertionError, RuntimeError, ValueError):
+        return None
+    if use_cache and cache_key is not None:
+        _CUDA_MAJOR_CAPABILITY_CACHE[cache_key] = major
+    return major
+
+
+@torch._dynamo.assume_constant_result
+def _default_compiled_for_device(device: torch.device | int | str | None = None) -> bool:
+    """Auto-enable compiled MoE decode on Blackwell (``major >= 10``); stay off on Hopper/older and CPU."""
+    major = _cuda_device_major(device)
+    return major is not None and major >= _MOE_SWIGLU_COMPILED_MIN_CUDA_MAJOR
+
+
 def fused_moe_swiglu_enabled() -> bool:
     """Return whether the fused Triton Inkling-2 MoE SwiGLU kernel is enabled."""
     return fused_kernel_enabled("HALO_FUSED_MOE_SWIGLU", True)
 
 
-def fused_moe_swiglu_compiled_enabled() -> bool:
-    """Return whether the opt-in ``torch.library.custom_op`` decode path is enabled under ``torch.compile``."""
+def fused_moe_swiglu_compiled_enabled(device: torch.device | int | str | None = None) -> bool:
+    """Return whether the ``torch.library.custom_op`` decode path is enabled under ``torch.compile``.
+
+    Returns ``False`` whenever ``HALO_FUSED_MOE_SWIGLU`` is disabled. Honors an explicit non-empty
+    ``HALO_FUSED_MOE_SWIGLU_COMPILED`` override; when unset, auto-enables on Blackwell
+    (``major >= 10``) and stays off on Hopper/older (``major < 10``) and CPU.
+    """
     if not fused_moe_swiglu_enabled():
         return False
-    return env_flag("HALO_FUSED_MOE_SWIGLU_COMPILED", False)
+    raw = os.environ.get("HALO_FUSED_MOE_SWIGLU_COMPILED")
+    if raw is not None and raw.strip():
+        parsed = parse_flag(raw)
+        if parsed is not None:
+            return parsed
+        return env_flag("HALO_FUSED_MOE_SWIGLU_COMPILED", _default_compiled_for_device(device))
+    return _default_compiled_for_device(device)
 
 
 def fused_moe_swiglu_recompute_act_enabled() -> bool:
@@ -198,10 +265,10 @@ def _can_use_compiled_moe_swiglu_decode(
         torch.compiler.is_compiling()
         and not torch.is_grad_enabled()
         and fused_moe_swiglu_enabled()
-        and fused_moe_swiglu_compiled_enabled()
         and _valid_triton_moe_swiglu_inputs(
             hidden_states, top_k_index, top_k_weights, gate_up_proj, down_proj, gate_softcap, up_softcap
         )
+        and fused_moe_swiglu_compiled_enabled(device=hidden_states.device)
         and 1 <= hidden_states.shape[0] <= _MOE_SWIGLU_MAX_DECODE_TOKENS
         and hidden_states.dtype in _DECODE_DTYPES
     )

@@ -76,6 +76,8 @@ def test_cpu_fallback_parity_values_and_grads(M: int, dtype: torch.dtype):
 
 
 def test_env_flag_defaults_on_and_opt_out(monkeypatch: pytest.MonkeyPatch):
+    # Pin CPU/no-CUDA here so defaults stay host-independent; arch-aware CUDA dispatch is tested separately below.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
     monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU", raising=False)
     monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU_COMPILED", raising=False)
@@ -120,6 +122,71 @@ def test_env_flag_defaults_on_and_opt_out(monkeypatch: pytest.MonkeyPatch):
     assert fused_moe_swiglu_enabled() is True
     assert fused_moe_swiglu_compiled_enabled() is True
     assert fused_moe_swiglu_recompute_act_enabled() is True
+
+
+def test_compiled_arch_aware_blackwell_vs_hopper_dispatch(monkeypatch: pytest.MonkeyPatch):
+    """Unset HALO_FUSED_MOE_SWIGLU_COMPILED auto-dispatches on Blackwell (major >= 10) and stays off on Hopper/older."""
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
+    monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU", raising=False)
+    monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU_COMPILED", raising=False)
+
+    # CUDA unavailable -> safe False.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert fused_moe_swiglu_compiled_enabled() is False
+    assert fused_moe_swiglu_compiled_enabled(device=torch.device("cpu")) is False
+
+    # Hopper (9, 0) & older (8, 0) with unset env -> False (zero Hopper regression).
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for cap in ((8, 0), (9, 0)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None, c=cap: c)
+        assert fused_moe_swiglu_compiled_enabled() is False
+        assert fused_moe_swiglu_compiled_enabled(device=torch.device("cuda", 0)) is False
+        assert fused_moe_swiglu_compiled_enabled(device="cuda:0") is False
+        assert fused_moe_swiglu_compiled_enabled(device=0) is False
+
+    # Blackwell (10, 0) and (12, 0) with unset env (or blank env) -> True on CUDA devices, False on CPU.
+    for cap in ((10, 0), (12, 0)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None, c=cap: c)
+        monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU_COMPILED", raising=False)
+        assert fused_moe_swiglu_compiled_enabled() is True
+        assert fused_moe_swiglu_compiled_enabled(device=torch.device("cuda", 0)) is True
+        assert fused_moe_swiglu_compiled_enabled(device="cuda:0") is True
+        assert fused_moe_swiglu_compiled_enabled(device=0) is True
+        assert fused_moe_swiglu_compiled_enabled(device=torch.device("cpu")) is False
+
+        monkeypatch.setenv("HALO_FUSED_MOE_SWIGLU_COMPILED", "")
+        assert fused_moe_swiglu_compiled_enabled() is True
+        assert fused_moe_swiglu_compiled_enabled(device=torch.device("cuda", 0)) is True
+
+    # Explicit override =0 on Blackwell (12, 0) -> False.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
+    monkeypatch.setenv("HALO_FUSED_MOE_SWIGLU_COMPILED", "0")
+    assert fused_moe_swiglu_compiled_enabled() is False
+    assert fused_moe_swiglu_compiled_enabled(device=torch.device("cuda", 0)) is False
+
+    # Explicit override =1 on Hopper (9, 0) -> True.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (9, 0))
+    monkeypatch.setenv("HALO_FUSED_MOE_SWIGLU_COMPILED", "1")
+    assert fused_moe_swiglu_compiled_enabled() is True
+    assert fused_moe_swiglu_compiled_enabled(device=torch.device("cuda", 0)) is True
+
+    # HALO_FUSED_ALL_PROMOTED=1 on Hopper (9, 0) with unset COMPILED stays False.
+    monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU_COMPILED", raising=False)
+    monkeypatch.setenv("HALO_FUSED_ALL_PROMOTED", "1")
+    assert fused_moe_swiglu_compiled_enabled() is False
+
+    # Disabling HALO_FUSED_MOE_SWIGLU=0 or HALO_FUSED_ALL_PROMOTED=0 overrides Blackwell (12, 0) auto-default.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
+    monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU_COMPILED", raising=False)
+    monkeypatch.setenv("HALO_FUSED_MOE_SWIGLU", "0")
+    assert fused_moe_swiglu_compiled_enabled() is False
+    assert fused_moe_swiglu_compiled_enabled(device=torch.device("cuda", 0)) is False
+
+    monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU", raising=False)
+    monkeypatch.setenv("HALO_FUSED_ALL_PROMOTED", "0")
+    assert fused_moe_swiglu_compiled_enabled() is False
+    assert fused_moe_swiglu_compiled_enabled(device=torch.device("cuda", 0)) is False
 
 
 def test_compile_and_shape_guards(monkeypatch: pytest.MonkeyPatch):
@@ -693,6 +760,115 @@ def test_compiled_opt_in_emits_custom_op_zero_breaks_zero_steady_recompiles(
         assert _count_custom_nodes(layer0, x8, idx8, wts8, grad=False) == 0
     finally:
         act_handle.remove()
+
+
+@pytest.mark.parametrize("is_loop", [False, True])
+def test_compiled_blackwell_auto_dispatch_zero_breaks_zero_steady_recompiles(
+    monkeypatch: pytest.MonkeyPatch, is_loop: bool
+):
+    """Unset HALO_FUSED_MOE_SWIGLU_COMPILED on mocked Blackwell (12, 0) auto-emits halo_moe custom_op
+    under torch.compile(fullgraph=True, dynamic=True) with 0 graph breaks and 0 steady recompiles,
+    while mocked Hopper (9, 0) and explicit =0 on Blackwell emit 0 halo_moe nodes."""
+    torch.manual_seed(67)
+    layer0 = _make_tiny_experts(is_loop, dtype=torch.bfloat16)
+    layer1 = _make_tiny_experts(is_loop, dtype=torch.bfloat16)
+
+    class _TwoLayerMoE(torch.nn.Module):
+        def __init__(self, e0: torch.nn.Module, e1: torch.nn.Module):
+            super().__init__()
+            self.e0 = e0
+            self.e1 = e1
+
+        def forward(self, x: torch.Tensor, idx: torch.Tensor, wts: torch.Tensor) -> torch.Tensor:
+            h = self.e0(x, idx, wts)
+            return self.e1(h, idx, wts)
+
+    two_layer = _TwoLayerMoE(layer0, layer1).eval()
+
+    monkeypatch.delenv("HALO_FUSED_ALL_PROMOTED", raising=False)
+    monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU", raising=False)
+    monkeypatch.delenv("HALO_FUSED_MOE_SWIGLU_COMPILED", raising=False)
+    monkeypatch.setattr(moe_mod, "_is_cuda_tensor", lambda _t: True)
+    monkeypatch.setattr(
+        moe_mod,
+        "_decode_forward",
+        lambda x, idx, wts, gup, dn, g_cap, u_cap: eager_inkling2_moe_swiglu(
+            x, idx, wts, gup, dn, gate_softcap=g_cap, up_softcap=u_cap
+        ),
+    )
+
+    # 1. Mocked Blackwell (12, 0) with unset env -> auto-dispatches custom_op with 0 graph breaks & 0 steady recompiles.
+    seen_devices: list[object] = []
+
+    def _mock_blackwell_major(device=None) -> int:
+        seen_devices.append(device)
+        return 12
+
+    monkeypatch.setattr(moe_mod, "_cuda_device_major", _mock_blackwell_major)
+    torch._dynamo.reset()
+    captured_graphs: list[torch.fx.GraphModule] = []
+
+    def _capture(gm: torch.fx.GraphModule, _example_inputs):
+        captured_graphs.append(gm)
+        return gm.forward
+
+    compiled_two_layer = torch.compile(two_layer, fullgraph=True, dynamic=True, backend=_capture)
+    seen_compile_counts: list[int] = []
+    with torch.inference_mode():
+        for m_tokens in (1, 5, 8, 16, 30, 1, 5, 8, 16):
+            x = torch.randn(m_tokens, 32, dtype=torch.bfloat16)
+            idx = torch.stack([torch.randperm(4)[:2] for _ in range(m_tokens)], dim=0)
+            wts = torch.softmax(torch.randn(m_tokens, 2, dtype=torch.float32), dim=-1)
+            out = compiled_two_layer(x, idx, wts)
+            ref0 = eager_inkling2_moe_swiglu(x, idx, wts, layer0.gate_up_proj, layer0.down_proj)
+            ref1 = eager_inkling2_moe_swiglu(ref0, idx, wts, layer1.gate_up_proj, layer1.down_proj)
+            torch.testing.assert_close(out, ref1, rtol=0.0, atol=0.0)
+            seen_compile_counts.append(len(captured_graphs))
+
+    assert seen_devices and all(isinstance(d, torch.device) for d in seen_devices)
+    assert len(captured_graphs) <= 2, f"Expected <= 2 compiled frames (M=1 + dynamic M>=2), got {len(captured_graphs)}"
+    assert seen_compile_counts[-4:] == [seen_compile_counts[-5]] * 4, (
+        f"Steady-state recompile detected: {seen_compile_counts}"
+    )
+    for gm in captured_graphs:
+        custom_nodes = [n for n in gm.graph.nodes if "halo_moe.inkling2_moe_swiglu_decode" in str(n.target)]
+        assert len(custom_nodes) == 2, f"Expected 2 halo_moe custom_op nodes on Blackwell, got {custom_nodes}"
+
+    # 2. Mocked Hopper (9, 0) with unset env -> 0 halo_moe nodes and 0 graph breaks.
+    monkeypatch.setattr(moe_mod, "_cuda_device_major", lambda _device=None: 9)
+    torch._dynamo.reset()
+    hopper_graphs: list[torch.fx.GraphModule] = []
+    compiled_hopper = torch.compile(
+        layer0,
+        fullgraph=True,
+        dynamic=True,
+        backend=lambda gm, _ex: (hopper_graphs.append(gm), gm.forward)[1],
+    )
+    with torch.inference_mode():
+        for m_tokens in (1, 8):
+            x = torch.randn(m_tokens, 32, dtype=torch.bfloat16)
+            idx = torch.stack([torch.randperm(4)[:2] for _ in range(m_tokens)], dim=0)
+            wts = torch.softmax(torch.randn(m_tokens, 2, dtype=torch.float32), dim=-1)
+            _ = compiled_hopper(x, idx, wts)
+    assert hopper_graphs and not [n for gm in hopper_graphs for n in gm.graph.nodes if "halo_moe" in str(n.target)]
+
+    # 3. Mocked Blackwell (12, 0) with explicit HALO_FUSED_MOE_SWIGLU_COMPILED=0 -> 0 halo_moe nodes.
+    monkeypatch.setattr(moe_mod, "_cuda_device_major", lambda _device=None: 12)
+    monkeypatch.setenv("HALO_FUSED_MOE_SWIGLU_COMPILED", "0")
+    torch._dynamo.reset()
+    opt_out_graphs: list[torch.fx.GraphModule] = []
+    compiled_opt_out = torch.compile(
+        layer0,
+        fullgraph=True,
+        dynamic=True,
+        backend=lambda gm, _ex: (opt_out_graphs.append(gm), gm.forward)[1],
+    )
+    with torch.inference_mode():
+        x = torch.randn(8, 32, dtype=torch.bfloat16)
+        idx = torch.stack([torch.randperm(4)[:2] for _ in range(8)], dim=0)
+        wts = torch.softmax(torch.randn(8, 2, dtype=torch.float32), dim=-1)
+        _ = compiled_opt_out(x, idx, wts)
+    assert opt_out_graphs and not [n for gm in opt_out_graphs for n in gm.graph.nodes if "halo_moe" in str(n.target)]
 
 
 def test_sm90_ptxas_zero_spill_recompute_kernels() -> None:

@@ -175,8 +175,9 @@ _MOE_SWIGLU_MIN_INFER_TOKENS = 1
 def _experts_forward(upstream):
     """Fused Triton softcapped SwiGLU + zero-sort/grouped GEMM MoE FFN on CUDA (``HALO_FUSED_MOE_SWIGLU=1``)
     for eager decode (``1 <= M <= 32``), prefill (``M > 32``), and training (``torch.is_grad_enabled()``);
-    opt-in ``HALO_FUSED_MOE_SWIGLU_COMPILED=1`` dispatches ``torch.compile`` no-grad decode (``1 <= M <= 32``,
-    BF16/FP16) through ``halo_moe::inkling2_moe_swiglu_decode``; delegates transparently under default
+    ``HALO_FUSED_MOE_SWIGLU_COMPILED`` (auto-enabled on Blackwell ``major >= 10`` and off on Hopper/older
+    unless explicitly overridden) dispatches ``torch.compile`` no-grad decode (``1 <= M <= 32``, BF16/FP16)
+    through ``halo_moe::inkling2_moe_swiglu_decode``; delegates transparently under Hopper default
     ``torch.compile`` (``K11``), EP, FSDP2/DTensor, LoRA/hooked wrappers, mixed-dtype weights, or CPU."""
 
     @functools.wraps(upstream)
@@ -221,8 +222,8 @@ def _experts_forward(upstream):
             torch.compiler.is_compiling()
             and not torch.is_grad_enabled()
             and fused_moe_swiglu_enabled()
-            and fused_moe_swiglu_compiled_enabled()
             and _moe_swiglu_mod._is_cuda_tensor(hidden_states)
+            and fused_moe_swiglu_compiled_enabled(device=hidden_states.device)
             and _moe_swiglu_mod._is_cuda_tensor(top_k_index)
             and _moe_swiglu_mod._is_cuda_tensor(top_k_weights)
             and hidden_states.ndim == 2
