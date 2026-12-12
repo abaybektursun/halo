@@ -21,6 +21,7 @@ compile-safe short-conv routing, fused ``draft_q2`` full-accept catch-up, and ta
 from __future__ import annotations
 
 import contextlib
+import os
 import time
 import types
 from collections.abc import Sequence
@@ -38,7 +39,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache, StaticCache
 
-from halo.env import env_flag
+from halo.env import env_flag, parse_flag
 from halo.environments.tasks.kernelforge.theseus_spec_decode import (
     SpeculativeGenerationResult,
     TheseusDraftAdapter,
@@ -51,6 +52,7 @@ from halo.environments.tasks.kernelforge.theseus_spec_decode import (
     verify_draft_tokens_exact,
 )
 from halo.kernels.circular_swa import circular_swa_compiled_enabled, disable_circular_swa_on_cache
+from halo.kernels.inkling2_moe_fused_swiglu import _cuda_device_major
 
 __all__ = [
     "CompiledBenchmarkStats",
@@ -67,13 +69,50 @@ __all__ = [
 ]
 
 
-def theseus_circular_swa_enabled() -> bool:
+_THESEUS_CIRCULAR_SWA_MIN_CUDA_MAJOR = 10
+
+
+def _default_theseus_circular_swa_for_device(device: torch.device | int | str | None = None) -> bool:
+    """Auto-enable CircularSWA in Theseus ``StaticCache`` on Blackwell (``major >= 10``); stay off on Hopper/older and CPU."""
+    major = _cuda_device_major(device)
+    return major is not None and major >= _THESEUS_CIRCULAR_SWA_MIN_CUDA_MAJOR
+
+
+def _infer_cache_device(cache: StaticCache) -> torch.device | None:
+    """Infer backing tensor device from an initialized ``StaticCache``, or ``None`` if uninitialized."""
+    for layer in getattr(cache, "layers", ()):
+        keys = getattr(layer, "keys", None)
+        if isinstance(keys, torch.Tensor):
+            return keys.device
+        conv_states = getattr(layer, "conv_states", None)
+        if isinstance(conv_states, dict):
+            for cs in conv_states.values():
+                if isinstance(cs, torch.Tensor):
+                    return cs.device
+        elif isinstance(conv_states, (list, tuple)):
+            for cs in conv_states:
+                if isinstance(cs, torch.Tensor):
+                    return cs.device
+    return None
+
+
+def theseus_circular_swa_enabled(device: torch.device | int | str | None = None) -> bool:
     """Return True iff lossless ``O(k_max)`` CircularSWA ring rollback is enabled for Theseus ``StaticCache``.
 
-    Defaults to ``True`` whenever compiled CircularSWA is enabled (``HALO_FUSED_CIRCULAR_SWA=1`` and
-    ``HALO_FUSED_CIRCULAR_SWA_COMPILED=1``), with explicit opt-out via ``HALO_THESEUS_CIRCULAR_SWA=0``.
+    Returns ``False`` whenever compiled CircularSWA is disabled (``HALO_FUSED_CIRCULAR_SWA=0``,
+    ``HALO_FUSED_CIRCULAR_SWA_COMPILED=0``, or ``HALO_FUSED_ALL_PROMOTED=0``). Honors an explicit
+    non-empty ``HALO_THESEUS_CIRCULAR_SWA`` override (``0``/``1``); when unset, auto-enables on
+    Blackwell (``major >= 10``) and stays off on Hopper/older (``major < 10``) and CPU.
     """
-    return circular_swa_compiled_enabled() and env_flag("HALO_THESEUS_CIRCULAR_SWA", True)
+    if not circular_swa_compiled_enabled():
+        return False
+    raw = os.environ.get("HALO_THESEUS_CIRCULAR_SWA")
+    if raw is not None and raw.strip():
+        parsed = parse_flag(raw)
+        if parsed is not None:
+            return parsed
+        return env_flag("HALO_THESEUS_CIRCULAR_SWA", _default_theseus_circular_swa_for_device(device))
+    return _default_theseus_circular_swa_for_device(device)
 
 
 def _configure_dynamo_cache_limits() -> None:
@@ -227,7 +266,7 @@ class StaticCacheRollbackManager:
       - CircularSWA ring mode (``_circular_layout_active == True``): uniform ``O(k_max)``
         lossless ring snapshot/restore of ONLY the ``k_max`` slots ``(pre_int + 0 .. k_max - 1) % sw``
         across pre-wrap, window-crossing, and post-wrap regimes (zero full-buffer copies).
-      - Stock linear mode (``HALO_THESEUS_CIRCULAR_SWA=0`` or unpatched caches): handles all
+      - Stock linear mode (``HALO_THESEUS_CIRCULAR_SWA=0``, Hopper/older default, or unpatched caches): handles all
         3 sliding-window regimes (steady-state prefix shift, crossing clone, below-window decrement).
       - Full-Attention layers: zero KV copies; decrements ``cumulative_length`` in-place.
       - Quiet-9 bypassed layers (``is_initialized == False``): skips KV, rolls back ONLY
@@ -246,7 +285,9 @@ class StaticCacheRollbackManager:
             raise ValueError(f"mode must be 'draft_stepwise' or 'verify_ring', got {mode!r}")
         self.cache = cache
         self.allow_circular_swa = (
-            theseus_circular_swa_enabled() if allow_circular_swa is None else bool(allow_circular_swa)
+            theseus_circular_swa_enabled(device=_infer_cache_device(cache))
+            if allow_circular_swa is None
+            else bool(allow_circular_swa)
         )
         if not self.allow_circular_swa:
             disable_circular_swa_on_cache(cache)
@@ -986,7 +1027,7 @@ class CompiledTheseusSpecDecoder:
         backbone = adapter.backbone
 
         if self.cache_type == "static":
-            use_circular_swa = theseus_circular_swa_enabled()
+            use_circular_swa = theseus_circular_swa_enabled(device=prompt_ids.device)
             if self._t_cache is None:
                 self._t_cache = StaticCache(config=backbone.config, max_cache_len=self.max_cache_len)
                 if not use_circular_swa:

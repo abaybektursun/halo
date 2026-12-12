@@ -38,6 +38,7 @@ from transformers.models.inkling2_loop import (
     Inkling2LoopTextConfig,
 )
 
+from halo.environments.tasks.kernelforge import compiled_theseus_static as theseus_static_mod
 from halo.environments.tasks.kernelforge.compiled_theseus_static import (
     CompiledStaticBaseline3Pass,
     CompiledTheseusSpecDecoder,
@@ -503,6 +504,144 @@ def test_theseus_circular_swa_opt_out_flag(monkeypatch: pytest.MonkeyPatch) -> N
         assert dec._t_cache is not None and is_circular_cache(dec._t_cache) is False
         assert dec._d_cache is not None and is_circular_cache(dec._d_cache) is False
         assert spec.result.tokens == ref.result.tokens
+
+    adapter.detach_lora_from_model()
+
+
+def test_theseus_circular_swa_arch_aware_blackwell_vs_hopper_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unset ``HALO_THESEUS_CIRCULAR_SWA`` auto-enables on Blackwell (``major >= 10``) and stays off on Hopper/older."""
+    for var in (
+        ALL_PROMOTED_ENV_VAR,
+        "HALO_FUSED_CIRCULAR_SWA",
+        "HALO_FUSED_CIRCULAR_SWA_COMPILED",
+        "HALO_THESEUS_CIRCULAR_SWA",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    with scoped_circular_swa(None):
+        # CUDA unavailable -> safe False.
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        assert theseus_circular_swa_enabled() is False
+        assert theseus_circular_swa_enabled(device=torch.device("cpu")) is False
+
+        # Hopper (9, 0) & Ampere (8, 0) with unset env -> False (zero Hopper +7 ms verify regression).
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        for cap in ((8, 0), (9, 0)):
+            monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None, c=cap: c)
+            assert theseus_circular_swa_enabled() is False
+            assert theseus_circular_swa_enabled(device=torch.device("cuda", 0)) is False
+            assert theseus_circular_swa_enabled(device="cuda:0") is False
+            assert theseus_circular_swa_enabled(device=0) is False
+
+        # Blackwell (10, 0) and (12, 0) with unset or blank env -> True on CUDA devices, False on CPU.
+        for cap in ((10, 0), (12, 0)):
+            monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None, c=cap: c)
+            monkeypatch.delenv("HALO_THESEUS_CIRCULAR_SWA", raising=False)
+            assert theseus_circular_swa_enabled() is True
+            assert theseus_circular_swa_enabled(device=torch.device("cuda", 0)) is True
+            assert theseus_circular_swa_enabled(device="cuda:0") is True
+            assert theseus_circular_swa_enabled(device=0) is True
+            assert theseus_circular_swa_enabled(device=torch.device("cpu")) is False
+
+            monkeypatch.setenv("HALO_THESEUS_CIRCULAR_SWA", "")
+            assert theseus_circular_swa_enabled() is True
+            assert theseus_circular_swa_enabled(device=torch.device("cuda", 0)) is True
+
+        # Explicit override =0 on Blackwell (12, 0) -> False.
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
+        monkeypatch.setenv("HALO_THESEUS_CIRCULAR_SWA", "0")
+        assert theseus_circular_swa_enabled() is False
+        assert theseus_circular_swa_enabled(device=torch.device("cuda", 0)) is False
+
+        # Explicit override =1 on Hopper (9, 0) and CPU -> True.
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (9, 0))
+        monkeypatch.setenv("HALO_THESEUS_CIRCULAR_SWA", "1")
+        assert theseus_circular_swa_enabled() is True
+        assert theseus_circular_swa_enabled(device=torch.device("cuda", 0)) is True
+        assert theseus_circular_swa_enabled(device=torch.device("cpu")) is True
+
+        # HALO_FUSED_ALL_PROMOTED=1 on Hopper (9, 0) with unset HALO_THESEUS_CIRCULAR_SWA stays False.
+        monkeypatch.delenv("HALO_THESEUS_CIRCULAR_SWA", raising=False)
+        monkeypatch.setenv(ALL_PROMOTED_ENV_VAR, "1")
+        assert theseus_circular_swa_enabled() is False
+        assert theseus_circular_swa_enabled(device=torch.device("cuda", 0)) is False
+
+        # Disabling upstream CircularSWA compiled flag overrides Blackwell (12, 0) auto-default and explicit =1.
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
+        monkeypatch.delenv(ALL_PROMOTED_ENV_VAR, raising=False)
+        for disable_var in ("HALO_FUSED_CIRCULAR_SWA_COMPILED", "HALO_FUSED_CIRCULAR_SWA", ALL_PROMOTED_ENV_VAR):
+            monkeypatch.delenv("HALO_THESEUS_CIRCULAR_SWA", raising=False)
+            monkeypatch.setenv(disable_var, "0")
+            assert theseus_circular_swa_enabled() is False
+            assert theseus_circular_swa_enabled(device=torch.device("cuda", 0)) is False
+            monkeypatch.setenv("HALO_THESEUS_CIRCULAR_SWA", "1")
+            assert theseus_circular_swa_enabled() is False
+            monkeypatch.delenv(disable_var, raising=False)
+
+
+def test_compiled_theseus_decoder_arch_aware_auto_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``CompiledTheseusSpecDecoder`` auto-enables CircularSWA on mocked Blackwell and stays linear on Hopper."""
+    apply_inkling2_patches()
+    install_circular_swa_patches()
+    for var in (
+        ALL_PROMOTED_ENV_VAR,
+        "HALO_FUSED_CIRCULAR_SWA",
+        "HALO_FUSED_CIRCULAR_SWA_COMPILED",
+        "HALO_THESEUS_CIRCULAR_SWA",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    model = _build_tiny_24l_model(sliding_window=16, seed=617)
+    adapter = _build_tiny_adapter(model, quiet9=True)
+    prompt = torch.randint(3, 120, (1, 22))
+    base = CompiledStaticBaseline3Pass(adapter, max_cache_len=64, compile_mode=None)
+
+    with scoped_circular_swa(None):
+        ref = base.generate(prompt, max_new_tokens=14, temperature=0.0, eos_token_id=2)
+
+        # Mocked Hopper (major=9) with unset env -> stock linear StaticCache, exact greedy parity.
+        hopper_devices: list[object] = []
+
+        def _mock_hopper_major(device=None) -> int:
+            hopper_devices.append(device)
+            return 9
+
+        monkeypatch.setattr(theseus_static_mod, "_cuda_device_major", _mock_hopper_major)
+        dec_hopper = CompiledTheseusSpecDecoder(
+            adapter,
+            gamma=4,
+            draft_mode="draft_varB",
+            cache_type="static",
+            max_cache_len=64,
+            compile_mode=None,
+        )
+        spec_hopper = dec_hopper.generate(prompt, max_new_tokens=14, temperature=0.0, eos_token_id=2)
+        assert hopper_devices and all(isinstance(d, torch.device) for d in hopper_devices)
+        assert dec_hopper._t_cache is not None and is_circular_cache(dec_hopper._t_cache) is False
+        assert dec_hopper._d_cache is not None and is_circular_cache(dec_hopper._d_cache) is False
+        assert spec_hopper.result.tokens == ref.result.tokens
+
+        # Mocked Blackwell (major=12) with unset env -> CircularSWA ring StaticCache active, exact greedy parity.
+        blackwell_devices: list[object] = []
+
+        def _mock_blackwell_major(device=None) -> int:
+            blackwell_devices.append(device)
+            return 12
+
+        monkeypatch.setattr(theseus_static_mod, "_cuda_device_major", _mock_blackwell_major)
+        dec_blackwell = CompiledTheseusSpecDecoder(
+            adapter,
+            gamma=4,
+            draft_mode="draft_varB",
+            cache_type="static",
+            max_cache_len=64,
+            compile_mode=None,
+        )
+        spec_blackwell = dec_blackwell.generate(prompt, max_new_tokens=14, temperature=0.0, eos_token_id=2)
+        assert blackwell_devices and all(isinstance(d, torch.device) for d in blackwell_devices)
+        assert dec_blackwell._t_cache is not None and is_circular_cache(dec_blackwell._t_cache) is True
+        assert dec_blackwell._d_cache is not None and is_circular_cache(dec_blackwell._d_cache) is True
+        assert spec_blackwell.result.tokens == ref.result.tokens
 
     adapter.detach_lora_from_model()
 
