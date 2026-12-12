@@ -13,8 +13,9 @@
 # limitations under the License.
 
 """Kernel #12 (``inkling2_circular_swa``): lossless ``O(1)`` circular ring-buffer SWA KV cache
-and fused Triton circular SWA decode attention for Inkling-2 / Inkling-2-Mini. Default-on for eager
-(``HALO_FUSED_CIRCULAR_SWA``) and compiled decode (``HALO_FUSED_CIRCULAR_SWA_COMPILED``)."""
+and fused Triton GQA-shared (``G=3`` + general fallback) circular SWA decode & multi-token
+causal verify (``1 <= q_len <= 8``) attention for Inkling-2 / Inkling-2-Mini. Default-on for
+eager (``HALO_FUSED_CIRCULAR_SWA``) and compiled decode (``HALO_FUSED_CIRCULAR_SWA_COMPILED``)."""
 
 from __future__ import annotations
 
@@ -144,12 +145,15 @@ def disable_circular_swa_on_cache(cache: Any) -> None:
 
 
 # =============================================================================
-# Fused Triton Circular SWA Decode Attention Kernel (q_len == 1, online sink softmax)
+# Fused Triton GQA-Shared Circular SWA Decode & Multi-Token Verify Kernels
+# (1 <= q_len <= 8, G=3 shared K/V + general G fallback, direct [B, Q, H_q, D] store)
 # =============================================================================
 
+_MAX_FUSED_VERIFY_Q_LEN: int = 8
 
-@triton.jit(do_not_specialize=["W", "E", "mask_len", "scaling"])
-def _circular_swa_decode_attn_splitk_kernel(
+
+@triton.jit(do_not_specialize=["B", "valid_len", "ring_pos", "W", "E", "mask_len", "scaling"])
+def _circular_swa_gqa3_splitk_kernel(
     q_ptr,
     k_ptr,
     v_ptr,
@@ -157,142 +161,423 @@ def _circular_swa_decode_attn_splitk_kernel(
     sink_ptr,
     qpos_ptr,
     pad_mask_ptr,
+    out_ptr,
     part_out_ptr,
     part_m_ptr,
     part_l_ptr,
     B,
-    H_q,
     H_kv,
+    Q,
+    D: tl.constexpr,
     W,
     E,
     mask_len,
+    ring_pos,
+    valid_len,
     scaling,
     stride_qb,
     stride_qh,
+    stride_qq,
+    stride_qd: tl.constexpr,
     stride_kb,
     stride_kh,
     stride_kw,
+    stride_kd: tl.constexpr,
     stride_vb,
     stride_vh,
     stride_vw,
+    stride_vd: tl.constexpr,
     stride_rb,
     stride_rh,
+    stride_rq,
+    stride_rd: tl.constexpr,
     stride_sb,
     stride_sh,
+    stride_sq,
     stride_pmb,
-    G: tl.constexpr,
-    D: tl.constexpr,
+    stride_ob,
+    stride_oq,
+    stride_oh,
+    stride_od: tl.constexpr,
+    H_q: tl.constexpr,
     BLOCK_KV: tl.constexpr,
     SPLIT_KV: tl.constexpr,
+    HAS_REL_BIAS: tl.constexpr,
     HAS_PAD_MASK: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    PIN_KV_L2: tl.constexpr,
+    RING_POS_FROM_PTR: tl.constexpr,
+    IS_LINEAR: tl.constexpr,
 ):
-    bh_pid = tl.program_id(0)
+    pid0 = tl.program_id(0)
     sp_pid = tl.program_id(1)
-
-    b = bh_pid // H_q
-    hq = bh_pid - b * H_q
-    hkv = hq // G
+    bhkv = pid0 // Q
+    q_idx = pid0 - bhkv * Q
+    b = bhkv // H_kv
+    hkv = bhkv - b * H_kv
+    hq0 = hkv * 3
+    hq1 = hq0 + 1
+    hq2 = hq0 + 2
 
     d_offs = tl.arange(0, D)
-    q = tl.load(q_ptr + b * stride_qb + hq * stride_qh + d_offs).to(tl.float32) * scaling
 
-    q_pos = tl.load(qpos_ptr).to(tl.int64)
+    q_base = q_ptr + b * stride_qb + q_idx * stride_qq
+    q0 = tl.load(q_base + hq0 * stride_qh + d_offs).to(tl.float32) * scaling
+    q1 = tl.load(q_base + hq1 * stride_qh + d_offs).to(tl.float32) * scaling
+    q2 = tl.load(q_base + hq2 * stride_qh + d_offs).to(tl.float32) * scaling
 
-    if sp_pid == 0:
-        m_i = tl.load(sink_ptr + b * stride_sb + hq * stride_sh).to(tl.float32)
-        l_i = 1.0
+    if HAS_SINKS and sp_pid == 0:
+        s_base = sink_ptr + b * stride_sb + q_idx * stride_sq
+        m0 = tl.load(s_base + hq0 * stride_sh).to(tl.float32)
+        m1 = tl.load(s_base + hq1 * stride_sh).to(tl.float32)
+        m2 = tl.load(s_base + hq2 * stride_sh).to(tl.float32)
+        l0 = 1.0
+        l1 = 1.0
+        l2 = 1.0
     else:
-        m_i = -1e38
-        l_i = 0.0
-    acc = tl.zeros((D,), dtype=tl.float32)
+        m0 = -1e38
+        m1 = -1e38
+        m2 = -1e38
+        l0 = 0.0
+        l1 = 0.0
+        l2 = 0.0
 
-    chunk = tl.cdiv(W, SPLIT_KV)
+    acc0 = tl.zeros((D,), dtype=tl.float32)
+    acc1 = tl.zeros((D,), dtype=tl.float32)
+    acc2 = tl.zeros((D,), dtype=tl.float32)
+
+    if RING_POS_FROM_PTR:  # noqa: SIM108
+        r_pos = tl.load(qpos_ptr).to(tl.int32)
+    else:
+        r_pos = ring_pos
+
+    q_last = r_pos + (Q - 1)
+    q_delta = (Q - 1) - q_idx
+    if IS_LINEAR:
+        eff_W = W
+    else:
+        eff_W = W
+        if q_last + 1 < W:
+            eff_W = q_last + 1
+    chunk = tl.cdiv(eff_W, SPLIT_KV)
     s_start = sp_pid * chunk
-    s_end = tl.minimum(s_start + chunk, W)
+    s_end = s_start + chunk
+    if s_end > eff_W:
+        s_end = eff_W
 
-    k_base = k_ptr + b * stride_kb + hkv * stride_kh
-    v_base = v_ptr + b * stride_vb + hkv * stride_vh
-    rel_base = rel_ptr + b * stride_rb + hq * stride_rh
+    kv_base = b * stride_kb + hkv * stride_kh
+    vv_base = b * stride_vb + hkv * stride_vh
 
     for s0 in range(s_start, s_end, BLOCK_KV):
         s_offs = s0 + tl.arange(0, BLOCK_KV)
         s_in = s_offs < s_end
+        if IS_LINEAR:
+            dist_last = (W - 1) - s_offs
+            kv_pos = q_last - dist_last
+            dist_q = dist_last - q_delta
+            valid = s_in & (kv_pos >= 0) & (dist_q >= 0) & (dist_q < valid_len)
+        else:
+            diff = q_last - s_offs
+            rem = diff % W
+            dist_last = tl.where(rem < 0, rem + W, rem)
+            kv_pos = q_last - dist_last
+            dist_q = dist_last - q_delta
+            valid = s_in & (kv_pos >= 0) & (dist_last < valid_len) & (dist_q >= 0)
 
-        # Exact mathematical circular distance: d(s) = (q_pos - s) mod W in [0, W - 1]
-        diff = q_pos - s_offs.to(tl.int64)
-        rem = diff % W
-        dist = tl.where(rem < 0, rem + W, rem)
-        kv_pos = q_pos - dist
-
-        valid = s_in & (kv_pos >= 0)
         if HAS_PAD_MASK:
             safe_pos = tl.maximum(kv_pos, 0)
             in_bounds = kv_pos < mask_len
             pm = tl.load(pad_mask_ptr + b * stride_pmb + safe_pos, mask=valid & in_bounds, other=0)
             valid = valid & in_bounds & (pm != 0)
 
-        k_tile = tl.load(
-            k_base + s_offs[:, None] * stride_kw + d_offs[None, :],
-            mask=valid[:, None],
-            other=0.0,
-        ).to(tl.float32)
-        qk = tl.sum(k_tile * q[None, :], axis=1)
+        k_ptrs = k_ptr + kv_base + s_offs[:, None] * stride_kw + d_offs[None, :]
+        if PIN_KV_L2:
+            k_tile = tl.load(k_ptrs, mask=valid[:, None], other=0.0, eviction_policy="evict_last").to(tl.float32)
+        else:
+            k_tile = tl.load(k_ptrs, mask=valid[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32)
 
-        in_rel = valid & (dist < E)
-        rb = tl.load(rel_base + dist, mask=in_rel, other=0.0).to(tl.float32)
-        scores = tl.where(valid, qk + rb, -1e38)
+        qk0 = tl.sum(k_tile * q0[None, :], axis=1)
+        qk1 = tl.sum(k_tile * q1[None, :], axis=1)
+        qk2 = tl.sum(k_tile * q2[None, :], axis=1)
 
-        block_max = tl.max(scores, axis=0)
-        m_new = tl.maximum(m_i, block_max)
-        alpha = tl.exp(m_i - m_new)
-        p = tl.where(valid, tl.exp(scores - m_new), 0.0)
+        if HAS_REL_BIAS:
+            in_rel = valid & (dist_q < E)
+            safe_dq = tl.where(in_rel, dist_q, 0)
+            rb0 = tl.load(
+                rel_ptr + b * stride_rb + hq0 * stride_rh + q_idx * stride_rq + safe_dq, mask=in_rel, other=0.0
+            ).to(tl.float32)
+            rb1 = tl.load(
+                rel_ptr + b * stride_rb + hq1 * stride_rh + q_idx * stride_rq + safe_dq, mask=in_rel, other=0.0
+            ).to(tl.float32)
+            rb2 = tl.load(
+                rel_ptr + b * stride_rb + hq2 * stride_rh + q_idx * stride_rq + safe_dq, mask=in_rel, other=0.0
+            ).to(tl.float32)
+            qk0 = qk0 + rb0
+            qk1 = qk1 + rb1
+            qk2 = qk2 + rb2
 
-        v_tile = tl.load(
-            v_base + s_offs[:, None] * stride_vw + d_offs[None, :],
-            mask=valid[:, None],
-            other=0.0,
-        ).to(tl.float32)
-        acc = acc * alpha + tl.sum(p[:, None] * v_tile, axis=0)
-        l_i = l_i * alpha + tl.sum(p, axis=0)
-        m_i = m_new
+        sc0 = tl.where(valid, qk0, -1e38)
+        sc1 = tl.where(valid, qk1, -1e38)
+        sc2 = tl.where(valid, qk2, -1e38)
 
+        m0_new = tl.maximum(m0, tl.max(sc0, axis=0))
+        a0 = tl.exp(m0 - m0_new)
+        p0 = tl.where(valid, tl.exp(sc0 - m0_new), 0.0)
+        l0 = l0 * a0 + tl.sum(p0, axis=0)
+        m0 = m0_new
+
+        m1_new = tl.maximum(m1, tl.max(sc1, axis=0))
+        a1 = tl.exp(m1 - m1_new)
+        p1 = tl.where(valid, tl.exp(sc1 - m1_new), 0.0)
+        l1 = l1 * a1 + tl.sum(p1, axis=0)
+        m1 = m1_new
+
+        m2_new = tl.maximum(m2, tl.max(sc2, axis=0))
+        a2 = tl.exp(m2 - m2_new)
+        p2 = tl.where(valid, tl.exp(sc2 - m2_new), 0.0)
+        l2 = l2 * a2 + tl.sum(p2, axis=0)
+        m2 = m2_new
+
+        v_ptrs = v_ptr + vv_base + s_offs[:, None] * stride_vw + d_offs[None, :]
+        if PIN_KV_L2:
+            v_tile = tl.load(v_ptrs, mask=valid[:, None], other=0.0, eviction_policy="evict_last").to(tl.float32)
+        else:
+            v_tile = tl.load(v_ptrs, mask=valid[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32)
+
+        acc0 = acc0 * a0 + tl.sum(p0[:, None] * v_tile, axis=0)
+        acc1 = acc1 * a1 + tl.sum(p1[:, None] * v_tile, axis=0)
+        acc2 = acc2 * a2 + tl.sum(p2[:, None] * v_tile, axis=0)
+
+    row_base = (b * Q + q_idx) * H_q
     if SPLIT_KV == 1:
-        out_val = (acc / l_i).to(part_out_ptr.dtype.element_ty)
-        tl.store(part_out_ptr + bh_pid * D + d_offs, out_val)
+        o_base = out_ptr + b * stride_ob + q_idx * stride_oq
+        if HAS_SINKS:
+            tl.store(o_base + hq0 * stride_oh + d_offs, (acc0 / l0).to(out_ptr.dtype.element_ty))
+            tl.store(o_base + hq1 * stride_oh + d_offs, (acc1 / l1).to(out_ptr.dtype.element_ty))
+            tl.store(o_base + hq2 * stride_oh + d_offs, (acc2 / l2).to(out_ptr.dtype.element_ty))
+        else:
+            o0 = tl.where(l0 > 0.0, acc0 / tl.where(l0 > 0.0, l0, 1.0), 0.0)
+            o1 = tl.where(l1 > 0.0, acc1 / tl.where(l1 > 0.0, l1, 1.0), 0.0)
+            o2 = tl.where(l2 > 0.0, acc2 / tl.where(l2 > 0.0, l2, 1.0), 0.0)
+            tl.store(o_base + hq0 * stride_oh + d_offs, o0.to(out_ptr.dtype.element_ty))
+            tl.store(o_base + hq1 * stride_oh + d_offs, o1.to(out_ptr.dtype.element_ty))
+            tl.store(o_base + hq2 * stride_oh + d_offs, o2.to(out_ptr.dtype.element_ty))
     else:
-        p_idx = bh_pid * SPLIT_KV + sp_pid
+        p0_idx = (row_base + hq0) * SPLIT_KV + sp_pid
+        p1_idx = (row_base + hq1) * SPLIT_KV + sp_pid
+        p2_idx = (row_base + hq2) * SPLIT_KV + sp_pid
+        tl.store(part_out_ptr + p0_idx * D + d_offs, acc0)
+        tl.store(part_out_ptr + p1_idx * D + d_offs, acc1)
+        tl.store(part_out_ptr + p2_idx * D + d_offs, acc2)
+        tl.store(part_m_ptr + p0_idx, m0)
+        tl.store(part_m_ptr + p1_idx, m1)
+        tl.store(part_m_ptr + p2_idx, m2)
+        tl.store(part_l_ptr + p0_idx, l0)
+        tl.store(part_l_ptr + p1_idx, l1)
+        tl.store(part_l_ptr + p2_idx, l2)
+
+
+@triton.jit(do_not_specialize=["B", "valid_len", "ring_pos", "W", "E", "mask_len", "scaling"])
+def _circular_swa_general_splitk_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    rel_ptr,
+    sink_ptr,
+    qpos_ptr,
+    pad_mask_ptr,
+    out_ptr,
+    part_out_ptr,
+    part_m_ptr,
+    part_l_ptr,
+    B,
+    H_q: tl.constexpr,
+    H_kv,
+    G: tl.constexpr,
+    Q,
+    D: tl.constexpr,
+    W,
+    E,
+    mask_len,
+    ring_pos,
+    valid_len,
+    scaling,
+    stride_qb,
+    stride_qh,
+    stride_qq,
+    stride_qd: tl.constexpr,
+    stride_kb,
+    stride_kh,
+    stride_kw,
+    stride_kd: tl.constexpr,
+    stride_vb,
+    stride_vh,
+    stride_vw,
+    stride_vd: tl.constexpr,
+    stride_rb,
+    stride_rh,
+    stride_rq,
+    stride_rd: tl.constexpr,
+    stride_sb,
+    stride_sh,
+    stride_sq,
+    stride_pmb,
+    stride_ob,
+    stride_oq,
+    stride_oh,
+    stride_od: tl.constexpr,
+    BLOCK_KV: tl.constexpr,
+    SPLIT_KV: tl.constexpr,
+    HAS_REL_BIAS: tl.constexpr,
+    HAS_PAD_MASK: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    PIN_KV_L2: tl.constexpr,
+    RING_POS_FROM_PTR: tl.constexpr,
+    IS_LINEAR: tl.constexpr,
+):
+    pid0 = tl.program_id(0)
+    sp_pid = tl.program_id(1)
+    bhq = pid0 // Q
+    q_idx = pid0 - bhq * Q
+    b = bhq // H_q
+    hq = bhq - b * H_q
+    hkv = hq // G
+
+    d_offs = tl.arange(0, D)
+    q_base = q_ptr + b * stride_qb + hq * stride_qh + q_idx * stride_qq
+    q_vec = tl.load(q_base + d_offs).to(tl.float32) * scaling
+
+    if HAS_SINKS and sp_pid == 0:
+        m_val = tl.load(sink_ptr + b * stride_sb + hq * stride_sh + q_idx * stride_sq).to(tl.float32)
+        l_val = 1.0
+    else:
+        m_val = -1e38
+        l_val = 0.0
+
+    acc = tl.zeros((D,), dtype=tl.float32)
+
+    if RING_POS_FROM_PTR:  # noqa: SIM108
+        r_pos = tl.load(qpos_ptr).to(tl.int32)
+    else:
+        r_pos = ring_pos
+
+    q_last = r_pos + (Q - 1)
+    q_delta = (Q - 1) - q_idx
+    if IS_LINEAR:
+        eff_W = W
+    else:
+        eff_W = W
+        if q_last + 1 < W:
+            eff_W = q_last + 1
+    chunk = tl.cdiv(eff_W, SPLIT_KV)
+    s_start = sp_pid * chunk
+    s_end = s_start + chunk
+    if s_end > eff_W:
+        s_end = eff_W
+
+    kv_base = b * stride_kb + hkv * stride_kh
+    vv_base = b * stride_vb + hkv * stride_vh
+
+    for s0 in range(s_start, s_end, BLOCK_KV):
+        s_offs = s0 + tl.arange(0, BLOCK_KV)
+        s_in = s_offs < s_end
+        if IS_LINEAR:
+            dist_last = (W - 1) - s_offs
+            kv_pos = q_last - dist_last
+            dist_q = dist_last - q_delta
+            valid = s_in & (kv_pos >= 0) & (dist_q >= 0) & (dist_q < valid_len)
+        else:
+            diff = q_last - s_offs
+            rem = diff % W
+            dist_last = tl.where(rem < 0, rem + W, rem)
+            kv_pos = q_last - dist_last
+            dist_q = dist_last - q_delta
+            valid = s_in & (kv_pos >= 0) & (dist_last < valid_len) & (dist_q >= 0)
+
+        if HAS_PAD_MASK:
+            safe_pos = tl.maximum(kv_pos, 0)
+            in_bounds = kv_pos < mask_len
+            pm = tl.load(pad_mask_ptr + b * stride_pmb + safe_pos, mask=valid & in_bounds, other=0)
+            valid = valid & in_bounds & (pm != 0)
+
+        k_ptrs = k_ptr + kv_base + s_offs[:, None] * stride_kw + d_offs[None, :]
+        if PIN_KV_L2:
+            k_tile = tl.load(k_ptrs, mask=valid[:, None], other=0.0, eviction_policy="evict_last").to(tl.float32)
+        else:
+            k_tile = tl.load(k_ptrs, mask=valid[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32)
+
+        qk = tl.sum(k_tile * q_vec[None, :], axis=1)
+
+        if HAS_REL_BIAS:
+            in_rel = valid & (dist_q < E)
+            safe_dq = tl.where(in_rel, dist_q, 0)
+            rb = tl.load(
+                rel_ptr + b * stride_rb + hq * stride_rh + q_idx * stride_rq + safe_dq, mask=in_rel, other=0.0
+            ).to(tl.float32)
+            qk = qk + rb
+
+        sc = tl.where(valid, qk, -1e38)
+        m_new = tl.maximum(m_val, tl.max(sc, axis=0))
+        alpha = tl.exp(m_val - m_new)
+        p = tl.where(valid, tl.exp(sc - m_new), 0.0)
+        l_val = l_val * alpha + tl.sum(p, axis=0)
+        m_val = m_new
+
+        v_ptrs = v_ptr + vv_base + s_offs[:, None] * stride_vw + d_offs[None, :]
+        if PIN_KV_L2:
+            v_tile = tl.load(v_ptrs, mask=valid[:, None], other=0.0, eviction_policy="evict_last").to(tl.float32)
+        else:
+            v_tile = tl.load(v_ptrs, mask=valid[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32)
+
+        acc = acc * alpha + tl.sum(p[:, None] * v_tile, axis=0)
+
+    row_base = (b * Q + q_idx) * H_q + hq
+    if SPLIT_KV == 1:
+        o_base = out_ptr + b * stride_ob + q_idx * stride_oq + hq * stride_oh
+        if HAS_SINKS:
+            tl.store(o_base + d_offs, (acc / l_val).to(out_ptr.dtype.element_ty))
+        else:
+            out_v = tl.where(l_val > 0.0, acc / tl.where(l_val > 0.0, l_val, 1.0), 0.0)
+            tl.store(o_base + d_offs, out_v.to(out_ptr.dtype.element_ty))
+    else:
+        p_idx = row_base * SPLIT_KV + sp_pid
         tl.store(part_out_ptr + p_idx * D + d_offs, acc)
-        tl.store(part_m_ptr + p_idx, m_i)
-        tl.store(part_l_ptr + p_idx, l_i)
+        tl.store(part_m_ptr + p_idx, m_val)
+        tl.store(part_l_ptr + p_idx, l_val)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["N_ROWS"])
 def _circular_swa_splitk_reduce_kernel(
     part_out_ptr,
     part_m_ptr,
     part_l_ptr,
     out_ptr,
+    N_ROWS,
     D: tl.constexpr,
     SPLIT_KV: tl.constexpr,
 ):
-    bh_pid = tl.program_id(0)
+    row_pid = tl.program_id(0)
     d_offs = tl.arange(0, D)
 
-    sp_offs = tl.arange(0, SPLIT_KV)
-    ms = tl.load(part_m_ptr + bh_pid * SPLIT_KV + sp_offs)
-    ls = tl.load(part_l_ptr + bh_pid * SPLIT_KV + sp_offs)
-    m_global = tl.max(ms, axis=0)
-    scales = tl.exp(ms - m_global)
-    l_global = tl.sum(ls * scales, axis=0)
+    m_global = -1e38
+    l_global = 0.0
+    acc_global = tl.zeros((D,), dtype=tl.float32)
 
-    acc = tl.zeros((D,), dtype=tl.float32)
     for sp in range(0, SPLIT_KV):
-        m_s = tl.load(part_m_ptr + bh_pid * SPLIT_KV + sp)
-        sc = tl.exp(m_s - m_global)
-        v_s = tl.load(part_out_ptr + (bh_pid * SPLIT_KV + sp) * D + d_offs)
-        acc += v_s * sc
+        p_idx = row_pid * SPLIT_KV + sp
+        m_sp = tl.load(part_m_ptr + p_idx)
+        l_sp = tl.load(part_l_ptr + p_idx)
+        acc_sp = tl.load(part_out_ptr + p_idx * D + d_offs)
 
-    tl.store(out_ptr + bh_pid * D + d_offs, (acc / l_global).to(out_ptr.dtype.element_ty))
+        m_new = tl.maximum(m_global, m_sp)
+        a_old = tl.exp(m_global - m_new)
+        a_new = tl.exp(m_sp - m_new)
+        l_global = l_global * a_old + l_sp * a_new
+        acc_global = acc_global * a_old + acc_sp * a_new
+        m_global = m_new
+
+    out_v = tl.where(l_global > 0.0, acc_global / tl.where(l_global > 0.0, l_global, 1.0), 0.0)
+    tl.store(out_ptr + row_pid * D + d_offs, out_v.to(out_ptr.dtype.element_ty))
 
 
 @torch.library.custom_op("halo_k12::circular_swa_decode_attn", mutates_args=())
@@ -300,121 +585,222 @@ def _circular_swa_decode_attn_op(
     query: torch.Tensor,
     k_ring: torch.Tensor,
     v_ring: torch.Tensor,
-    rel_logits: torch.Tensor,
-    sinks: torch.Tensor,
-    q_pos: torch.Tensor,
-    pad_mask: torch.Tensor,
-    has_pad_mask: bool,
+    rel_logits: torch.Tensor | None,
+    sinks: torch.Tensor | None,
+    q_pos_t: torch.Tensor | None,
+    ring_pos: int,
+    valid_len: int,
+    pad_mask: torch.Tensor | None,
     scaling: float,
+    is_linear: bool,
 ) -> torch.Tensor:
-    B, H_q, _, D = query.shape
-    _, H_kv, W, _ = k_ring.shape
-    E = rel_logits.shape[-1]
+    B, H_q, Q, D = query.shape
+    H_kv = k_ring.shape[1]
+    W = k_ring.shape[2]
     G = H_q // H_kv
+
     q_c = query.contiguous()
-    rel_c = rel_logits.contiguous()
-    sinks_c = sinks.contiguous()
-    qpos_c = q_pos.reshape(1).to(dtype=torch.int64, device=query.device)
-    mask_len = pad_mask.shape[1] if has_pad_mask else 0
-    pm_c = pad_mask.contiguous() if has_pad_mask else qpos_c
+    k_c = k_ring if k_ring.stride(-1) == 1 else k_ring.contiguous()
+    v_c = v_ring if v_ring.stride(-1) == 1 else v_ring.contiguous()
+    out = q_c.new_empty((B, Q, H_q, D))
 
-    split_kv = 4 if B <= 2 else 1
-    block_kv = 64 if split_kv > 1 else 128
+    has_rel = rel_logits is not None and rel_logits.shape[-1] > 0
+    has_pad = pad_mask is not None and pad_mask.ndim == 2
+    has_sinks = sinks is not None
+    ring_pos_from_ptr = q_pos_t is not None
 
-    if split_kv == 1:
-        out = torch.empty((B, H_q, 1, D), device=query.device, dtype=query.dtype)
-        _circular_swa_decode_attn_splitk_kernel[(B * H_q, 1)](
+    E = rel_logits.shape[-1] if has_rel else 0
+    mask_len = pad_mask.shape[1] if has_pad else 0
+
+    if ring_pos_from_ptr:
+        assert q_pos_t is not None
+        qpos_c = q_pos_t.reshape(1).to(dtype=torch.int64, device=q_c.device)
+        r_pos_arg = 0
+        v_len_arg = W if valid_len <= 0 else valid_len
+        host_eff_W = W
+    else:
+        qpos_c = q_c
+        r_pos_arg = ring_pos
+        v_len_arg = (W if is_linear else min(W, ring_pos + Q)) if valid_len <= 0 else valid_len
+        host_eff_W = W if is_linear else min(W, ring_pos + Q)
+
+    use_g3 = G == 3
+    n_groups = (B * H_kv * Q) if use_g3 else (B * H_q * Q)
+
+    block_kv: int = 128 if n_groups >= 64 else 64
+    if host_eff_W <= block_kv:
+        split_kv = 1
+    elif n_groups <= 8:
+        split_kv = 16
+    elif n_groups <= 16:
+        split_kv = 8
+    elif n_groups <= 48:
+        split_kv = 4
+    else:
+        split_kv = 1
+
+    pin_kv_l2 = Q > 1
+
+    rel_t = rel_logits.contiguous() if has_rel and rel_logits is not None else q_c
+    sinks_t = sinks.reshape(B, H_q, Q).contiguous() if has_sinks and sinks is not None else q_c
+    pad_t = pad_mask.contiguous() if has_pad and pad_mask is not None else q_c
+
+    if split_kv > 1:
+        n_rows = B * Q * H_q
+        part_out = torch.empty((n_rows * split_kv, D), device=q_c.device, dtype=torch.float32)
+        part_m = torch.empty((n_rows * split_kv,), device=q_c.device, dtype=torch.float32)
+        part_l = torch.empty((n_rows * split_kv,), device=q_c.device, dtype=torch.float32)
+    else:
+        part_out = out
+        part_m = sinks_t
+        part_l = sinks_t
+
+    stride_rb = rel_t.stride(0) if has_rel else 0
+    stride_rh = rel_t.stride(1) if has_rel else 0
+    stride_rq = rel_t.stride(2) if has_rel else 0
+    stride_rd = rel_t.stride(3) if has_rel else 1
+    stride_sb = sinks_t.stride(0) if has_sinks else 0
+    stride_sh = sinks_t.stride(1) if has_sinks else 0
+    stride_sq = sinks_t.stride(2) if has_sinks else 0
+    stride_pmb = pad_t.stride(0) if has_pad else 0
+
+    if use_g3:
+        grid = (B * H_kv * Q, split_kv)
+        _circular_swa_gqa3_splitk_kernel[grid](
             q_c,
-            k_ring,
-            v_ring,
-            rel_c,
-            sinks_c,
+            k_c,
+            v_c,
+            rel_t,
+            sinks_t,
             qpos_c,
-            pm_c,
+            pad_t,
             out,
-            qpos_c,
-            qpos_c,
+            part_out,
+            part_m,
+            part_l,
             B,
-            H_q,
             H_kv,
+            Q,
+            D,
             W,
             E,
             mask_len,
+            r_pos_arg,
+            v_len_arg,
             float(scaling),
             q_c.stride(0),
             q_c.stride(1),
-            k_ring.stride(0),
-            k_ring.stride(1),
-            k_ring.stride(2),
-            v_ring.stride(0),
-            v_ring.stride(1),
-            v_ring.stride(2),
-            rel_c.stride(0),
-            rel_c.stride(1),
-            sinks_c.stride(0),
-            sinks_c.stride(1),
-            pm_c.stride(0) if has_pad_mask else 0,
-            G=G,
-            D=D,
+            q_c.stride(2),
+            q_c.stride(3),
+            k_c.stride(0),
+            k_c.stride(1),
+            k_c.stride(2),
+            k_c.stride(3),
+            v_c.stride(0),
+            v_c.stride(1),
+            v_c.stride(2),
+            v_c.stride(3),
+            stride_rb,
+            stride_rh,
+            stride_rq,
+            stride_rd,
+            stride_sb,
+            stride_sh,
+            stride_sq,
+            stride_pmb,
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            out.stride(3),
+            H_q,
             BLOCK_KV=block_kv,
-            SPLIT_KV=1,
-            HAS_PAD_MASK=has_pad_mask,
-            num_warps=4,
+            SPLIT_KV=split_kv,
+            HAS_REL_BIAS=has_rel,
+            HAS_PAD_MASK=has_pad,
+            HAS_SINKS=has_sinks,
+            PIN_KV_L2=pin_kv_l2,
+            RING_POS_FROM_PTR=ring_pos_from_ptr,
+            IS_LINEAR=is_linear,
+            num_warps=8 if block_kv >= 128 else 4,
+            num_stages=2,
         )
-        return out.transpose(1, 2).contiguous()
+    else:
+        grid = (B * H_q * Q, split_kv)
+        _circular_swa_general_splitk_kernel[grid](
+            q_c,
+            k_c,
+            v_c,
+            rel_t,
+            sinks_t,
+            qpos_c,
+            pad_t,
+            out,
+            part_out,
+            part_m,
+            part_l,
+            B,
+            H_q,
+            H_kv,
+            G,
+            Q,
+            D,
+            W,
+            E,
+            mask_len,
+            r_pos_arg,
+            v_len_arg,
+            float(scaling),
+            q_c.stride(0),
+            q_c.stride(1),
+            q_c.stride(2),
+            q_c.stride(3),
+            k_c.stride(0),
+            k_c.stride(1),
+            k_c.stride(2),
+            k_c.stride(3),
+            v_c.stride(0),
+            v_c.stride(1),
+            v_c.stride(2),
+            v_c.stride(3),
+            stride_rb,
+            stride_rh,
+            stride_rq,
+            stride_rd,
+            stride_sb,
+            stride_sh,
+            stride_sq,
+            stride_pmb,
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            out.stride(3),
+            BLOCK_KV=block_kv,
+            SPLIT_KV=split_kv,
+            HAS_REL_BIAS=has_rel,
+            HAS_PAD_MASK=has_pad,
+            HAS_SINKS=has_sinks,
+            PIN_KV_L2=pin_kv_l2,
+            RING_POS_FROM_PTR=ring_pos_from_ptr,
+            IS_LINEAR=is_linear,
+            num_warps=4,
+            num_stages=2,
+        )
 
-    part_out = torch.empty((B * H_q, split_kv, D), device=query.device, dtype=torch.float32)
-    part_m = torch.empty((B * H_q, split_kv), device=query.device, dtype=torch.float32)
-    part_l = torch.empty((B * H_q, split_kv), device=query.device, dtype=torch.float32)
-    _circular_swa_decode_attn_splitk_kernel[(B * H_q, split_kv)](
-        q_c,
-        k_ring,
-        v_ring,
-        rel_c,
-        sinks_c,
-        qpos_c,
-        pm_c,
-        part_out,
-        part_m,
-        part_l,
-        B,
-        H_q,
-        H_kv,
-        W,
-        E,
-        mask_len,
-        float(scaling),
-        q_c.stride(0),
-        q_c.stride(1),
-        k_ring.stride(0),
-        k_ring.stride(1),
-        k_ring.stride(2),
-        v_ring.stride(0),
-        v_ring.stride(1),
-        v_ring.stride(2),
-        rel_c.stride(0),
-        rel_c.stride(1),
-        sinks_c.stride(0),
-        sinks_c.stride(1),
-        pm_c.stride(0) if has_pad_mask else 0,
-        G=G,
-        D=D,
-        BLOCK_KV=block_kv,
-        SPLIT_KV=split_kv,
-        HAS_PAD_MASK=has_pad_mask,
-        num_warps=4,
-    )
-    out = torch.empty((B, H_q, 1, D), device=query.device, dtype=query.dtype)
-    _circular_swa_splitk_reduce_kernel[(B * H_q,)](
-        part_out,
-        part_m,
-        part_l,
-        out,
-        D=D,
-        SPLIT_KV=split_kv,
-        num_warps=4,
-    )
-    return out.transpose(1, 2).contiguous()
+    if split_kv > 1:
+        n_rows = B * Q * H_q
+        _circular_swa_splitk_reduce_kernel[(n_rows,)](
+            part_out,
+            part_m,
+            part_l,
+            out,
+            n_rows,
+            D,
+            split_kv,
+            num_warps=4,
+            num_stages=2,
+        )
+
+    return out
 
 
 @_circular_swa_decode_attn_op.register_fake
@@ -422,42 +808,53 @@ def _circular_swa_decode_attn_fake(
     query: torch.Tensor,
     k_ring: torch.Tensor,
     v_ring: torch.Tensor,
-    rel_logits: torch.Tensor,
-    sinks: torch.Tensor,
-    q_pos: torch.Tensor,
-    pad_mask: torch.Tensor,
-    has_pad_mask: bool,
+    rel_logits: torch.Tensor | None,
+    sinks: torch.Tensor | None,
+    q_pos_t: torch.Tensor | None,
+    ring_pos: int,
+    valid_len: int,
+    pad_mask: torch.Tensor | None,
     scaling: float,
+    is_linear: bool,
 ) -> torch.Tensor:
-    del k_ring, v_ring, rel_logits, sinks, q_pos, pad_mask, has_pad_mask, scaling
-    B, H_q, _, D = query.shape
-    return query.new_empty((B, 1, H_q, D))
+    del k_ring, v_ring, rel_logits, sinks, q_pos_t, ring_pos, valid_len, pad_mask, scaling, is_linear
+    return query.new_empty((query.shape[0], query.shape[2], query.shape[1], query.shape[3]))
 
 
 def circular_swa_decode_attn(
     query: torch.Tensor,
     k_ring: torch.Tensor,
     v_ring: torch.Tensor,
-    rel_logits: torch.Tensor,
-    sinks: torch.Tensor,
-    q_pos: torch.Tensor,
+    rel_logits: torch.Tensor | None,
+    sinks: torch.Tensor | None,
+    q_pos: torch.Tensor | int,
     pad_mask: torch.Tensor | None,
     scaling: float,
+    *,
+    valid_len: int | None = None,
+    is_linear: bool = False,
 ) -> torch.Tensor:
-    """Fused Triton circular SWA single-token decode attention with exact online sink softmax."""
-    has_pad = pad_mask is not None and pad_mask.ndim == 2
-    pm = pad_mask if has_pad else q_pos.reshape(1, 1)
-    assert pm is not None
+    """Fused Triton GQA-shared circular SWA decode & multi-token causal verify attention (``1 <= q_len <= 8``)."""
+    if torch.is_tensor(q_pos):
+        q_pos_t: torch.Tensor | None = q_pos
+        ring_pos_int = 0
+    else:
+        q_pos_t = None
+        ring_pos_int = int(q_pos)
+    v_len_int = -1 if valid_len is None else int(valid_len)
+    pm = pad_mask if (pad_mask is not None and pad_mask.ndim == 2) else None
     return _circular_swa_decode_attn_op(
         query,
         k_ring,
         v_ring,
         rel_logits,
         sinks,
-        q_pos,
+        q_pos_t,
+        ring_pos_int,
+        v_len_int,
         pm,
-        has_pad,
         float(scaling),
+        bool(is_linear),
     )
 
 
@@ -610,7 +1007,7 @@ def _circular_static_swa_update(self, key_states: torch.Tensor, value_states: to
     if not self.is_initialized:
         self.lazy_initialization(key_states, value_states)
 
-    start = int(self.cumulative_length.item())
+    start = int(self.cumulative_length_int) if torch.compiler.is_compiling() else int(self.cumulative_length.item())
     end = start + kv_length
     self.cumulative_length_int = end
 
@@ -818,16 +1215,18 @@ def _circular_create_sliding_window_causal_mask(upstream):
         position_ids=None,
         **kwargs,
     ):
-        if cache is not None and inputs_embeds.shape[1] == 1:
+        q_len = inputs_embeds.shape[1]
+        if cache is not None and 1 <= q_len <= _MAX_FUSED_VERIFY_Q_LEN:
             layer = _find_first_sliding_layer(cache)
             if _is_circular_layer(layer):
-                # If fused Triton circular SWA attention will consume this step, pass 2D pad mask directly
-                # (avoiding [B, 1, 1, W] mask allocation & HBM write entirely!).
+                # If fused Triton circular SWA attention will consume this step (q_len == 1 decode or
+                # 1 < q_len <= 8 causal verify), pass 2D pad mask directly (skipping [B, 1, Q, W] allocation!).
                 if _can_skip_4d_mask_for_triton(config, inputs_embeds, kwargs, layer=layer):
                     return attention_mask
-                return _build_circular_additive_mask(
-                    layer, inputs_embeds.shape[0], inputs_embeds.device, inputs_embeds.dtype, attention_mask
-                )
+                if q_len == 1:
+                    return _build_circular_additive_mask(
+                        layer, inputs_embeds.shape[0], inputs_embeds.device, inputs_embeds.dtype, attention_mask
+                    )
         return upstream(
             config=config,
             inputs_embeds=inputs_embeds,
@@ -841,7 +1240,7 @@ def _circular_create_sliding_window_causal_mask(upstream):
 
 
 def wrap_circular_sliding_attention_forward(upstream):
-    """Wrap an Inkling-2 sliding attention ``forward`` to use fused Triton circular SWA decode on CUDA."""
+    """Wrap an Inkling-2 sliding attention ``forward`` to use fused Triton circular SWA decode/verify on CUDA."""
 
     @functools.wraps(upstream)
     def forward(
@@ -856,7 +1255,8 @@ def wrap_circular_sliding_attention_forward(upstream):
         cache_offset: int = 0,
         **kwargs,
     ):
-        if cache is not None and hidden_states.shape[1] == 1:
+        q_len = hidden_states.shape[1]
+        if cache is not None and 1 <= q_len <= _MAX_FUSED_VERIFY_Q_LEN:
             cache_layer_idx = self.layer_idx + cache_offset
             layer = cache.layers[cache_layer_idx]
             if _is_circular_layer(layer):
@@ -885,36 +1285,58 @@ def wrap_circular_sliding_attention_forward(upstream):
                         )
                         H_kv = key_states.shape[1]
                         if H_q % H_kv == 0 and key_states.shape[-1] == D and value_states.shape[-1] == D:
-                            k_ring, v_ring = cache.update(key_states, value_states, cache_layer_idx, kwargs=kwargs)
+                            k_buf, v_buf = cache.update(key_states, value_states, cache_layer_idx, kwargs=kwargs)
 
-                            # Compact relative logits [B, H_q, 1, rel_extent] — ZERO [B, H_q, 1, W] gather!
-                            rpb = self.relative_position_bias
-                            rel_states = rpb.linear(hidden_states).view(*hidden_states.shape[:-1], rpb.num_heads, -1)
-                            rel_states = rpb.norm(rel_states, kwargs["position_ids"])
-                            rel_logits = (rel_states @ rpb.proj).transpose(1, 2)
-                            sinks = self.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
+                            # Compact relative logits [B, H_q, Q, rel_extent] — ZERO [B, H_q, Q, W] gather!
+                            rpb = getattr(self, "relative_position_bias", None)
+                            if rpb is not None:
+                                rel_states = rpb.linear(hidden_states).view(
+                                    *hidden_states.shape[:-1], rpb.num_heads, -1
+                                )
+                                rel_states = rpb.norm(rel_states, kwargs["position_ids"])
+                                rel_logits: torch.Tensor | None = (rel_states @ rpb.proj).transpose(1, 2)
+                            else:
+                                rel_logits = None
+                            sink_proj = getattr(self, "sink_proj", None)
+                            sinks = (
+                                sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
+                                if sink_proj is not None
+                                else None
+                            )
 
-                            _, qpos_after = _get_ring_window_and_qpos(layer, hidden_states.device)
-                            qpos_cur = qpos_after - 1
+                            W_win, qpos_after = _get_ring_window_and_qpos(layer, hidden_states.device)
+                            ring_pos_t = qpos_after - q_len
+                            is_linear = q_len > 1 and (k_buf is not layer.keys)
+                            valid_len_arg = W_win if is_linear else None
 
                             attn_output = circular_swa_decode_attn(
                                 query_states,
-                                k_ring,
-                                v_ring,
+                                k_buf,
+                                v_buf,
                                 rel_logits,
                                 sinks,
-                                qpos_cur,
+                                ring_pos_t,
                                 attention_mask,
                                 float(self.scaling),
+                                valid_len=valid_len_arg,
+                                is_linear=is_linear,
                             )
                             attn_output = attn_output.reshape(*input_shape, -1).contiguous()
                             attn_output = self.o_proj(attn_output, hidden_states)
                             return attn_output, None
                 # Safety net: if the mask builder deferred 4D materialization for Triton but this layer fell
-                # back to upstream (e.g. self.training or output_attentions=True), build the 4D circular mask now.
-                if attention_mask is None or attention_mask.ndim == 2:
+                # back to upstream (e.g. self.training or output_attentions=True), build the 4D mask now.
+                if q_len == 1 and (attention_mask is None or attention_mask.ndim == 2):
                     attention_mask = _build_circular_additive_mask(
                         layer, hidden_states.shape[0], hidden_states.device, hidden_states.dtype, attention_mask
+                    )
+                elif q_len > 1 and (attention_mask is None or attention_mask.ndim == 2):
+                    attention_mask = _ORIG_CREATE_SWA_MASK_MU(
+                        config=self.config,
+                        inputs_embeds=hidden_states,
+                        attention_mask=attention_mask,
+                        cache=cache,
+                        position_ids=kwargs.get("position_ids"),
                     )
 
         return upstream(
