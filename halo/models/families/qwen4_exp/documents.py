@@ -9,6 +9,7 @@ import transformers.models.qwen4_exp.modeling_qwen4_exp as qwen4_exp_modeling
 from torch import nn
 
 from halo.kernels.doc_short_conv import fused_doc_short_conv
+from halo.kernels.qwen4_ple_gate_norm import can_use_triton_qwen4_ple_gate_norm, fused_qwen4_ple_gate_norm
 from halo.models.families.qwen4_exp.ngram_table import HostNGramTable
 from halo.models.segment_markers import document_boundaries, document_starts
 
@@ -100,6 +101,18 @@ def document_short_conv(conv: nn.Module, hidden_states: torch.Tensor, starts: to
     return fused_doc_short_conv(hidden_states, conv.weight, starts, dilation=conv.dilation[0])
 
 
+def _is_plain_qwen4_rmsnorm(norm: nn.Module, hidden_size: int) -> bool:
+    return (
+        type(norm) is qwen4_exp_modeling.Qwen4ExpTextRMSNorm
+        and norm.group_size == hidden_size
+        and not norm._forward_hooks
+        and not norm._forward_pre_hooks
+        and not norm._backward_hooks
+        and not norm._backward_pre_hooks
+        and not hasattr(norm, "_fsdp_state")
+    )
+
+
 def document_ple_forward(
     ple: nn.Module,
     hidden_states: torch.Tensor,
@@ -112,15 +125,47 @@ def document_ple_forward(
     starts = document_starts(seq_idx, batch, length, input_ids.device)
     embeddings = ngram_rows(ple.ple_embedding, document_ngram_ids(ple.ple_embedding, input_ids, starts))
     streams = (ple.hc_count, ple.hidden_size)
-    key_normed = ple.norm_key(ple.key_proj(embeddings)).unflatten(-1, streams)
+    key = ple.key_proj(embeddings)
     value = ple.value_proj(embeddings)
-    query_normed = ple.norm_query(hidden_states).unflatten(-1, streams)
-    gate = (key_normed * query_normed).sum(dim=-1, keepdim=True) / math.sqrt(ple.hidden_size)
-    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
-    gated_value = torch.sigmoid(gate) * value.unsqueeze(-2)
-    gated_value_normed = ple.norm_conv(gated_value.flatten(-2))
-    gated_value = gated_value.flatten(-2)
-    if conv_mask is not None:
-        gated_value = qwen4_exp_modeling.apply_mask_to_padding_states(gated_value, conv_mask)
-        gated_value_normed = qwen4_exp_modeling.apply_mask_to_padding_states(gated_value_normed, conv_mask)
+    if (
+        _is_plain_qwen4_rmsnorm(ple.norm_key, ple.hidden_size)
+        and _is_plain_qwen4_rmsnorm(ple.norm_query, ple.hidden_size)
+        and _is_plain_qwen4_rmsnorm(ple.norm_conv, ple.hidden_size)
+        and ple.norm_key.eps == ple.norm_query.eps == ple.norm_conv.eps
+        and can_use_triton_qwen4_ple_gate_norm(
+            key,
+            hidden_states,
+            value,
+            ple.norm_key.weight,
+            ple.norm_query.weight,
+            ple.norm_conv.weight,
+            hc_count=ple.hc_count,
+            hidden_size=ple.hidden_size,
+            eps=ple.norm_key.eps,
+            conv_mask=conv_mask,
+        )
+    ):
+        gated_value, gated_value_normed = fused_qwen4_ple_gate_norm(
+            key,
+            hidden_states,
+            value,
+            ple.norm_key.weight,
+            ple.norm_query.weight,
+            ple.norm_conv.weight,
+            hc_count=ple.hc_count,
+            hidden_size=ple.hidden_size,
+            eps=ple.norm_key.eps,
+            conv_mask=conv_mask,
+        )
+    else:
+        key_normed = ple.norm_key(key).unflatten(-1, streams)
+        query_normed = ple.norm_query(hidden_states).unflatten(-1, streams)
+        gate = (key_normed * query_normed).sum(dim=-1, keepdim=True) / math.sqrt(ple.hidden_size)
+        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+        gated_value = torch.sigmoid(gate) * value.unsqueeze(-2)
+        gated_value_normed = ple.norm_conv(gated_value.flatten(-2))
+        gated_value = gated_value.flatten(-2)
+        if conv_mask is not None:
+            gated_value = qwen4_exp_modeling.apply_mask_to_padding_states(gated_value, conv_mask)
+            gated_value_normed = qwen4_exp_modeling.apply_mask_to_padding_states(gated_value_normed, conv_mask)
     return gated_value + document_short_conv(ple.conv1d, gated_value_normed, starts)

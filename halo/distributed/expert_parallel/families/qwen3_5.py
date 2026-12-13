@@ -6,7 +6,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from halo.distributed.expert_parallel.moe_layer.routing import _module_has_hooks_or_fsdp
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPSharedExpertsMoELayerBase
+from halo.kernels.ep_softmax_topk_router import (
+    can_use_triton_ep_softmax_topk_router,
+    fused_ep_softmax_topk_router,
+)
 from halo.models.moe.family_specs import QWEN3_5
 
 
@@ -35,6 +40,27 @@ class EPQwen3_5MoELayer(EPSharedExpertsMoELayerBase):
 
     def _biased_route(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The unbiased softmax over the selected logits: ``Qwen3_5MoeTopKRouter``'s arithmetic up to its bf16 cast."""
+        if (
+            getattr(self, "_forced_topk_indices", None) is None
+            and getattr(self, "n_group", 1) <= 1
+            and not _module_has_hooks_or_fsdp(self)
+            and not _module_has_hooks_or_fsdp(getattr(self, "gate", None))
+            and (bias := self._transient_balancing_bias(router_logits)) is not None
+            and can_use_triton_ep_softmax_topk_router(
+                router_logits,
+                bias,
+                top_k=self.top_k,
+                eps=0.0,
+            )
+        ):
+            weights, indices = fused_ep_softmax_topk_router(
+                router_logits,
+                bias,
+                top_k=self.top_k,
+                norm_topk_prob=True,
+                eps=0.0,
+            )
+            return indices, weights.float()
         indices = self._biased_topk(router_logits)
         return indices, F.softmax(torch.gather(router_logits.float(), -1, indices), dim=-1)
 

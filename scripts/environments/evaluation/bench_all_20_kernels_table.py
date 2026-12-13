@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unified GPU micro-benchmark & multi-step SDPO curve table across ALL 20 default-on baked Halo kernels.
+"""Unified GPU micro-benchmark & multi-step SDPO curve table across ALL 24 default-on baked Halo kernels.
 
 Benchmarks every single default-on kernel registered in ``halo.kernels.fused_profile.DEFAULT_ON_FUSED_KERNEL_FLAGS``
 (ON vs OFF isolated latency with GPU clock-ramp warmup + L2 cache flush, numerical parity, and speedup),
@@ -53,7 +53,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class KernelBenchSpec:
-    """Declarative specification for one of the 20 default-on promoted kernels."""
+    """Declarative specification for one of the 24 default-on promoted kernels."""
 
     index: int
     flag: str
@@ -216,11 +216,43 @@ KERNEL_BENCH_SPECS: tuple[KernelBenchSpec, ...] = (
         "fwd+bwd",
         "B=2, S=256, D=2304 bf16",
     ),
+    KernelBenchSpec(
+        21,
+        "HALO_FUSED_SELECTIVE_LOGPROBS",
+        "halo.kernels.selective_logprobs",
+        "Selective LogProbs (Online LSE)",
+        "fwd+bwd",
+        "B=2, T=256, V=151936 bf16",
+    ),
+    KernelBenchSpec(
+        22,
+        "HALO_FUSED_QWEN4_PLE_GATE_NORM",
+        "halo.kernels.qwen4_ple_gate_norm",
+        "Qwen4 PLE Gate + Grouped RMSNorm",
+        "fwd+bwd",
+        "B=2, S=256, C=4, H=2048 bf16",
+    ),
+    KernelBenchSpec(
+        23,
+        "HALO_FUSED_NEMOTRON_H_GATED_RMSNORM",
+        "halo.kernels.nemotron_h_gated_rmsnorm",
+        "Nemotron-H Grouped Gated RMSNorm",
+        "fwd+bwd",
+        "B=2, S=256, D=8192, G=1024 bf16",
+    ),
+    KernelBenchSpec(
+        24,
+        "HALO_FUSED_EP_SOFTMAX_TOPK_ROUTER",
+        "halo.kernels.ep_softmax_topk_router",
+        "EP Softmax TopK Router",
+        "fwd+bwd",
+        "M=2048, E=128, K=8 bf16",
+    ),
 )
 
 
 def get_registered_kernel_flags() -> tuple[str, ...]:
-    """Return the exact ordered tuple of all 20 kernel flags covered by this benchmark registry."""
+    """Return the exact ordered tuple of all 24 kernel flags covered by this benchmark registry."""
     return tuple(spec.flag for spec in KERNEL_BENCH_SPECS)
 
 
@@ -232,7 +264,7 @@ def validate_registry_completeness() -> dict[str, Any]:
     extra = [f for f in reg_flags if f not in expected]
     if missing or extra or len(reg_flags) != len(expected):
         raise AssertionError(
-            f"20-kernel benchmark registry mismatch: missing={missing}, extra={extra}, "
+            f"24-kernel benchmark registry mismatch: missing={missing}, extra={extra}, "
             f"registered={len(reg_flags)}, expected={len(expected)}"
         )
     spec_modules = {s.env_var: s.module for s in FUSED_KERNEL_SPECS}
@@ -331,7 +363,7 @@ def _extract_primary_tensor(out: Any) -> torch.Tensor:
 
 
 def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Callable[[], Any], Callable[[], Any]]:
-    """Build matched ``(eager_fn, fused_fn)`` callables for one of the 20 default-on kernels."""
+    """Build matched ``(eager_fn, fused_fn)`` callables for one of the 24 default-on kernels."""
     torch.manual_seed(1000 + spec.index)
     torch.cuda.manual_seed_all(1000 + spec.index)
     flag = spec.flag
@@ -820,6 +852,131 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
 
         return eager, fused
 
+    if flag == "HALO_FUSED_SELECTIVE_LOGPROBS":
+        from halo.kernels.selective_logprobs import (  # noqa: PLC0415
+            eager_selective_logprobs,
+            fused_selective_logprobs,
+        )
+
+        lg = torch.randn((2, 256, 151936), device=device, dtype=torch.bfloat16)
+        idx = torch.randint(0, 151936, (2, 256), device=device, dtype=torch.long)
+        rm = torch.ones((2, 256), device=device, dtype=torch.bool)
+        dy = torch.randn((2, 256), device=device, dtype=torch.float32)
+
+        def eager():
+            ll = lg.detach().requires_grad_(True)
+            y = eager_selective_logprobs(ll, idx, rm)
+            y.backward(dy)
+            return y, ll.grad
+
+        def fused():
+            ll = lg.detach().requires_grad_(True)
+            y = fused_selective_logprobs(ll, idx, rm)
+            y.backward(dy)
+            return y, ll.grad
+
+        return eager, fused
+
+    if flag == "HALO_FUSED_QWEN4_PLE_GATE_NORM":
+        from halo.kernels.qwen4_ple_gate_norm import (  # noqa: PLC0415
+            eager_qwen4_ple_gate_norm,
+            fused_qwen4_ple_gate_norm,
+        )
+
+        hc_count, hdim = 4, 2048
+        k = torch.randn((2, 256, hc_count * hdim), device=device, dtype=torch.bfloat16)
+        q = torch.randn((2, 256, hc_count * hdim), device=device, dtype=torch.bfloat16)
+        v = torch.randn((2, 256, hdim), device=device, dtype=torch.bfloat16)
+        wk = torch.zeros((hc_count * hdim,), device=device, dtype=torch.bfloat16)
+        wq = torch.zeros((hc_count * hdim,), device=device, dtype=torch.bfloat16)
+        wc = torch.zeros((hc_count * hdim,), device=device, dtype=torch.bfloat16)
+        cm = torch.ones((2, 256), device=device, dtype=torch.bool)
+        df = torch.randn_like(k)
+        dn = torch.randn_like(k)
+
+        def eager():
+            kl, ql, vl = (
+                k.detach().requires_grad_(True),
+                q.detach().requires_grad_(True),
+                v.detach().requires_grad_(True),
+            )
+            of, on = eager_qwen4_ple_gate_norm(
+                kl, ql, vl, wk, wq, wc, hc_count=hc_count, hidden_size=hdim, eps=1e-6, conv_mask=cm
+            )
+            torch.autograd.backward((of, on), (df, dn))
+            return of, kl.grad
+
+        def fused():
+            kl, ql, vl = (
+                k.detach().requires_grad_(True),
+                q.detach().requires_grad_(True),
+                v.detach().requires_grad_(True),
+            )
+            of, on = fused_qwen4_ple_gate_norm(
+                kl, ql, vl, wk, wq, wc, hc_count=hc_count, hidden_size=hdim, eps=1e-6, conv_mask=cm
+            )
+            torch.autograd.backward((of, on), (df, dn))
+            return of, kl.grad
+
+        return eager, fused
+
+    if flag == "HALO_FUSED_NEMOTRON_H_GATED_RMSNORM":
+        from halo.kernels.nemotron_h_gated_rmsnorm import (  # noqa: PLC0415
+            eager_nemotron_h_gated_rmsnorm,
+            fused_nemotron_h_gated_rmsnorm,
+        )
+
+        x = torch.randn((2, 256, 8192), device=device, dtype=torch.bfloat16)
+        g = torch.randn((2, 256, 8192), device=device, dtype=torch.bfloat16)
+        w = torch.ones((8192,), device=device, dtype=torch.bfloat16)
+        dy = torch.randn_like(x)
+
+        def eager():
+            xl, gl, wl = (
+                x.detach().requires_grad_(True),
+                g.detach().requires_grad_(True),
+                w.detach().requires_grad_(True),
+            )
+            y = eager_nemotron_h_gated_rmsnorm(xl, gl, wl, 1024, 1e-6)
+            y.backward(dy)
+            return y, xl.grad
+
+        def fused():
+            xl, gl, wl = (
+                x.detach().requires_grad_(True),
+                g.detach().requires_grad_(True),
+                w.detach().requires_grad_(True),
+            )
+            y = fused_nemotron_h_gated_rmsnorm(xl, gl, wl, 1024, 1e-6)
+            y.backward(dy)
+            return y, xl.grad
+
+        return eager, fused
+
+    if flag == "HALO_FUSED_EP_SOFTMAX_TOPK_ROUTER":
+        from halo.kernels.ep_softmax_topk_router import (  # noqa: PLC0415
+            eager_ep_softmax_topk_router,
+            fused_ep_softmax_topk_router,
+        )
+
+        lg = torch.randn((2048, 128), device=device, dtype=torch.bfloat16)
+        b = torch.randn((128,), device=device, dtype=torch.float32) * 0.01
+        dy = torch.randn((2048, 8), device=device, dtype=torch.bfloat16)
+
+        def eager():
+            ll = lg.detach().requires_grad_(True)
+            w, _ = eager_ep_softmax_topk_router(ll, b, top_k=8, norm_topk_prob=True, eps=0.0)
+            w.backward(dy)
+            return w, ll.grad
+
+        def fused():
+            ll = lg.detach().requires_grad_(True)
+            w, _ = fused_ep_softmax_topk_router(ll, b, top_k=8, norm_topk_prob=True, eps=0.0)
+            w.backward(dy)
+            return w, ll.grad
+
+        return eager, fused
+
     raise KeyError(f"No microbenchmark builder registered for {flag!r}")
 
 
@@ -872,14 +1029,15 @@ def _run_sdpo_multistep_arm(
 
 
 def render_markdown_table(report: dict[str, Any]) -> str:
-    """Render the unified 20-kernel table + optional SDPO multistep/VRAM-scaling summary in Markdown."""
+    """Render the unified 24-kernel table + optional SDPO multistep/VRAM-scaling summary in Markdown."""
     gpu = report["gpu"]
+    total_k = len(KERNEL_BENCH_SPECS)
     lines = [
-        "# All-20 Default-On Baked Kernels Micro-Benchmark Table",
+        f"# All-{total_k} Default-On Baked Kernels Micro-Benchmark Table",
         "",
         f"- **Timestamp (UTC):** `{report['timestamp_utc']}`",
         f"- **GPU:** `{gpu.get('device_name', 'cpu')}` (SM `{gpu.get('sm_capability', 'n/a')}`)",
-        f"- **Dry Run:** `{report['dry_run']}` | **Kernels Covered:** `{len(report['kernels'])}/20` | **All Parity Passed:** `{report['all_passed']}`",
+        f"- **Dry Run:** `{report['dry_run']}` | **Kernels Covered:** `{len(report['kernels'])}/{total_k}` | **All Parity Passed:** `{report['all_passed']}`",
         "",
         "| # | Flag | Op | Mode | Shape | OFF (ms) | ON (ms) | Speedup | MaxAbs | RelL2 | Parity |",
         "|---:|---|---|---|---|---:|---:|---:|---:|---:|:---:|",
@@ -900,7 +1058,7 @@ def render_markdown_table(report: dict[str, Any]) -> str:
             arm_lbl = (
                 "ON+Recompute"
                 if item.get("moe_recompute_act")
-                else ("20/21 ON" if item.get("fused_on") else "0/21 OFF")
+                else ("24/25 ON" if item.get("fused_on") else "0/25 OFF")
             )
             lines.append(
                 f"| {item['seq_len']} | {item['steps']} | `{arm_lbl}` | {'PASS' if item.get('passed') else 'FAIL'} |"
@@ -1032,14 +1190,14 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Benchmark ALL 20 default-on baked Halo production kernels ON vs OFF + optional multi-step "
+            "Benchmark ALL 24 default-on baked Halo production kernels ON vs OFF + optional multi-step "
             "SDPO training curve and L=1024/2048 VRAM scaling."
         )
     )
     parser.add_argument("--warmup", type=int, default=10, help="Warmup iterations per kernel (default: 10).")
     parser.add_argument("--iters", type=int, default=30, help="Timed L2-flushed iterations per kernel (default: 30).")
     parser.add_argument("--l2-flush-mb", type=int, default=256, help="L2 flush buffer size in MiB (default: 256).")
-    parser.add_argument("--only", default=None, help="Optional comma-separated subset of flags or indices (1..20).")
+    parser.add_argument("--only", default=None, help="Optional comma-separated subset of flags or indices (1..24).")
     parser.add_argument(
         "--sdpo-multistep",
         type=int,
@@ -1058,9 +1216,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Model ID for --sdpo-multistep (default: thinkingmachines/Inkling-2-Mini).",
     )
     parser.add_argument(
-        "--list-kernels", action="store_true", default=False, help="Print all 20 kernel specs and exit."
+        "--list-kernels", action="store_true", default=False, help="Print all 24 kernel specs and exit."
     )
-    parser.add_argument("--dry-run", action="store_true", default=False, help="Emit synthetic 20-kernel table on CPU.")
+    parser.add_argument("--dry-run", action="store_true", default=False, help="Emit synthetic 24-kernel table on CPU.")
     parser.add_argument("--output-json", default=None, help="Optional JSON report output path.")
     parser.add_argument("--output-md", default=None, help="Optional Markdown table output path.")
     return parser.parse_args(argv)

@@ -16,6 +16,9 @@ class EPQwen3NextMoELayer(EPQwen3_5MoELayer):
     HF_MODULE_NAMES = ("Qwen3NextSparseMoeBlock",)
     FAMILY = QWEN3_NEXT
 
+    def _softmax_biased_route_normalize(self) -> bool | None:
+        return bool(self.gate.norm_topk_prob)
+
     def _gate_weights_at(self, router_logits: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
         return self._softmax_gate_weights_at(router_logits, indices, normalize=self.gate.norm_topk_prob)
 

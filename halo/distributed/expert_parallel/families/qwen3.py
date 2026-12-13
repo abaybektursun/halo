@@ -17,6 +17,9 @@ class EPQwen3MoELayer(EPSharedExpertsMoELayerBase):
     # ``Qwen3MoeTopKRouter`` renormalizes with no floor.
     _TOPK_WEIGHT_NORM_EPS = 0.0
 
+    def _softmax_biased_route_normalize(self) -> bool | None:
+        return bool(self.gate.norm_topk_prob)
+
     def _gate_weights_at(self, router_logits: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
         """Renormalized per the router's configurable (default-off) ``norm_topk_prob``, read live so routing replay
         matches the router the forward just called."""

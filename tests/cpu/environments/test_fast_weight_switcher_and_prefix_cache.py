@@ -20,6 +20,7 @@ from halo.environments.tasks.kernelforge.r3_sspo_switcher import (
 )
 from halo.kernels.cohere2_topk_sigmoid_router import fused_cohere2_topk_sigmoid_router_enabled
 from halo.kernels.ep_group_limited_topk import fused_ep_group_limited_topk_enabled
+from halo.kernels.ep_softmax_topk_router import fused_ep_softmax_topk_router_enabled
 from halo.kernels.fused_profile import (
     ALL_PROMOTED_ENV_VAR,
     DEFAULT_ON_FUSED_KERNEL_FLAGS,
@@ -37,7 +38,10 @@ from halo.kernels.inkling2_gated_out_proj import fused_gated_out_proj_enabled
 from halo.kernels.inkling2_l2clip_norms import fused_l2clip_norms_enabled
 from halo.kernels.lowp.block_fp8_triton import fused_block_fp8_quant_enabled
 from halo.kernels.muse_spark_residual_gate import fused_muse_spark_residual_gate_enabled
+from halo.kernels.nemotron_h_gated_rmsnorm import fused_nemotron_h_gated_rmsnorm_enabled
 from halo.kernels.qsa_block_scores_select import fused_qsa_block_scores_enabled
+from halo.kernels.qwen4_ple_gate_norm import fused_qwen4_ple_gate_norm_enabled
+from halo.kernels.selective_logprobs import fused_selective_logprobs_enabled
 from halo.kernels.zaya_cca_conv import fused_zaya_cca_conv_enabled
 from halo.models.inkling2_prefix_cache import (
     ZeroCopyPrefixStaticCache,
@@ -578,7 +582,7 @@ def test_fused_profile_registry_and_all_promoted_switch(monkeypatch: pytest.Monk
     assert len(FUSED_KERNEL_SPECS) >= 10
     assert len(PROMOTED_FUSED_KERNEL_FLAGS) == len(FUSED_KERNEL_SPECS)
     assert len(DEFAULT_ON_FUSED_KERNEL_FLAGS) + len(OPT_IN_FUSED_KERNEL_FLAGS) == len(FUSED_KERNEL_SPECS)
-    assert len(DEFAULT_ON_FUSED_KERNEL_FLAGS) == 20
+    assert len(DEFAULT_ON_FUSED_KERNEL_FLAGS) == 24
     assert OPT_IN_FUSED_KERNEL_FLAGS == ("HALO_FUSED_ELASTIC_GGLR_ROUTER",)
     assert get_fused_kernel_spec("HALO_FUSED_DISTILLATION_DIVERGENCES").default_on is True
     assert get_fused_kernel_spec("HALO_FUSED_BLOCK_FP8_QUANT").default_on is True
@@ -594,6 +598,14 @@ def test_fused_profile_registry_and_all_promoted_switch(monkeypatch: pytest.Monk
     assert get_fused_kernel_spec("HALO_FUSED_GATED_OUT_PROJ").read_at_import is False
     assert get_fused_kernel_spec("HALO_FUSED_L2CLIP_NORMS").default_on is True
     assert get_fused_kernel_spec("HALO_FUSED_L2CLIP_NORMS").read_at_import is False
+    assert get_fused_kernel_spec("HALO_FUSED_SELECTIVE_LOGPROBS").default_on is True
+    assert get_fused_kernel_spec("HALO_FUSED_SELECTIVE_LOGPROBS").read_at_import is False
+    assert get_fused_kernel_spec("HALO_FUSED_QWEN4_PLE_GATE_NORM").default_on is True
+    assert get_fused_kernel_spec("HALO_FUSED_QWEN4_PLE_GATE_NORM").read_at_import is False
+    assert get_fused_kernel_spec("HALO_FUSED_NEMOTRON_H_GATED_RMSNORM").default_on is True
+    assert get_fused_kernel_spec("HALO_FUSED_NEMOTRON_H_GATED_RMSNORM").read_at_import is False
+    assert get_fused_kernel_spec("HALO_FUSED_EP_SOFTMAX_TOPK_ROUTER").default_on is True
+    assert get_fused_kernel_spec("HALO_FUSED_EP_SOFTMAX_TOPK_ROUTER").read_at_import is False
     assert get_fused_kernel_spec("HALO_FUSED_ELASTIC_GGLR_ROUTER").default_on is False
 
     for flag in (ALL_PROMOTED_ENV_VAR, *PROMOTED_FUSED_KERNEL_FLAGS):
@@ -613,6 +625,10 @@ def test_fused_profile_registry_and_all_promoted_switch(monkeypatch: pytest.Monk
     assert fused_zaya_cca_conv_enabled() is True
     assert fused_gated_out_proj_enabled() is True
     assert fused_l2clip_norms_enabled() is True
+    assert fused_selective_logprobs_enabled() is True
+    assert fused_qwen4_ple_gate_norm_enabled() is True
+    assert fused_nemotron_h_gated_rmsnorm_enabled() is True
+    assert fused_ep_softmax_topk_router_enabled() is True
 
     # HALO_FUSED_ALL_PROMOTED=0 provides a 1-flag global stock opt-out, while explicit 1 re-enables one kernel!
     monkeypatch.setenv(ALL_PROMOTED_ENV_VAR, "0")

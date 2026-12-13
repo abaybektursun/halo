@@ -10,11 +10,27 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.fsdp import FSDPModule
 
+from halo.kernels.ep_softmax_topk_router import (
+    can_use_triton_ep_softmax_topk_router,
+    fused_ep_softmax_topk_router,
+)
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.config_fields import ROUTER_TOPK_FIELDS
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
+
+
+def _module_has_hooks_or_fsdp(module: object) -> bool:
+    if not isinstance(module, nn.Module):
+        return False
+    return bool(
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._backward_pre_hooks
+        or hasattr(module, "_fsdp_state")
+    )
 
 
 class EPRoutingMixin:
@@ -106,8 +122,61 @@ class EPRoutingMixin:
         if is_global_main_process():
             logger.info(f"{type(self).__name__}: FP32 router (compute stays BF16)")
 
+    def _softmax_biased_route_normalize(self) -> bool | None:
+        """Return ``norm_topk_prob`` when this family's biased route is softmax-then-top-k (+ optional renorm),
+        else ``None`` to run the generic two-step :meth:`_biased_topk` + :meth:`_gate_weights_at` path."""
+        return None
+
+    def _softmax_topk_route(
+        self,
+        router_logits: torch.Tensor,
+        *,
+        normalize: bool,
+        balancing_bias: torch.Tensor | None = None,
+        eps: float | None = None,
+        out_dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Softmax-then-top-k (+ optional renorm) using the fused Triton router kernel on CUDA when eligible."""
+        use_eps = self._TOPK_WEIGHT_NORM_EPS if eps is None else float(eps)
+        if (
+            getattr(self, "_forced_topk_indices", None) is None
+            and getattr(self, "n_group", 1) <= 1
+            and not _module_has_hooks_or_fsdp(self)
+            and not _module_has_hooks_or_fsdp(getattr(self, "gate", None))
+            and can_use_triton_ep_softmax_topk_router(
+                router_logits,
+                balancing_bias,
+                top_k=self.top_k,
+                eps=use_eps,
+            )
+        ):
+            weights, indices = fused_ep_softmax_topk_router(
+                router_logits,
+                balancing_bias,
+                top_k=self.top_k,
+                norm_topk_prob=normalize,
+                eps=use_eps,
+            )
+            if out_dtype is not None and weights.dtype != out_dtype:
+                weights = weights.to(out_dtype)
+            return indices, weights
+        probs = F.softmax(router_logits, dtype=torch.float, dim=-1)
+        scores = probs.detach() if balancing_bias is None else probs.detach() + balancing_bias
+        _, indices = torch.topk(scores, self.top_k, dim=-1)
+        indices = self._apply_routing_replay(indices)
+        weights = probs.gather(-1, indices)
+        if normalize:
+            weights = weights / (weights.sum(dim=-1, keepdim=True) + use_eps)
+        target_dtype = router_logits.dtype if out_dtype is None else out_dtype
+        return indices, weights.to(target_dtype)
+
     def _biased_route(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """``(indices, weights)``: :meth:`_biased_topk`, gated by the family router's own :meth:`_gate_weights_at`."""
+        normalize = self._softmax_biased_route_normalize()
+        if normalize is not None:
+            bias = self._transient_balancing_bias(router_logits)
+            if bias is not None:
+                return self._softmax_topk_route(router_logits, normalize=normalize, balancing_bias=bias)
         indices = self._biased_topk(router_logits)
         return indices, self._gate_weights_at(router_logits, indices)
 

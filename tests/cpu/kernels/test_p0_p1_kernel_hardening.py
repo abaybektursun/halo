@@ -40,6 +40,7 @@ from halo.kernels import (
     distillation_divergences,
     doc_short_conv,
     ep_group_limited_topk,
+    ep_softmax_topk_router,
     fused_glu,
     fused_profile,
     fused_rope_qk_norm,
@@ -50,7 +51,10 @@ from halo.kernels import (
     inkling2_topk_router,
     message_gate,
     muse_spark_residual_gate,
+    nemotron_h_gated_rmsnorm,
     qsa_block_scores_select,
+    qwen4_ple_gate_norm,
+    selective_logprobs,
     short_conv,
     zaya_cca_conv,
 )
@@ -421,6 +425,10 @@ def test_f11_f20_runtime_all_promoted_toggle_disables_all_20_kernels(monkeypatch
         "HALO_FUSED_ZAYA_CCA_CONV": zaya_cca_conv.fused_zaya_cca_conv_enabled,
         "HALO_FUSED_GATED_OUT_PROJ": inkling2_gated_out_proj.fused_gated_out_proj_enabled,
         "HALO_FUSED_L2CLIP_NORMS": inkling2_l2clip_norms.fused_l2clip_norms_enabled,
+        "HALO_FUSED_SELECTIVE_LOGPROBS": selective_logprobs.fused_selective_logprobs_enabled,
+        "HALO_FUSED_QWEN4_PLE_GATE_NORM": qwen4_ple_gate_norm.fused_qwen4_ple_gate_norm_enabled,
+        "HALO_FUSED_NEMOTRON_H_GATED_RMSNORM": nemotron_h_gated_rmsnorm.fused_nemotron_h_gated_rmsnorm_enabled,
+        "HALO_FUSED_EP_SOFTMAX_TOPK_ROUTER": ep_softmax_topk_router.fused_ep_softmax_topk_router_enabled,
     }
     assert set(enabled_fns) == set(fused_profile.DEFAULT_ON_FUSED_KERNEL_FLAGS)
 

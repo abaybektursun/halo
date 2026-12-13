@@ -240,10 +240,10 @@ def test_handoff_verifier_dry_run_receipt(tmp_path: Path) -> None:
 
 
 def test_bench_all_20_kernels_registry_and_dry_run(tmp_path: Path) -> None:
-    """Verify bench_all_20_kernels_table.py covers exact 20/20 default-on kernels + SDPO multistep CLI."""
+    """Verify bench_all_20_kernels_table.py covers exact 24/24 default-on kernels + SDPO multistep CLI."""
     reg = bench20.validate_registry_completeness()
     assert reg["complete"] is True
-    assert reg["count"] == 20
+    assert reg["count"] == 24
 
     out_json = tmp_path / "bench20.json"
     out_md = tmp_path / "bench20.md"
@@ -262,11 +262,12 @@ def test_bench_all_20_kernels_registry_and_dry_run(tmp_path: Path) -> None:
     )
     assert rc == 0
     report = json.loads(out_json.read_text(encoding="utf-8"))
-    assert report["kernels_covered"] == 20
+    assert report["kernels_covered"] == 24
     assert report["all_passed"] is True
     assert len(report["sdpo_multistep"]) == 6
     md = out_md.read_text(encoding="utf-8")
     assert "HALO_FUSED_L2CLIP_NORMS" in md
+    assert "HALO_FUSED_EP_SOFTMAX_TOPK_ROUTER" in md
     assert "Multi-Step Live SDPO Curve" in md
 
 
@@ -341,6 +342,7 @@ def test_bench_all_20_kernels_signatures_imports_and_cpu_bindings(monkeypatch: p
     large_alloc_cpu = {
         "HALO_FUSED_DISTILLATION_DIVERGENCES",
         "HALO_FUSED_MOE_SWIGLU",
+        "HALO_FUSED_SELECTIVE_LOGPROBS",
     }
 
     checked_flags: list[str] = []
@@ -352,6 +354,11 @@ def test_bench_all_20_kernels_signatures_imports_and_cpu_bindings(monkeypatch: p
                 out_fus = bench20._extract_primary_tensor(fused_meta())
                 assert tuple(out_ref.shape) == (256,)
                 assert tuple(out_fus.shape) == (256,)
+            elif spec.flag == "HALO_FUSED_SELECTIVE_LOGPROBS":
+                out_ref = bench20._extract_primary_tensor(eager_meta())
+                out_fus = bench20._extract_primary_tensor(fused_meta())
+                assert tuple(out_ref.shape) == (2, 256)
+                assert tuple(out_fus.shape) == (2, 256)
             else:
                 # Verify real CPU eager+fused execution of inkling2_moe_swiglu with matching signature & dtypes.
                 x = torch.randn((4, 32), dtype=torch.bfloat16, requires_grad=True)
@@ -431,7 +438,7 @@ def test_bench_all_20_kernels_signatures_imports_and_cpu_bindings(monkeypatch: p
 
         checked_flags.append(spec.flag)
 
-    assert len(checked_flags) == 20
+    assert len(checked_flags) == 24
     assert set(bench20._UNORDERED_TOPK_PARITY_FLAGS) == {
         "HALO_FUSED_TOPK_ROUTER",
         "HALO_FUSED_EP_GROUP_LIMITED_TOPK",
@@ -538,9 +545,9 @@ def test_verify_submission_integrity_and_turnkey_cpu_mode(tmp_path: Path) -> Non
     # Turnkey scripts/verify_submission.py --mode cpu
     fp_contract = verify_submission.check_fused_profile_contract()
     assert fp_contract["passed"] is True
-    assert fp_contract["default_on_count"] == 20
+    assert fp_contract["default_on_count"] == 24
     assert fp_contract["all_promoted_0_enabled_count"] == 0
-    assert fp_contract["all_promoted_1_enabled_count"] == 21
+    assert fp_contract["all_promoted_1_enabled_count"] == 25
 
     out_json = tmp_path / "verify_cpu.json"
     out_md = tmp_path / "verify_cpu.md"

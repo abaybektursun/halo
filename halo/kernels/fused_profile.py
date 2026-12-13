@@ -51,6 +51,12 @@ FUSED_KERNEL_SPECS: tuple[FusedKernelFlagSpec, ...] = (
     FusedKernelFlagSpec("HALO_FUSED_ZAYA_CCA_CONV", "halo.kernels.zaya_cca_conv", default_on=True),
     FusedKernelFlagSpec("HALO_FUSED_GATED_OUT_PROJ", "halo.kernels.inkling2_gated_out_proj", default_on=True),
     FusedKernelFlagSpec("HALO_FUSED_L2CLIP_NORMS", "halo.kernels.inkling2_l2clip_norms", default_on=True),
+    FusedKernelFlagSpec("HALO_FUSED_SELECTIVE_LOGPROBS", "halo.kernels.selective_logprobs", default_on=True),
+    FusedKernelFlagSpec("HALO_FUSED_QWEN4_PLE_GATE_NORM", "halo.kernels.qwen4_ple_gate_norm", default_on=True),
+    FusedKernelFlagSpec(
+        "HALO_FUSED_NEMOTRON_H_GATED_RMSNORM", "halo.kernels.nemotron_h_gated_rmsnorm", default_on=True
+    ),
+    FusedKernelFlagSpec("HALO_FUSED_EP_SOFTMAX_TOPK_ROUTER", "halo.kernels.ep_softmax_topk_router", default_on=True),
     FusedKernelFlagSpec("HALO_FUSED_ELASTIC_GGLR_ROUTER", "halo.kernels.inkling2_topk_router", default_on=False),
 )
 
@@ -82,7 +88,7 @@ def fused_kernel_enabled(flag_name: str, default: bool = True) -> bool:
     1. Explicit per-kernel env var (``flag_name=0`` or ``flag_name=1``).
     2. Explicit global ``HALO_FUSED_ALL_PROMOTED=0`` (1-flag stock opt-out) or ``=1`` (enable all promoted,
        including opt-in flags such as ``HALO_FUSED_ELASTIC_GGLR_ROUTER``).
-    3. ``default`` (``True`` for the 20 core default-on flags; ``False`` for opt-in flags).
+    3. ``default`` (``True`` for the 24 core default-on flags; ``False`` for opt-in flags).
     """
     override = _all_promoted_override()
     effective_default = override if override is not None else bool(default)
