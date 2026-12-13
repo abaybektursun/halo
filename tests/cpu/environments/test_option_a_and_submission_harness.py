@@ -421,12 +421,24 @@ def test_bench_all_20_kernels_signatures_imports_and_cpu_bindings(monkeypatch: p
             t_fus = bench20._extract_primary_tensor(fused_fn())
             assert tuple(t_fus.shape) == tuple(t_ref.shape)
             assert t_fus.dtype == t_ref.dtype
-            max_abs, rel_l2 = bench20._tensor_pair_metrics(t_fus, t_ref)
+            max_abs, rel_l2 = bench20._tensor_pair_metrics(
+                t_fus, t_ref, sort_last_dim=spec.flag in bench20._UNORDERED_TOPK_PARITY_FLAGS
+            )
             assert max_abs <= spec.parity_atol or rel_l2 <= spec.parity_rtol
 
         checked_flags.append(spec.flag)
 
     assert len(checked_flags) == 20
+    assert set(bench20._UNORDERED_TOPK_PARITY_FLAGS) == {
+        "HALO_FUSED_TOPK_ROUTER",
+        "HALO_FUSED_EP_GROUP_LIMITED_TOPK",
+    }
+    w_ref = torch.tensor([[0.45, 0.30, 0.15, 0.10], [0.50, 0.25, 0.15, 0.10]])
+    w_perm = torch.tensor([[0.15, 0.45, 0.10, 0.30], [0.10, 0.50, 0.25, 0.15]])
+    raw_max, _ = bench20._tensor_pair_metrics(w_perm, w_ref, sort_last_dim=False)
+    sorted_max, sorted_rel = bench20._tensor_pair_metrics(w_perm, w_ref, sort_last_dim=True)
+    assert raw_max > 0.1
+    assert sorted_max == 0.0 and sorted_rel == 0.0
 
 
 def _make_valid_submission_yaml() -> dict:

@@ -299,9 +299,17 @@ def _time_l2_flushed_ms(
     }
 
 
-def _tensor_pair_metrics(cand: torch.Tensor, ref: torch.Tensor) -> tuple[float, float]:
+_UNORDERED_TOPK_PARITY_FLAGS: frozenset[str] = frozenset(
+    {"HALO_FUSED_TOPK_ROUTER", "HALO_FUSED_EP_GROUP_LIMITED_TOPK"}
+)
+
+
+def _tensor_pair_metrics(cand: torch.Tensor, ref: torch.Tensor, *, sort_last_dim: bool = False) -> tuple[float, float]:
     cf = cand.detach().float()
     rf = ref.detach().float()
+    if sort_last_dim and cf.ndim >= 1:
+        cf = cf.sort(dim=-1, descending=True).values
+        rf = rf.sort(dim=-1, descending=True).values
     max_abs = float((cf - rf).abs().max().item()) if cf.numel() else 0.0
     denom = float(torch.linalg.vector_norm(rf).item())
     num = float(torch.linalg.vector_norm(cf - rf).item())
@@ -937,7 +945,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             out_fus = fused_fn()
             t_ref = _extract_primary_tensor(out_ref)
             t_fus = _extract_primary_tensor(out_fus)
-            max_abs, rel_l2 = _tensor_pair_metrics(t_fus, t_ref)
+            max_abs, rel_l2 = _tensor_pair_metrics(
+                t_fus, t_ref, sort_last_dim=spec.flag in _UNORDERED_TOPK_PARITY_FLAGS
+            )
             parity_ok = bool(torch.isfinite(t_fus).all().item()) and (
                 rel_l2 <= spec.parity_rtol or max_abs <= spec.parity_atol
             )
