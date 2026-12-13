@@ -16,7 +16,6 @@ except ModuleNotFoundError:
         import pickle as cloudpickle
 
 from halo.environments.environment_base import EnvironmentBase
-from halo.environments.protocols.mcp import build_mcp_environment
 from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
 from halo.environments.protocols.react import build_react_math_environment, build_react_search_environment
 from halo.environments.tasks.coding.code_contests import CodeContestsEnvironment
@@ -30,6 +29,19 @@ from halo.environments.tools.toolsets import (
     build_math_tools,
     build_python_tools,
 )
+
+try:
+    from halo.environments.protocols.mcp import build_mcp_environment
+except ModuleNotFoundError as _mcp_import_error:
+    if _mcp_import_error.name not in ("mcp",) and not (_mcp_import_error.name or "").startswith("mcp."):
+        raise
+    _mcp_err = _mcp_import_error
+
+    def build_mcp_environment(*_args: Any, **_kwargs: Any) -> EnvironmentBase:
+        raise ImportError(
+            "MCP environments require the optional 'mcp' package; install 'mcp' to build 'mcp' environments."
+        ) from _mcp_err
+
 
 logger = logging.getLogger(__name__)
 

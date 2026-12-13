@@ -574,19 +574,27 @@ def test_verify_submission_integrity_and_turnkey_cpu_mode(tmp_path: Path) -> Non
 
 
 def test_environments_conftest_and_registry_import_without_ray() -> None:
-    """Verify tests/cpu/environments/conftest.py and halo.environments.registry work with ray absent."""
+    """Verify tests/cpu/environments/conftest.py and halo.environments.registry work with ray and mcp absent."""
     repo_root = Path(__file__).resolve().parents[3]
     env = dict(os.environ)
     env["PYTHONPATH"] = str(repo_root)
 
     probe_conftest = (
-        "import sys; sys.modules['ray'] = None; "
-        "import tests.cpu.environments.conftest as cf; "
-        "assert hasattr(cf, 'isolated_registry'); "
-        "assert 'halo.environments.registry' not in sys.modules; "
-        "import halo.environments.registry as reg; "
-        "assert 'kernelforge' in reg.get_registered_environments(); "
-        "print('CONFTEST_AND_REGISTRY_NO_RAY_OK')"
+        "import sys\n"
+        "sys.modules['ray'] = None\n"
+        "sys.modules['mcp'] = None\n"
+        "import tests.cpu.environments.conftest as cf\n"
+        "assert hasattr(cf, 'isolated_registry')\n"
+        "assert 'halo.environments.registry' not in sys.modules\n"
+        "import halo.environments.registry as reg\n"
+        "assert 'kernelforge' in reg.get_registered_environments()\n"
+        "try:\n"
+        "    reg.build_environment('mcp', {})\n"
+        "except ImportError as exc:\n"
+        "    assert 'mcp' in str(exc).lower()\n"
+        "else:\n"
+        "    raise AssertionError('expected ImportError when building mcp without mcp package')\n"
+        "print('CONFTEST_AND_REGISTRY_NO_RAY_OR_MCP_OK')\n"
     )
     proc = subprocess.run(
         [sys.executable, "-c", probe_conftest],
@@ -597,10 +605,10 @@ def test_environments_conftest_and_registry_import_without_ray() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
-    assert "CONFTEST_AND_REGISTRY_NO_RAY_OK" in proc.stdout
+    assert "CONFTEST_AND_REGISTRY_NO_RAY_OR_MCP_OK" in proc.stdout
 
     probe_pickle_fallback = (
-        "import pickle, sys; sys.modules['ray'] = None; sys.modules['cloudpickle'] = None; "
+        "import pickle, sys; sys.modules['ray'] = None; sys.modules['cloudpickle'] = None; sys.modules['mcp'] = None; "
         "import halo.environments.registry as reg; "
         "assert reg.cloudpickle is pickle; "
         "assert 'kernelforge' in reg.get_registered_environments(); "
