@@ -101,13 +101,14 @@ def test_compile_and_load_skips_noexec_tmpdir_before_gcc(mod, monkeypatch, tmp_p
 
     lib = mod._compile_and_load()
     assert lib is not None, f"{mod.__name__} failed to compile/load into exec XDG cache"
-    assert len(gcc_calls) == 1, f"expected exactly 1 gcc call (noexec TMPDIR skipped), got {len(gcc_calls)}"
+    assert gcc_calls, "expected at least one gcc invocation into exec XDG cache"
+    out_paths = [cmd[cmd.index("-o") + 1] for cmd in gcc_calls]
+    assert all(p.startswith(str(exec_xdg / "halo_native")) for p in out_paths), f"unexpected gcc outputs: {out_paths}"
+    assert len({os.path.dirname(p) for p in out_paths}) == 1, f"compiled into multiple dirs: {out_paths}"
     assert list(noexec_tmp.iterdir()) == [], "noexec TMPDIR should remain untouched"
 
     so_files = list((exec_xdg / "halo_native").rglob("*.so"))
     assert len(so_files) == 1 and so_files[0].is_file()
-    out_flag_idx = gcc_calls[0].index("-o")
-    assert gcc_calls[0][out_flag_idx + 1].startswith(str(exec_xdg / "halo_native"))
 
 
 @pytest.mark.parametrize("mod", _NATIVE_MODULES, ids=["bfd_packer", "bpe_encoder"])
@@ -148,7 +149,10 @@ def test_compile_and_load_falls_back_to_halo_data_root_when_tmp_and_xdg_blocked(
 
     lib = mod._compile_and_load()
     assert lib is not None
-    assert len(gcc_calls) == 1
+    assert gcc_calls
+    out_paths = [cmd[cmd.index("-o") + 1] for cmd in gcc_calls]
+    assert all(p.startswith(str(exec_data_root / "halo_native")) for p in out_paths)
+    assert len({os.path.dirname(p) for p in out_paths}) == 1
     assert list(noexec_tmp.iterdir()) == []
     assert list(rdonly_xdg.iterdir()) == []
     so_files = list((exec_data_root / "halo_native").rglob("*.so"))

@@ -11,7 +11,17 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset
-from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
+from tokenizers import (
+    AddedToken,
+    Regex,
+    Tokenizer,
+    decoders,
+    models,
+    normalizers,
+    pre_tokenizers,
+    processors,
+    trainers,
+)
 from transformers import PreTrainedTokenizerFast
 from trl.data_utils import _pack_bfd as trl_pack_bfd
 
@@ -508,6 +518,98 @@ def test_bfd_packer_overflow_fallback_and_no_leak_on_wrap_error(monkeypatch) -> 
         bfd_packer.pack_bfd(table, 4)
     # col_values array + unwrapped column data buffer + wrapped buffers were all freed cleanly.
     assert len(freed_ptrs) >= 2
+
+
+def test_tekken_regex_ignore_merges_added_trie_and_fused_parquet(tmp_path, monkeypatch) -> None:
+    """Bit-exact Tekken regex, ignore_merges, LeftmostLongest added tokens, non-BMP, and fused Snappy Parquet."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    tekken_pat = (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+        r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+        r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    )
+    byte_map = {}
+    extra = 256
+    for b in range(256):
+        if (33 <= b <= 126) or (161 <= b <= 172) or (174 <= b <= 255):
+            byte_map[b] = chr(b)
+        else:
+            byte_map[b] = chr(extra)
+            extra += 1
+    vocab = {byte_map[b]: b for b in range(256)}
+    # Add an ignore_merges-only token ("foo" directly in vocab without merges) plus normal merges.
+    vocab["ab"] = 256
+    vocab["abc"] = 257
+    vocab["foo"] = 258
+    vocab["ĠHello"] = 259
+    vocab["</s>"] = 260
+    vocab["[INST]"] = 261
+    vocab["[INST]X"] = 262  # tests LeftmostLongest over [INST]
+    merges = [("a", "b"), ("ab", "c")]
+    bt = Tokenizer(models.BPE(vocab=vocab, merges=merges, ignore_merges=True))
+    bt.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(tekken_pat), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    bt.post_processor = processors.ByteLevel(add_prefix_space=True, trim_offsets=False, use_regex=True)
+    bt.decoder = decoders.ByteLevel()
+    bt.add_special_tokens(
+        [
+            AddedToken("</s>", special=True, normalized=False),
+            AddedToken("[INST]", special=True, normalized=False),
+            AddedToken("[INST]X", special=True, normalized=False),
+        ]
+    )
+    tok = PreTrainedTokenizerFast(tokenizer_object=bt, eos_token="</s>", pad_token="</s>")
+    tok_dir = tmp_path / "tekken_tok"
+    tok.save_pretrained(str(tok_dir))
+
+    docs = [
+        "HelloWorld HTTPServer fooBar aB ABcD USA foo abc",
+        "日A A日B 日a a日 A日aB \u0301A \u0301Ab !\u0301A !!\u0301",
+        "https://example.com/foo/bar//baz\n\r\n.\n//\n  test  ",
+        "before  [INST] middle [INST]X after </s> tail",
+        "Emoji rocket 🚀 math 𝐀𝐁𝐜 12345 2026/12/13!",
+        "",
+        None,
+        "Hello foo  ",
+    ] * 25
+    pq_path = tmp_path / "tekken_sample.parquet"
+    pq.write_table(
+        pa.table({"id": [str(i) for i in range(len(docs))], "text": pa.array(docs, type=pa.string())}),
+        str(pq_path),
+        compression="snappy",
+        use_dictionary=True,
+        data_page_size=256,
+    )
+
+    fast_tok = bpe_encoder.try_load_fast_local_bpe_tokenizer(str(tok_dir))
+    assert fast_tok is not None
+    assert fast_tok.eos_token_id == 260
+    assert fast_tok.vocab_size == len(tok)
+
+    encoded = bpe_encoder.encode_parquet_column_native(
+        fast_tok.model,
+        str(pq_path),
+        "text",
+        eos_id=fast_tok.eos_token_id,
+        add_eos=True,
+        truncate=False,
+        cap=63,
+        num_threads=4,
+        include_attention_mask=True,
+    )
+    assert encoded is not None
+    id_chunks, mask_chunks, kept_rows, input_rows = encoded
+    assert input_rows == len(docs)
+    got_ids = pa.chunked_array(id_chunks).to_pylist()
+    got_masks = pa.chunked_array(mask_chunks).to_pylist()
+    ref_ids = [tok(d, add_special_tokens=False)["input_ids"] + [260] for d in docs if isinstance(d, str) and d]
+    assert kept_rows == len(ref_ids)
+    assert got_ids == ref_ids
+    assert got_masks == [[1] * len(row) for row in ref_ids]
 
 
 if __name__ == "__main__":
