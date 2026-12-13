@@ -45,6 +45,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from halo.env import env_pinned  # noqa: E402
 from halo.kernels.fused_profile import DEFAULT_ON_FUSED_KERNEL_FLAGS, FUSED_KERNEL_SPECS  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -117,7 +118,7 @@ KERNEL_BENCH_SPECS: tuple[KernelBenchSpec, ...] = (
         "halo.kernels.qsa_block_scores_select",
         "QSA Block Scores Select",
         "fwd",
-        "B=2, H=16, Q=128, NB=64, K=8 bf16",
+        "Q=256, H=16, D=64, NB=64, K=8 bf16",
     ),
     KernelBenchSpec(
         9,
@@ -355,7 +356,7 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
             fused_block_attention_residual,
         )
 
-        bs = torch.randn((6, 2, 256, 2304), device=device, dtype=torch.bfloat16)
+        bs = torch.randn((2, 256, 6, 2304), device=device, dtype=torch.bfloat16)
         pb = torch.randn((2, 256, 2304), device=device, dtype=torch.bfloat16)
         q = torch.randn((2, 2304), device=device, dtype=torch.float32) * 0.02
         dy = torch.randn((2, 256, 2, 2304), device=device, dtype=torch.float32)
@@ -366,7 +367,7 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
                 pb.detach().requires_grad_(True),
                 q.detach().requires_grad_(True),
             )
-            y = _eager_block_attention_residual(b0, p0, q0)
+            y = _eager_block_attention_residual(b0, p0, q0, norm_weight=None, eps=1e-6)
             y.backward(dy)
             return y, p0.grad
 
@@ -432,7 +433,8 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
 
         def fused():
             xl, wl = x.detach().requires_grad_(True), w.detach().requires_grad_(True)
-            y = triton_short_conv(xl, wl.squeeze(1), None, None, kernel_size=4, residual_add=True)
+            w_lag = wl.squeeze(1).flip(-1).t().contiguous()
+            y = triton_short_conv(xl, w_lag, None, None, kernel_size=4, residual_add=True)
             y.backward(dy)
             return y, xl.grad
 
@@ -523,9 +525,9 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
             fused_qsa_block_scores_select,
         )
 
-        q = torch.randn((2, 16, 128, 64), device=device, dtype=torch.bfloat16)
-        p = torch.randn((2, 4, 64, 64), device=device, dtype=torch.bfloat16)
-        comp = torch.full((2, 128), 64, device=device, dtype=torch.int32)
+        q = torch.randn((256, 16, 64), device=device, dtype=torch.bfloat16)
+        p = torch.randn((64, 64), device=device, dtype=torch.bfloat16)
+        comp = torch.full((256,), 64, device=device, dtype=torch.int32)
 
         return (
             lambda: eager_qsa_block_scores_select(q, p, comp, 64, 8),
@@ -544,7 +546,7 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
 
         def eager():
             ll = lg.detach().requires_grad_(True)
-            w, _ = eager_ep_group_limited_topk(
+            _, w = eager_ep_group_limited_topk(
                 ll, b, top_k=8, n_group=8, topk_group=4, routed_scaling_factor=2.5, norm_topk_prob=True
             )
             w.backward(dy)
@@ -552,7 +554,7 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
 
         def fused():
             ll = lg.detach().requires_grad_(True)
-            w, _ = fused_ep_group_limited_topk(
+            _, w = fused_ep_group_limited_topk(
                 ll, b, top_k=8, n_group=8, topk_group=4, routed_scaling_factor=2.5, norm_topk_prob=True
             )
             w.backward(dy)
@@ -566,10 +568,14 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
             fused_grpo_score_centering_tis,
         )
 
-        lp_y = torch.randn((4, 512), device=device, dtype=torch.float32)
-        lp_h = torch.randn((4, 512, 8), device=device, dtype=torch.float32)
-        q_y = torch.randn((4, 512), device=device, dtype=torch.float32)
-        q_h = torch.randn((4, 512, 8), device=device, dtype=torch.float32)
+        lp_y = -torch.rand((4, 512), device=device, dtype=torch.float32) * 2.0 - 0.5
+        lp_h = F.log_softmax(torch.randn((4, 512, 16), device=device, dtype=torch.float32), dim=-1)[
+            ..., :8
+        ].contiguous()
+        q_y = -torch.rand((4, 512), device=device, dtype=torch.float32) * 2.0 - 0.5
+        q_h = F.log_softmax(torch.randn((4, 512, 16), device=device, dtype=torch.float32), dim=-1)[
+            ..., :8
+        ].contiguous()
         hmask = torch.ones((4, 512, 8), device=device, dtype=torch.bool)
         active = torch.ones((4, 512), device=device, dtype=torch.bool)
         dy = torch.randn((4, 512), device=device, dtype=torch.float32)
@@ -593,8 +599,13 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
         from halo.kernels.lowp.block_fp8_triton import quantize_block_fp8_triton  # noqa: PLC0415
 
         w = torch.randn((2048, 2048), device=device, dtype=torch.bfloat16)
+
+        def eager():
+            with env_pinned("HALO_FUSED_BLOCK_FP8_QUANT", "0"):
+                return quantize_block_fp8(w)[1]
+
         return (
-            lambda: quantize_block_fp8(w)[1],
+            eager,
             lambda: quantize_block_fp8_triton(w, block_size=128)[1],
         )
 
@@ -610,13 +621,13 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
 
         def eager():
             ll = lg.detach().requires_grad_(True)
-            w, _ = eager_cohere2_topk_sigmoid_router(ll, b, top_k=8, norm_topk_prob=True)
+            _, w = eager_cohere2_topk_sigmoid_router(ll, b, top_k=8, norm_topk_prob=True)
             w.backward(dy)
             return w, ll.grad
 
         def fused():
             ll = lg.detach().requires_grad_(True)
-            w, _ = fused_cohere2_topk_sigmoid_router(ll, b, top_k=8, norm_topk_prob=True)
+            _, w = fused_cohere2_topk_sigmoid_router(ll, b, top_k=8, norm_topk_prob=True)
             w.backward(dy)
             return w, ll.grad
 
@@ -633,12 +644,18 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
         v = torch.randn((bsz, hkv, w_len, d_head), device=device, dtype=torch.bfloat16)
         scaling = d_head**-0.5
 
+        q_idx = torch.arange(q_len, device=device)[:, None]
+        k_idx = torch.arange(w_len, device=device)[None, :]
+        causal_invalid = k_idx > (w_len - q_len) + q_idx
+
         def _eager_swa():
             k_rep = k.repeat_interleave(hq // hkv, dim=1)
             v_rep = v.repeat_interleave(hq // hkv, dim=1)
             scores = torch.matmul(q.float(), k_rep.float().transpose(-2, -1)) * scaling
+            if q_len > 1:
+                scores = scores.masked_fill(causal_invalid, float("-inf"))
             probs = torch.softmax(scores, dim=-1)
-            return torch.matmul(probs, v_rep.float()).to(q.dtype)
+            return torch.matmul(probs, v_rep.float()).transpose(1, 2).to(q.dtype)
 
         return (
             _eager_swa,
@@ -676,7 +693,7 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
         )
 
         x = torch.randn((256, 2304), device=device, dtype=torch.bfloat16)
-        idx = torch.randint(0, 128, (256, 8), device=device, dtype=torch.long)
+        idx = torch.argsort(torch.randn((256, 128), device=device), dim=-1)[:, :8].contiguous()
         wts = F.softmax(torch.randn((256, 8), device=device, dtype=torch.float32), dim=-1)
         wgu = torch.randn((128, 2304, 2304), device=device, dtype=torch.bfloat16) * 0.02
         wdn = torch.randn((128, 2304, 1152), device=device, dtype=torch.bfloat16) * 0.02
@@ -704,8 +721,9 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
 
         q = torch.randn((2, 256, 24, 128), device=device, dtype=torch.bfloat16)
         k = torch.randn((2, 256, 8, 128), device=device, dtype=torch.bfloat16)
-        cos = torch.randn((2, 256, 128), device=device, dtype=torch.bfloat16)
-        sin = torch.randn((2, 256, 128), device=device, dtype=torch.bfloat16)
+        theta = torch.randn((2, 256, 64), device=device, dtype=torch.float32)
+        cos = torch.cat([theta.cos(), theta.cos()], dim=-1).to(torch.bfloat16)
+        sin = torch.cat([theta.sin(), theta.sin()], dim=-1).to(torch.bfloat16)
         qw = torch.ones((128,), device=device, dtype=torch.bfloat16)
         kw = torch.ones((128,), device=device, dtype=torch.bfloat16)
         dq, dk = torch.randn_like(q), torch.randn_like(k)
@@ -822,7 +840,7 @@ def _run_sdpo_multistep_arm(
             str(int(batch_size)),
             "--real-sdpo-seq",
             str(int(seq_len)),
-            "--output-json",
+            "--out-json",
             str(out_json),
         ]
         env = dict(os.environ)

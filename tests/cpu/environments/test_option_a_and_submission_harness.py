@@ -3,14 +3,19 @@ final model handoff verifier, 20-kernel benchmark registry, and turnkey submissi
 
 from __future__ import annotations
 
+import ast
+import importlib
+import inspect
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.nn as nn
 import yaml
 from safetensors.torch import save_file
+from torch._subclasses.fake_tensor import FakeTensorMode
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForConditionalGeneration
 
 from halo.environments.tasks.kernelforge.mimimo_control_plane import (
@@ -260,6 +265,168 @@ def test_bench_all_20_kernels_registry_and_dry_run(tmp_path: Path) -> None:
     md = out_md.read_text(encoding="utf-8")
     assert "HALO_FUSED_L2CLIP_NORMS" in md
     assert "Multi-Step Live SDPO Curve" in md
+
+
+def test_bench_all_20_kernels_signatures_imports_and_cpu_bindings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify all 20 kernel specs in bench_all_20_kernels_table.py resolve cleanly, bind inspect.signature,
+    execute eager/fused contracts without TypeError/ImportError/shape mismatch, and pass valid SDPO CLI flags."""
+    import halo.kernels.inkling2_moe_fused_swiglu as moe_mod  # noqa: PLC0415
+    import halo.kernels.lowp.block_fp8_triton as fp8_mod  # noqa: PLC0415
+    import halo.kernels.short_conv as sc_mod  # noqa: PLC0415
+    from halo.kernels.circular_swa import circular_swa_decode_attn  # noqa: PLC0415
+    from scripts.environments.evaluation import tier_b_ab_benchmark as tier_b  # noqa: PLC0415
+
+    # 1. AST + inspect.signature audit of every imported symbol called inside _build_kernel_pair.
+    src_path = Path(bench20.__file__)
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    build_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_build_kernel_pair")
+
+    imported_syms: dict[str, object] = {}
+    for node in ast.walk(build_fn):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            mod = importlib.import_module(node.module)
+            for alias in node.names:
+                asname = alias.asname or alias.name
+                imported_syms[asname] = getattr(mod, alias.name)
+    assert len(imported_syms) >= 20
+
+    bound_calls = 0
+    for node in ast.walk(build_fn):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in imported_syms:
+            obj = imported_syms[node.func.id]
+            sig = inspect.signature(obj)
+            pos_args = [object() for _ in node.args]
+            kw_args = {kw.arg: object() for kw in node.keywords if kw.arg is not None}
+            sig.bind(*pos_args, **kw_args)
+            bound_calls += 1
+    assert bound_calls >= 35
+
+    # 2. Verify _run_sdpo_multistep_arm passes valid CLI arguments to tier_b_ab_benchmark.parse_args.
+    seen_cmds: list[list[str]] = []
+
+    class _DummyProc:
+        returncode = 0
+        stderr = ""
+
+    def _fake_run(cmd, **_kwargs):
+        seen_cmds.append(list(cmd))
+        return _DummyProc()
+
+    monkeypatch.setattr(bench20.subprocess, "run", _fake_run)
+    bench20._run_sdpo_multistep_arm(
+        model_id="thinkingmachines/Inkling-2-Mini",
+        steps=2,
+        batch_size=2,
+        seq_len=256,
+        fused_on=True,
+    )
+    assert len(seen_cmds) == 1
+    parsed_sdpo = tier_b.build_arg_parser().parse_args(seen_cmds[0][2:])
+    assert parsed_sdpo.mode == "real_sdpo"
+    assert parsed_sdpo.real_sdpo_steps == 2
+    assert parsed_sdpo.real_sdpo_batch == 2
+    assert parsed_sdpo.real_sdpo_seq == 256
+    assert parsed_sdpo.out_json is not None
+
+    # 3. Real CPU / meta / spy execution across ALL 20 kernel specs.
+    triton_only_fused = {
+        "HALO_FUSED_SHORT_CONV",
+        "HALO_FUSED_BLOCK_FP8_QUANT",
+        "HALO_FUSED_CIRCULAR_SWA",
+        "HALO_FUSED_CIRCULAR_SWA_COMPILED",
+    }
+    large_alloc_cpu = {
+        "HALO_FUSED_DISTILLATION_DIVERGENCES",
+        "HALO_FUSED_MOE_SWIGLU",
+    }
+
+    checked_flags: list[str] = []
+    for spec in bench20.KERNEL_BENCH_SPECS:
+        if spec.flag in large_alloc_cpu:
+            eager_meta, fused_meta = bench20._build_kernel_pair(spec, torch.device("meta"))
+            if spec.flag == "HALO_FUSED_DISTILLATION_DIVERGENCES":
+                out_ref = bench20._extract_primary_tensor(eager_meta())
+                out_fus = bench20._extract_primary_tensor(fused_meta())
+                assert tuple(out_ref.shape) == (256,)
+                assert tuple(out_fus.shape) == (256,)
+            else:
+                # Verify real CPU eager+fused execution of inkling2_moe_swiglu with matching signature & dtypes.
+                x = torch.randn((4, 32), dtype=torch.bfloat16, requires_grad=True)
+                idx = torch.argsort(torch.randn((4, 8)), dim=-1)[:, :2].contiguous()
+                wts = torch.softmax(torch.randn((4, 2), dtype=torch.float32), dim=-1)
+                wgu = torch.randn((8, 32, 32), dtype=torch.bfloat16) * 0.02
+                wdn = torch.randn((8, 32, 16), dtype=torch.bfloat16) * 0.02
+                y_ref = moe_mod.eager_inkling2_moe_swiglu(x, idx, wts, wgu, wdn, gate_softcap=7.0, up_softcap=7.0)
+                y_fus = moe_mod.fused_inkling2_moe_swiglu(x, idx, wts, wgu, wdn, gate_softcap=7.0, up_softcap=7.0)
+                assert y_ref.shape == y_fus.shape == (4, 32)
+                assert torch.allclose(y_ref.float(), y_fus.float(), rtol=1e-3, atol=1e-3)
+            checked_flags.append(spec.flag)
+            continue
+
+        eager_fn, fused_fn = bench20._build_kernel_pair(spec, torch.device("cpu"))
+        t_ref = bench20._extract_primary_tensor(eager_fn())
+        assert torch.isfinite(t_ref.float()).all(), f"{spec.flag} eager produced non-finite values"
+
+        if spec.flag in triton_only_fused:
+            if spec.flag == "HALO_FUSED_SHORT_CONV":
+                seen_sc: list[tuple] = []
+
+                def _spy_sc(
+                    x,
+                    w_static=None,
+                    dyn_weight=None,
+                    bias=None,
+                    *,
+                    seq_idx=None,
+                    kernel_size,
+                    residual_add=True,
+                    out_scale=1.0,
+                ):
+                    seen_sc.append((tuple(x.shape), tuple(w_static.shape), kernel_size, residual_add))
+                    return x + (w_static.sum() * 0.0)
+
+                with patch.object(sc_mod, "triton_short_conv", side_effect=_spy_sc):
+                    _, f_sc = bench20._build_kernel_pair(spec, torch.device("cpu"))
+                    f_sc()
+                assert seen_sc == [((2, 256, 2304), (4, 2304), 4, True)]
+            elif spec.flag == "HALO_FUSED_BLOCK_FP8_QUANT":
+                seen_fp8: list[tuple] = []
+
+                def _spy_fp8(weight, block_size=128):
+                    seen_fp8.append((tuple(weight.shape), block_size))
+                    nbn = (weight.shape[0] + block_size - 1) // block_size
+                    nbk = (weight.shape[1] + block_size - 1) // block_size
+                    return torch.empty_like(weight, dtype=torch.float8_e4m3fn), torch.ones(
+                        (nbn, nbk), dtype=torch.float32
+                    )
+
+                with patch.object(fp8_mod, "quantize_block_fp8_triton", side_effect=_spy_fp8):
+                    _, f_fp8 = bench20._build_kernel_pair(spec, torch.device("cpu"))
+                    out_fp8 = f_fp8()
+                assert tuple(out_fp8.shape) == tuple(t_ref.shape)
+                assert seen_fp8 == [((2048, 2048), 128)]
+            else:
+                is_verify = spec.flag == "HALO_FUSED_CIRCULAR_SWA_COMPILED"
+                bsz, q_len = (4, 5) if is_verify else (16, 1)
+                with FakeTensorMode():
+                    fq = torch.empty((bsz, 24, q_len, 128), dtype=torch.bfloat16)
+                    fk = torch.empty((bsz, 8, 1024, 128), dtype=torch.bfloat16)
+                    fv = torch.empty((bsz, 8, 1024, 128), dtype=torch.bfloat16)
+                    fout = circular_swa_decode_attn(
+                        fq, fk, fv, None, None, 1024 - q_len, None, 128**-0.5, valid_len=1024, is_linear=True
+                    )
+                assert tuple(fout.shape) == tuple(t_ref.shape)
+                assert fout.dtype == t_ref.dtype
+        else:
+            t_fus = bench20._extract_primary_tensor(fused_fn())
+            assert tuple(t_fus.shape) == tuple(t_ref.shape)
+            assert t_fus.dtype == t_ref.dtype
+            max_abs, rel_l2 = bench20._tensor_pair_metrics(t_fus, t_ref)
+            assert max_abs <= spec.parity_atol or rel_l2 <= spec.parity_rtol
+
+        checked_flags.append(spec.flag)
+
+    assert len(checked_flags) == 20
 
 
 def _make_valid_submission_yaml() -> dict:
