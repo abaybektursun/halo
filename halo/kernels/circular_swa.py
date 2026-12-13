@@ -40,8 +40,10 @@ __all__ = [
     "circular_swa_enabled",
     "circular_swa_triton_attn_enabled",
     "disable_circular_swa_on_cache",
+    "extract_linear_swa_kv",
     "install_circular_swa_patches",
     "is_circular_cache",
+    "linearize_circular_swa_layer",
     "scoped_circular_swa",
     "set_circular_swa_mode",
     "wrap_circular_sliding_attention_forward",
@@ -59,6 +61,8 @@ _ORIG_STATIC_CROP = None
 _ORIG_STATIC_RESET = None
 _ORIG_DYNAMIC_UPDATE = None
 _ORIG_DYNAMIC_RESET = None
+_ORIG_DYNAMIC_BATCH_SELECT = None
+_ORIG_DYNAMIC_CROP = None
 _ORIG_GET_REL_DIST_LOOP = None
 _ORIG_GET_REL_DIST_BASE = None
 _ORIG_CREATE_SWA_MASK_LOOP = None
@@ -133,14 +137,67 @@ def scoped_circular_swa(
         set_circular_swa_mode(prev_en, triton_attn=prev_tri, compiled=prev_comp)
 
 
+def extract_linear_swa_kv(
+    layer: Any,
+    *,
+    keep_full_window: bool = False,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Return ``(keys, values)`` in chronological ``[oldest..newest]`` linear order for ``layer``.
+
+    When ``layer`` is not in circular ring layout, returns ``(layer.keys, layer.values)`` directly.
+    When ``layer`` is in circular ring layout, extracts the active tail tokens from the ring buffer
+    (length ``min(cur_len, W - 1)`` by default to match stock ``DynamicSlidingWindowLayer``, or
+    ``min(cur_len, W)`` when ``keep_full_window=True``).
+    """
+    keys = getattr(layer, "keys", None)
+    values = getattr(layer, "values", None)
+    if (
+        not getattr(layer, "_circular_layout_active", False)
+        or not torch.is_tensor(keys)
+        or not torch.is_tensor(values)
+        or keys.numel() == 0
+    ):
+        return keys, values
+    w_attr = getattr(layer, "max_cache_len", None)
+    if not isinstance(w_attr, int) or w_attr <= 0:
+        w_attr = getattr(layer, "sliding_window", None)
+    if not isinstance(w_attr, int) or w_attr <= 0:
+        return keys, values
+    cum = getattr(layer, "cumulative_length", 0)
+    cur_len = int(cum.item()) if torch.is_tensor(cum) else int(cum)
+    max_keep = w_attr if keep_full_window else max(0, w_attr - 1)
+    n_keep = min(cur_len, max_keep)
+    if n_keep <= 0:
+        return keys[:, :, :0, :], values[:, :, :0, :]
+    slots = torch.remainder(torch.arange(cur_len - n_keep, cur_len, device=keys.device, dtype=torch.long), w_attr)
+    return keys.index_select(2, slots), values.index_select(2, slots)
+
+
+def linearize_circular_swa_layer(layer: Any) -> None:
+    """Convert an active circular sliding-window layer (static or dynamic) back to stock linear layout in-place."""
+    if not getattr(layer, "_circular_layout_active", False):
+        return
+    if hasattr(layer, "max_cache_len"):
+        _unrotate_static_layer_to_linear(layer)
+        return
+    lin_k, lin_v = extract_linear_swa_kv(layer, keep_full_window=False)
+    if lin_k is not None:
+        layer.keys = lin_k
+    if lin_v is not None:
+        layer.values = lin_v
+    layer._circular_ring_k = None
+    layer._circular_ring_v = None
+    layer._circular_layout_active = False
+
+
 def disable_circular_swa_on_cache(cache: Any) -> None:
     """Mark all layers of ``cache`` to stay in stock linear sliding-window layout (e.g. rollback-managed caches),
-    unrotating any ``StaticSlidingWindowLayer`` already in circular layout."""
+    unrotating any sliding layer already in circular layout."""
     if cache is None or not hasattr(cache, "layers"):
         return
     for layer in cache.layers:
-        if getattr(layer, "_circular_layout_active", False) and hasattr(layer, "max_cache_len"):
-            _unrotate_static_layer_to_linear(layer)
+        if getattr(layer, "_circular_layout_active", False):
+            linearize_circular_swa_layer(layer)
         layer._disable_circular_swa = True
 
 
@@ -1213,6 +1270,8 @@ def _circular_dynamic_swa_update(self, key_states: torch.Tensor, value_states: t
         or getattr(self, "record_past", False)
         or getattr(self, "_disable_circular_swa", False)
     ):
+        if getattr(self, "_circular_layout_active", False):
+            linearize_circular_swa_layer(self)
         return _ORIG_DYNAMIC_UPDATE(self, key_states, value_states, *args, **kwargs)
 
     W = int(self.sliding_window)
@@ -1220,25 +1279,53 @@ def _circular_dynamic_swa_update(self, key_states: torch.Tensor, value_states: t
     dev = key_states.device
 
     ring_k = getattr(self, "_circular_ring_k", None)
-    if not self.is_initialized or ring_k is None or ring_k.shape[0] != B or ring_k.device != dev:
+    ring_v = getattr(self, "_circular_ring_v", None)
+    needs_sync = (
+        not self.is_initialized
+        or ring_k is None
+        or ring_v is None
+        or ring_k is not self.keys
+        or ring_v is not self.values
+        or ring_k.shape[0] != B
+        or ring_k.device != dev
+    )
+    if needs_sync:
         if not self.is_initialized:
             self.lazy_initialization(key_states, value_states)
-        ring_k = torch.zeros((B, H_kv, W, D), dtype=key_states.dtype, device=dev)
-        ring_v = torch.zeros((B, H_kv, W, D), dtype=value_states.dtype, device=dev)
-        self._circular_ring_k = ring_k
-        self._circular_ring_v = ring_v
         cur_len = int(self.cumulative_length)
         self._circular_pos_t = torch.tensor(cur_len, dtype=torch.long, device=dev)
         self._circular_pos_t_val = cur_len
-        # If cache already had tokens (e.g. merged prefix cache), seed them into circular slots.
-        if cur_len > 0 and torch.is_tensor(self.keys) and self.keys.shape[-2] > 0:
-            n_exist = min(self.keys.shape[-2], W)
-            start_p = cur_len - n_exist
-            slots = torch.remainder(torch.arange(start_p, cur_len, device=dev, dtype=torch.long), W)
-            ring_k.index_copy_(2, slots, self.keys[:, :, -n_exist:, :])
-            ring_v.index_copy_(2, slots, self.values[:, :, -n_exist:, :])
-    else:
-        ring_v = self._circular_ring_v
+        if (
+            getattr(self, "_circular_layout_active", False)
+            and torch.is_tensor(self.keys)
+            and torch.is_tensor(self.values)
+            and tuple(self.keys.shape) == (B, H_kv, W, D)
+            and tuple(self.values.shape) == (B, H_kv, W, D)
+        ):
+            # Consumer (e.g. select_cache_rows / _compact_dynamic_cache / _concat_dynamic_caches /
+            # batch_select_indices) replaced self.keys/self.values while preserving ring layout.
+            ring_k = self.keys.to(device=dev, dtype=key_states.dtype)
+            ring_v = self.values.to(device=dev, dtype=value_states.dtype)
+            if ring_k._is_view() or any(s == 0 for s in ring_k.stride()):
+                ring_k = ring_k.clone()
+            if ring_v._is_view() or any(s == 0 for s in ring_v.stride()):
+                ring_v = ring_v.clone()
+            self._circular_ring_k = ring_k
+            self._circular_ring_v = ring_v
+            self.keys = ring_k
+            self.values = ring_v
+        else:
+            ring_k = torch.zeros((B, H_kv, W, D), dtype=key_states.dtype, device=dev)
+            ring_v = torch.zeros((B, H_kv, W, D), dtype=value_states.dtype, device=dev)
+            self._circular_ring_k = ring_k
+            self._circular_ring_v = ring_v
+            # If cache already had linear tokens (e.g. merged prefix cache), seed them into circular slots.
+            if cur_len > 0 and torch.is_tensor(self.keys) and self.keys.shape[-2] > 0:
+                n_exist = min(cur_len, int(self.keys.shape[-2]), W)
+                start_p = cur_len - n_exist
+                slots = torch.remainder(torch.arange(start_p, cur_len, device=dev, dtype=torch.long), W)
+                ring_k.index_copy_(2, slots, self.keys[:, :, -n_exist:, :].to(device=dev, dtype=key_states.dtype))
+                ring_v.index_copy_(2, slots, self.values[:, :, -n_exist:, :].to(device=dev, dtype=value_states.dtype))
 
     start = int(self.cumulative_length)
     end = start + kv_length
@@ -1289,6 +1376,22 @@ def _circular_dynamic_reset(self) -> None:
     self._circular_pos_t_val = 0
     if hasattr(self, "_circular_pos_t") and torch.is_tensor(self._circular_pos_t):
         self._circular_pos_t.zero_()
+
+
+def _circular_dynamic_batch_select_indices(self, indices: torch.Tensor) -> None:
+    _ORIG_DYNAMIC_BATCH_SELECT(self, indices)
+    if getattr(self, "_circular_layout_active", False):
+        self._circular_ring_k = self.keys
+        self._circular_ring_v = self.values
+        pos_t = getattr(self, "_circular_pos_t", None)
+        if torch.is_tensor(pos_t):
+            self._circular_pos_t = pos_t.clone()
+
+
+def _circular_dynamic_crop(self, max_length: int) -> None:
+    if getattr(self, "_circular_layout_active", False):
+        linearize_circular_swa_layer(self)
+    _ORIG_DYNAMIC_CROP(self, max_length)
 
 
 def _circular_get_relative_distance(upstream):
@@ -1530,7 +1633,7 @@ def install_circular_swa_patches() -> None:
         _ORIG_STATIC_GET_MASK_SIZES, \
         _ORIG_STATIC_CROP, \
         _ORIG_STATIC_RESET
-    global _ORIG_DYNAMIC_UPDATE, _ORIG_DYNAMIC_RESET
+    global _ORIG_DYNAMIC_UPDATE, _ORIG_DYNAMIC_RESET, _ORIG_DYNAMIC_BATCH_SELECT, _ORIG_DYNAMIC_CROP
     global _ORIG_GET_REL_DIST_LOOP, _ORIG_GET_REL_DIST_BASE
     global _ORIG_CREATE_SWA_MASK_LOOP, _ORIG_CREATE_SWA_MASK_BASE, _ORIG_CREATE_SWA_MASK_MU
 
@@ -1552,6 +1655,12 @@ def install_circular_swa_patches() -> None:
     _ORIG_DYNAMIC_RESET = cu.DynamicSlidingWindowLayer.reset
     cu.DynamicSlidingWindowLayer.update = _circular_dynamic_swa_update
     cu.DynamicSlidingWindowLayer.reset = _circular_dynamic_reset
+    if hasattr(cu.DynamicSlidingWindowLayer, "batch_select_indices"):
+        _ORIG_DYNAMIC_BATCH_SELECT = cu.DynamicSlidingWindowLayer.batch_select_indices
+        cu.DynamicSlidingWindowLayer.batch_select_indices = _circular_dynamic_batch_select_indices
+    if hasattr(cu.DynamicSlidingWindowLayer, "crop"):
+        _ORIG_DYNAMIC_CROP = cu.DynamicSlidingWindowLayer.crop
+        cu.DynamicSlidingWindowLayer.crop = _circular_dynamic_crop
 
     _ORIG_GET_REL_DIST_LOOP = m_loop.get_relative_distance
     _ORIG_GET_REL_DIST_BASE = m_base.get_relative_distance

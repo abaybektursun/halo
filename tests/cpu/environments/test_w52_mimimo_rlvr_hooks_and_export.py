@@ -20,11 +20,11 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import (
     Inkling2LoopForConditionalGeneration,
 )
 
+from halo.environments.tasks.kernelforge.option_a_loader import restore_option_a_fp32_down_proj
 from halo.rewards.scorers.base import ScoreResult
 from scripts.environments.preparation.export_merged_w52_mimimo import (
     _export_quantized_base_via_transformers,
     export_merged_w52_mimimo_streaming,
-    restore_option_a_fp32_down_proj,
 )
 from scripts.environments.preparation.export_merged_w52_mimimo import (
     parse_args as parse_export_args,

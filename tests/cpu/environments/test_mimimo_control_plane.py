@@ -19,6 +19,7 @@ from __future__ import annotations
 import copy
 import inspect
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -506,10 +507,13 @@ def test_synthetic_96_expert_w52_config_discovery_and_folding(tmp_path: Path) ->
 
 
 def test_real_w52_mimimo_checkpoint_keys_and_shapes_when_present() -> None:
-    """Validate real Wave 5.2-MiMiMo control-plane & 96-expert LoRA safetensors when local scratch is present."""
-    ckpt_dir = Path.home() / "halo-scratch" / "mimimo_iteration" / "stage2" / "outputs" / "checkpoint_w52_mimimo"
+    """Validate real Wave 5.2-MiMiMo control-plane & 96-expert LoRA safetensors when configured via env."""
+    raw_dir = os.environ.get("HALO_W52_MIMIMO_CHECKPOINT_DIR", "").strip()
+    if not raw_dir:
+        pytest.skip("HALO_W52_MIMIMO_CHECKPOINT_DIR is not set.")
+    ckpt_dir = Path(raw_dir)
     if not ckpt_dir.is_dir():
-        pytest.skip("Local Wave 5.2-MiMiMo scratch checkpoint directory is not present in this environment.")
+        pytest.skip(f"Configured Wave 5.2-MiMiMo checkpoint directory is not present: {ckpt_dir}")
 
     # 1. Control plane safetensors validation (via both directory and direct file path).
     ctrl_w, ctrl_cfg_path = resolve_mimimo_control_files(ckpt_dir)

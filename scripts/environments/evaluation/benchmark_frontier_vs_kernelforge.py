@@ -7881,7 +7881,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Persistent Zygote baseline cache JSON path (defaults to $HALO_BASELINE_CACHE_PATH or "
-            "/mnt/shared/baseline_caches/$HALO_GPU_SKU/zygote_baseline_cache.json when mounted)."
+            "<shared_volume>/baseline_caches/$HALO_GPU_SKU/zygote_baseline_cache.json when mounted)."
         ),
     )
     parser.add_argument("--trace-jsonl", default=None, help="Incremental JSONL trace file (supports resume).")

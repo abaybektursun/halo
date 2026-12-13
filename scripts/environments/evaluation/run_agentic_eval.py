@@ -3347,21 +3347,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--track",
         choices=("swe", "kernelforge", "kernelforge_lh", "gpu_repo", "all"),
         default="all",
+        help="Evaluation track to run (default: all).",
     )
-    parser.add_argument("--backend", choices=("inprocess", "openai", "dry-run"), default="inprocess")
-    parser.add_argument("--model-id", default=DEFAULT_MODEL_ID)
-    parser.add_argument("--model-revision", default=DEFAULT_MODEL_REVISION)
-    parser.add_argument("--adapter-path", default=None)
-    parser.add_argument("--no-merge-adapter", action="store_true", default=False)
-    parser.add_argument("--fast-decode", default=DEFAULT_FAST_DECODE)
-    parser.add_argument("--device", default="cuda")
-    parser.add_argument("--base-url", default=None)
-    parser.add_argument("--api-key", default=None)
-    parser.add_argument("--model-label", default=None)
-    parser.add_argument("--reasoning-effort", default="low")
-    parser.add_argument("--max-tokens", type=int, default=1536)
-    parser.add_argument("--temperature", type=float, default=0.2)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--backend",
+        choices=("inprocess", "openai", "dry-run"),
+        default="inprocess",
+        help="Model inference backend (default: inprocess).",
+    )
+    parser.add_argument("--model-id", default=DEFAULT_MODEL_ID, help="HuggingFace model ID or local checkpoint path.")
+    parser.add_argument(
+        "--model-revision", default=DEFAULT_MODEL_REVISION, help="Optional HuggingFace model revision / commit SHA."
+    )
+    parser.add_argument("--adapter-path", default=None, help="Optional PEFT LoRA adapter directory to load.")
+    parser.add_argument(
+        "--no-merge-adapter",
+        action="store_true",
+        default=False,
+        help="Keep PEFT adapter unmerged instead of folding into base weights.",
+    )
+    parser.add_argument("--fast-decode", default=DEFAULT_FAST_DECODE, help="Fast Inkling-2 MoE decode mode.")
+    parser.add_argument("--device", default="cuda", help="Torch device for in-process inference (default: cuda).")
+    parser.add_argument("--base-url", default=None, help="OpenAI-compatible server base URL when --backend=openai.")
+    parser.add_argument("--api-key", default=None, help="Optional API key for OpenAI-compatible server.")
+    parser.add_argument("--model-label", default=None, help="Human-readable label for reports and comparison tables.")
+    parser.add_argument(
+        "--reasoning-effort", default="low", help="Reasoning effort hint passed to the model (default: low)."
+    )
+    parser.add_argument(
+        "--max-tokens", type=int, default=1536, help="Maximum completion tokens per agent turn (default: 1536)."
+    )
+    parser.add_argument("--temperature", type=float, default=0.2, help="Sampling temperature (default: 0.2).")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for sampling and evaluation (default: 42).")
 
     # Phase 1 serving optimization flags (forwarded to InProcessInkling2ToolBackend).
     parser.add_argument(
@@ -3385,27 +3402,68 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Explicitly allow uncompiled eager fallback when --compile-decode-mode != 'none' (debug/CPU only).",
     )
-    parser.add_argument("--max-cache-len", type=int, default=8192)
-    parser.add_argument("--max-batch-size", type=int, default=1)
-    parser.add_argument("--batch-wait-ms", type=float, default=25.0)
-    parser.add_argument("--enable-prefix-cache", action="store_true", default=False)
-    parser.add_argument("--think-cap-tokens", type=int, default=None)
+    parser.add_argument(
+        "--max-cache-len",
+        type=int,
+        default=8192,
+        help="Maximum KV cache length for in-process serving (default: 8192).",
+    )
+    parser.add_argument(
+        "--max-batch-size",
+        type=int,
+        default=1,
+        help="Maximum concurrent batch size for in-process serving (default: 1).",
+    )
+    parser.add_argument(
+        "--batch-wait-ms",
+        type=float,
+        default=25.0,
+        help="Batch coalescing wait window in milliseconds (default: 25.0).",
+    )
+    parser.add_argument(
+        "--enable-prefix-cache",
+        action="store_true",
+        default=False,
+        help="Enable shared-prefix KV cache reuse across turns.",
+    )
+    parser.add_argument(
+        "--think-cap-tokens",
+        type=int,
+        default=None,
+        help="Optional token cap on <|content_thinking|> before forcing transition.",
+    )
 
     # Track A (SWE) arguments.
     parser.add_argument("--swe-buckets", default=None, help="Comma-separated subset of SWE_BUCKETS.")
     parser.add_argument("--swe-task-ids", default=None, help="Comma-separated explicit SWE task IDs.")
-    parser.add_argument("--swe-max-turns", type=int, default=12)
-    parser.add_argument("--swe-limit", type=int, default=None)
+    parser.add_argument(
+        "--swe-max-turns", type=int, default=12, help="Maximum turns per Track A SWE task (default: 12)."
+    )
+    parser.add_argument(
+        "--swe-limit", type=int, default=None, help="Optional cap on the number of Track A SWE tasks to run."
+    )
 
     # Track B (KernelForge) arguments.
-    parser.add_argument("--ring2-jsonl", default=None)
+    parser.add_argument("--ring2-jsonl", default=None, help="Optional Ring-2 Op-DAG holdout JSONL path for Track B.")
     parser.add_argument("--halobench-ids", default=None, help="Comma-separated HaloBench target IDs.")
-    parser.add_argument("--max-ring2", type=int, default=4)
-    parser.add_argument("--max-halobench", type=int, default=4)
-    parser.add_argument("--kf-max-turns", type=int, default=6)
-    parser.add_argument("--target-arch", default="SM90")
-    parser.add_argument("--eval-timeout-s", type=float, default=120.0)
-    parser.add_argument("--baseline-cache-path", default=None)
+    parser.add_argument(
+        "--max-ring2", type=int, default=4, help="Maximum Ring-2 tasks to evaluate in Track B (default: 4)."
+    )
+    parser.add_argument(
+        "--max-halobench", type=int, default=4, help="Maximum HaloBench targets to evaluate in Track B (default: 4)."
+    )
+    parser.add_argument(
+        "--kf-max-turns", type=int, default=6, help="Maximum turns per Track B KernelForge task (default: 6)."
+    )
+    parser.add_argument(
+        "--target-arch", default="SM90", help="Target CUDA architecture for KernelForge verification (default: SM90)."
+    )
+    parser.add_argument(
+        "--eval-timeout-s", type=float, default=120.0, help="Per-kernel verifier timeout in seconds (default: 120.0)."
+    )
+    parser.add_argument(
+        "--baseline-cache-path", default=None, help="Optional persistent Zygote baseline cache JSON path."
+    )
     parser.add_argument(
         "--allow-tf32",
         action=argparse.BooleanOptionalAction,
@@ -3425,31 +3483,82 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "M6_multi_frontier_base",
         ),
         default=None,
+        help="Optional multi-agent evaluation arm preset (M1..M6).",
     )
-    parser.add_argument("--topology", choices=("single", "team", "islands"), default="single")
-    parser.add_argument("--num-islands", type=int, default=4)
-    parser.add_argument("--sync-interval-turns", type=int, default=3)
+    parser.add_argument(
+        "--topology",
+        choices=("single", "team", "islands"),
+        default="single",
+        help="Agent coordination topology (default: single).",
+    )
+    parser.add_argument(
+        "--num-islands",
+        type=int,
+        default=4,
+        help="Number of evolutionary islands when --topology=islands (default: 4).",
+    )
+    parser.add_argument(
+        "--sync-interval-turns",
+        type=int,
+        default=3,
+        help="Turns between island archive synchronizations (default: 3).",
+    )
     parser.add_argument(
         "--toolset-profile",
         choices=("v1_core", "v2_long_horizon"),
         default="v2_long_horizon",
+        help="Tool profile exposed to the long-horizon agent (default: v2_long_horizon).",
     )
-    parser.add_argument("--verify-mode", choices=("eval", "tiered"), default="tiered")
-    parser.add_argument("--lh-max-turns", type=int, default=12)
+    parser.add_argument(
+        "--verify-mode",
+        choices=("eval", "tiered"),
+        default="tiered",
+        help="Kernel verification mode during long-horizon rollouts (default: tiered).",
+    )
+    parser.add_argument(
+        "--lh-max-turns", type=int, default=12, help="Maximum turns per Track 1 long-horizon task (default: 12)."
+    )
     parser.add_argument("--lh-task-ids", default=None, help="Comma-separated Track 1 long-horizon task IDs.")
-    parser.add_argument("--include-negative-controls", action="store_true", default=False)
-    parser.add_argument("--budget-preset", choices=("none", "fast", "long_horizon"), default="none")
-    parser.add_argument("--wall-cap-s", type=float, default=None)
-    parser.add_argument("--usd-cap", type=float, default=None)
-    parser.add_argument("--profile-cap", type=int, default=None)
-    parser.add_argument("--architect-base-url", default=None)
-    parser.add_argument("--architect-model", default=None)
-    parser.add_argument("--architect-api-key-env", default="OPENAI_API_KEY")
-    parser.add_argument("--architect-budget", type=int, default=2)
+    parser.add_argument(
+        "--include-negative-controls",
+        action="store_true",
+        default=False,
+        help="Include negative-control anti-cheat tasks in Track 1.",
+    )
+    parser.add_argument(
+        "--budget-preset",
+        choices=("none", "fast", "long_horizon"),
+        default="none",
+        help="Optional wall/cost/profile budget preset (default: none).",
+    )
+    parser.add_argument(
+        "--wall-cap-s", type=float, default=None, help="Optional per-task wall-clock budget cap in seconds."
+    )
+    parser.add_argument("--usd-cap", type=float, default=None, help="Optional per-task API cost budget cap in USD.")
+    parser.add_argument("--profile-cap", type=int, default=None, help="Optional maximum profiler calls per task.")
+    parser.add_argument(
+        "--architect-base-url", default=None, help="OpenAI-compatible base URL for the frontier architect model."
+    )
+    parser.add_argument(
+        "--architect-model", default=None, help="Model name for the optional frontier architect collaborator."
+    )
+    parser.add_argument(
+        "--architect-api-key-env",
+        default="OPENAI_API_KEY",
+        help="Environment variable holding the architect API key (default: OPENAI_API_KEY).",
+    )
+    parser.add_argument(
+        "--architect-budget",
+        type=int,
+        default=2,
+        help="Maximum consult_architect calls allowed per task (default: 2).",
+    )
 
     # Track 2 GPU Repo Eval arguments.
     parser.add_argument("--gpu-repo-task-ids", default=None, help="Comma-separated Core-5 GPU repo task IDs.")
-    parser.add_argument("--gpu-repo-max-turns", type=int, default=12)
+    parser.add_argument(
+        "--gpu-repo-max-turns", type=int, default=12, help="Maximum turns per Track 2 GPU repo task (default: 12)."
+    )
     parser.add_argument(
         "--gpu-repo-ids",
         default=None,
@@ -3457,12 +3566,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     # Output paths & offline comparison modes.
-    parser.add_argument("--out-json", default=None)
-    parser.add_argument("--out-md", default=None)
-    parser.add_argument("--trajectories-jsonl", default=None)
-    parser.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CHAMP_JSON"), default=None)
-    parser.add_argument("--compare-base-json", default=None)
-    parser.add_argument("--compare-champion-json", default=None)
+    parser.add_argument("--out-json", default=None, help="Output path for evaluation summary JSON.")
+    parser.add_argument("--out-md", default=None, help="Output path for Markdown evaluation summary.")
+    parser.add_argument(
+        "--trajectories-jsonl", default=None, help="Output JSONL path for full per-episode trajectories."
+    )
+    parser.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("BASE_JSON", "CHAMP_JSON"),
+        default=None,
+        help="Compare two evaluation JSON reports offline (base vs champion).",
+    )
+    parser.add_argument("--compare-base-json", default=None, help="Base evaluation JSON path for offline comparison.")
+    parser.add_argument(
+        "--compare-champion-json", default=None, help="Champion evaluation JSON path for offline comparison."
+    )
     parser.add_argument(
         "--compare-arms",
         nargs="+",
@@ -3475,8 +3594,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional baseline arm_id for --compare-arms.",
     )
-    parser.add_argument("--compare-out-md", default=None)
-    parser.add_argument("--compare-out-json", default=None)
+    parser.add_argument("--compare-out-md", default=None, help="Output Markdown path for offline comparison report.")
+    parser.add_argument("--compare-out-json", default=None, help="Output JSON path for offline comparison report.")
     return parser
 
 

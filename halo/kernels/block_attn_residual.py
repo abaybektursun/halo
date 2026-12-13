@@ -14,20 +14,8 @@
 
 """Zero-stack Triton v2 kernels for Inkling 2's BlockAttentionResidual and MessageAttentionResidual.
 
-Operates directly on ``block_states [..., K, H]`` and ``partial_block_states [..., H]`` without materializing
-the ``[..., K + 1, H]`` fp32 concatenated tensor in HBM.
-
-For Inkling 2's unweighted ``UnweightedRMSNorm`` path (``norm_weight is None``), uses the promoted 0-spill
-55-reg v2 kernel suite:
-- 2-kernel Split-H register-softmax decode (``_decode_stage1_k`` + ``_decode_stage2_combine_k``) for
-  ``n <= 64`` and ``H >= 256`` (token-independent so ``M=1`` and ``M=5[0]`` are bit-exact);
-- Register-tiled forward (``_train_fwd_k``) with dynamic ``Q_PAD=next_pow2(Q)`` and ``K_PAD=next_pow2(K+1)``;
-- Zero-spill, zero-atomic 3-kernel split backward (``_train_bwd_scalars_k`` + ``_train_bwd_apply_k`` +
-  ``_dq_reduce_k``);
-- ``torch.library.custom_op`` wrappers enabling ``torch.compile(fullgraph=True)`` inference and training.
-
-Optional weighted RMSNorm (``norm_weight is not None``) remains supported via the legacy weighted Triton
-kernels and exact eager fallback."""
+Operates directly on ``block_states [..., K, H]`` and ``partial_block_states [..., H]`` without
+materializing the ``[..., K + 1, H]`` fp32 stack, with ``torch.compile`` custom-op wrappers."""
 
 from __future__ import annotations
 

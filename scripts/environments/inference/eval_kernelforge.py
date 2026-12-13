@@ -1740,7 +1740,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=(
             "Persistent Zygote baseline cache JSON path (auto-defaults to $HALO_BASELINE_CACHE_PATH or "
-            "/mnt/shared/baseline_caches/$HALO_GPU_SKU/zygote_baseline_cache.json when mounted)."
+            "<shared_volume>/baseline_caches/$HALO_GPU_SKU/zygote_baseline_cache.json when mounted)."
         ),
     )
     p.add_argument("--training_config", default=None, help="Optional YAML contract for rollout sampling defaults.")

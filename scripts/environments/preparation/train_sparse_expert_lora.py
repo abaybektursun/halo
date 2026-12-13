@@ -401,8 +401,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Train sparse MoE Expert-LoRA (Iter 2c / Wave 5.1 concise SFT + DPO + K-FAC + BF16 RTN STE)."
     )
-    parser.add_argument("--model-id", "--model_id", dest="model_id", default="thinkingmachines/Inkling-2-Mini")
-    parser.add_argument("--model-revision", "--model_revision", dest="model_revision", default=None)
+    parser.add_argument(
+        "--model-id",
+        "--model_id",
+        dest="model_id",
+        default="thinkingmachines/Inkling-2-Mini",
+        help="HuggingFace model ID or local checkpoint directory.",
+    )
+    parser.add_argument(
+        "--model-revision",
+        "--model_revision",
+        dest="model_revision",
+        default=None,
+        help="Optional HuggingFace model revision SHA.",
+    )
     parser.add_argument(
         "--looped-core-adapter",
         "--looped_core_adapter",
@@ -435,11 +447,42 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Directory holding sft_sdpo_train.jsonl (+ optional dpo_train.jsonl, sst_calib_*.jsonl) or single SFT JSONL.",
     )
-    parser.add_argument("--sft-jsonl", "--sft_jsonl", dest="sft_jsonl", default=None)
-    parser.add_argument("--dpo-jsonl", "--dpo_jsonl", dest="dpo_jsonl", default=None)
-    parser.add_argument("--sst-train-jsonl", "--sst_train_jsonl", dest="sst_train_jsonl", default=None)
-    parser.add_argument("--sst-val-jsonl", "--sst_val_jsonl", dest="sst_val_jsonl", default=None)
-    parser.add_argument("--output-dir", "--output_dir", "--out_dir", dest="output_dir", required=True)
+    parser.add_argument(
+        "--sft-jsonl",
+        "--sft_jsonl",
+        dest="sft_jsonl",
+        default=None,
+        help="Path to SFT/SDPO training JSONL (overrides --dataset-path auto-discovery).",
+    )
+    parser.add_argument(
+        "--dpo-jsonl",
+        "--dpo_jsonl",
+        dest="dpo_jsonl",
+        default=None,
+        help="Optional path to DPO preference pairs JSONL.",
+    )
+    parser.add_argument(
+        "--sst-train-jsonl",
+        "--sst_train_jsonl",
+        dest="sst_train_jsonl",
+        default=None,
+        help="Optional SST K-FAC calibration train JSONL.",
+    )
+    parser.add_argument(
+        "--sst-val-jsonl",
+        "--sst_val_jsonl",
+        dest="sst_val_jsonl",
+        default=None,
+        help="Optional SST K-FAC calibration validation JSONL.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        "--output_dir",
+        "--out_dir",
+        dest="output_dir",
+        required=True,
+        help="Output directory for sparse expert LoRA checkpoints and metrics.",
+    )
     parser.add_argument(
         "--save-rollouts-jsonl",
         "--save_rollouts_jsonl",
@@ -450,13 +493,49 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "(defaults to <output_dir>/online_rollouts.jsonl whenever online rollouts run)."
         ),
     )
-    parser.add_argument("--rank", type=int, default=16)
-    parser.add_argument("--lora-alpha", "--lora_alpha", "--alpha", dest="lora_alpha", type=float, default=32.0)
-    parser.add_argument("--lr", type=float, default=1.5e-4)
-    parser.add_argument("--min-lr", "--min_lr", dest="min_lr", type=float, default=1.5e-5)
-    parser.add_argument("--weight-decay", "--weight_decay", dest="weight_decay", type=float, default=0.01)
-    parser.add_argument("--num-epochs", "--num_epochs", dest="num_epochs", type=int, default=3)
-    parser.add_argument("--ste-start-epoch", "--ste_start_epoch", dest="ste_start_epoch", type=int, default=3)
+    parser.add_argument("--rank", type=int, default=16, help="Sparse expert LoRA rank r (default: 16).")
+    parser.add_argument(
+        "--lora-alpha",
+        "--lora_alpha",
+        "--alpha",
+        dest="lora_alpha",
+        type=float,
+        default=32.0,
+        help="Sparse expert LoRA alpha scaling (default: 32.0).",
+    )
+    parser.add_argument("--lr", type=float, default=1.5e-4, help="Peak learning rate (default: 1.5e-4).")
+    parser.add_argument(
+        "--min-lr",
+        "--min_lr",
+        dest="min_lr",
+        type=float,
+        default=1.5e-5,
+        help="Cosine schedule minimum learning rate (default: 1.5e-5).",
+    )
+    parser.add_argument(
+        "--weight-decay",
+        "--weight_decay",
+        dest="weight_decay",
+        type=float,
+        default=0.01,
+        help="AdamW weight decay (default: 0.01).",
+    )
+    parser.add_argument(
+        "--num-epochs",
+        "--num_epochs",
+        dest="num_epochs",
+        type=int,
+        default=3,
+        help="Number of training epochs (default: 3).",
+    )
+    parser.add_argument(
+        "--ste-start-epoch",
+        "--ste_start_epoch",
+        dest="ste_start_epoch",
+        type=int,
+        default=3,
+        help="1-indexed epoch at which BF16 RTN STE activates (default: 3).",
+    )
     parser.add_argument(
         "--bf16-rtn-ste",
         "--bf16_rtn_ste",
@@ -473,18 +552,70 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=True,
         help="Project expert LoRA A updates into the K-FAC general-text nullspace when SST calibration data is provided.",
     )
-    parser.add_argument("--k-null-gu", "--k_null_gu", dest="k_null_gu", type=int, default=384)
-    parser.add_argument("--k-null-dn", "--k_null_dn", dest="k_null_dn", type=int, default=256)
-    parser.add_argument("--gamma-tail", "--gamma_tail", dest="gamma_tail", type=float, default=8.0)
-    parser.add_argument("--lambda-dpo", "--lambda_dpo", dest="lambda_dpo", type=float, default=0.50)
-    parser.add_argument("--dpo-beta", "--dpo_beta", dest="dpo_beta", type=float, default=16.0)
     parser.add_argument(
-        "--dpo-target-margin", "--dpo_target_margin", dest="dpo_target_margin", type=float, default=0.02
+        "--k-null-gu",
+        "--k_null_gu",
+        dest="k_null_gu",
+        type=int,
+        default=384,
+        help="K-FAC nullspace protected rank for gate_up_proj (default: 384).",
     )
     parser.add_argument(
-        "--dpo-chosen-nll-coef", "--dpo_chosen_nll_coef", dest="dpo_chosen_nll_coef", type=float, default=0.08
+        "--k-null-dn",
+        "--k_null_dn",
+        dest="k_null_dn",
+        type=int,
+        default=256,
+        help="K-FAC nullspace protected rank for down_proj (default: 256).",
     )
-    parser.add_argument("--lambda-kl", "--lambda_kl", dest="lambda_kl", type=float, default=0.08)
+    parser.add_argument(
+        "--gamma-tail",
+        "--gamma_tail",
+        dest="gamma_tail",
+        type=float,
+        default=8.0,
+        help="K-FAC tail damping factor gamma (default: 8.0).",
+    )
+    parser.add_argument(
+        "--lambda-dpo",
+        "--lambda_dpo",
+        dest="lambda_dpo",
+        type=float,
+        default=0.50,
+        help="DPO loss weight (default: 0.50).",
+    )
+    parser.add_argument(
+        "--dpo-beta",
+        "--dpo_beta",
+        dest="dpo_beta",
+        type=float,
+        default=16.0,
+        help="DPO margin temperature beta (default: 16.0).",
+    )
+    parser.add_argument(
+        "--dpo-target-margin",
+        "--dpo_target_margin",
+        dest="dpo_target_margin",
+        type=float,
+        default=0.02,
+        help="Target margin offset for DPO hinge/logistic loss (default: 0.02).",
+    )
+    parser.add_argument(
+        "--dpo-chosen-nll-coef",
+        "--dpo_chosen_nll_coef",
+        dest="dpo_chosen_nll_coef",
+        type=float,
+        default=0.08,
+        help="Auxiliary chosen-response NLL anchor coefficient in DPO loss (default: 0.08).",
+    )
+    parser.add_argument(
+        "--lambda-kl",
+        "--lambda_kl",
+        dest="lambda_kl",
+        type=float,
+        default=0.08,
+        help="Reference KL regularization weight (default: 0.08).",
+    )
     parser.add_argument(
         "--use-fused-kl",
         "--use_fused_kl",
@@ -493,8 +624,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=True,
         help="Use chunked selective_logprobs and fused distillation_divergences instead of eager fp32 log_softmax.",
     )
-    parser.add_argument("--grad-accum", "--grad_accum", dest="grad_accum", type=int, default=4)
-    parser.add_argument("--max-seq-len", "--max_seq_len", dest="max_seq_len", type=int, default=4096)
+    parser.add_argument(
+        "--grad-accum",
+        "--grad_accum",
+        dest="grad_accum",
+        type=int,
+        default=4,
+        help="Gradient accumulation steps (default: 4).",
+    )
+    parser.add_argument(
+        "--max-seq-len",
+        "--max_seq_len",
+        dest="max_seq_len",
+        type=int,
+        default=4096,
+        help="Maximum sequence length in tokens (default: 4096).",
+    )
     parser.add_argument(
         "--max-completion-tokens",
         "--max_completion_tokens",
@@ -503,9 +648,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="max_completion_tokens",
         type=int,
         default=1800,
+        help="Maximum completion length in tokens (default: 1800).",
     )
-    parser.add_argument("--sr-seed", "--sr_seed", dest="sr_seed", type=int, default=42)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--sr-seed",
+        "--sr_seed",
+        dest="sr_seed",
+        type=int,
+        default=42,
+        help="Stochastic rounding seed for M8-Fast adapter merge (default: 42).",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for training (default: 42).")
     return parser
 
 

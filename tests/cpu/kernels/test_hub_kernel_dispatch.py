@@ -220,7 +220,7 @@ print("FINDINGS:" + "|".join(findings))
 
 
 def test_transformers_5_26_kernels_func_wrapper_early_returns_cleanly(monkeypatch):
-    """transformers >= 5.26 wraps kernel funcs in ``kernels.Func`` (no ``__code__``) and handles device fallback
+    """Newer transformers releases wrap kernel funcs in ``kernels.Func`` (no ``__code__``) and handle device fallback
     natively; ``ensure_device_aware_kernel_dispatch`` must no-op cleanly without crashing at import."""
 
     class _FakeKernelsFunc:

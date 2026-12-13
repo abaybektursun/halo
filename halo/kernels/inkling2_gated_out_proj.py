@@ -14,13 +14,7 @@
 
 """Fused zero-spill Triton Inkling-2 gated attention output activation kernel (full F+B).
 
-Computes ``(attn_output.float() * torch.sigmoid(gate_logits.float())).to(attn_output.dtype)``
-and its analytical backward pass in a single streaming Triton pass per direction with
-``evict_first`` cache hints, saving intermediate fp32 ``gate`` activations across all
-attention layers during SDPO training while accelerating eager decode.
-
-Controlled by ``HALO_FUSED_GATED_OUT_PROJ`` (default-on, or ``HALO_FUSED_ALL_PROMOTED=0``
-to opt out). Bypassed automatically under ``torch.compile`` (compiler law ``K11``) so
+Controlled by ``HALO_FUSED_GATED_OUT_PROJ`` (default-on); bypassed under ``torch.compile`` so
 TorchInductor retains vertical fusion with zero custom-op boundaries.
 """
 

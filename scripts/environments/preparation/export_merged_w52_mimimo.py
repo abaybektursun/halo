@@ -739,8 +739,12 @@ def _export_quantized_base_via_transformers(
             verify_untouched_sha256=True,
         )
 
+    from halo.checkpoint.config_export import finalize_exported_config  # noqa: PLC0415
+
     max_shard_str = f"{max(1, int(max_shard_bytes // 1_000_000))}MB"
     model.save_pretrained(str(out_dir), max_shard_size=max_shard_str, safe_serialization=True)
+    if (out_dir / "config.json").is_file() and hasattr(model, "config"):
+        finalize_exported_config(model.config, str(out_dir), source=str(base_dir))
     down_proj_fp32_keys, loop_gate_fp32_keys, down_proj_fp32_params, loop_gate_fp32_params = _audit_saved_fp32_keys(
         out_dir, model
     )

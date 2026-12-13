@@ -18,6 +18,7 @@ Provides:
 
 from __future__ import annotations
 
+import argparse
 import ast
 import contextlib
 import fnmatch
@@ -5721,8 +5722,28 @@ def get_gpu_repo_eval_task(task_id: str) -> GpuRepoTask:
     return tasks[task_id]
 
 
-if __name__ == "__main__":
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for listing Core-5 GPU repo evaluation tasks."""
+    parser = argparse.ArgumentParser(description="List Core-5 multi-file GPU repo evaluation tasks.")
+    parser.add_argument(
+        "--bucket",
+        default=None,
+        help="Optional task bucket filter (lists all tasks when omitted).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Print the Core-5 GPU repo evaluation task roster."""
+    args = parse_args(argv)
     all_tasks = build_gpu_repo_eval_tasks()
+    if args.bucket:
+        all_tasks = [t for t in all_tasks if t.bucket == args.bucket]
     print(f"Core-{len(all_tasks)} GPU Repo Eval Suite ({GPU_REPO_EVAL_SPLIT}):")
     for task in all_tasks:
         print(f"  - {task.task_id} [{task.bucket}]: {task.title} ({len(task.starter_files)} files)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

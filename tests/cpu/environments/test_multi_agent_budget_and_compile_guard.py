@@ -659,9 +659,7 @@ def test_live_gpu_verifier_none_enforces_budget_and_populates_ledger_before_barr
             if t == 0:
                 return TurnGeneration(
                     text="",
-                    tool_calls=[
-                        _tc(f"{island_id}_w0", "write_kernel", {"code": _make_kernel(init_bs, f"live{idx}")})
-                    ],
+                    tool_calls=[_tc(f"{island_id}_w0", "write_kernel", {"code": _make_kernel(init_bs, f"live{idx}")})],
                     reasoning="Write initial kernel.",
                     tokens=20,
                     finish_reason="tool_calls",
@@ -684,7 +682,9 @@ def test_live_gpu_verifier_none_enforces_budget_and_populates_ledger_before_barr
                 )
             # Turn 3: after crossover barrier round 1!
             saw_leader_at_t3[island_id] = (
-                "island_1" in joined and "2.200x" in joined and "(no verified kernels across islands yet)" not in joined
+                "island_1" in joined
+                and "2.200x" in joined
+                and "(no verified kernels across islands yet)" not in joined
             )
             saw_failed_hyp_at_t3[island_id] = "parity_fail" in joined
             return TurnGeneration(
@@ -724,7 +724,9 @@ def test_live_gpu_verifier_none_enforces_budget_and_populates_ledger_before_barr
     assert res.crossover_rounds[0]["profiles_used_at_barrier"] == 4
     assert res.crossover_rounds[0]["global_best_speedup"] == pytest.approx(2.20, abs=1e-3)
     assert all(saw_leader_at_t3.values()), f"Islands missed live leader at barrier t=3: {saw_leader_at_t3}"
-    assert all(saw_failed_hyp_at_t3.values()), f"Islands missed failed hypothesis at barrier t=3: {saw_failed_hyp_at_t3}"
+    assert all(saw_failed_hyp_at_t3.values()), (
+        f"Islands missed failed hypothesis at barrier t=3: {saw_failed_hyp_at_t3}"
+    )
     assert res.winning_island_id == "island_1"
     assert res.speedup_vs_compile == pytest.approx(2.20, abs=1e-3)
 

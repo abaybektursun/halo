@@ -12,21 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fused zero-spill Triton kernel for QK-RMSNorm + rotate-half RoPE (+ optional scale),
-default-on via ``HALO_FUSED_ROPE_QK_NORM`` (set ``=0`` or ``HALO_FUSED_ALL_PROMOTED=0`` to opt out).
+"""Fused zero-spill Triton kernel for QK-RMSNorm + rotate-half RoPE (+ optional scale).
 
-Promoted Kernel #17 v2 winner (2.574x F+B vs ``torch.compile`` on bare-metal H200 SXM, 0B spill,
-up from 1.7572x v1):
-- 1-CTA-per-token forward grid ``(B * S,)`` with autotuned ``(BLOCK_H, num_warps, num_stages=2)``
-  and hoisted per-token ``cos * scale`` / ``sin * scale`` rotary loads;
-- Separate Q/K head loops (zero live-weight doubling) supporting both MHA (``Hq == Hk``) and GQA
-  (``Hq != Hk``) as well as arbitrary even head dimensions (including non-power-of-two
-  ``D`` such as 48, 96, 192);
-- Zero-copy strided last-dim-contiguous input support (eliminating ``.contiguous()`` HBM copies on
-  chunked Q/gate projections in Qwen3.5/QSA and sliced HuggingFace ``cos[..., :D//2]`` tables),
-  with a fast linear-index ``ALL_CONTIG=True`` specialization for contiguous tensors;
-- Persistent SM-scaled backward stage 1 ``min(B * S, num_sms * 8)`` + deterministic 2-stage
-  ``part_dw`` reduction (zero ``tl.atomic_add``), plus an inference ``SAVE_IRM=False`` fast path.
+Default-on via ``HALO_FUSED_ROPE_QK_NORM`` (set ``=0`` or ``HALO_FUSED_ALL_PROMOTED=0`` to opt out).
+Supports MHA/GQA, arbitrary even head dims, strided inputs, and deterministic split-SM backward.
 """
 
 from __future__ import annotations
@@ -56,7 +45,7 @@ __all__ = [
 ]
 
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
-_SM_COUNT_CACHE: dict[int, int] = {}
+_sm_count_cache: dict[int, int] = {}
 _DEFAULT_BLOCK_H = 4
 _REDUCE_MAX_BD = 128
 _REDUCE_BLOCK_C = 64
@@ -71,10 +60,10 @@ def _get_num_sms(device: torch.device) -> int:
     if device.type != "cuda":
         return 1
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    count = _SM_COUNT_CACHE.get(idx)
+    count = _sm_count_cache.get(idx)
     if count is None:
         count = torch.cuda.get_device_properties(idx).multi_processor_count
-        _SM_COUNT_CACHE[idx] = count
+        _sm_count_cache[idx] = count
     return count
 
 

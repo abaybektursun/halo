@@ -986,83 +986,355 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     # Efficient 30-step RLVR schedule (24 FP32 + 6 C1 BF16 RTN STE polish)
-    parser.add_argument("--num-steps", "--num_steps", dest="num_steps", type=int, default=30)
-    parser.add_argument("--ste-start-step", "--ste_start_step", dest="ste_start_step", type=int, default=25)
-    parser.add_argument("--prompts-per-step", "--prompts_per_step", dest="prompts_per_step", type=int, default=6)
     parser.add_argument(
-        "--rollouts-per-prompt", "--rollouts_per_prompt", dest="rollouts_per_prompt", type=int, default=8
+        "--num-steps",
+        "--num_steps",
+        dest="num_steps",
+        type=int,
+        default=30,
+        help="Total RLVR optimizer steps (default: 30).",
     )
     parser.add_argument(
-        "--rollout-batch-size", "--rollout_batch_size", dest="rollout_batch_size", type=int, default=48
+        "--ste-start-step",
+        "--ste_start_step",
+        dest="ste_start_step",
+        type=int,
+        default=25,
+        help="1-indexed step where BF16 RTN STE polish begins (default: 25).",
     )
     parser.add_argument(
-        "--rollout-max-cache-len", "--rollout_max_cache_len", dest="rollout_max_cache_len", type=int, default=7680
+        "--prompts-per-step",
+        "--prompts_per_step",
+        dest="prompts_per_step",
+        type=int,
+        default=6,
+        help="Distinct prompts sampled per RLVR step (default: 6).",
     )
-    parser.add_argument("--rollout-temp", "--rollout_temp", dest="rollout_temp", type=float, default=0.8)
-    parser.add_argument("--rollout-top-p", "--rollout_top_p", dest="rollout_top_p", type=float, default=0.95)
     parser.add_argument(
-        "--rollout-max-tokens", "--rollout_max_tokens", dest="rollout_max_tokens", type=int, default=2560
+        "--rollouts-per-prompt",
+        "--rollouts_per_prompt",
+        dest="rollouts_per_prompt",
+        type=int,
+        default=8,
+        help="Rollouts generated per prompt per step (default: 8).",
     )
-    parser.add_argument("--max-train-seq-len", "--max_train_seq_len", dest="max_train_seq_len", type=int, default=7680)
-    parser.add_argument("--verifier-workers", "--verifier_workers", dest="verifier_workers", type=int, default=6)
-    parser.add_argument("--math-step-every", "--math_step_every", dest="math_step_every", type=int, default=5)
+    parser.add_argument(
+        "--rollout-batch-size",
+        "--rollout_batch_size",
+        dest="rollout_batch_size",
+        type=int,
+        default=48,
+        help="Generation batch size during rollout collection (default: 48).",
+    )
+    parser.add_argument(
+        "--rollout-max-cache-len",
+        "--rollout_max_cache_len",
+        dest="rollout_max_cache_len",
+        type=int,
+        default=7680,
+        help="Maximum KV cache length for rollout generation (default: 7680).",
+    )
+    parser.add_argument(
+        "--rollout-temp",
+        "--rollout_temp",
+        dest="rollout_temp",
+        type=float,
+        default=0.8,
+        help="Rollout sampling temperature (default: 0.8).",
+    )
+    parser.add_argument(
+        "--rollout-top-p",
+        "--rollout_top_p",
+        dest="rollout_top_p",
+        type=float,
+        default=0.95,
+        help="Rollout nucleus sampling top-p (default: 0.95).",
+    )
+    parser.add_argument(
+        "--rollout-max-tokens",
+        "--rollout_max_tokens",
+        dest="rollout_max_tokens",
+        type=int,
+        default=2560,
+        help="Maximum completion tokens per rollout (default: 2560).",
+    )
+    parser.add_argument(
+        "--max-train-seq-len",
+        "--max_train_seq_len",
+        dest="max_train_seq_len",
+        type=int,
+        default=7680,
+        help="Maximum training sequence length in tokens (default: 7680).",
+    )
+    parser.add_argument(
+        "--verifier-workers",
+        "--verifier_workers",
+        dest="verifier_workers",
+        type=int,
+        default=6,
+        help="Parallel verifier worker processes for rollout grading (default: 6).",
+    )
+    parser.add_argument(
+        "--math-step-every",
+        "--math_step_every",
+        dest="math_step_every",
+        type=int,
+        default=5,
+        help="Frequency in steps for math-mix RLVR prompts (default: 5).",
+    )
 
     # MiMiMo Asymmetric LoRA & Pass-Untied Control Hyperparams
-    parser.add_argument("--rank", type=int, default=16)
-    parser.add_argument("--alpha", type=float, default=32.0)
+    parser.add_argument("--rank", type=int, default=16, help="Sparse expert LoRA rank r (default: 16).")
+    parser.add_argument("--alpha", type=float, default=32.0, help="Sparse expert LoRA alpha scaling (default: 32.0).")
     parser.add_argument(
-        "--enable-pass-router", "--enable_pass_router", dest="enable_pass_router", action="store_true", default=True
+        "--enable-pass-router",
+        "--enable_pass_router",
+        dest="enable_pass_router",
+        action="store_true",
+        default=True,
+        help="Enable pass-untied MoE router control plane (default: True).",
     )
-    parser.add_argument("--no-pass-router", "--no_pass_router", dest="enable_pass_router", action="store_false")
+    parser.add_argument(
+        "--no-pass-router",
+        "--no_pass_router",
+        dest="enable_pass_router",
+        action="store_false",
+        help="Disable pass-untied MoE router control plane.",
+    )
     parser.add_argument(
         "--enable-pass2-msg-gate",
         "--enable_pass2_msg_gate",
         dest="enable_pass2_msg_gate",
         action="store_true",
         default=True,
+        help="Enable Pass-2 message-gate LoRA control plane (default: True).",
     )
     parser.add_argument(
-        "--no-pass2-msg-gate", "--no_pass2_msg_gate", dest="enable_pass2_msg_gate", action="store_false"
+        "--no-pass2-msg-gate",
+        "--no_pass2_msg_gate",
+        dest="enable_pass2_msg_gate",
+        action="store_false",
+        help="Disable Pass-2 message-gate LoRA control plane.",
     )
-    parser.add_argument("--msg-gate-rank", "--msg_gate_rank", dest="msg_gate_rank", type=int, default=8)
-    parser.add_argument("--msg-gate-alpha", "--msg_gate_alpha", dest="msg_gate_alpha", type=float, default=16.0)
+    parser.add_argument(
+        "--msg-gate-rank",
+        "--msg_gate_rank",
+        dest="msg_gate_rank",
+        type=int,
+        default=8,
+        help="Pass-2 message-gate LoRA rank (default: 8).",
+    )
+    parser.add_argument(
+        "--msg-gate-alpha",
+        "--msg_gate_alpha",
+        dest="msg_gate_alpha",
+        type=float,
+        default=16.0,
+        help="Pass-2 message-gate LoRA alpha (default: 16.0).",
+    )
     parser.add_argument(
         "--msg-gate-max-rel-delta",
         "--msg_gate_max_rel_delta",
         dest="msg_gate_max_rel_delta",
         type=float,
         default=0.015,
+        help="Relative norm cap on Pass-2 message-gate weight delta (default: 0.015).",
     )
 
-    parser.add_argument("--lr-loop", "--lr_loop", dest="lr_loop", type=float, default=1.2e-4)
-    parser.add_argument("--lr-coda", "--lr_coda", dest="lr_coda", type=float, default=4.0e-5)
-    parser.add_argument("--lr-ctrl", "--lr_ctrl", dest="lr_ctrl", type=float, default=6.0e-5)
-    parser.add_argument("--min-lr-ratio", "--min_lr_ratio", dest="min_lr_ratio", type=float, default=0.15)
-    parser.add_argument("--cpo-loop", "--cpo_loop", dest="cpo_loop", type=float, default=5.0e-4)
-    parser.add_argument("--cpo-coda", "--cpo_coda", dest="cpo_coda", type=float, default=1.5e-3)
-    parser.add_argument("--cpo-ctrl", "--cpo_ctrl", dest="cpo_ctrl", type=float, default=5.0e-4)
-    parser.add_argument("--cpo-tau", "--cpo_tau", dest="cpo_tau", type=float, default=1e-4)
-    parser.add_argument("--lambda-tie", "--lambda_tie", dest="lambda_tie", type=float, default=1e-3)
-    parser.add_argument("--lambda-kl", "--lambda_kl", dest="lambda_kl", type=float, default=0.04)
-    parser.add_argument("--lambda-sdpg", "--lambda_sdpg", dest="lambda_sdpg", type=float, default=0.15)
-    parser.add_argument("--dapo-clip-low", "--dapo_clip_low", dest="dapo_clip_low", type=float, default=0.20)
-    parser.add_argument("--dapo-clip-high", "--dapo_clip_high", dest="dapo_clip_high", type=float, default=0.28)
-    parser.add_argument("--rspo-clip-low", "--rspo_clip_low", dest="rspo_clip_low", type=float, default=0.85)
-    parser.add_argument("--rspo-clip-high", "--rspo_clip_high", dest="rspo_clip_high", type=float, default=1.15)
-    parser.add_argument("--replay-per-step", "--replay_per_step", dest="replay_per_step", type=int, default=2)
-    parser.add_argument("--replay-is-low", "--replay_is_low", dest="replay_is_low", type=float, default=0.50)
-    parser.add_argument("--replay-is-high", "--replay_is_high", dest="replay_is_high", type=float, default=1.20)
-    parser.add_argument("--max-grad-norm", "--max_grad_norm", dest="max_grad_norm", type=float, default=1.0)
-    parser.add_argument("--gamma-tail", "--gamma_tail", dest="gamma_tail", type=float, default=8.0)
+    parser.add_argument(
+        "--lr-loop",
+        "--lr_loop",
+        dest="lr_loop",
+        type=float,
+        default=1.2e-4,
+        help="Learning rate for looped-core expert LoRA group (default: 1.2e-4).",
+    )
+    parser.add_argument(
+        "--lr-coda",
+        "--lr_coda",
+        dest="lr_coda",
+        type=float,
+        default=4.0e-5,
+        help="Learning rate for post-loop coda expert LoRA group (default: 4.0e-5).",
+    )
+    parser.add_argument(
+        "--lr-ctrl",
+        "--lr_ctrl",
+        dest="lr_ctrl",
+        type=float,
+        default=6.0e-5,
+        help="Learning rate for MiMiMo control-plane parameters (default: 6.0e-5).",
+    )
+    parser.add_argument(
+        "--min-lr-ratio",
+        "--min_lr_ratio",
+        dest="min_lr_ratio",
+        type=float,
+        default=0.15,
+        help="Final cosine LR floor as a fraction of peak LR (default: 0.15).",
+    )
+    parser.add_argument(
+        "--cpo-loop",
+        "--cpo_loop",
+        dest="cpo_loop",
+        type=float,
+        default=5.0e-4,
+        help="CPO/KL trust-region coefficient for looped-core experts (default: 5.0e-4).",
+    )
+    parser.add_argument(
+        "--cpo-coda",
+        "--cpo_coda",
+        dest="cpo_coda",
+        type=float,
+        default=1.5e-3,
+        help="CPO/KL trust-region coefficient for coda experts (default: 1.5e-3).",
+    )
+    parser.add_argument(
+        "--cpo-ctrl",
+        "--cpo_ctrl",
+        dest="cpo_ctrl",
+        type=float,
+        default=5.0e-4,
+        help="CPO/KL trust-region coefficient for control-plane params (default: 5.0e-4).",
+    )
+    parser.add_argument(
+        "--cpo-tau",
+        "--cpo_tau",
+        dest="cpo_tau",
+        type=float,
+        default=1e-4,
+        help="CPO damping threshold tau (default: 1e-4).",
+    )
+    parser.add_argument(
+        "--lambda-tie",
+        "--lambda_tie",
+        dest="lambda_tie",
+        type=float,
+        default=1e-3,
+        help="Pass-untied router tying penalty weight (default: 1e-3).",
+    )
+    parser.add_argument(
+        "--lambda-kl",
+        "--lambda_kl",
+        dest="lambda_kl",
+        type=float,
+        default=0.04,
+        help="Reference-model KL regularization weight (default: 0.04).",
+    )
+    parser.add_argument(
+        "--lambda-sdpg",
+        "--lambda_sdpg",
+        dest="lambda_sdpg",
+        type=float,
+        default=0.15,
+        help="Auxiliary SDPG distillation loss weight (default: 0.15).",
+    )
+    parser.add_argument(
+        "--dapo-clip-low",
+        "--dapo_clip_low",
+        dest="dapo_clip_low",
+        type=float,
+        default=0.20,
+        help="Lower DAPO importance-ratio clip epsilon (default: 0.20).",
+    )
+    parser.add_argument(
+        "--dapo-clip-high",
+        "--dapo_clip_high",
+        dest="dapo_clip_high",
+        type=float,
+        default=0.28,
+        help="Upper DAPO importance-ratio clip epsilon (default: 0.28).",
+    )
+    parser.add_argument(
+        "--rspo-clip-low",
+        "--rspo_clip_low",
+        dest="rspo_clip_low",
+        type=float,
+        default=0.85,
+        help="Lower RSPO sequence-ratio clip bound (default: 0.85).",
+    )
+    parser.add_argument(
+        "--rspo-clip-high",
+        "--rspo_clip_high",
+        dest="rspo_clip_high",
+        type=float,
+        default=1.15,
+        help="Upper RSPO sequence-ratio clip bound (default: 1.15).",
+    )
+    parser.add_argument(
+        "--replay-per-step",
+        "--replay_per_step",
+        dest="replay_per_step",
+        type=int,
+        default=2,
+        help="Verified replay rows mixed into each RLVR step (default: 2).",
+    )
+    parser.add_argument(
+        "--replay-is-low",
+        "--replay_is_low",
+        dest="replay_is_low",
+        type=float,
+        default=0.50,
+        help="Lower importance-sampling clip for replay rows (default: 0.50).",
+    )
+    parser.add_argument(
+        "--replay-is-high",
+        "--replay_is_high",
+        dest="replay_is_high",
+        type=float,
+        default=1.20,
+        help="Upper importance-sampling clip for replay rows (default: 1.20).",
+    )
+    parser.add_argument(
+        "--max-grad-norm",
+        "--max_grad_norm",
+        dest="max_grad_norm",
+        type=float,
+        default=1.0,
+        help="Global gradient norm clipping threshold (default: 1.0).",
+    )
+    parser.add_argument(
+        "--gamma-tail",
+        "--gamma_tail",
+        dest="gamma_tail",
+        type=float,
+        default=8.0,
+        help="K-FAC tail damping factor gamma (default: 8.0).",
+    )
 
     # Safety guards & checkpointing
-    parser.add_argument("--guard-steps", "--guard_steps", dest="guard_steps", type=int, nargs="+", default=[15, 24])
-    parser.add_argument("--max-k3-kl", "--max_k3_kl", dest="max_k3_kl", type=float, default=0.05)
     parser.add_argument(
-        "--max-mean-gen-tokens", "--max_mean_gen_tokens", dest="max_mean_gen_tokens", type=float, default=1750.0
+        "--guard-steps",
+        "--guard_steps",
+        dest="guard_steps",
+        type=int,
+        nargs="+",
+        default=[15, 24],
+        help="Steps at which mid-run safety guards evaluate (default: 15 24).",
     )
     parser.add_argument(
-        "--max-sst-delta-nll", "--max_sst_delta_nll", dest="max_sst_delta_nll", type=float, default=0.008
+        "--max-k3-kl",
+        "--max_k3_kl",
+        dest="max_k3_kl",
+        type=float,
+        default=0.05,
+        help="Safety guard threshold on K3 KL divergence (default: 0.05).",
+    )
+    parser.add_argument(
+        "--max-mean-gen-tokens",
+        "--max_mean_gen_tokens",
+        dest="max_mean_gen_tokens",
+        type=float,
+        default=1750.0,
+        help="Safety guard cap on mean generated tokens (default: 1750.0).",
+    )
+    parser.add_argument(
+        "--max-sst-delta-nll",
+        "--max_sst_delta_nll",
+        dest="max_sst_delta_nll",
+        type=float,
+        default=0.008,
+        help="Safety guard cap on SST validation delta-NLL (default: 0.008).",
     )
     parser.add_argument(
         "--from-stock-base",
@@ -1103,10 +1375,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional White Circle policy YAML config path (defaults to KernelForge PR gate YAML).",
     )
-    parser.add_argument("--save-every", "--save_every", dest="save_every", type=int, default=5)
-    parser.add_argument("--sr-seed", "--sr_seed", dest="sr_seed", type=int, default=42)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--resume-step", "--resume_step", dest="resume_step", type=int, default=0)
+    parser.add_argument(
+        "--save-every",
+        "--save_every",
+        dest="save_every",
+        type=int,
+        default=5,
+        help="Checkpoint save interval in steps (default: 5).",
+    )
+    parser.add_argument(
+        "--sr-seed",
+        "--sr_seed",
+        dest="sr_seed",
+        type=int,
+        default=42,
+        help="Stochastic rounding seed for ancestor adapter merges (default: 42).",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for training and rollouts (default: 42).")
+    parser.add_argument(
+        "--resume-step",
+        "--resume_step",
+        dest="resume_step",
+        type=int,
+        default=0,
+        help="Step index to resume training from (0 = fresh start).",
+    )
     return parser
 
 

@@ -10,6 +10,7 @@ Provides:
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import math
@@ -3524,3 +3525,41 @@ def build_agentic_kernelforge_tasks(
             task["context"]["is_eval_holdout"] = True
 
     return tasks
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for listing Track A / Track B agentic evaluation tasks."""
+    parser = argparse.ArgumentParser(description="Inspect Track A (SWE) and Track B (KernelForge) agentic eval tasks.")
+    parser.add_argument(
+        "--track",
+        choices=("swe", "kernelforge", "all"),
+        default="all",
+        help="Evaluation track to list (default: all).",
+    )
+    parser.add_argument(
+        "--max-halobench",
+        type=int,
+        default=4,
+        help="Maximum HaloBench targets to include when listing Track B tasks (default: 4).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """List seeded SWE and/or holdout KernelForge agentic evaluation tasks."""
+    args = parse_args(argv)
+    if args.track in ("swe", "all"):
+        swe_tasks = build_agentic_swe_tasks()
+        print(f"Track A SWE tasks ({len(swe_tasks)}):")
+        for task in swe_tasks:
+            print(f"  - {task.task_id} [{task.bucket}]: {task.title}")
+    if args.track in ("kernelforge", "all"):
+        kf_tasks = build_agentic_kernelforge_tasks(max_ring2=0, max_halobench=int(args.max_halobench))
+        print(f"Track B KernelForge tasks ({len(kf_tasks)}):")
+        for task in kf_tasks:
+            print(f"  - {task.get('problem_id', task.get('id', 'unknown'))}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

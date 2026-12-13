@@ -224,8 +224,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Prepare KernelForge train, Ring-2, Ring-1 KernelBench, and General Check JSONLs."
     )
-    p.add_argument("--train_seed_start", type=int, default=1000)
-    p.add_argument("--train_count", type=int, default=600)
+    p.add_argument(
+        "--train_seed_start",
+        type=int,
+        default=1000,
+        help="Starting seed for disjoint Op-DAG train split (default: 1000).",
+    )
+    p.add_argument(
+        "--train_count", type=int, default=600, help="Number of Op-DAG training tasks to generate (default: 600)."
+    )
     p.add_argument(
         "--eval_seed_start",
         "--seed",
@@ -234,7 +241,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0,
         help="Starting seed for Ring-2 Op-DAG eval split (alias: --seed).",
     )
-    p.add_argument("--eval_count", type=int, default=60)
+    p.add_argument(
+        "--eval_count", type=int, default=60, help="Number of Ring-2 Op-DAG eval tasks to generate (default: 60)."
+    )
     p.add_argument(
         "--suite_version",
         default="both",
@@ -251,21 +260,49 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional separate starting seed for Ring-2 V4 when --suite_version=both (defaults to --eval_seed_start).",
     )
-    p.add_argument("--target_arch", default="SM90", choices=["SM89", "SM90", "SM100"])
-    p.add_argument("--dtype", default="auto", choices=["auto", "bfloat16", "float16", "float32"])
-    p.add_argument("--scale_profile", default="bench", choices=["bench", "small"])
-    p.add_argument("--arc_count", type=int, default=50)
-    p.add_argument("--hellaswag_count", type=int, default=50)
-    p.add_argument("--gsm8k_count", type=int, default=50)
+    p.add_argument(
+        "--target_arch",
+        default="SM90",
+        choices=["SM89", "SM90", "SM100"],
+        help="Target CUDA architecture for generated problem specs (default: SM90).",
+    )
+    p.add_argument(
+        "--dtype",
+        default="auto",
+        choices=["auto", "bfloat16", "float16", "float32"],
+        help="Tensor dtype for generated problem specs (default: auto).",
+    )
+    p.add_argument(
+        "--scale_profile",
+        default="bench",
+        choices=["bench", "small"],
+        help="Problem tensor scale profile (default: bench).",
+    )
+    p.add_argument(
+        "--arc_count", type=int, default=50, help="Number of ARC-Challenge items in General Check suite (default: 50)."
+    )
+    p.add_argument(
+        "--hellaswag_count",
+        type=int,
+        default=50,
+        help="Number of HellaSwag items in General Check suite (default: 50).",
+    )
+    p.add_argument(
+        "--gsm8k_count", type=int, default=50, help="Number of GSM8K items in General Check suite (default: 50)."
+    )
     p.add_argument(
         "--general_check_seed",
         type=int,
         default=2026,
         help="Deterministic shuffle seed for Gate #4 General Check suite (default: 2026).",
     )
-    p.add_argument("--skip_kernelbench", action="store_true")
-    p.add_argument("--skip_general_check", action="store_true")
-    p.add_argument("--output_dir", required=True)
+    p.add_argument(
+        "--skip_kernelbench", action="store_true", help="Skip downloading/building Ring-1 KernelBench JSONL."
+    )
+    p.add_argument(
+        "--skip_general_check", action="store_true", help="Skip downloading/building Gate #4 General Check JSONL."
+    )
+    p.add_argument("--output_dir", required=True, help="Output directory for prepared KernelForge suite JSONLs.")
     return p.parse_args(argv)
 
 

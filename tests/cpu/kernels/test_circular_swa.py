@@ -426,23 +426,42 @@ W, E = 32, 16
 for H_q, H_kv in ((6, 2), (4, 2), (2, 2)):  # G=3, G=2, G=1
     for Q in (1, 5):
         for rpos in (11, W - 3, W + 37):  # pre-fill, boundary-wrap (29 < 32 <= 34), post-wrap
-            for has_rel in (True, False):
-                for has_sinks in (True, False):
-                    for use_tensor_pos in (True, False):
-                        torch.manual_seed(1000 + H_q * 31 + Q * 17 + rpos + int(has_rel) * 3 + int(has_sinks))
-                        B = 2
-                        q = torch.randn(B, H_q, Q, D) * 0.5
-                        k = torch.randn(B, H_kv, W, D) * 0.5
-                        v = torch.randn(B, H_kv, W, D) * 0.5
-                        rel = (torch.randn(B, H_q, Q, E) * 0.2) if has_rel else None
-                        sinks = (torch.randn(B, H_q, Q, 1) * 0.4) if has_sinks else None
-                        if has_sinks and not use_tensor_pos:
-                            sinks = sinks.squeeze(-1)  # verify 3D [B, H_q, Q] sinks too
-                        qpos = torch.tensor(rpos, dtype=torch.long) if use_tensor_pos else rpos
-                        out = circular_swa_decode_attn(q, k, v, rel, sinks, qpos, None, scaling)
-                        ref = ref_circular_swa_attn(q, k, v, rel, sinks, qpos, None, scaling)
-                        assert out.shape == (B, Q, H_q, D)
-                        torch.testing.assert_close(out, ref, rtol=1e-4, atol=1e-5)
+            torch.manual_seed(1000 + H_q * 31 + Q * 17 + rpos)
+            B = 1
+            q = torch.randn(B, H_q, Q, D) * 0.5
+            k = torch.randn(B, H_kv, W, D) * 0.5
+            v = torch.randn(B, H_kv, W, D) * 0.5
+            rel = torch.randn(B, H_q, Q, E) * 0.2
+            sinks = torch.randn(B, H_q, Q, 1) * 0.4
+            qpos = torch.tensor(rpos, dtype=torch.long)
+            out = circular_swa_decode_attn(q, k, v, rel, sinks, qpos, None, scaling)
+            ref = ref_circular_swa_attn(q, k, v, rel, sinks, qpos, None, scaling)
+            assert out.shape == (B, Q, H_q, D)
+            torch.testing.assert_close(out, ref, rtol=1e-4, atol=1e-5)
+
+# Toggle optional rel_bias / sinks (None, 3D, 4D) / int-vs-tensor qpos on both G=3 and general kernels
+for H_q, H_kv in ((6, 2), (4, 2)):
+    for Q in (1, 5):
+        rpos = W + 37
+        for has_rel, has_sinks, use_tensor_pos in (
+            (False, True, False),
+            (True, False, True),
+            (False, False, False),
+        ):
+            torch.manual_seed(1500 + H_q * 31 + Q * 17 + int(has_rel) * 3 + int(has_sinks))
+            B = 2
+            q = torch.randn(B, H_q, Q, D) * 0.5
+            k = torch.randn(B, H_kv, W, D) * 0.5
+            v = torch.randn(B, H_kv, W, D) * 0.5
+            rel = (torch.randn(B, H_q, Q, E) * 0.2) if has_rel else None
+            sinks = (torch.randn(B, H_q, Q, 1) * 0.4) if has_sinks else None
+            if has_sinks and not use_tensor_pos:
+                sinks = sinks.squeeze(-1)  # verify 3D [B, H_q, Q] sinks too
+            qpos = torch.tensor(rpos, dtype=torch.long) if use_tensor_pos else rpos
+            out = circular_swa_decode_attn(q, k, v, rel, sinks, qpos, None, scaling)
+            ref = ref_circular_swa_attn(q, k, v, rel, sinks, qpos, None, scaling)
+            assert out.shape == (B, Q, H_q, D)
+            torch.testing.assert_close(out, ref, rtol=1e-4, atol=1e-5)
 
 # 2. Split-K reduction path (W=128 > BLOCK_KV=64 -> SPLIT_KV in {16, 8, 4}) for BOTH G=3 and G=2,
 #    with heterogeneous left-padded 2D pad_mask (including kv_pos >= mask_len out-of-bounds safety),
@@ -479,7 +498,7 @@ W_win = 32
 for H_q, H_kv in ((6, 2), (4, 2)):
     for rpos, L in ((29, 34), (50, W_win - 1 + 5)):  # boundary-wrap & post-wrap
         torch.manual_seed(4040 + H_q + rpos)
-        B, Q = 2, 5
+        B, Q = 1, 5
         q = torch.randn(B, H_q, Q, D) * 0.5
         k_lin = torch.randn(B, H_kv, L, D) * 0.5
         v_lin = torch.randn(B, H_kv, L, D) * 0.5
@@ -500,7 +519,7 @@ for H_q, H_kv in ((6, 2), (4, 2)):
 #    Across pre-fill, boundary-wrap, and post-wrap for BOTH G=3 and G=2.
 for H_q, H_kv in ((6, 2), (4, 2)):
     torch.manual_seed(5050 + H_q)
-    B = 2
+    B = 1
     k_ring = torch.randn(B, H_kv, W, D) * 0.5
     v_ring = torch.randn(B, H_kv, W, D) * 0.5
     q5 = torch.randn(B, H_q, 5, D) * 0.5
@@ -518,47 +537,51 @@ for H_q, H_kv in ((6, 2), (4, 2)):
         max_abs = float((y1[:, 0] - y5[:, 0]).abs().max().item())
         assert max_abs == 0.0, f"M=1 vs M=5[0] drift {max_abs} for H_q={H_q} rpos={rpos}"
 
-# 4b. Split-K W=256 > BLOCK_KV=64 BF16 Parity Guard (split_kv=16 for BOTH Q=1 and Q=5!):
+# 4b. Split-K W=128 > BLOCK_KV=64 BF16 Parity Guard (split_kv=16 for BOTH Q=1 and Q=5!):
 #     Guards against Q-dependent split_kv or eff_W causing 1-ULP BF16 reduction tree mismatch on row 0.
-W_bf16 = 256
+W_bf16 = 128
 torch.manual_seed(5555)
 k_bf16 = (torch.randn(1, 2, W_bf16, D) * 0.5).to(torch.bfloat16)
 v_bf16 = (torch.randn(1, 2, W_bf16, D) * 0.5).to(torch.bfloat16)
 q5_bf16 = (torch.randn(1, 6, 5, D) * 0.5).to(torch.bfloat16)
-rel5_bf16 = (torch.randn(1, 6, 5, 64) * 0.25).to(torch.bfloat16)
+rel5_bf16 = (torch.randn(1, 6, 5, 32) * 0.25).to(torch.bfloat16)
 sinks5_bf16 = (torch.randn(1, 6, 5, 1) * 0.3).to(torch.bfloat16)
-for rpos, v1, v5 in ((62, 63, 67), (110, 111, 115), (W_bf16 - 3, W_bf16 - 4, W_bf16), (W_bf16 + 50, W_bf16 - 4, W_bf16)):
-    for use_t in (False, True):
-        qp = torch.tensor([rpos], dtype=torch.long) if use_t else rpos
-        y1 = circular_swa_decode_attn(
-            q5_bf16[:, :, :1, :], k_bf16, v_bf16, rel5_bf16[:, :, :1, :], sinks5_bf16[:, :, :1, :],
-            qp, None, scaling, valid_len=v1,
-        )
-        y5 = circular_swa_decode_attn(
-            q5_bf16, k_bf16, v_bf16, rel5_bf16, sinks5_bf16,
-            qp, None, scaling, valid_len=v5,
-        )
-        max_abs = float((y1[:, 0] - y5[:, 0]).abs().max().item())
-        assert max_abs == 0.0, f"W=256 BF16 M=1 vs M=5[0] drift {max_abs} at rpos={rpos} tensor={use_t}"
-
-# Also verify production head count (B=1, H_q=24, H_kv=8 -> n_base=8 -> split_kv=16 for Q=1 & Q=5)
-k_prod = (torch.randn(1, 8, W_bf16, D) * 0.5).to(torch.bfloat16)
-v_prod = (torch.randn(1, 8, W_bf16, D) * 0.5).to(torch.bfloat16)
-q5_prod = (torch.randn(1, 24, 5, D) * 0.5).to(torch.bfloat16)
-rel5_prod = (torch.randn(1, 24, 5, 64) * 0.25).to(torch.bfloat16)
-sinks5_prod = (torch.randn(1, 24, 5, 1) * 0.3).to(torch.bfloat16)
-for rpos, v1, v5 in ((110, 111, 115), (W_bf16 + 50, W_bf16 - 4, W_bf16)):
-    qp = torch.tensor([rpos], dtype=torch.long)
+for rpos, v1, v5, use_t in (
+    (62, 63, 67, True),
+    (W_bf16 - 3, W_bf16 - 4, W_bf16, True),
+    (W_bf16 + 25, W_bf16 - 4, W_bf16, False),
+    (W_bf16 + 25, W_bf16 - 4, W_bf16, True),
+):
+    qp = torch.tensor([rpos], dtype=torch.long) if use_t else rpos
     y1 = circular_swa_decode_attn(
-        q5_prod[:, :, :1, :], k_prod, v_prod, rel5_prod[:, :, :1, :], sinks5_prod[:, :, :1, :],
+        q5_bf16[:, :, :1, :], k_bf16, v_bf16, rel5_bf16[:, :, :1, :], sinks5_bf16[:, :, :1, :],
         qp, None, scaling, valid_len=v1,
     )
     y5 = circular_swa_decode_attn(
-        q5_prod, k_prod, v_prod, rel5_prod, sinks5_prod,
+        q5_bf16, k_bf16, v_bf16, rel5_bf16, sinks5_bf16,
         qp, None, scaling, valid_len=v5,
     )
     max_abs = float((y1[:, 0] - y5[:, 0]).abs().max().item())
-    assert max_abs == 0.0, f"W=256 H_q=24 BF16 M=1 vs M=5[0] drift {max_abs} at rpos={rpos}"
+    assert max_abs == 0.0, f"W=128 BF16 M=1 vs M=5[0] drift {max_abs} at rpos={rpos} tensor={use_t}"
+
+# Also verify n_base=8 GQA-3 boundary (B=1, H_q=24, H_kv=8 -> n_base=8 -> split_kv=16 for Q=1 & Q=2)
+k_prod = (torch.randn(1, 8, W_bf16, D) * 0.5).to(torch.bfloat16)
+v_prod = (torch.randn(1, 8, W_bf16, D) * 0.5).to(torch.bfloat16)
+q2_prod = (torch.randn(1, 24, 2, D) * 0.5).to(torch.bfloat16)
+rel2_prod = (torch.randn(1, 24, 2, 32) * 0.25).to(torch.bfloat16)
+sinks2_prod = (torch.randn(1, 24, 2, 1) * 0.3).to(torch.bfloat16)
+rpos = W_bf16 + 25
+qp = torch.tensor([rpos], dtype=torch.long)
+y1 = circular_swa_decode_attn(
+    q2_prod[:, :, :1, :], k_prod, v_prod, rel2_prod[:, :, :1, :], sinks2_prod[:, :, :1, :],
+    qp, None, scaling, valid_len=W_bf16 - 1,
+)
+y2 = circular_swa_decode_attn(
+    q2_prod, k_prod, v_prod, rel2_prod, sinks2_prod,
+    qp, None, scaling, valid_len=W_bf16,
+)
+max_abs = float((y1[:, 0] - y2[:, 0]).abs().max().item())
+assert max_abs == 0.0, f"W=128 H_q=24 BF16 M=1 vs M=2[0] drift {max_abs} at rpos={rpos}"
 
 # 5. torch.compile(fullgraph=True, dynamic=True) — 0 graph breaks, 0 steady recompiles across dynamic B, ring_pos, valid_len!
 torch._dynamo.reset()

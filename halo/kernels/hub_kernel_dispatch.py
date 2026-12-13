@@ -144,7 +144,7 @@ def ensure_device_aware_kernel_dispatch() -> None:
     if getattr(hub_kernels, _PATCHED_FLAG, False):
         return
     original_factory = getattr(hub_kernels, "use_kernel_func_from_hub_with_fallback", None)
-    # transformers >= 5.26 wraps kernel funcs in kernels.Func and natively handles device-aware fallback.
+    # Newer transformers releases wrap kernel funcs in kernels.Func and natively handle device-aware fallback.
     if (
         original_factory is None
         or getattr(original_factory(_CAPTURE_PROBE, _CAPTURE_PROBE)(lambda: None), "__code__", None) is None

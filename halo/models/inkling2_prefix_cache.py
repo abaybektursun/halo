@@ -13,6 +13,8 @@ from typing import Any
 import torch
 from transformers import DynamicCache, StaticCache
 
+from halo.kernels.circular_swa import extract_linear_swa_kv
+
 logger = logging.getLogger(__name__)
 
 
@@ -104,7 +106,13 @@ def merge_single_row_hybrid_caches_left_padded(
             if torch.is_tensor(t0) and t0.numel() > 0:
                 padded_list = []
                 for peer in peers:
-                    tp = getattr(peer, kv_attr).to(device=target_dev)
+                    if is_sliding and getattr(peer, "_circular_layout_active", False):
+                        lin_k, lin_v = extract_linear_swa_kv(peer, keep_full_window=False)
+                        raw_tp = lin_k if kv_attr == "keys" else lin_v
+                        assert raw_tp is not None
+                        tp = raw_tp.to(device=target_dev)
+                    else:
+                        tp = getattr(peer, kv_attr).to(device=target_dev)
                     cur_len = int(tp.shape[-2])
                     if cur_len < target_kv_len:
                         zeros = torch.zeros(

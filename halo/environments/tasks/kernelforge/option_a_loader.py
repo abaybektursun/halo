@@ -14,14 +14,8 @@
 
 """Unified Option-A loader for Inkling-2-Mini / Wave 5.2-MiMiMo / 192E merged checkpoints.
 
-Upstream ``Inkling2LoopPreTrainedModel._keep_in_fp32_modules_strict`` preserves
-``forget_gate_proj`` and ``message_gate_proj`` in FP32, but casts ``*_message_gate.down_proj``
-to BF16 whenever loaded via ``AutoModelForImageTextToText.from_pretrained(..., dtype=torch.bfloat16)``.
-This module provides a single canonical loader (:func:`load_inkling2_option_a`) and restoration
-helper (:func:`restore_option_a_fp32_down_proj`) that handle both local directories and HuggingFace
-Hub repo IDs, both HF-style and raw ThinkingMachines ``model.llm.layers.*.controllers.*.down_weight``
-safetensors keys, optional ``m8_fast_merge_meta.json`` count verification, and optional
-``MiMiMoPassUntiedController`` control-plane attachment.
+Provides :func:`load_inkling2_option_a` and :func:`restore_option_a_fp32_down_proj` to preserve
+FP32 ``*_message_gate.down_proj`` weights across local or Hub checkpoints and optional control planes.
 """
 
 from __future__ import annotations

@@ -307,6 +307,41 @@ make bench BAND=1
 torchrun --nproc_per_node=8 tests/gpu/profiling/benchmark_smpo_ep.py --ep 8 --cp 2
 ```
 
+## KernelForge & evaluation scripts
+
+| Script | Description |
+|--------|-------------|
+| `scripts/environments/evaluation/agentic_eval_suite.py` | List and inspect Track A (seeded SWE) and Track B (holdout KernelForge / HaloBench) multi-turn agentic evaluation tasks |
+| `scripts/environments/evaluation/bench_all_20_kernels_table.py` | Micro-benchmark all 20 default-on Triton kernels (eager vs fused speedup, parity, and optional multi-step SDPO VRAM scaling) and render JSON/Markdown tables |
+| `scripts/environments/evaluation/benchmark_frontier_vs_kernelforge.py` | Head-to-head KernelForge benchmark comparing frontier models and local Inkling-2-Mini checkpoints with Zygote baseline caching and incremental JSONL trace resume |
+| `scripts/environments/evaluation/claude_code_openai_bridge.py` | Local OpenAI-compatible HTTP bridge forwarding Claude Code / Anthropic-style tool calls to an Inkling-2-Mini serving endpoint |
+| `scripts/environments/evaluation/eval_ifeval_100.py` | Evaluate instruction-following accuracy on the 100-item channel-split IFEval benchmark (`ifeval_100.jsonl`) with strict/loose constraint grading |
+| `scripts/environments/evaluation/gpu_repo_eval_suite.py` | List and inspect the Core-5 repo-level multi-file GPU kernel engineering holdout tasks |
+| `scripts/environments/evaluation/preflight_run_guard.py` | Pre-flight GPU, CUDA, Triton, disk, and cache-path guard verifying a host is ready before launching long KernelForge training or eval runs |
+| `scripts/environments/evaluation/run_agentic_eval.py` | Multi-turn agentic evaluation runner and base-vs-champion / multi-arm comparator across SWE, KernelForge, long-horizon, and GPU-repo tracks |
+| `scripts/environments/evaluation/tier_b_ab_benchmark.py` | Paired interleaved Tier-B A/B benchmark measuring real SDPO step throughput, peak VRAM, and Inkling-2 decode throughput with promoted kernels on vs off |
+| `scripts/environments/evaluation/verify_final_model_handoff.py` | End-to-end handoff verifier checking Option-A FP32 `down_proj` preservation, control-plane weights, and generation smoke tests on a merged Inkling-2 checkpoint |
+| `scripts/environments/inference/eval_kernelforge.py` | Evaluate Inkling-2 checkpoints on KernelForge Op-DAG / KernelBench / HaloBench suites in oneshot, Prescriber+Coder swarm, single-agent, or offline modes |
+| `scripts/environments/inference/serve_inkling2_openai.py` | OpenAI-compatible HTTP inference server for Inkling-2-Mini checkpoints supporting Option-A FP32 loading, fast MoE decode, prefix caching, and MiMiMo control planes |
+| `scripts/environments/preparation/aggregate_kernelforge_datasets.py` | Merge, deduplicate, and audit KernelForge rollout/SFT JSONL shards into a single clean training corpus |
+| `scripts/environments/preparation/audit_trajectories_whitecircle.py` | Audit KernelForge rollout trajectories offline against White Circle safety and anti-cheat policies |
+| `scripts/environments/preparation/bench_candidate_kernel_promotions.py` | Validate candidate Triton kernel promotions with AST/parity audits and L2-flushed forward/backward GPU benchmarking |
+| `scripts/environments/preparation/build_disjoint_sst_calib.py` | Build disjoint general-text calibration splits for SST K-FAC nullspace protection, refusing eval-suite overlap |
+| `scripts/environments/preparation/build_v4_cold_start.py` | Construct a balanced, AST-validated V4 SFT cold-start JSONL from verified bakeoff logs with zero eval overlap |
+| `scripts/environments/preparation/colab_kernelforge_preflight.py` | Hardware, Triton, PyTorch, and disk preflight diagnostics for interactive/Colab KernelForge GPU sessions |
+| `scripts/environments/preparation/denoise_lora_svht.py` | Singular-value hard-thresholding (SVHT) spectral denoising for PEFT LoRA adapters |
+| `scripts/environments/preparation/export_merged_w52_mimimo.py` | Streaming/Transformers Option-A exporter folding Arm 1A, sparse expert LoRAs, and MiMiMo control-plane sidecars into a merged BF16 + FP32-`down_proj` checkpoint |
+| `scripts/environments/preparation/generate_kernelforge_dataset.py` | Synthesize deterministic KernelForge Op-DAG problem specifications and JSONL datasets for a target CUDA architecture |
+| `scripts/environments/preparation/harvest_mode_a_seeds.py` | Harvest verified Mode A (seed-to-speed) baseline Triton kernels from rollout logs for refinement training |
+| `scripts/environments/preparation/kernelforge_sdpg_bakeoff.py` | Online Prescriber-Coder vs Single-Agent SDPG/I-SDPO bakeoff trainer with verified replay, SST nullspace protection, and White Circle filtering |
+| `scripts/environments/preparation/merge_lora_orthogonal_soup.py` | Orthogonal/FP32 weight-space souping of multiple PEFT LoRA adapters without BF16 rounding noise |
+| `scripts/environments/preparation/merge_m8_fast.py` | M8-Fast keyed stochastic-rounding PEFT LoRA merger preserving Option-A FP32 `down_proj` weights |
+| `scripts/environments/preparation/prepare_kernelforge_suites.py` | Build disjoint KernelForge train, Ring-2 Op-DAG (V3/V4), Ring-1 KernelBench, and General Check evaluation JSONLs |
+| `scripts/environments/preparation/rlvr_sigreg_pion_hooks.py` | Post-RLVR adapter spectral and BF16-stick mechanics audit CLI companion for RMS-SIGReg and PION |
+| `scripts/environments/preparation/train_sparse_expert_lora.py` | Train sparse MoE Expert-LoRA adapters with concise SFT + DPO + K-FAC general-text nullspace projection and BF16 RTN STE |
+| `scripts/environments/preparation/train_theseus_draft.py` | Train and calibrate Theseus 2.0 lossless self-speculative draft adapters for Inkling-2-Mini |
+| `scripts/environments/preparation/train_w52_mimimo_rlvr.py` | Online RLVR trainer for Wave 5.2-MiMiMo 96-expert sparse LoRA and pass-untied control plane with DAPO/RSPO, K-FAC, and optional live White Circle penalties |
+
 ## Docs scripts
 
 | Script | Description |

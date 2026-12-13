@@ -1283,9 +1283,7 @@ class LongHorizonKernelForgeEnvironment(KernelForgeEnvironment):
             if blocked is not None:
                 return dict(blocked)
         ctx_mgr = (
-            self._verify_context_factory()
-            if self._verify_context_factory is not None
-            else contextlib.nullcontext()
+            self._verify_context_factory() if self._verify_context_factory is not None else contextlib.nullcontext()
         )
         with ctx_mgr:
             res = dict(verify_call())

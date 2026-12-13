@@ -1474,10 +1474,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Post-RLVR adapter spectral & BF16-stick mechanics audit (RMS-SIGReg / PION companion CLI)."
     )
-    parser.add_argument("--base-adapter", "--base_adapter", dest="base_adapter", required=True)
-    parser.add_argument("--trained-adapter", "--trained_adapter", dest="trained_adapter", required=True)
-    parser.add_argument("--output-json", "--output_json", dest="output_json", default=None)
-    parser.add_argument("--default-scale", type=float, default=2.0)
+    parser.add_argument(
+        "--base-adapter",
+        "--base_adapter",
+        dest="base_adapter",
+        required=True,
+        help="Path to the baseline PEFT LoRA adapter directory or safetensors file.",
+    )
+    parser.add_argument(
+        "--trained-adapter",
+        "--trained_adapter",
+        dest="trained_adapter",
+        required=True,
+        help="Path to the post-RLVR PEFT LoRA adapter directory or safetensors file.",
+    )
+    parser.add_argument(
+        "--output-json",
+        "--output_json",
+        dest="output_json",
+        default=None,
+        help="Optional path to write the spectral & BF16-stick mechanics audit JSON.",
+    )
+    parser.add_argument(
+        "--default-scale",
+        type=float,
+        default=2.0,
+        help="Fallback LoRA alpha/r scale when adapter_config.json is absent (default: 2.0).",
+    )
     return parser
 
 

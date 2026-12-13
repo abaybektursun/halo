@@ -435,7 +435,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build V4 verified SFT cold-start JSONL from V2.3/V3 bakeoff logs.")
     p.add_argument("--inputs", nargs="*", default=None, help="Input round_*_train.jsonl paths or globs.")
     p.add_argument(
-        "--eval_files", nargs="*", default=list(DEFAULT_EVAL_FILES), help="Eval JSONLs to exclude (0% overlap)."
+        "--eval_files", nargs="*", default=list(DEFAULT_EVAL_FILES), help="Eval JSONLs to exclude (0%% overlap)."
     )
     p.add_argument(
         "--max_per_family", type=int, default=12, help="Balanced cap of verified kernels per Op-DAG family."

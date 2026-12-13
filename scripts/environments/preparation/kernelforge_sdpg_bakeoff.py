@@ -269,9 +269,13 @@ def save_peft_adapter_checkpoint(
 
     Live model parameters are never mutated (safe to call mid-run between Muon rounds).
     """
+    from halo.checkpoint.config_export import finalize_exported_config  # noqa: PLC0415
+
     out_dir = Path(save_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(out_dir))
+    if (out_dir / "config.json").is_file() and hasattr(model, "config"):
+        finalize_exported_config(model.config, str(out_dir), source=getattr(model.config, "_name_or_path", None))
     if tokenizer is not None:
         tokenizer.save_pretrained(str(out_dir))
     if save_adapter_fp32:
@@ -5142,10 +5146,27 @@ def _prepare_tokenized_train_dataset(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Run KernelForge Prescriber-Coder vs Single-Agent SDPG bakeoff.")
     p.add_argument("--train_dataset", required=True, help="Disjoint train_op_dag_env.jsonl path.")
-    p.add_argument("--model_id", default="thinkingmachines/Inkling-2-Mini")
-    p.add_argument("--model_revision", default="fcd43a4241eb71e9f56f5f4d4bb125438cc613d9")
-    p.add_argument("--target_arch", default="SM90", choices=["SM89", "SM90", "SM100"])
-    p.add_argument("--num_plans", type=int, required=True, choices=[0, 3])
+    p.add_argument(
+        "--model_id", default="thinkingmachines/Inkling-2-Mini", help="HuggingFace model ID or local checkpoint path."
+    )
+    p.add_argument(
+        "--model_revision",
+        default="fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
+        help="Pinned HuggingFace model revision SHA.",
+    )
+    p.add_argument(
+        "--target_arch",
+        default="SM90",
+        choices=["SM89", "SM90", "SM100"],
+        help="Target CUDA architecture for KernelForge verification (default: SM90).",
+    )
+    p.add_argument(
+        "--num_plans",
+        type=int,
+        required=True,
+        choices=[0, 3],
+        help="Number of Prescriber plans per problem (0 = Single-Agent, 3 = Prescriber-Coder).",
+    )
     p.add_argument(
         "--coders_per_slot", type=int, default=None, help="Override coders/slot (default: 4 for k=0, 1 for k=3)."
     )
@@ -5241,9 +5262,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=4,
         help="Parallel CUDAZygotePool worker processes for Triton/AST/CPU compilation with strictly serialized GPU L2-flushed timing (default: 4).",
     )
-    p.add_argument("--num_rounds", type=int, default=2)
-    p.add_argument("--problems_per_round", type=int, default=24)
-    p.add_argument("--steps_per_round", type=int, default=24)
+    p.add_argument(
+        "--num_rounds", type=int, default=2, help="Number of online rollout-and-update bakeoff rounds (default: 2)."
+    )
+    p.add_argument(
+        "--problems_per_round", type=int, default=24, help="Training problems sampled per round (default: 24)."
+    )
+    p.add_argument("--steps_per_round", type=int, default=24, help="Maximum optimizer steps per round (default: 24).")
     p.add_argument(
         "--max_epochs_per_round",
         type=float,
@@ -5256,7 +5281,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=2,
         help="Per-device micro-batch size (>=2 activates shared-prefix KV cache).",
     )
-    p.add_argument("--grad_accum_steps", type=int, default=8)
+    p.add_argument(
+        "--grad_accum_steps",
+        type=int,
+        default=8,
+        help="Gradient accumulation steps per optimizer update (default: 8).",
+    )
     p.add_argument(
         "--optimizer",
         default="muon",
@@ -5290,16 +5320,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "eliminating sub-ULP BF16 RTN quantization noise when souping small LoRA deltas."
         ),
     )
-    p.add_argument("--lora_r", type=int, default=16)
-    p.add_argument("--lora_alpha", type=int, default=32)
+    p.add_argument("--lora_r", type=int, default=16, help="LoRA rank r (default: 16).")
+    p.add_argument("--lora_alpha", type=int, default=32, help="LoRA scaling alpha (default: 32).")
     p.add_argument(
         "--inkling_lora_scope",
         default="attention",
         choices=("attention", "looped_core"),
         help="Inkling-2 LoRA target module scope: 'attention' (default, V7 R7 compatible) or 'looped_core' (+o_proj.gate_proj, MessageGates, sconv.weight_proj).",
     )
-    p.add_argument("--max_length", type=int, default=8192)
-    p.add_argument("--sdpg_beta_base", type=float, default=1.0)
+    p.add_argument(
+        "--max_length", type=int, default=8192, help="Maximum training sequence length in tokens (default: 8192)."
+    )
+    p.add_argument(
+        "--sdpg_beta_base", type=float, default=1.0, help="Base SDPG distillation loss weight beta (default: 1.0)."
+    )
     p.add_argument(
         "--reference_kl_coef", type=float, default=0.02, help="Frozen base-model KL anchor coefficient (0 disables)."
     )
@@ -5328,14 +5362,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Gradient checkpointing interval (1 = every layer, 2 = every 2nd layer, 0 = off).",
     )
     p.add_argument("--batch_size", type=int, default=8, help="Rollout generation batch size.")
-    p.add_argument("--fast_decode", default="triton_gather_mm", choices=list(FAST_DECODE_MODES))
-    p.add_argument("--temperature", type=float, default=0.7)
-    p.add_argument("--top_p", type=float, default=0.95)
-    p.add_argument("--prescriber_effort", default=None)
-    p.add_argument("--coder_effort", default=None)
-    p.add_argument("--max_tokens_override", type=int, default=None)
-    p.add_argument("--prescriber_max_tokens", type=int, default=None)
-    p.add_argument("--coder_max_tokens", type=int, default=None)
+    p.add_argument(
+        "--fast_decode",
+        default="triton_gather_mm",
+        choices=list(FAST_DECODE_MODES),
+        help="Fast Inkling-2 MoE decode backend (default: triton_gather_mm).",
+    )
+    p.add_argument("--temperature", type=float, default=0.7, help="Rollout sampling temperature (default: 0.7).")
+    p.add_argument("--top_p", type=float, default=0.95, help="Rollout nucleus sampling top-p (default: 0.95).")
+    p.add_argument("--prescriber_effort", default=None, help="Optional reasoning effort override for Prescriber role.")
+    p.add_argument("--coder_effort", default=None, help="Optional reasoning effort override for Coder role.")
+    p.add_argument(
+        "--max_tokens_override",
+        type=int,
+        default=None,
+        help="Optional global max_new_tokens override for all rollout roles.",
+    )
+    p.add_argument(
+        "--prescriber_max_tokens",
+        type=int,
+        default=None,
+        help="Optional max_new_tokens override for Prescriber rollouts.",
+    )
+    p.add_argument(
+        "--coder_max_tokens", type=int, default=None, help="Optional max_new_tokens override for Coder rollouts."
+    )
     p.add_argument(
         "--training_think_cap",
         action="store_true",
@@ -5347,10 +5398,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Sample BRPO per-chunk think-cap jitter from [0.8x, 1.0x, 1.25x] capped within max_tok-128 (default: True when --training_think_cap is set).",
     )
-    p.add_argument("--prescriber_think_cap", type=int, default=256)
-    p.add_argument("--prescriber_code_cap", type=int, default=896)
-    p.add_argument("--coder_think_cap", type=int, default=192)
-    p.add_argument("--coder_code_cap", type=int, default=1728)
+    p.add_argument(
+        "--prescriber_think_cap",
+        type=int,
+        default=256,
+        help="Thinking token cap for Prescriber rollouts when --training_think_cap is set (default: 256).",
+    )
+    p.add_argument(
+        "--prescriber_code_cap",
+        type=int,
+        default=896,
+        help="Content token cap for Prescriber rollouts when --training_think_cap is set (default: 896).",
+    )
+    p.add_argument(
+        "--coder_think_cap",
+        type=int,
+        default=192,
+        help="Thinking token cap for Coder rollouts when --training_think_cap is set (default: 192).",
+    )
+    p.add_argument(
+        "--coder_code_cap",
+        type=int,
+        default=1728,
+        help="Content token cap for Coder rollouts when --training_think_cap is set (default: 1728).",
+    )
     p.add_argument(
         "--compile_decode", default=None, help="Optional transformers CompileConfig mode for StaticCache decode."
     )
@@ -5392,7 +5463,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="examples/grpo/environmental/inkling2/inkling2-mini-kernelforge-whitecircle.yaml",
         help="Environmental GRPO YAML holding White Circle policy IDs (empty to disable).",
     )
-    p.add_argument("--whitecircle_penalty_weight", type=float, default=0.5)
+    p.add_argument(
+        "--whitecircle_penalty_weight",
+        type=float,
+        default=0.5,
+        help="Penalty weight subtracted for White Circle flagged rollouts (default: 0.5).",
+    )
     p.add_argument(
         "--no_whitecircle_filter", action="store_true", help="Score White Circle without filtering flagged rows."
     )
@@ -5534,8 +5610,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0.35,
         help="Fraction of bottom singular gradient modes damped when --pion_ortho is set (default: 0.35).",
     )
-    p.add_argument("--seed", type=int, default=100)
-    p.add_argument("--output_dir", required=True)
+    p.add_argument("--seed", type=int, default=100, help="Random seed for training and sampling (default: 100).")
+    p.add_argument("--output_dir", required=True, help="Output directory for checkpoints, logs, and artifacts.")
     args = p.parse_args(argv)
     eff_cps = int(args.coders_per_slot) if args.coders_per_slot is not None else (4 if args.num_plans == 0 else 1)
     if args.null_plan_coders is None and args.num_plans == 3 and eff_cps == 1:

@@ -14,15 +14,8 @@
 
 """Fused zero-spill Triton document-isolated composed causal CCA convolution for Zaya.
 
-Composes Zaya's depthwise (``conv_qk_depthwise``) and grouped (``conv_qk_grouped``) causal 1-D
-convolutions plus per-group folded bias in ``_cca_compose``, runs tiled forward (``_cca_fwd``),
-input gradient (``_cca_bwd_x``), split-K parameter gradients (``_cca_bwd_w``), and per-group
-chain-rule reduction including depthwise bias gradient (``_cca_chain``) with exact ``0.0``
-cross-document bleed in both forward and backward passes.
-
-Controlled by ``HALO_FUSED_ZAYA_CCA_CONV`` (default-on, or ``HALO_FUSED_ALL_PROMOTED=0`` to opt out).
-In ``halo.models.families.zaya``, dispatch is training-gated (``torch.is_grad_enabled()``) so
-training F+B gets the full speedup while ``no_grad`` inference keeps zero regression.
+Controlled by ``HALO_FUSED_ZAYA_CCA_CONV`` (default-on) and training-gated in
+``halo.models.families.zaya`` with exact zero cross-document bleed in forward and backward.
 """
 
 from __future__ import annotations

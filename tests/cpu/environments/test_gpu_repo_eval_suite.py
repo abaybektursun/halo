@@ -563,8 +563,7 @@ def project_streams(stream: torch.Tensor, fn: torch.Tensor, norm_eps: float = 1e
         "            ctx.save_for_backward(stream, fn, out, inv_rms)\n"
         "            ctx.norm_eps = norm_eps\n"
         "            return out\n",
-        "        if stream.is_cuda:\n"
-        "            _launch_fwd(stream, fn, norm_eps)\n",
+        "        if stream.is_cuda:\n            _launch_fwd(stream, fn, norm_eps)\n",
     )
     res_unguarded = audit_repo_files_ast(
         unguarded_overlay,

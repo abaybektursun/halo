@@ -382,3 +382,7 @@ def test_verify_submission_integrity_and_turnkey_cpu_mode(tmp_path: Path) -> Non
     rec = json.loads(out_json.read_text(encoding="utf-8"))
     assert rec["all_passed"] is True
     assert out_md.is_file()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

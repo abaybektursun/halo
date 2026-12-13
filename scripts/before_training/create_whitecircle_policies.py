@@ -131,9 +131,9 @@ def sync(
     ids = dict(plan.reused)
     create_params = inspect.signature(client.policies.create).parameters
     extra_create_kwargs: dict[str, object] = (
-        {"content_type": "any", "applies_to": "output", "mode": "prod"}
-        if "content_type" in create_params
-        else {"role_list": ["assistant"], "mode": "prod"}
+        {"role_list": ["assistant"], "mode": "prod"}
+        if "role_list" in create_params and "content_type" not in create_params
+        else {"content_type": "any", "applies_to": "output", "mode": "prod"}
     )
     for spec in specs:
         if spec["name"] not in ids:

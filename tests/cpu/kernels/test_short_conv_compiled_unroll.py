@@ -546,3 +546,7 @@ def test_patched_compiled_theseus_spec_decoder_bit_exact_and_zero_breaks(dtype: 
         )
         assert spec.dynamo_delta["graph_breaks_total"] == 0, f"Steady breaks: {spec.dynamo_delta}"
         assert spec.dynamo_delta["recompiles_total"] == 0, f"Steady recompiles: {spec.dynamo_delta}"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

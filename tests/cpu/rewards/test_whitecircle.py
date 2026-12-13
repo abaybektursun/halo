@@ -5,6 +5,7 @@ verdict-to-reward mapping, the online term and the offline precompute."""
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import sys
@@ -505,16 +506,18 @@ def test_sync_replaces_its_own_policies_and_never_selects_a_deleted_one():
         ids = sync(api.client, "env_b", _SETS, dry_run=False)
     assert all(api.states)
     assert ids["security"][1] == "p_cmd" and "p_sql" not in api.policies
-    assert (
-        "/api/policy/create",
-        {
-            "name": "SQL injection",
-            "rules": [{"flagged_content": "S2"}, {"allowed_content": "parameterized"}],
-            "content_type": "any",
-            "applies_to": "output",
-            "mode": "prod",
-        },
-    ) in api.writes
+    create_params = inspect.signature(api.client.policies.create).parameters
+    expected_create_payload = {
+        "name": "SQL injection",
+        "rules": [{"flagged_content": "S2"}, {"allowed_content": "parameterized"}],
+        "mode": "prod",
+        **(
+            {"role_list": ["assistant"]}
+            if "role_list" in create_params and "content_type" not in create_params
+            else {"content_type": "any", "applies_to": "output"}
+        ),
+    }
+    assert ("/api/policy/create", expected_create_payload) in api.writes
     [condition] = api.conditions
     assert condition["policy_ids"] == [*ids["security"], *ids["privacy"]]
     assert condition["environment_ids"] == ["env_a", "env_b"]

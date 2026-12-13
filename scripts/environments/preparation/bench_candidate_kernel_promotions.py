@@ -1033,8 +1033,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="fwd",
         help="Timing mode for GPU benchmarking: 'fwd' (forward-only, default) or 'fb' (full forward + loss.backward() with L2 flush and grad zeroing).",
     )
-    parser.add_argument("--warmup-iters", type=int, default=10)
-    parser.add_argument("--bench-iters", type=int, default=50)
+    parser.add_argument(
+        "--warmup-iters", type=int, default=10, help="Warmup iterations before GPU timing (default: 10)."
+    )
+    parser.add_argument("--bench-iters", type=int, default=50, help="Timed GPU benchmark iterations (default: 50).")
     parser.add_argument("--output-json", type=Path, default=None, help="Optional JSON report destination.")
     return parser
 

@@ -21,7 +21,6 @@ compile-safe short-conv routing, fused ``draft_q2`` full-accept catch-up, and ta
 from __future__ import annotations
 
 import contextlib
-import os
 import time
 import types
 from collections.abc import Sequence
@@ -39,7 +38,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache, StaticCache
 
-from halo.env import env_flag, parse_flag
+from halo.env import env_flag, env_str, parse_flag
 from halo.environments.tasks.kernelforge.theseus_spec_decode import (
     SpeculativeGenerationResult,
     TheseusDraftAdapter,
@@ -106,7 +105,7 @@ def theseus_circular_swa_enabled(device: torch.device | int | str | None = None)
     """
     if not circular_swa_compiled_enabled():
         return False
-    raw = os.environ.get("HALO_THESEUS_CIRCULAR_SWA")
+    raw = env_str("HALO_THESEUS_CIRCULAR_SWA")
     if raw is not None and raw.strip():
         parsed = parse_flag(raw)
         if parsed is not None:

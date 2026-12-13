@@ -77,6 +77,9 @@ INFERENCE_TOOL_LOADERS = (
     ("halo/entrypoints/reward_scoring.py", "load_reward_model"),
     ("halo/data/deduplication.py", "compute_embeddings"),
     ("halo/checkpoint/tools/bf16_conversion.py", "_load_verified"),
+    ("halo/model_loading/parallel/frozen_models.py", "load_frozen_auxiliary_model"),
+    ("halo/model_loading/parallel/whole_model.py", "load_whole_model"),
+    ("halo/model_loading/parallel/whole_model.py", "resolve_trainer_model"),
 )
 
 # No forward exists in these files, and ``state_dict`` omits non-persistent buffers, so an unrepaired one reaches

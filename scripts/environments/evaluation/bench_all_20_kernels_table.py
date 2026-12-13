@@ -328,8 +328,9 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
     flag = spec.flag
 
     if flag == "HALO_FUSED_GLU":
-        from halo.kernels.fused_glu import softcapped_silu_mul_eager, triton_softcapped_silu_mul  # noqa: PLC0415
+        from halo.kernels.fused_glu import SoftcappedSwiGLUCombine, softcapped_silu_mul_eager  # noqa: PLC0415
 
+        combine = SoftcappedSwiGLUCombine(7.0, 7.0)
         g = torch.randn((2048, 2304), device=device, dtype=torch.bfloat16)
         u = torch.randn((2048, 2304), device=device, dtype=torch.bfloat16)
         dy = torch.randn_like(g)
@@ -342,7 +343,7 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
 
         def fused():
             gl, ul = g.detach().requires_grad_(True), u.detach().requires_grad_(True)
-            y = triton_softcapped_silu_mul(gl, ul, 7.0, 7.0)
+            y = combine(gl, ul)
             y.backward(dy)
             return y, gl.grad
 
@@ -350,7 +351,7 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
 
     if flag == "HALO_FUSED_BLOCK_ATTN_RESIDUAL":
         from halo.kernels.block_attn_residual import (  # noqa: PLC0415
-            eager_block_attention_residual,
+            _eager_block_attention_residual,
             fused_block_attention_residual,
         )
 
@@ -365,7 +366,7 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
                 pb.detach().requires_grad_(True),
                 q.detach().requires_grad_(True),
             )
-            y = eager_block_attention_residual(b0, p0, q0)
+            y = _eager_block_attention_residual(b0, p0, q0)
             y.backward(dy)
             return y, p0.grad
 
@@ -588,12 +589,12 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
         return eager, fused
 
     if flag == "HALO_FUSED_BLOCK_FP8_QUANT":
+        from halo.kernels.lowp.block_fp8 import quantize_block_fp8  # noqa: PLC0415
         from halo.kernels.lowp.block_fp8_triton import quantize_block_fp8_triton  # noqa: PLC0415
-        from halo.quantization.fp8_block import quantize_fp8_block  # noqa: PLC0415
 
         w = torch.randn((2048, 2048), device=device, dtype=torch.bfloat16)
         return (
-            lambda: quantize_fp8_block(w, block_size=128)[1],
+            lambda: quantize_block_fp8(w)[1],
             lambda: quantize_block_fp8_triton(w, block_size=128)[1],
         )
 
@@ -825,9 +826,10 @@ def _run_sdpo_multistep_arm(
             str(out_json),
         ]
         env = dict(os.environ)
-        env["HALO_FUSED_ALL_PROMOTED"] = "1" if fused_on else "0"
+        overrides = {"HALO_FUSED_ALL_PROMOTED": "1" if fused_on else "0"}
         if moe_recompute_act:
-            env["HALO_FUSED_MOE_SWIGLU_RECOMPUTE_ACT"] = "1"
+            overrides.update({"HALO_FUSED_MOE_SWIGLU_RECOMPUTE_ACT": "1"})
+        env.update(overrides)
         proc = subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False)
         payload = json.loads(out_json.read_text(encoding="utf-8")) if out_json.is_file() else None
         return {

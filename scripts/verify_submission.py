@@ -187,13 +187,13 @@ def run_gpu_checks(args: argparse.Namespace) -> dict[str, Any]:
     major, minor = torch.cuda.get_device_capability(0)
     props = torch.cuda.get_device_properties(0)
     from halo.environments.tasks.kernelforge.compiled_theseus_static import (  # noqa: PLC0415
-        default_theseus_circular_swa_enabled,
+        theseus_circular_swa_enabled,
     )
     from halo.kernels.inkling2_moe_fused_swiglu import fused_moe_swiglu_compiled_enabled  # noqa: PLC0415
 
     expected_blackwell = major >= 10
     moe_compiled = fused_moe_swiglu_compiled_enabled(torch.device("cuda:0"))
-    theseus_cswa = default_theseus_circular_swa_enabled(torch.device("cuda:0"))
+    theseus_cswa = theseus_circular_swa_enabled(torch.device("cuda:0"))
     checks["arch_auto_dispatch"] = {
         "passed": (moe_compiled == expected_blackwell) and (theseus_cswa == expected_blackwell),
         "device_name": props.name,

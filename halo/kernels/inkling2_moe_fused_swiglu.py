@@ -12,23 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fused zero-spill Triton Inkling-2 MoE softcapped SwiGLU + grouped/gather GEMM kernel (full F+B),
-default-on via ``HALO_FUSED_MOE_SWIGLU`` (set ``=0`` or ``HALO_FUSED_ALL_PROMOTED=0`` to opt out),
-plus arch-aware ``HALO_FUSED_MOE_SWIGLU_COMPILED`` (auto-enabled on Blackwell ``major >= 10`` and
-off on Hopper/older unless explicitly overridden) for ``torch.compile(fullgraph=True)`` decode and
-opt-in ``HALO_FUSED_MOE_SWIGLU_RECOMPUTE_ACT=1`` to drop ``act`` from ``ctx.save_for_backward`` and
-recompute it inside backward with 2D-tiled weighted unpermute backward."""
+"""Fused zero-spill Triton Inkling-2 MoE softcapped SwiGLU + grouped/gather GEMM kernel (full F+B).
+
+Controlled by ``HALO_FUSED_MOE_SWIGLU``, arch-aware ``HALO_FUSED_MOE_SWIGLU_COMPILED`` (auto-on
+Blackwell ``major >= 10``), and opt-in ``HALO_FUSED_MOE_SWIGLU_RECOMPUTE_ACT=1``."""
 
 from __future__ import annotations
 
 import math
-import os
 
 import torch
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag, parse_flag
+from halo.env import env_flag, env_str, parse_flag
 from halo.hardware import supports_grouped_mm
 from halo.kernels.fused_profile import fused_kernel_enabled
 
@@ -59,7 +56,7 @@ _DEC_GRP_BM, _DEC_GRP_BN, _DEC_GRP_BK = 16, 32, 64
 
 _ORIG_CUDA_IS_AVAILABLE = torch.cuda.is_available
 _ORIG_GET_DEVICE_CAPABILITY = torch.cuda.get_device_capability
-_CUDA_MAJOR_CAPABILITY_CACHE: dict[int, int] = {}
+_cuda_major_capability_cache: dict[int, int] = {}
 _MOE_SWIGLU_COMPILED_MIN_CUDA_MAJOR = 10
 
 
@@ -92,7 +89,7 @@ def _cuda_device_major(device: torch.device | int | str | None = None) -> int | 
                 cache_key = int(torch.cuda.current_device())
             except (AssertionError, RuntimeError):
                 return None
-        cached = _CUDA_MAJOR_CAPABILITY_CACHE.get(cache_key)
+        cached = _cuda_major_capability_cache.get(cache_key)
         if cached is not None:
             return cached
     try:
@@ -100,7 +97,7 @@ def _cuda_device_major(device: torch.device | int | str | None = None) -> int | 
     except (AssertionError, RuntimeError, ValueError):
         return None
     if use_cache and cache_key is not None:
-        _CUDA_MAJOR_CAPABILITY_CACHE[cache_key] = major
+        _cuda_major_capability_cache[cache_key] = major
     return major
 
 
@@ -125,7 +122,7 @@ def fused_moe_swiglu_compiled_enabled(device: torch.device | int | str | None = 
     """
     if not fused_moe_swiglu_enabled():
         return False
-    raw = os.environ.get("HALO_FUSED_MOE_SWIGLU_COMPILED")
+    raw = env_str("HALO_FUSED_MOE_SWIGLU_COMPILED")
     if raw is not None and raw.strip():
         parsed = parse_flag(raw)
         if parsed is not None:

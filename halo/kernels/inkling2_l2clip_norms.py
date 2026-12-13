@@ -12,19 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fused zero-spill Triton Inkling-2 L2Clip / ScaledL2Clip / LogScaledL2Clip / RMSNorm kernels (full F+B).
+"""Fused zero-spill Triton Inkling-2 L2Clip, ScaledL2Clip, LogScaledL2Clip, and RMSNorm kernels (F+B).
 
-Unifies Inkling-2 / Inkling-2-Mini's four fp32-promoted normalization families into a single
-0-spill Triton kernel family:
-- ``Inkling2LoopL2Clip`` (``threshold > 0``, no scale, no position_ids)
-- ``Inkling2LoopScaledL2Clip`` (``threshold > 0``, learned ``scale``, no position_ids)
-- ``Inkling2LoopLogScaledL2Clip`` (``threshold > 0``, learned ``scale``, ``position_ids`` log scaling
-  with exact intermediate dtype rounding matching upstream ``l2_clip(...).to(input_dtype) -> log_scale``)
-- ``Inkling2LoopRMSNorm`` (``threshold <= 0``, learned ``weight``, Gemma fp32 weight multiply)
-
-Controlled by ``HALO_FUSED_L2CLIP_NORMS`` (default-on, or ``HALO_FUSED_ALL_PROMOTED=0`` to opt out).
-Bypassed automatically under ``torch.compile`` (compiler law ``K11``) so TorchInductor keeps vertical
-fusion with zero custom-op boundaries on compiled decode.
+Controlled by ``HALO_FUSED_L2CLIP_NORMS`` (default-on); bypassed under ``torch.compile`` so
+TorchInductor keeps vertical fusion on compiled decode.
 """
 
 from __future__ import annotations
