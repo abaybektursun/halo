@@ -31,9 +31,19 @@ def device_total_bytes(device: str) -> int | None:
     return torch.cuda.get_device_properties(torch.device(device)).total_memory
 
 
+def is_sm120_gpu() -> bool:
+    """Workstation/consumer Blackwell (SM120, e.g. RTX 5090 / RTX PRO 6000 / Colab G4): 99 KiB SMEM, no tcgen05/TMEM."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 12
+
+
+def is_blackwell_dc_gpu() -> bool:
+    """Data-center Blackwell (SM100 / SM103, e.g. B200 / GB200 / B300): 228 KiB SMEM and tcgen05/TMEM."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+
+
 def is_blackwell_gpu() -> bool:
-    """Data-center Blackwell (SM100+), the FA4 architecture; open-ended so a later SM keeps FA4."""
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
+    """Data-center Blackwell (SM100+), the FA4 architecture; excludes workstation Blackwell SM120 (99 KiB SMEM)."""
+    return torch.cuda.is_available() and (major := torch.cuda.get_device_capability()[0]) >= 10 and major != 12
 
 
 def is_hopper_gpu() -> bool:
@@ -47,12 +57,13 @@ def supports_flash_attention() -> bool:
 
 
 def supports_grouped_mm() -> bool:
-    """SM90+ compute capability. A failing read propagates: the answer picks the expert weight layout, and a rank
-    answering differently from its peers would hang the expert all-gather."""
+    """Datacenter SM90/SM100+ compute capability supporting PyTorch's CUTLASS ``aten::_grouped_mm`` (excludes SM120
+    workstation Blackwell, which routes to Halo's zero-sync Triton grouped GEMM). A failing read propagates: the answer
+    picks the expert weight layout, and a rank answering differently from its peers would hang the expert all-gather."""
     if not torch.cuda.is_available():
         return False
     major, minor = torch.cuda.get_device_capability()
-    return (major * 10 + minor) >= 90
+    return (major * 10 + minor) >= 90 and major != 12
 
 
 @dataclass(frozen=True)

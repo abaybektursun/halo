@@ -323,6 +323,7 @@ def _pred_gemm_dh_kernel(
     stride_ak,
     stride_bk,
     stride_bn,
+    stride_ck,
     stride_cm,
     stride_cn,
     USE_IEEE: tl.constexpr,
@@ -332,7 +333,7 @@ def _pred_gemm_dh_kernel(
     BK: tl.constexpr,
     GROUP_M: tl.constexpr,
 ):
-    """Predicated backward activation GEMM ``dh = du @ W``, keeping ``K_in=V`` unspecialized."""
+    """Predicated backward activation GEMM ``dh = du @ W`` with THM-B9 FP32 promotion and atomic-free split-K."""
     n_active = tl.load(n_act_ptr)
     n_act_chunk = tl.minimum(m_offset + M_chunk, n_active) - m_offset
     if n_act_chunk <= 0:
@@ -365,8 +366,6 @@ def _pred_gemm_dh_kernel(
         k_per_split = tl.cdiv(K_in, SPLIT_K)
         k_per_split = tl.cdiv(k_per_split, BK) * BK
         k_start = pid_k * k_per_split
-        if k_start >= K_in:
-            return
         k_end = tl.minimum(k_start + k_per_split, K_in)
 
     offs_m = row0 + tl.arange(0, BM)
@@ -385,16 +384,53 @@ def _pred_gemm_dh_kernel(
         if USE_IEEE:
             acc = tl.dot(a_tile, b_tile.to(a_tile.dtype), acc, input_precision="ieee")
         else:
-            acc = tl.dot(a_tile, b_tile.to(a_tile.dtype), acc)
+            # THM-B9: promote tensor-core BFMA partial sum to FP32 CUDA-core accumulator every BK<=64 steps.
+            acc += tl.dot(a_tile, b_tile.to(a_tile.dtype), out_dtype=tl.float32)
         a_ptrs += BK * stride_ak
         b_ptrs += BK * stride_bk
 
-    c_ptrs = c_ptr + (m_offset + offs_m)[:, None].to(tl.int64) * stride_cm + offs_n[None, :] * stride_cn
     c_mask = mask_m[:, None] & mask_n[None, :]
     if SPLIT_K > 1:
-        tl.atomic_add(c_ptrs, acc, mask=c_mask)
+        c_ptrs = (
+            c_ptr
+            + pid_k.to(tl.int64) * stride_ck
+            + offs_m[:, None].to(tl.int64) * stride_cm
+            + offs_n[None, :] * stride_cn
+        )
+        tl.store(c_ptrs, acc, mask=c_mask)
     else:
+        c_ptrs = c_ptr + (m_offset + offs_m)[:, None].to(tl.int64) * stride_cm + offs_n[None, :] * stride_cn
         tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=c_mask)
+
+
+@triton.jit(do_not_specialize=["m_offset", "M_chunk"])
+def _reduce_dh_splitk_kernel(
+    part_ptr,
+    out_ptr,
+    n_act_ptr,
+    m_offset,
+    M_chunk,
+    H: tl.constexpr,
+    stride_pk,
+    stride_pm,
+    stride_om,
+    SPLIT_K: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Atomic-free deterministic reduction across split-K partials of ``dh_act``."""
+    n_active = tl.load(n_act_ptr)
+    n_act_chunk = tl.minimum(m_offset + M_chunk, n_active) - m_offset
+    row = tl.program_id(0)
+    if row >= n_act_chunk:
+        return
+    offs_h = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask_h = offs_h < H
+    acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+    row_base = row.to(tl.int64) * stride_pm + offs_h
+    for k in tl.static_range(SPLIT_K):
+        acc += tl.load(part_ptr + k * stride_pk + row_base, mask=mask_h, other=0.0)
+    out_ptrs = out_ptr + (m_offset + row).to(tl.int64) * stride_om + offs_h
+    tl.store(out_ptrs, acc.to(out_ptr.dtype.element_ty), mask=mask_h)
 
 
 @triton.jit(do_not_specialize=["m_offset", "M_chunk", "V_out"])
@@ -518,7 +554,7 @@ def _fwd_tile_config(n_rows: int, vocab_size: int, hidden_dim: int, cc: tuple[in
     if use_ieee:
         return 64, 64, 32, 4, 2
     if cc in _LARGE_SMEM_CCS and hidden_dim >= 1024 and vocab_size >= 32768:
-        return (64 if n_rows <= 1024 else 128), 256, 64, 8, 3
+        return (64, 256, 64, 8, 3) if n_rows <= 1024 else (128, 128, 64, 8, 3)
     if cc in _LARGE_SMEM_CCS:
         return 64, 128, 64, 4, 3
     if cc >= (9, 0):
@@ -530,9 +566,9 @@ def _dh_tile_config(m_rows: int, vocab_size: int, hidden_dim: int, cc: tuple[int
     if use_ieee:
         bm, bn, bk, nw, ns = 64, max(16, min(64, triton.next_power_of_2(hidden_dim))), 32, 4, 2
     elif cc in _LARGE_SMEM_CCS and hidden_dim >= 256:
-        bm, bn, bk, nw, ns = 64 if m_rows <= 1024 else 128, 128, 64, 8, 3
+        bm, bn, bk, nw, ns = 64, 128, 64, 8, 3
     elif cc >= (9, 0) and hidden_dim >= 256:
-        bm, bn, bk, nw, ns = 64, 128, 64, 4, 2
+        bm, bn, bk, nw, ns = 64, 128, 64, 8, 2
     else:
         bm, bn, bk, nw, ns = 64, max(16, min(128, triton.next_power_of_2(hidden_dim))), 32, 4, 2
     if vocab_size >= 65536 and m_rows <= 1024 and hidden_dim <= 4096:
@@ -548,9 +584,9 @@ def _dw_tile_config(vocab_size: int, hidden_dim: int, cc: tuple[int, int], use_i
     if use_ieee:
         return 64, max(16, min(64, triton.next_power_of_2(hidden_dim))), 32, 4, 2
     if cc in _LARGE_SMEM_CCS and vocab_size >= 128 and hidden_dim >= 256:
-        return 128, 256, 64, 8, 3
+        return 64, 128, 64, 8, 3
     if cc >= (9, 0) and vocab_size >= 128 and hidden_dim >= 256:
-        return 64, 128, 64, 4, 2
+        return 64, 64, 64, 8, 2
     return 64, 128, 32, 4, 3
 
 
@@ -616,7 +652,9 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
             d_bias = torch.zeros((vocab_size,), device=device, dtype=torch.float32) if req_b else None
 
             buf_rows = min(chunk_size, n_tokens)
-            logits_buf = torch.empty((buf_rows, vocab_size), device=device, dtype=dtype)
+            # P1-3: pad trailing vocab stride to 8-element (16-byte vec4/TMA) alignment (e.g. 200058 -> 200064).
+            vocab_stride = triton.cdiv(vocab_size, 8) * 8
+            logits_buf = torch.empty((buf_rows, vocab_stride), device=device, dtype=dtype)
             loss_rows = torch.zeros((n_tokens,), device=device, dtype=torch.float32)
             correct_rows = (
                 torch.zeros((n_tokens,), device=device, dtype=torch.float32) if return_token_accuracy else loss_rows
@@ -633,11 +671,16 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
             bm_f, bn_f, bk_f, nw_f, ns_f = _fwd_tile_config(buf_rows, vocab_size, hidden_dim, cc, use_ieee)
             bm_h, bn_h, bk_h, nw_h, ns_h, split_k = _dh_tile_config(buf_rows, vocab_size, hidden_dim, cc, use_ieee)
             bv_w, bh_w, bk_w, nw_w, ns_w = _dw_tile_config(vocab_size, hidden_dim, cc, use_ieee)
+            dh_part = (
+                torch.empty((split_k, buf_rows, hidden_dim), device=device, dtype=torch.float32)
+                if (dh_act is not None and split_k > 1)
+                else None
+            )
 
             for start in range(0, n_tokens, chunk_size):
                 end = min(start + chunk_size, n_tokens)
                 n = end - start
-                l_view = logits_buf[:n]
+                l_view = logits_buf[:n, :vocab_size]
                 _pred_gemm_fwd_u_kernel[(triton.cdiv(n, bm_f), triton.cdiv(vocab_size, bn_f))](
                     h_act,
                     w_gemm,
@@ -684,10 +727,11 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
                     num_warps=8,
                 )
                 if dh_act is not None:
+                    dh_dst = dh_part if dh_part is not None else dh_act
                     _pred_gemm_dh_kernel[(triton.cdiv(n, bm_h), triton.cdiv(hidden_dim, bn_h), split_k)](
                         l_view,
                         w_gemm,
-                        dh_act,
+                        dh_dst,
                         n_act_dev,
                         start,
                         n,
@@ -697,8 +741,9 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
                         stride_ak=l_view.stride(1),
                         stride_bk=w_gemm.stride(0),
                         stride_bn=w_gemm.stride(1),
-                        stride_cm=dh_act.stride(0),
-                        stride_cn=dh_act.stride(1),
+                        stride_ck=dh_part.stride(0) if dh_part is not None else 0,
+                        stride_cm=dh_part.stride(1) if dh_part is not None else dh_act.stride(0),
+                        stride_cn=dh_part.stride(2) if dh_part is not None else dh_act.stride(1),
                         USE_IEEE=use_ieee,
                         SPLIT_K=split_k,
                         BM=bm_h,
@@ -708,6 +753,21 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
                         num_warps=nw_h,
                         num_stages=ns_h,
                     )
+                    if dh_part is not None:
+                        _reduce_dh_splitk_kernel[(n, triton.cdiv(hidden_dim, block_h))](
+                            dh_part,
+                            dh_act,
+                            n_act_dev,
+                            start,
+                            n,
+                            H=hidden_dim,
+                            stride_pk=dh_part.stride(0),
+                            stride_pm=dh_part.stride(1),
+                            stride_om=dh_act.stride(0),
+                            SPLIT_K=split_k,
+                            BLOCK_H=block_h,
+                            num_warps=4,
+                        )
                 if d_weight is not None:
                     _pred_gemm_dw_kernel[(triton.cdiv(vocab_size, bv_w), triton.cdiv(hidden_dim, bh_w))](
                         l_view,
@@ -747,7 +807,7 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
                         num_warps=4,
                     )
 
-            del logits_buf
+            del logits_buf, dh_part
             d_hidden = None
             if dh_act is not None:
                 d_hidden = torch.empty((n_tokens, hidden_dim), device=device, dtype=hidden.dtype)

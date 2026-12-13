@@ -175,7 +175,8 @@ def _triton_grouped_mm_wgrad_kernel(
         b_tile = tl.load(
             b_ptr + offs_m[:, None].to(tl.int64) * stride_bm + offs_n[None, :] * stride_bn, mask=b_mask, other=0.0
         )
-        acc = tl.dot(tl.trans(a_tile), b_tile.to(a_tile.dtype), acc)
+        # THM-B9: promote tensor-core partial products to FP32 CUDA-core accumulator every BM<=128 steps.
+        acc += tl.dot(tl.trans(a_tile), b_tile.to(a_tile.dtype), out_dtype=tl.float32)
 
     if c_mask is None:
         tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty))
@@ -195,7 +196,7 @@ def _nt_tile_config(k: int, n: int) -> tuple[int, int, int, int, int]:
 def _wgrad_tile_config(k: int, n: int) -> tuple[int, int, int, int, int]:
     bk = max(16, triton.next_power_of_2(k)) if k <= 32 else 64
     bn = max(16, triton.next_power_of_2(n)) if n <= 32 else 64
-    return 64, bk, bn, 4, 2
+    return 64, bk, bn, 8, 2
 
 
 def _triton_grouped_mm_nt(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:

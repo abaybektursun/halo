@@ -24,6 +24,11 @@ INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 # with the forward.
 _BLOCK_MASKS_ATTR = "_inkling2_relative_flex_block_masks"
 _UNIFORM_POS_ATTR = "_inkling2_uniform_positions"
+_CANONICAL_POS_ATTR = "_inkling2_canonical_positions"
+# Cross-step cache for fixed-length single-document SFT batches (no padding, canonical 0..S-1 positions):
+# keyed on ``(window, length, device)`` so ``create_block_mask`` never rebuilds every step.
+_CANONICAL_BLOCK_MASK_CACHE: dict[tuple[int | None, int, torch.device], BlockMask] = {}
+_CANONICAL_BLOCK_MASK_CACHE_MAX = 64
 
 # Inkling-2-Mini's are transformers' copies of Inkling 2's, classes of their own.
 _ATTENTION_CLASSES = (
@@ -123,6 +128,45 @@ def _rows_share_mask(position_ids: torch.Tensor, padding_mask: torch.Tensor | No
     return uniform
 
 
+def _is_canonical_positions(position_ids: torch.Tensor, length: int) -> bool:
+    """True when every row of ``position_ids`` is ``[0, 1, ..., length - 1]`` (single unpadded document)."""
+    cached = getattr(position_ids, _CANONICAL_POS_ATTR, None)
+    if cached is not None:
+        return cached
+    if position_ids.dim() != 2 or position_ids.shape[1] != length:
+        setattr(position_ids, _CANONICAL_POS_ATTR, False)
+        return False
+    expected = torch.arange(length, device=position_ids.device, dtype=position_ids.dtype)
+    canonical = bool((position_ids == expected).all())
+    setattr(position_ids, _CANONICAL_POS_ATTR, canonical)
+    if canonical:
+        setattr(position_ids, _UNIFORM_POS_ATTR, True)
+    return canonical
+
+
+def _canonical_block_mask(window: int | None, length: int, device: torch.device) -> BlockMask:
+    """Return a cached cross-step ``BlockMask`` for canonical ``[0..length-1]`` positions."""
+    key = (window, length, device)
+    cached = _CANONICAL_BLOCK_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with torch.inference_mode(False), torch.no_grad():
+        eff_len = max(length, _MIN_ROW_LENGTH)
+        index = torch.arange(eff_len, device=device, dtype=torch.int32)
+        if window is None:
+            first = torch.zeros(eff_len, device=device, dtype=torch.int32)
+        else:
+            first = torch.clamp(index - (window - 1), min=0)
+        if length < _MIN_ROW_LENGTH:
+            first[length:] = index[length:]
+        valid = torch.ones(eff_len, device=device, dtype=torch.int32)
+        mask = _row_block_mask(first, valid)
+    if len(_CANONICAL_BLOCK_MASK_CACHE) >= _CANONICAL_BLOCK_MASK_CACHE_MAX:
+        _CANONICAL_BLOCK_MASK_CACHE.pop(next(iter(_CANONICAL_BLOCK_MASK_CACHE)))
+    _CANONICAL_BLOCK_MASK_CACHE[key] = mask
+    return mask
+
+
 def _row_block_masks(
     position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
 ) -> list[BlockMask]:
@@ -136,6 +180,11 @@ def _row_block_masks(
     entry = cache.get(key)
     if entry is not None and entry[0] is padding_mask:
         return entry[1]
+
+    if padding_mask is None and _is_canonical_positions(position_ids, length):
+        block_masks = [_canonical_block_mask(window, length, position_ids.device)] * batch
+        cache[key] = (padding_mask, block_masks)
+        return block_masks
 
     shared = batch > 1 and _rows_share_mask(position_ids, padding_mask)
     rows = 1 if shared else batch
@@ -236,6 +285,8 @@ def inkling2_relative_flex_attention(
         )
     if position_ids is None:
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
+        setattr(position_ids, _CANONICAL_POS_ATTR, True)
+        setattr(position_ids, _UNIFORM_POS_ATTR, True)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)

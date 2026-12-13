@@ -112,18 +112,18 @@ def test_softcap_sm120_tile_configs_fit_within_99kib_smem(
 
     if not use_ieee and hidden_dim >= 256 and vocab_size >= 128:
         assert fwd_cfg == (64, 128, 64, 4, 2)
-        assert dh_cfg[:5] == (64, 128, 64, 4, 2)
-        assert dw_cfg == (64, 128, 64, 4, 2)
+        assert dh_cfg[:5] == (64, 128, 64, 8, 2)
+        assert dw_cfg == (64, 64, 64, 8, 2)
 
 
 @pytest.mark.parametrize("cc", [(9, 0), (10, 0), (10, 3)])
 def test_softcap_datacenter_hopper_blackwell_configs_preserved(cc: tuple[int, int]) -> None:
-    assert _fwd_tile_config(2048, 131072, 4096, cc, False) == (128, 256, 64, 8, 3)
+    assert _fwd_tile_config(2048, 131072, 4096, cc, False) == (128, 128, 64, 8, 3)
     assert _fwd_tile_config(1024, 131072, 4096, cc, False) == (64, 256, 64, 8, 3)
     assert _fwd_tile_config(2048, 4096, 512, cc, False) == (64, 128, 64, 4, 3)
-    assert _dh_tile_config(2048, 131072, 4096, cc, False)[:5] == (128, 128, 64, 8, 3)
+    assert _dh_tile_config(2048, 131072, 4096, cc, False)[:5] == (64, 128, 64, 8, 3)
     assert _dh_tile_config(1024, 131072, 4096, cc, False)[:5] == (64, 128, 64, 8, 3)
-    assert _dw_tile_config(131072, 4096, cc, False) == (128, 256, 64, 8, 3)
+    assert _dw_tile_config(131072, 4096, cc, False) == (64, 128, 64, 8, 3)
 
 
 @pytest.mark.parametrize("cc", [(8, 0), (8, 9)])
@@ -188,6 +188,7 @@ def test_softcap_sm120_triton_compile_stays_under_99kib_smem() -> None:
                 "stride_ak": "i64",
                 "stride_bk": "i64",
                 "stride_bn": "i64",
+                "stride_ck": "i64",
                 "stride_cm": "i64",
                 "stride_cn": "i64",
             },

@@ -223,7 +223,11 @@ def _fused_causal_lm_loss(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states, applying the family's head transform."""
     fused_hidden_states = transform.scale_hidden(hidden_states)
-    is_peft_head = hasattr(model.lm_head, "base_layer") or not isinstance(model.lm_head, nn.Linear)
+    is_peft_head = (
+        hasattr(model.lm_head, "base_layer")
+        or not isinstance(model.lm_head, nn.Linear)
+        or type(model.lm_head.weight.data) is not torch.Tensor
+    )
     label_smoothing = float(kwargs.get("label_smoothing", 0.0) or 0.0)
     lse_square_scale = float(kwargs.get("lse_square_scale", 0.0) or 0.0)
     needs_softcap_ce = transform.softcap is not None or transform.vocab_size is not None

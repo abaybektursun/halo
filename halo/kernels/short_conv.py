@@ -518,13 +518,16 @@ def _short_conv_bwd_dx_kernel(
         )
 
 
-def _conv_launch_geom(dim: int, has_dyn_w: bool, h_c: int, p_c: int) -> tuple[int, int, int]:
+def _conv_launch_geom(dim: int, has_dyn_w: bool, h_c: int, p_c: int) -> tuple[int, int, int, int, int]:
+    """Return ``(h_per_blk, block_d, num_d, block_t, num_warps)`` keeping every tile 0 B spill."""
     if not has_dyn_w:
-        return 1, 64, triton.cdiv(dim, 64)
+        return 1, 64, triton.cdiv(dim, 64), 32, 8
     if p_c <= 64 and 64 % p_c == 0:
         h_per_blk = 64 // p_c
-        return h_per_blk, 64, triton.cdiv(h_c, h_per_blk)
-    return 1, min(128, max(16, triton.next_power_of_2(p_c))), h_c
+        return h_per_blk, 64, triton.cdiv(h_c, h_per_blk), 32, 8
+    block_d = min(128, max(16, triton.next_power_of_2(p_c)))
+    block_t = 16 if block_d >= 128 else 32
+    return 1, block_d, h_c, block_t, 8
 
 
 class _TritonShortConvFn(torch.autograd.Function):
@@ -550,8 +553,7 @@ class _TritonShortConvFn(torch.autograd.Function):
 
         y = torch.empty_like(x)
         if batch > 0 and seq_len > 0:
-            block_t = 64
-            h_per_blk, block_d, num_d = _conv_launch_geom(hidden_dim, has_dyn_w, h_c, p_c)
+            h_per_blk, block_d, num_d, block_t, num_warps = _conv_launch_geom(hidden_dim, has_dyn_w, h_c, p_c)
             num_t = triton.cdiv(seq_len, block_t)
             dummy = x
             w_t = w_static if w_static is not None else dummy
@@ -595,7 +597,8 @@ class _TritonShortConvFn(torch.autograd.Function):
                 HAS_SEQ_IDX=seq_idx is not None,
                 BLOCK_T=block_t,
                 BLOCK_D=block_d,
-                num_warps=4,
+                num_warps=num_warps,
+                num_stages=1,
             )
 
         needs_x_for_bwd = (w_static is not None and ctx.needs_input_grad[1]) or (has_dyn_w and ctx.needs_input_grad[2])
@@ -648,8 +651,7 @@ class _TritonShortConvFn(torch.autograd.Function):
                 None,
             )
 
-        block_t = 64
-        h_per_blk, block_d, num_d = _conv_launch_geom(hidden_dim, has_dyn_w, h_c, p_c)
+        h_per_blk, block_d, num_d, block_t, num_warps = _conv_launch_geom(hidden_dim, has_dyn_w, h_c, p_c)
         num_t = triton.cdiv(seq_len, block_t)
 
         needs_dv_pass = needs_dw or needs_dbias or needs_ddyn
@@ -719,7 +721,8 @@ class _TritonShortConvFn(torch.autograd.Function):
                 NEEDS_DDYN=needs_ddyn,
                 BLOCK_T=block_t,
                 BLOCK_D=block_d,
-                num_warps=4,
+                num_warps=num_warps,
+                num_stages=1,
             )
             dx_in = dv
             dx_has_out_scale = False
@@ -769,7 +772,8 @@ class _TritonShortConvFn(torch.autograd.Function):
                 HAS_SEQ_IDX=seq_idx is not None,
                 BLOCK_T=block_t,
                 BLOCK_D=block_d,
-                num_warps=4,
+                num_warps=num_warps,
+                num_stages=1,
             )
 
         if needs_dw:
