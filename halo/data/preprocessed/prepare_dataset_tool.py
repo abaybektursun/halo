@@ -7,8 +7,11 @@ import logging
 import os
 import shutil
 import sys
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
 from filelock import FileLock, Timeout
@@ -19,16 +22,38 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
-from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
-from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.preparation import preprocess_dataset
+from halo.data.pipeline.bfd_packer import is_native_packer_available
+from halo.data.pipeline.bpe_encoder import (
+    encode_parquet_column_native,
+    try_load_fast_local_bpe_tokenizer,
+    warmup_native_bpe,
+)
+from halo.data.pipeline.coordinated_map import (
+    coordinated_pack,
+    dataset_num_proc_override,
+    ensure_cache_dir,
+    resolve_map_num_proc,
+    scratch_dataset_maps,
+)
+from halo.data.pipeline.map_cache_key import stamp_cache_key
+from halo.data.pipeline.rejected_rows import report_rejected_rows
+from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig
+from halo.data.preprocessed.preparation import _write_artifact, preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
-from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
+from halo.data.sources.paths import (
+    EVAL_SPLIT_NAMES,
+    METADATA_FILE,
+    parse_dataset_destination,
+    parse_dataset_source,
+    parse_s3_uri,
+)
 from halo.data.sources.s3_client import S3Client
+from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
+from halo.runtime.ranks import get_global_rank, get_global_world_size, launcher_global_world_size
 
 logger = logging.getLogger(__name__)
 
@@ -283,6 +308,170 @@ def bake(
     logger.info("=" * 60)
 
 
+def _try_fast_bake_local_parquet(
+    args: PrepareDatasetArguments,
+    config: PreprocessingConfig,
+    output_dir: str,
+    scratch: str,
+) -> bool:
+    """Fused C99 Snappy Parquet -> ByteLevel BPE -> BFD-FIFO path for plain local raw-text bakes.
+
+    Returns True when the staged artifact was written end-to-end, or False to fall back transparently
+    to the standard HF/PyArrow pipeline with zero behavioral difference.
+    """
+    if (
+        config.is_vlm
+        or config.mode != "text"
+        or config.tokenizer_backend != "hf"
+        or config.train_on_completions_only
+        or config.reasoning_effort_field
+        or config.eos_token
+        or config.bos_token
+        or config.pad_token
+        or config.chat_template
+        or config.trust_remote_code
+        or args.test_size is not None
+        or config.num_shards != 1
+        or any(getattr(config, k, None) for k in (*TEMPLATE_COLUMN_KNOBS, "images_field"))
+        or get_global_world_size() > 1
+        or launcher_global_world_size() > 1
+        or (config.pack_sequences and config.packing_strategy not in ("bfd", "bfd_split"))
+    ):
+        return False
+
+    source_type, _bucket, key = parse_dataset_source(args.input)
+    if source_type != "local" or not key.endswith(".parquet") or not os.path.isfile(key):
+        return False
+    if not os.path.isdir(config.model_name_or_path):
+        return False
+
+    try:
+        pf = pq.ParquetFile(key)
+        arrow_schema = pf.schema_arrow
+    except (OSError, pa.ArrowInvalid):
+        return False
+    if arrow_schema.metadata and b"huggingface" in arrow_schema.metadata:
+        return False
+    col_names = set(arrow_schema.names)
+    if config.text_field not in col_names or (col_names & set(VLM_IMAGE_COLUMNS)):
+        return False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tok_fut = pool.submit(try_load_fast_local_bpe_tokenizer, config.model_name_or_path)
+        pack_fut = pool.submit(is_native_packer_available) if config.pack_sequences else None
+        fast_tok = tok_fut.result()
+        packer_ok = pack_fut.result() if pack_fut is not None else True
+    if fast_tok is None or (config.pack_sequences and not packer_ok):
+        return False
+
+    num_proc = resolve_map_num_proc(config.num_proc)
+    eos_id = fast_tok.eos_token_id
+    add_eos = bool(config.append_eos and eos_id is not None)
+    truncate = not config.pack_sequences
+    cap = config.max_length - 1 if add_eos else config.max_length
+
+    lazy_backend_cache: list[object] = []
+
+    def _lazy_backend():
+        if not lazy_backend_cache:
+            tok = load_tokenizer(config)
+            backend = tok._tokenizer
+            if backend.padding is not None:
+                backend.no_padding()
+            if backend.truncation is not None:
+                backend.no_truncation()
+            if backend.encode_special_tokens != fast_tok.split_special_tokens:
+                backend.encode_special_tokens = fast_tok.split_special_tokens
+            lazy_backend_cache.append(backend)
+        return lazy_backend_cache[0]
+
+    logger.info(f"Processing dataset into {output_dir}")
+    shutil.rmtree(scratch, ignore_errors=True)
+    with scratch_dataset_maps(scratch):
+        op_label = f"[map operation (tokenizing train)] Main (rank {get_global_rank()})"
+        logger.info(f"{op_label}...")
+        encoded = encode_parquet_column_native(
+            fast_tok.model,
+            key,
+            config.text_field,
+            eos_id=eos_id,
+            add_eos=add_eos,
+            truncate=truncate,
+            cap=cap,
+            num_threads=num_proc,
+            include_attention_mask=not config.pack_sequences,
+            lazy_backend_fn=_lazy_backend,
+        )
+        if encoded is None:
+            return False
+        id_chunks, mask_chunks, kept_rows, input_rows = encoded
+        logger.info(f"{op_label} completed")
+
+        if kept_rows == 0:
+            raise ValueError(
+                f"Every example in the 'train' split was dropped during tokenization "
+                f"({input_rows} → 0). The usual cause is a wrong field name (check conversation_field / "
+                f"text_field) or an assistant_message_template that does not match the rendered assistant turn, "
+                f"not max_length={config.max_length}. Inspect one raw example against the config."
+            )
+
+        st = os.stat(key)
+        fp = hashlib.md5(
+            f"fast_pq|{os.path.abspath(key)}:{st.st_size}:{st.st_mtime_ns}|{config.model_name_or_path}|"
+            f"{config.text_field}|{config.max_length}|{config.append_eos}|{config.pack_sequences}".encode()
+        ).hexdigest()[:16]
+        if config.pack_sequences:
+            table = pa.Table.from_arrays([pa.chunked_array(id_chunks)], names=["input_ids"])
+        else:
+            table = pa.Table.from_arrays(
+                [pa.chunked_array(id_chunks), pa.chunked_array(mask_chunks)],
+                names=["input_ids", "attention_mask"],
+            )
+        rows = Dataset(table, fingerprint=fp)
+        stamp_cache_key(rows, f"fast_tokenize_{fp}")
+        report_rejected_rows(
+            input_rows, kept_rows, f"tokenization of 'train' (rows over max_length={config.max_length})"
+        )
+
+        if config.pack_sequences:
+            rows = coordinated_pack(
+                rows,
+                seq_length=config.max_length,
+                strategy=config.packing_strategy,
+                split="train",
+                num_proc=num_proc,
+            )
+
+        metadata = PreprocessedDatasetMetadata(
+            model_name=config.model_name_or_path,
+            tokenizer_vocab_size=fast_tok.vocab_size,
+            rendered_chat_template=None,
+            eos_token_ids=None,
+            final_turn_closer_ids=None,
+            max_length=config.max_length,
+            packed=config.pack_sequences,
+            packing_strategy=config.packing_strategy if config.pack_sequences else None,
+            train_on_completions_only=config.train_on_completions_only,
+            is_vlm=config.is_vlm,
+            has_pixel_values=False,
+            num_shards=config.num_shards,
+            total_train_examples=len(rows),
+            total_test_examples=0,
+            config=asdict(config),
+        )
+        _write_artifact({"train": rows}, metadata, config, output_dir)
+
+    logger.info("=" * 60)
+    logger.info("Preprocessing Complete")
+    logger.info("=" * 60)
+    logger.info(f"Train examples: {metadata.total_train_examples}")
+    logger.info(f"Test examples: {metadata.total_test_examples}")
+    logger.info(f"Num shards: {metadata.num_shards}")
+    logger.info(f"Packed: {metadata.packed}")
+    logger.info("=" * 60)
+    return True
+
+
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
     """Refused under a multi-process launch and while another run bakes the same output; a dry run stops after the
     summary. The destination is checked before the input loads; a local output is baked beside it and swapped in."""
@@ -344,11 +533,30 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
-        require_declared_columns(dataset, config, args.input)
         try:
-            bake(dataset, tokenizer_or_processor, config, staged, scratch)
+            fast_baked = _try_fast_bake_local_parquet(args, config, staged, scratch)
+            if not fast_baked:
+                if (
+                    not config.is_vlm
+                    and getattr(config, "mode", None) == "text"
+                    and getattr(config, "tokenizer_backend", None) == "hf"
+                    and resolve_map_num_proc(getattr(config, "num_proc", None)) > 1
+                ):
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        tok_fut = pool.submit(load_tokenizer, config)
+                        ds_fut = pool.submit(load_input_dataset, args)
+                        warm_futs = [pool.submit(warmup_native_bpe)]
+                        if config.pack_sequences and getattr(config, "packing_strategy", None) in ("bfd", "bfd_split"):
+                            warm_futs.append(pool.submit(is_native_packer_available))
+                        tokenizer_or_processor = tok_fut.result()
+                        dataset = ds_fut.result()
+                        for fut in warm_futs:
+                            fut.result()
+                else:
+                    tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+                    dataset = load_input_dataset(args)
+                require_declared_columns(dataset, config, args.input)
+                bake(dataset, tokenizer_or_processor, config, staged, scratch)
             if output_type == "local":
                 publish_local_output(staged, destination)
         except BaseException:

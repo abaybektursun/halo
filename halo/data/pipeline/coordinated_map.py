@@ -3,6 +3,7 @@ deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` 
 
 import contextlib
 import functools
+import hashlib
 import inspect
 import logging
 import os
@@ -19,8 +20,14 @@ import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, load_from_disk
 from datasets import fingerprint as hf_fingerprint
 from multiprocess.reduction import ForkingPickler
-from trl.data_utils import _pack_bfd, _pack_wrapped
+from trl.data_utils import _pack_wrapped
 
+from halo.data.pipeline.bfd_packer import (
+    arrow_table_from_dataset,
+    is_native_packer_available,
+    pack_bfd,
+    pack_bfd_batches,
+)
 from halo.data.pipeline.map_cache_key import (
     map_cache_file_name,
     packed_cache_file_name,
@@ -34,7 +41,13 @@ from halo.hardware import available_cpu_count
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
-from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
+from halo.runtime.ranks import (
+    get_global_rank,
+    get_global_world_size,
+    get_local_world_size,
+    is_local_main_process,
+    launcher_global_world_size,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,8 +75,8 @@ def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> 
 
 
 _TRL_PACKERS = {
-    "bfd": functools.partial(_pack_bfd, on_seq_length_overflow="truncate"),
-    "bfd_split": functools.partial(_pack_bfd, on_seq_length_overflow="split"),
+    "bfd": functools.partial(pack_bfd, on_seq_length_overflow="truncate"),
+    "bfd_split": functools.partial(pack_bfd, on_seq_length_overflow="split"),
     "wrapped": _pack_wrapped_with_document_lengths,
 }
 
@@ -192,6 +205,79 @@ def _map_with_columns_by_split(
     )
 
 
+def _is_int_list_type(arrow_type: pa.DataType) -> bool:
+    return (pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type)) and pa.types.is_integer(
+        arrow_type.value_type
+    )
+
+
+def _resolve_valid_example_field(fn: Callable) -> str | None:
+    """Field name when ``fn`` is :func:`is_valid_example` or partial-bound solely with ``filter_field``."""
+    if fn is is_valid_example:
+        return "input_ids"
+    if isinstance(fn, functools.partial) and fn.func is is_valid_example and not fn.args:
+        keywords = fn.keywords or {}
+        if set(keywords) <= {"filter_field"}:
+            return keywords.get("filter_field", "input_ids")
+    return None
+
+
+def _can_filter_valid_arrow(dataset: Dataset | DatasetDict, filter_field: str) -> bool:
+    splits = dataset.values() if isinstance(dataset, DatasetDict) else (dataset,)
+    for split in splits:
+        fmt_cols = split.format["columns"]
+        if fmt_cols is not None and set(fmt_cols) != set(split.column_names):
+            return False
+        schema = split.data.schema
+        idx = schema.get_field_index(filter_field)
+        if idx < 0 or not _is_int_list_type(schema.field(idx).type):
+            return False
+        mask_idx = schema.get_field_index("attention_mask")
+        if mask_idx >= 0 and not _is_int_list_type(schema.field(mask_idx).type):
+            return False
+    return True
+
+
+def _filter_valid_arrow_batch(batch: pa.Table, filter_field: str) -> list[bool]:
+    """Zero-boxing vectorized Arrow equivalent of :func:`is_valid_example` on integer-list columns."""
+    col = batch.column(filter_field).combine_chunks()
+    valid = pc.greater(pc.list_value_length(col), 0).fill_null(False).to_numpy(zero_copy_only=False)
+    if "attention_mask" not in batch.column_names or not np.any(valid):
+        return valid.tolist()
+    mcol = batch.column("attention_mask").combine_chunks()
+    moff = mcol.offsets.to_numpy(zero_copy_only=False)
+    base = int(moff[0])
+    mvals_arr = mcol.values.slice(base, int(moff[-1]) - base)
+    if mvals_arr.null_count > 0:
+        return [bool(v) and (mask is None or any(mask)) for v, mask in zip(valid, mcol.to_pylist(), strict=True)]
+    mvals = mvals_arr.to_numpy(zero_copy_only=False)
+    if base != 0:
+        moff = moff - moff[0]
+    if len(mvals) > 0 and not np.any(mvals == 0):
+        m_any = (moff[1:] - moff[:-1]) > 0
+    else:
+        nz = np.empty(len(mvals) + 1, dtype=np.int64)
+        nz[0] = 0
+        np.cumsum(mvals != 0, out=nz[1:])
+        m_any = (nz[moff[1:]] - nz[moff[:-1]]) > 0
+    if mcol.null_count > 0:
+        m_any = m_any | mcol.is_null().to_numpy(zero_copy_only=False)
+    return (valid & m_any).tolist()
+
+
+def _restore_dataset_format(target: Dataset | DatasetDict, source: Dataset | DatasetDict) -> Dataset | DatasetDict:
+    if isinstance(target, DatasetDict) and isinstance(source, DatasetDict):
+        return DatasetDict({name: _restore_dataset_format(split, source[name]) for name, split in target.items()})
+    assert isinstance(target, Dataset) and isinstance(source, Dataset)
+    fmt = source.format
+    return target.with_format(
+        fmt["type"],
+        columns=fmt["columns"] if fmt["columns"] is not None else None,
+        output_all_columns=fmt["output_all_columns"],
+        **fmt["format_kwargs"],
+    )
+
+
 def _cached_map_or_filter(
     operation: str,
     dataset: Dataset | DatasetDict,
@@ -214,6 +300,20 @@ def _cached_map_or_filter(
         )
     reject_self_capturing_fn(fn, num_proc, operation_name)
     cache_file_name = map_cache_file_name(operation, fn, dataset, desc, op_kwargs, cache_key_extras=cache_key_extras)
+
+    valid_field = _resolve_valid_example_field(fn) if operation == "filter" and not op_kwargs else None
+    if valid_field is not None and _can_filter_valid_arrow(dataset, valid_field):
+        arrow_dataset = dataset.with_format("arrow")
+        arrow_filter = functools.partial(_filter_valid_arrow_batch, filter_field=valid_field)
+        filtered = coordinated_dataset_operation(
+            lambda **kwargs: arrow_dataset.filter(arrow_filter, batched=True, batch_size=10_000, desc=desc, **kwargs),
+            dataset=arrow_dataset,
+            operation_name=operation_name,
+            num_proc=1,
+            cache_file_name=cache_file_name,
+        )
+        return _restore_dataset_format(filtered, dataset)
+
     # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
     # datasets' map and filter pick their async path off the callable they are handed.
     if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
@@ -423,10 +523,26 @@ def coordinated_map_and_filter(
     return filtered
 
 
-def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:
+def _pack_batches(
+    batch_starts: pa.Table,
+    rows: Dataset,
+    seq_length: int,
+    strategy: str,
+    num_threads: int = 1,
+) -> pa.Table:
     """Packed rows of each ``_PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
-    packer = _TRL_PACKERS[strategy]
     starts = batch_starts.column("batch_start").to_pylist()
+    if strategy in ("bfd", "bfd_split") and is_native_packer_available():
+        expected_starts = list(range(0, len(rows), _PACK_BATCH_ROWS))
+        if starts == expected_starts and expected_starts:
+            return pack_bfd_batches(
+                arrow_table_from_dataset(rows),
+                seq_length,
+                strategy=strategy,
+                batch_size=_PACK_BATCH_ROWS,
+                num_threads=num_threads,
+            )
+    packer = _TRL_PACKERS[strategy]
     return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
 
 
@@ -450,22 +566,60 @@ def coordinated_pack(
     # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
     batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
     num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
-    pack = functools.partial(
-        _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
-    )
-    if _maps_in_workers(num_proc):
-        pack = _PickledOnceCallable(pack, None, cache_file_name)
-
-    def pack_rows(**operation_kwargs) -> Dataset:
-        if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
+    use_native_batch = strategy in ("bfd", "bfd_split") and is_native_packer_available()
+    threads = min(num_proc, available_cpu_count()) if use_native_batch else 1
+    if (
+        use_native_batch
+        and not datasets.is_caching_enabled()
+        and get_global_world_size() == 1
+        and launcher_global_world_size() == 1
+    ):
+        if not len(dataset):
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
-        return batch_starts.with_format("arrow").map(
-            pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
+        op_label = f"[{operation_name}] Main (rank {get_global_rank()})"
+        logger.info(f"{op_label}...")
+        packed_table = pack_bfd_batches(
+            arrow_table_from_dataset(documents),
+            seq_length,
+            strategy=strategy,
+            batch_size=_PACK_BATCH_ROWS,
+            num_threads=threads,
         )
+        packed = Dataset(packed_table, fingerprint=hashlib.md5(cache_file_name.encode()).hexdigest()[:16])
+        stamp_cache_key(packed, cache_file_name)
+        logger.info(f"{op_label} completed")
+    else:
+        map_workers = 1 if use_native_batch else num_proc
+        map_batch_size = max(1, len(batch_starts)) if use_native_batch else 1
+        pack = functools.partial(
+            _pack_batches,
+            rows=documents.with_format("arrow"),
+            seq_length=seq_length,
+            strategy=strategy,
+            num_threads=threads,
+        )
+        if _maps_in_workers(map_workers):
+            pack = _PickledOnceCallable(pack, None, cache_file_name)
 
-    packed = coordinated_dataset_operation(
-        pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
-    )
+        def pack_rows(**operation_kwargs) -> Dataset:
+            if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
+                raise ValueError(f"Cannot pack the {split} split: it has no rows.")
+            return batch_starts.with_format("arrow").map(
+                pack,
+                batched=True,
+                batch_size=map_batch_size,
+                remove_columns=["batch_start"],
+                desc=operation_name,
+                **operation_kwargs,
+            )
+
+        packed = coordinated_dataset_operation(
+            pack_rows,
+            dataset=dataset,
+            operation_name=operation_name,
+            num_proc=map_workers,
+            cache_file_name=cache_file_name,
+        )
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
     source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]
