@@ -31,9 +31,17 @@ def device_total_bytes(device: str) -> int | None:
     return torch.cuda.get_device_properties(torch.device(device)).total_memory
 
 
+def is_blackwell_workstation_gpu() -> bool:
+    """Workstation/consumer Blackwell (SM120, 99 KiB SMEM, no tcgen05/TMEM)."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 12
+
+
 def is_blackwell_gpu() -> bool:
-    """Data-center Blackwell (SM100+), the FA4 architecture; open-ended so a later SM keeps FA4."""
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
+    """Data-center Blackwell (SM100+/SM110, excluding SM120 workstation Blackwell), the FA4 architecture."""
+    if not torch.cuda.is_available():
+        return False
+    major = torch.cuda.get_device_capability()[0]
+    return major >= 10 and major != 12
 
 
 def is_hopper_gpu() -> bool:
@@ -47,12 +55,13 @@ def supports_flash_attention() -> bool:
 
 
 def supports_grouped_mm() -> bool:
-    """SM90+ compute capability. A failing read propagates: the answer picks the expert weight layout, and a rank
-    answering differently from its peers would hang the expert all-gather."""
+    """SM90/SM100+ datacenter compute capability (excludes SM120 workstation Blackwell). A failing read propagates:
+    the answer picks the expert weight layout, and a rank answering differently from its peers would hang the expert
+    all-gather."""
     if not torch.cuda.is_available():
         return False
     major, minor = torch.cuda.get_device_capability()
-    return (major * 10 + minor) >= 90
+    return (major * 10 + minor) >= 90 and major != 12
 
 
 @dataclass(frozen=True)

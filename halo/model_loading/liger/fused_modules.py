@@ -118,55 +118,10 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
     return _rebrand(_LigerRMSNorm, original, "rms_norm")
 
 
-# Token count up to which hybrid RMSNorm prefers PyTorch's fused `F.rms_norm` over Triton `LigerRMSNorm`.
-HYBRID_RMS_NORM_TOKEN_THRESHOLD = 2048
-
-
-def hybrid_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """Token-threshold hybrid RMSNorm: PyTorch's fused ``F.rms_norm`` for weightless norms, CPU tensors, and
-    zero-offset batches up to :data:`HYBRID_RMS_NORM_TOKEN_THRESHOLD` tokens (avoiding Triton launch overhead),
-    and ``LigerRMSNorm`` for larger CUDA batches (avoiding native slowdown at ``>= 4k``) and centered offsets."""
-    with_scale = getattr(self, "with_scale", True)
-    n_tokens = hidden_states.numel() // hidden_states.shape[-1] if hidden_states.numel() else 0
-    if (
-        not hidden_states.is_cuda
-        or not with_scale
-        or (self.offset == 0.0 and n_tokens <= HYBRID_RMS_NORM_TOKEN_THRESHOLD)
-    ):
-        if with_scale and self.offset != 0.0:
-            if self.native_rms_casting_mode == "llama":
-                normed = torch.nn.functional.rms_norm(
-                    hidden_states, (hidden_states.shape[-1],), None, self.variance_epsilon
-                )
-                return (self.offset + self.weight) * normed
-            weight = self.offset + self.weight.float()
-            return torch.nn.functional.rms_norm(
-                hidden_states.float(), (hidden_states.shape[-1],), weight, self.variance_epsilon
-            ).type_as(hidden_states)
-        return native_rms_norm_forward(self, hidden_states)
-    return LigerRMSNorm.forward(self, hidden_states)
-
-
-def _hybrid_rms_norm_class(original: type, *, offset: float, casting_mode: str) -> type:
-    class _HybridRMSNorm(original):
-        native_rms_casting_mode = casting_mode
-
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            _configure_liger_rms_norm(self, offset=offset, casting_mode=casting_mode)
-
-        forward = hybrid_rms_norm_forward
-
-    return _rebrand(_HybridRMSNorm, original, "rms_norm")
-
-
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
-    offset = spec.norm_offset(original.__name__)
     if spec.rms_norm_kernel == "native":
         return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
-    if spec.rms_norm_kernel == "hybrid":
-        return _hybrid_rms_norm_class(original, offset=offset, casting_mode=spec.rms_norm_casting_mode)
-    return _liger_rms_norm_class(original, offset=offset, casting_mode=spec.rms_norm_casting_mode)
+    return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
 
 
 def _bridge_gated_norm(module: nn.Module) -> None:
@@ -259,8 +214,8 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
         patched.append("RoPE")
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
+        lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits)
         for name in spec.causal_lm:
-            lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits, causal_lm_class=name)
             patch_layer_forward(_named_class(module, name, spec), lce_forward)
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.causal_lm)})")
 
@@ -280,16 +235,13 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
         for module in model.modules():
             name = type(module).__name__
             if name in spec.rms_norm:
-                offset = spec.norm_offset(name)
                 if spec.rms_norm_kernel == "native":
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
                     _bind_forward(module, native_rms_norm_forward)
-                elif spec.rms_norm_kernel == "hybrid":
-                    module.native_rms_casting_mode = spec.rms_norm_casting_mode
-                    _configure_liger_rms_norm(module, offset=offset, casting_mode=spec.rms_norm_casting_mode)
-                    _bind_forward(module, hybrid_rms_norm_forward)
                 else:
-                    _configure_liger_rms_norm(module, offset=offset, casting_mode=spec.rms_norm_casting_mode)
+                    _configure_liger_rms_norm(
+                        module, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode
+                    )
                     _bind_forward(module, LigerRMSNorm.forward)
             elif name in spec.gated_rms_norm and getattr(type(module), _PATCHED_MARKER, None) != "gated_rms_norm":
                 _bridge_gated_norm(module)
@@ -309,7 +261,4 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
     if flags.get("fused_linear_cross_entropy") and type(model).__name__ in spec.causal_lm:
         # A bound method, not `_bind_forward`: the closure cannot be pickled by reference anyway, and
         # `_liger_fused_head_installed` detects the head by the function's module, which a partial hides.
-        model.forward = MethodType(
-            build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits, causal_lm_class=type(model).__name__),
-            model,
-        )
+        model.forward = MethodType(build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits), model)

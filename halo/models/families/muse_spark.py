@@ -5,6 +5,7 @@ which holds the release's bf16-stored values exactly."""
 import torch
 from transformers.models.muse_spark import modeling_muse_spark
 
+from halo.kernels.muse_spark_residual_gate import fused_muse_spark_residual_gate
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 
@@ -13,11 +14,8 @@ UPSTREAM_RESIDUAL_GATE_FORWARD = modeling_muse_spark.MuseSparkResidualGate.forwa
 
 
 def _residual_gate_forward(self, residual: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-    """The upstream forward with the gate upcast at use, so alpha, beta and the mix run in fp32 as on its fp32 gate."""
-    w = self.gate.float() / self.temperature
-    beta = torch.sigmoid(w)
-    alpha = torch.sqrt(torch.clamp(torch.sigmoid(-w) * (1.0 + beta), min=self.eps))
-    return (alpha * residual + beta * hidden_states).to(residual.dtype)
+    """The upstream forward with the gate upcast at use (fused Triton on CUDA, exact fp32 eager on CPU)."""
+    return fused_muse_spark_residual_gate(residual, hidden_states, self.gate, self.temperature, self.eps)
 
 
 def apply_muse_spark_patches() -> None:

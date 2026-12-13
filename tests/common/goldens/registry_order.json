@@ -351,7 +351,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [
     "Mistral4MLP"
@@ -378,7 +377,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [
@@ -401,7 +399,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [
@@ -426,7 +423,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "native",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [
     "Glm4MoeLiteMLP"
@@ -453,7 +449,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [
     "LagunaMLP"
@@ -486,7 +481,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [
     "Glm5NextTextRMSNormGated"
    ],
@@ -511,7 +505,6 @@
    "rms_norm_casting_mode": "gemma",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "native",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [
@@ -535,7 +528,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [
     "Qwen3_5RMSNormGated"
    ],
@@ -559,7 +551,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [
     "Qwen3_5MoeRMSNormGated"
    ],
@@ -586,7 +577,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [
     "Qwen3NextRMSNormGated"
    ],
@@ -613,7 +603,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [
@@ -638,7 +627,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "native",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [],
@@ -663,7 +651,6 @@
    "rms_norm_casting_mode": "gemma",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "native",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [],
@@ -688,7 +675,6 @@
    "rms_norm_casting_mode": "gemma",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "native",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [
     "Gemma4TextMLP"
@@ -707,6 +693,27 @@
   },
   {
    "model_types": [
+    "muse_glimmer",
+    "muse_glimmer_text"
+   ],
+   "modeling_module": "transformers.models.muse_glimmer.modeling_muse_glimmer",
+   "rms_norm": [],
+   "rms_norm_casting_mode": "llama",
+   "rms_norm_offset": 0.0,
+   "rms_norm_kernel": "liger",
+   "gated_rms_norm": [],
+   "glu_mlp": [],
+   "causal_lm": [],
+   "fp32_logits": false,
+   "router_aux_loss_in_head": false,
+   "rope": false,
+   "flce_default": false,
+   "remote_classes": [],
+   "delegates_to_upstream": false,
+   "upstream_off": []
+  },
+  {
+   "model_types": [
     "inkling_text",
     "inkling_mm_model"
    ],
@@ -717,7 +724,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [],
@@ -741,7 +747,6 @@
    "rms_norm_casting_mode": "gemma",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "native",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [],
@@ -765,7 +770,6 @@
    "rms_norm_casting_mode": "gemma",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "native",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [],
@@ -788,7 +792,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [
@@ -813,7 +816,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [
@@ -836,7 +838,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [
     "Cohere2MLP"
@@ -863,7 +864,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [
     "Cohere2MoeMLP"
@@ -891,7 +891,6 @@
    "rms_norm_casting_mode": "gemma",
    "rms_norm_offset": 1.0,
    "rms_norm_kernel": "liger",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [],
@@ -915,7 +914,6 @@
    "rms_norm_casting_mode": "gemma",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "native",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [],
@@ -939,7 +937,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [
     "BailingMoeV2MLP"
@@ -967,7 +964,6 @@
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
-   "rms_norm_class_offsets": [],
    "gated_rms_norm": [],
    "glu_mlp": [
     "BailingMoeV3MLP"
@@ -981,40 +977,6 @@
     "BailingMoeV3RMSNorm",
     "BailingMoeV3MLP"
    ],
-   "delegates_to_upstream": false,
-   "upstream_off": []
-  },
-  {
-   "model_types": [
-    "muse_glimmer",
-    "muse_glimmer_text"
-   ],
-   "modeling_module": "transformers.models.muse_glimmer.modeling_muse_glimmer",
-   "rms_norm": [
-    "MuseGlimmerRMSNorm",
-    "MuseGlimmerTextCenteredRMSNorm"
-   ],
-   "rms_norm_casting_mode": "gemma",
-   "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "hybrid",
-   "rms_norm_class_offsets": [
-    [
-     "MuseGlimmerTextCenteredRMSNorm",
-     1.0
-    ]
-   ],
-   "gated_rms_norm": [],
-   "glu_mlp": [
-    "MuseGlimmerTextMLP"
-   ],
-   "causal_lm": [
-    "MuseGlimmerForConditionalGeneration"
-   ],
-   "fp32_logits": false,
-   "router_aux_loss_in_head": false,
-   "rope": true,
-   "flce_default": true,
-   "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
   }

@@ -17,8 +17,8 @@ from halo.env import env_flag
 
 logger = logging.getLogger(__name__)
 
-# ``HALO_FUSED_GLU=0`` runs every combine eagerly on CUDA too, for a GPU where a GLU kernel fails to build.
-_FUSED_GLU_ENABLED = env_flag("HALO_FUSED_GLU", True)
+# Optional programmatic override (used by tests); when ``None``, resolved live from ``HALO_FUSED_GLU``.
+_FUSED_GLU_ENABLED: bool | None = None
 
 _SILU = 0
 _GELU_TANH = 1
@@ -300,7 +300,9 @@ class _FusedPackedGLU(torch.autograd.Function):
 
 
 def fused_glu_enabled() -> bool:
-    return _FUSED_GLU_ENABLED
+    if _FUSED_GLU_ENABLED is not None:
+        return bool(_FUSED_GLU_ENABLED)
+    return env_flag("HALO_FUSED_GLU", True)
 
 
 @dataclass(frozen=True)

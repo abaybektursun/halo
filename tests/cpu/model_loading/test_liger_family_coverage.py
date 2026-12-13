@@ -57,6 +57,8 @@ UNDECLARABLE_NORMS = {
     # No parity test covers the swap. The loaders cast the fp32-pinned weight to the run dtype, where the eager norm
     # returns the input dtype as Liger's kernel does.
     "deepseek_v4": {"DeepseekV4RMSNorm"},
+    # No GPU row has compared the kernel with the eager norms yet, so the spec declares no role.
+    "muse_glimmer": {"MuseGlimmerRMSNorm", "MuseGlimmerTextCenteredRMSNorm"},
     # It adds `1 + w` in the weight's dtype before the fp32 multiply, where Liger's Gemma mode adds it in fp32: a bf16
     # weight rounds differently.
     "muse_spark": {"MuseSparkTextCenteredRMSNorm"},
@@ -203,14 +205,12 @@ def test_declared_norms_are_what_the_chosen_liger_variant_computes(spec, dtype):
     torch.manual_seed(0)
     x = torch.randn(3, 5, 16, dtype=dtype)
     tolerance = 1e-6 if dtype == torch.float32 else 1e-2
-    class_offsets = dict(spec.rms_norm_class_offsets)
     for name in spec.rms_norm:
-        offset = class_offsets.get(name, spec.rms_norm_offset)
         norm = getattr(module, name)(16, 1e-5).to(dtype)
         norm.weight.data.normal_()
-        reference = _liger_rms_norm_reference(x, norm.weight, 1e-5, offset, spec.rms_norm_casting_mode)
+        reference = _liger_rms_norm_reference(x, norm.weight, 1e-5, spec.rms_norm_offset, spec.rms_norm_casting_mode)
         assert torch.allclose(norm(x), reference, atol=tolerance), (
-            f"{name} is not what LigerRMSNorm(offset={offset}, "
+            f"{name} is not what LigerRMSNorm(offset={spec.rms_norm_offset}, "
             f"casting_mode={spec.rms_norm_casting_mode!r}) computes in {dtype} — the swap would "
             f"change the model"
         )
@@ -348,12 +348,7 @@ def _declared_head_attributes(spec, head_class_name: str) -> set[str]:
     """Specs resolve by class name, so a bare class of that name stands in for the native or remote head."""
     head_class = type(head_class_name, (), {})
     transform = resolve_head_transform_spec(head_class).transform(CONFIG_MAPPING[spec.model_types[0]]())
-    allowed: set[str] = set()
-    if transform.logit_scale is not None:
-        allowed.update({"logit_scale", "output_multiplier"})
-    if transform.softcap is not None:
-        allowed.update({"logit_softcap", "tanh", "float"})
-    return allowed
+    return {"logit_scale"} if transform.logit_scale is not None else set()
 
 
 def test_declared_heads_do_nothing_the_fused_loss_would_drop(subtests):

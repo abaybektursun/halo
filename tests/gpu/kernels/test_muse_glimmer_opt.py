@@ -10,18 +10,14 @@ import sys
 
 import torch
 import torch.nn.functional as F
-from transformers.models.muse_glimmer.modeling_muse_glimmer import (
-    MuseGlimmerRMSNorm,
-    MuseGlimmerTextCenteredRMSNorm,
-)
 
-from halo.kernels.softcap_linear_ce import zero_sync_softcap_linear_ce
-from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
-from halo.model_loading.liger.fused_modules import (
-    HYBRID_RMS_NORM_TOKEN_THRESHOLD,
-    apply_fused_modules_to_model,
-    hybrid_rms_norm_forward,
+from halo.kernels.muse_glimmer_attn_gate import eager_sigmoid_gate_mul, fused_sigmoid_gate_mul
+from halo.kernels.muse_glimmer_qk_norm_rope import (
+    eager_muse_glimmer_qk_norm_rope,
+    fused_muse_glimmer_qk_norm_rope,
 )
+from halo.kernels.muse_glimmer_rmsnorm import eager_muse_glimmer_rmsnorm, fused_muse_glimmer_rmsnorm
+from halo.kernels.softcap_linear_ce import zero_sync_softcap_linear_ce
 from tests.common.harness import gpu_test_main, record_check
 
 try:
@@ -251,56 +247,63 @@ def test_softcap_linear_ce_under_bf16_autocast_and_edge_cases():
     assert torch.isfinite(loss_inf).item(), f"Expected finite loss with all-(-inf) first block, got {loss_inf.item()}"
 
 
-def test_muse_glimmer_hybrid_rms_norm_both_regimes():
+def test_muse_glimmer_wave1_triton_kernels():
     assert torch.cuda.is_available(), "CUDA GPU required"
     device = torch.device("cuda")
     torch.manual_seed(7)
 
-    spec = next(s for s in LIGER_FAMILY_SPECS if "muse_glimmer" in s.model_types)
-    assert spec.rms_norm_kernel == "hybrid"
-    assert spec.flce_default is True
+    # 1. Centered (1+w) sandwich RMSNorm + residual add at exact Muse-Glimmer-30B H=6656.
+    for n_tokens in (512, 4096):
+        x = torch.randn(1, n_tokens, 6656, device=device, dtype=torch.bfloat16)
+        w = torch.randn(6656, device=device, dtype=torch.bfloat16) * 0.1
+        res = torch.randn_like(x)
+        grad = torch.randn_like(x)
 
-    # Test below threshold (<= 2048 -> F.rms_norm) and above threshold (> 2048 -> LigerRMSNorm).
-    for n_tokens in (512, HYBRID_RMS_NORM_TOKEN_THRESHOLD, HYBRID_RMS_NORM_TOKEN_THRESHOLD * 2):
-        for with_scale in (True, False):
-            eager = MuseGlimmerRMSNorm(256, eps=1e-5, with_scale=with_scale).to(device=device, dtype=torch.bfloat16)
-            patched = MuseGlimmerRMSNorm(256, eps=1e-5, with_scale=with_scale).to(device=device, dtype=torch.bfloat16)
-            if with_scale:
-                with torch.no_grad():
-                    eager.weight.normal_(1.0, 0.2)
-                    patched.weight.copy_(eager.weight)
-            apply_fused_modules_to_model(patched, spec, {"rms_norm": True})
-            assert patched.forward.func is hybrid_rms_norm_forward
-
-            x = torch.randn(1, n_tokens, 256, device=device, dtype=torch.bfloat16)
+        for train_w in (False, True):
             xe, xp = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
-            grad = torch.randn_like(x)
-            ye, yp = eager(xe), patched(xp)
+            we, wp = w.clone().requires_grad_(train_w), w.clone().requires_grad_(train_w)
+            re, rp = res.clone().requires_grad_(True), res.clone().requires_grad_(True)
+            ye = eager_muse_glimmer_rmsnorm(xe, we, 1e-8, offset=1.0, residual=re)
+            yp = fused_muse_glimmer_rmsnorm(xp, wp, 1e-8, offset=1.0, residual=rp)
             ye.backward(grad)
             yp.backward(grad)
             torch.testing.assert_close(yp, ye, atol=2e-2, rtol=2e-2)
             torch.testing.assert_close(xp.grad, xe.grad, atol=2e-2, rtol=2e-2)
-            if with_scale:
-                torch.testing.assert_close(patched.weight.grad, eager.weight.grad, atol=3e-2, rtol=3e-2)
+            torch.testing.assert_close(rp.grad, re.grad, atol=1e-3, rtol=1e-3)
+            if train_w:
+                torch.testing.assert_close(wp.grad, we.grad, atol=3e-2, rtol=3e-2)
 
-        # MuseGlimmerTextCenteredRMSNorm (offset=1.0, gemma mode, in_place=False).
-        eager_c = MuseGlimmerTextCenteredRMSNorm(256, eps=1e-5).to(device=device, dtype=torch.bfloat16)
-        patched_c = MuseGlimmerTextCenteredRMSNorm(256, eps=1e-5).to(device=device, dtype=torch.bfloat16)
-        with torch.no_grad():
-            eager_c.weight.normal_(0.0, 0.2)
-            patched_c.weight.copy_(eager_c.weight)
-        apply_fused_modules_to_model(patched_c, spec, {"rms_norm": True})
-        assert patched_c.offset == 1.0 and patched_c.in_place is False
+    # 2. Fused weightless QK-Norm + q*3.87 + RoPE/NoPE at exact H_q=32, H_k=2, D=128.
+    q = torch.randn(1, 512, 32, 128, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, 512, 2, 128, device=device, dtype=torch.bfloat16)
+    angles = torch.randn(1, 512, 64, device=device, dtype=torch.bfloat16)
+    cos = torch.cat([angles.cos(), angles.cos()], dim=-1)
+    sin = torch.cat([angles.sin(), angles.sin()], dim=-1)
+    goq = torch.randn(1, 32, 512, 128, device=device, dtype=torch.bfloat16)
+    gok = torch.randn(1, 2, 512, 128, device=device, dtype=torch.bfloat16)
+    for use_rope in (True, False):
+        qe, ke = q.clone().requires_grad_(True), k.clone().requires_grad_(True)
+        qp, kp = q.clone().requires_grad_(True), k.clone().requires_grad_(True)
+        c_arg, s_arg = (cos, sin) if use_rope else (None, None)
+        oqe, oke = eager_muse_glimmer_qk_norm_rope(qe, ke, c_arg, s_arg, eps=1e-5, q_scale=3.87)
+        oqp, okp = fused_muse_glimmer_qk_norm_rope(qp, kp, c_arg, s_arg, eps=1e-5, q_scale=3.87)
+        (oqe * goq).sum().add((oke * gok).sum()).backward()
+        (oqp * goq).sum().add((okp * gok).sum()).backward()
+        torch.testing.assert_close(oqp, oqe, atol=3e-2, rtol=2e-2)
+        torch.testing.assert_close(okp, oke, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(qp.grad, qe.grad, atol=3e-2, rtol=2e-2)
+        torch.testing.assert_close(kp.grad, ke.grad, atol=2e-2, rtol=2e-2)
 
-        x = torch.randn(1, n_tokens, 256, device=device, dtype=torch.bfloat16)
-        xe, xp = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
-        grad = torch.randn_like(x)
-        ye, yp = eager_c(xe), patched_c(xp)
-        ye.backward(grad)
-        yp.backward(grad)
-        torch.testing.assert_close(yp, ye, atol=2e-2, rtol=2e-2)
-        torch.testing.assert_close(xp.grad, xe.grad, atol=2e-2, rtol=2e-2)
-        torch.testing.assert_close(patched_c.weight.grad, eager_c.weight.grad, atol=3e-2, rtol=3e-2)
+    # 3. Fused attention output gate at exact width=4096.
+    a = torch.randn(1, 512, 4096, device=device, dtype=torch.bfloat16)
+    g = torch.randn(1, 512, 4096, device=device, dtype=torch.bfloat16)
+    dout = torch.randn_like(a)
+    ae, ge = a.clone().requires_grad_(True), g.clone().requires_grad_(True)
+    ap, gp = a.clone().requires_grad_(True), g.clone().requires_grad_(True)
+    eager_sigmoid_gate_mul(ae, ge).backward(dout)
+    fused_sigmoid_gate_mul(ap, gp).backward(dout)
+    torch.testing.assert_close(ap.grad, ae.grad, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(gp.grad, ge.grad, atol=2e-2, rtol=2e-2)
 
 
 def _measure_fwd_bwd(fn, warmup: int, iters: int) -> tuple[float, float]:
@@ -505,8 +508,8 @@ def run(ctx) -> dict:
     )
     record_check(
         checks,
-        "muse_glimmer_hybrid_rms_norm_both_regimes",
-        test_muse_glimmer_hybrid_rms_norm_both_regimes,
+        "muse_glimmer_wave1_triton_kernels",
+        test_muse_glimmer_wave1_triton_kernels,
     )
     return {"checks": checks}
 
@@ -528,7 +531,7 @@ if __name__ == "__main__":
         test_softcap_linear_ce_parity_lora_and_full_sft()
         test_softcap_linear_ce_all_ignored_and_zero_host_sync()
         test_softcap_linear_ce_under_bf16_autocast_and_edge_cases()
-        test_muse_glimmer_hybrid_rms_norm_both_regimes()
+        test_muse_glimmer_wave1_triton_kernels()
         print("ALL MUSE-GLIMMER GPU KERNEL TESTS PASSED")
         bench_muse_glimmer_softcap_ce(tuple(args.tokens), warmup=args.warmup, iters=args.iters, train_w=args.full_sft)
     else:
