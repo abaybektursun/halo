@@ -7,12 +7,12 @@ import inspect
 
 import pytest
 
-from halo.environments.registry import _environment_registry
-
 
 @pytest.fixture
 def isolated_registry():
     """Undo whatever env types the test registers, keeping other entries as the test left them."""
+    from halo.environments.registry import _environment_registry  # noqa: PLC0415
+
     before = dict(_environment_registry)
     yield
     for name in set(_environment_registry) - set(before):

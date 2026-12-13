@@ -7,7 +7,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from ray import cloudpickle
+try:
+    from ray import cloudpickle
+except ModuleNotFoundError:
+    try:
+        import cloudpickle
+    except ModuleNotFoundError:
+        import pickle as cloudpickle
 
 from halo.environments.environment_base import EnvironmentBase
 from halo.environments.protocols.mcp import build_mcp_environment

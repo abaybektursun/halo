@@ -7,6 +7,9 @@ import ast
 import importlib
 import inspect
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -561,6 +564,51 @@ def test_verify_submission_integrity_and_turnkey_cpu_mode(tmp_path: Path) -> Non
     rec = json.loads(out_json.read_text(encoding="utf-8"))
     assert rec["all_passed"] is True
     assert out_md.is_file()
+
+
+def test_environments_conftest_and_registry_import_without_ray() -> None:
+    """Verify tests/cpu/environments/conftest.py and halo.environments.registry work with ray absent."""
+    repo_root = Path(__file__).resolve().parents[3]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root)
+
+    probe_conftest = (
+        "import sys; sys.modules['ray'] = None; "
+        "import tests.cpu.environments.conftest as cf; "
+        "assert hasattr(cf, 'isolated_registry'); "
+        "assert 'halo.environments.registry' not in sys.modules; "
+        "import halo.environments.registry as reg; "
+        "assert 'kernelforge' in reg.get_registered_environments(); "
+        "print('CONFTEST_AND_REGISTRY_NO_RAY_OK')"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_conftest],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "CONFTEST_AND_REGISTRY_NO_RAY_OK" in proc.stdout
+
+    probe_pickle_fallback = (
+        "import pickle, sys; sys.modules['ray'] = None; sys.modules['cloudpickle'] = None; "
+        "import halo.environments.registry as reg; "
+        "assert reg.cloudpickle is pickle; "
+        "assert 'kernelforge' in reg.get_registered_environments(); "
+        "print('PICKLE_FALLBACK_OK')"
+    )
+    proc2 = subprocess.run(
+        [sys.executable, "-c", probe_pickle_fallback],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc2.returncode == 0, f"stdout={proc2.stdout}\nstderr={proc2.stderr}"
+    assert "PICKLE_FALLBACK_OK" in proc2.stdout
 
 
 if __name__ == "__main__":
