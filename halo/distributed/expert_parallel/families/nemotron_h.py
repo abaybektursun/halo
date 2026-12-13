@@ -9,6 +9,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.nemotron_h_relu2 import can_use_triton_nemotron_h_relu2, fused_nemotron_h_relu2
+from halo.kernels.nemotron_h_router_gemm import can_use_triton_nemotron_h_router_gemm, fused_nemotron_h_router_gemm
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -22,6 +24,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
+
+    # Hide the shared-expert MLP behind DeepEP All-to-All dispatch/combine by default (override with
+    # ``HALO_EP_SHARED_OVERLAP=0``).
+    _SHARED_OVERLAP_DEFAULT = True
 
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
@@ -44,6 +50,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     def _expert_activation(self, tokens: torch.Tensor) -> torch.Tensor:
         """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back."""
+        if type(self.act_fn).__name__ == "ReLUSquaredActivation" and can_use_triton_nemotron_h_relu2(tokens):
+            return fused_nemotron_h_relu2(tokens)
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
 
@@ -58,6 +66,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""
+        if can_use_triton_nemotron_h_router_gemm(flat, self.gate.weight):
+            return fused_nemotron_h_router_gemm(flat, self.gate.weight)
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(flat.float(), self.gate.weight.float())
 

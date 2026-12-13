@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from halo.env import env_flag
+from halo.hardware import is_consumer_blackwell_gpu
 
 try:
     import triton
@@ -228,12 +229,22 @@ if triton is not None:
         hi, lo = tl.associative_scan((a, tl.zeros_like(a)), axis=0, combine_fn=_ds_add)
         return Delta, hi, lo, seg, seg_prev, seg_end, is_reset, valid_t
 
+    def _prune_fwd_configs(configs, named_args, **kwargs):
+        if is_consumer_blackwell_gpu():
+            sub = [cfg for cfg in configs if cfg.num_stages == 1]
+            if sub:
+                return sub
+        return configs
+
     @triton.autotune(
         configs=[
             triton.Config({"BK": 64}, num_warps=4, num_stages=2),
             triton.Config({"BK": 32}, num_warps=4, num_stages=2),
+            triton.Config({"BK": 64}, num_warps=4, num_stages=1),
+            triton.Config({"BK": 32}, num_warps=4, num_stages=1),
         ],
         key=["C", "P", "N", "SLICE_MODE", "XBC_2SLICE"],
+        prune_configs_by={"early_config_prune": _prune_fwd_configs},
     )
     @triton.jit(do_not_specialize=["S", "Q", "stride_dtb", "stride_sb", "stride_db"])
     def _k1_chunk_state(
@@ -376,8 +387,12 @@ if triton is not None:
             )
 
     @triton.autotune(
-        configs=[triton.Config({}, num_warps=4, num_stages=2)],
+        configs=[
+            triton.Config({}, num_warps=4, num_stages=2),
+            triton.Config({}, num_warps=4, num_stages=1),
+        ],
         key=["C", "P", "N", "Hg", "SLICE_MODE", "XBC_2SLICE"],
+        prune_configs_by={"early_config_prune": _prune_fwd_configs},
     )
     @triton.jit(do_not_specialize=["S", "Q", "stride_sb"])
     def _k3_chunk_scan(
@@ -548,8 +563,11 @@ if triton is not None:
         configs=[
             triton.Config({"BK": 64}, num_warps=4, num_stages=2),
             triton.Config({"BK": 32}, num_warps=4, num_stages=2),
+            triton.Config({"BK": 64}, num_warps=4, num_stages=1),
+            triton.Config({"BK": 32}, num_warps=4, num_stages=1),
         ],
         key=["C", "P", "N", "SLICE_MODE", "XBC_2SLICE"],
+        prune_configs_by={"early_config_prune": _prune_fwd_configs},
     )
     @triton.jit(do_not_specialize=["S", "Q", "stride_dtb", "stride_sb", "stride_db"])
     def _k4_bwd_local(
@@ -687,24 +705,34 @@ if triton is not None:
         c_val = kwargs.get("C", named_args.get("C", 128))
         ybar_2s = kwargs.get("YBAR_2SLICE", named_args.get("YBAR_2SLICE", False))
         xbc_2s = kwargs.get("XBC_2SLICE", named_args.get("XBC_2SLICE", False))
-        narrowed = configs
+        narrowed = [cfg for cfg in configs if cfg.kwargs.get("BN_BWD", 32) <= c_val] or list(configs)
         if p_val < 64 or n_val < 128 or c_val < 128:
             sub = [cfg for cfg in narrowed if cfg.num_warps <= 4]
             if sub:
                 narrowed = sub
-        if ybar_2s or xbc_2s:
-            # 2-slice fp32 operands double tile SMEM; keep pipelining single-stage within H100's 228 KiB limit.
+        if ybar_2s or xbc_2s or is_consumer_blackwell_gpu():
+            # 2-slice fp32 operands and SM120's 99 KiB SMEM budget require single-stage pipelining.
             sub = [cfg for cfg in narrowed if cfg.num_stages == 1]
+            if sub:
+                narrowed = sub
+        if is_consumer_blackwell_gpu():
+            # Keep SM120 backward tiles compact within 99 KiB SMEM.
+            sub = [cfg for cfg in narrowed if cfg.kwargs.get("BN_BWD", 32) <= 32]
+            if sub:
+                narrowed = sub
+        elif c_val >= 64 and p_val >= 64:
+            # Hopper WGMMA and datacenter Blackwell tcgen05 require M >= 64 across the 9 backward GEMMs.
+            sub = [cfg for cfg in narrowed if cfg.kwargs.get("BN_BWD", 64) >= 64]
             if sub:
                 narrowed = sub
         return narrowed
 
     @triton.autotune(
         configs=[
-            triton.Config({"BN_BWD": 32}, num_warps=4, num_stages=1),
-            triton.Config({"BN_BWD": 32}, num_warps=4, num_stages=2),
+            triton.Config({"BN_BWD": 64}, num_warps=8, num_stages=1),
+            triton.Config({"BN_BWD": 64}, num_warps=4, num_stages=1),
             triton.Config({"BN_BWD": 32}, num_warps=8, num_stages=1),
-            triton.Config({"BN_BWD": 32}, num_warps=8, num_stages=2),
+            triton.Config({"BN_BWD": 32}, num_warps=4, num_stages=2),
         ],
         key=["C", "P", "N", "SLICE_MODE", "YBAR_2SLICE", "XBC_2SLICE"],
         prune_configs_by={"early_config_prune": _prune_bwd_configs},
@@ -880,10 +908,10 @@ if triton is not None:
             )
             Z_J = _mm(Yb_h, tl.trans(X_J), YBAR_2SLICE, XBC_2SLICE, SLICE_MODE) * Delta_J[None, :]
 
-            V_J = tl.cumsum(L_J * (G_J * Z_J), axis=0, reverse=True)
+            V_J = tl.cumsum(tl.where(tri_J, L_J * (G_J * Z_J), 0.0), axis=0, reverse=True)
             ab += tl.sum(tl.where(mask_rect, V_J, 0.0), axis=1)
 
-            M_J = L_J * G_J
+            M_J = tl.where(tri_J, L_J * G_J, 0.0)
             gX_tilde_J = _mm(tl.trans(M_J), Yb_h, True, YBAR_2SLICE, SLICE_MODE)
 
             Lin_0_j = tl.load(
@@ -903,7 +931,7 @@ if triton is not None:
                 BL_J += _mm(B_J1_l, tl.trans(Lin_1_j), XBC_2SLICE, True, SLICE_MODE)
                 XL_1 = Delta_J[:, None] * _mm(X_J, Lin_1_j, XBC_2SLICE, True, SLICE_MODE)
                 wL_sum += tl.sum(B_J1_l.to(tl.float32) * XL_1, axis=1)
-            gX_tilde_J += le_J[:, None] * BL_J
+            gX_tilde_J += tl.where(ml_J[:, None], le_J[:, None] * BL_J, 0.0)
             gxx_J = tl.sum(gX_tilde_J * X_J.to(tl.float32), axis=1)
             xbar_J = Delta_J[:, None] * gX_tilde_J
 
@@ -921,7 +949,7 @@ if triton is not None:
             )
             gxx += tl.sum(tl.where(offs_c[:, None] == offs_j[None, :], gxx_J[None, :], 0.0), axis=1)
 
-            wL_J = le_J * wL_sum
+            wL_J = tl.where(ml_J, le_J * wL_sum, 0.0)
             ab += tl.sum(tl.where(mask_rect, wL_J[None, :], 0.0), axis=1)
 
         ab_h_fin = tl.where(is_reset_all | (~valid_t), 0.0, ab)
@@ -949,10 +977,10 @@ if triton is not None:
 
     @triton.autotune(
         configs=[
-            triton.Config({"BN_BWD": 32}, num_warps=4, num_stages=1),
-            triton.Config({"BN_BWD": 32}, num_warps=4, num_stages=2),
+            triton.Config({"BN_BWD": 64}, num_warps=8, num_stages=1),
+            triton.Config({"BN_BWD": 64}, num_warps=4, num_stages=1),
             triton.Config({"BN_BWD": 32}, num_warps=8, num_stages=1),
-            triton.Config({"BN_BWD": 32}, num_warps=8, num_stages=2),
+            triton.Config({"BN_BWD": 32}, num_warps=4, num_stages=2),
         ],
         key=["C", "P", "N", "Hg", "SLICE_MODE", "YBAR_2SLICE", "XBC_2SLICE"],
         prune_configs_by={"early_config_prune": _prune_bwd_configs},
@@ -1043,13 +1071,13 @@ if triton is not None:
                 mask=mask_j[:, None], other=0.0,
             )
             Z_J = _mm(Yb_h, tl.trans(X_J), YBAR_2SLICE, XBC_2SLICE, SLICE_MODE) * Delta_J[None, :]
-            N_J = L_J * Z_J
+            N_J = tl.where(tri_J, L_J * Z_J, 0.0)
 
             Lin_0 = tl.load(
                 lin_ptr + b * stride_lb + q * stride_lq + h * stride_lh + offs_p[:, None] * stride_lp + offs_n0[None, :] * stride_ln
             ).to(tl.float32)
             XL_0 = Delta_J[:, None] * _mm(X_J, Lin_0, XBC_2SLICE, True, SLICE_MODE)
-            B_bar_J0 += le_J[:, None] * XL_0
+            B_bar_J0 += tl.where(ml_J[:, None], le_J[:, None] * XL_0, 0.0)
             C_0_d = tl.load(
                 C_ptr + b * stride_cb + offs_t[:, None] * stride_ct + g * stride_cg + offs_n0[None, :] * stride_cn,
                 mask=valid_t[:, None], other=0.0,
@@ -1060,7 +1088,7 @@ if triton is not None:
                     lin_ptr + b * stride_lb + q * stride_lq + h * stride_lh + offs_p[:, None] * stride_lp + offs_n1[None, :] * stride_ln
                 ).to(tl.float32)
                 XL_1 = Delta_J[:, None] * _mm(X_J, Lin_1, XBC_2SLICE, True, SLICE_MODE)
-                B_bar_J1 += le_J[:, None] * XL_1
+                B_bar_J1 += tl.where(ml_J[:, None], le_J[:, None] * XL_1, 0.0)
                 C_1_d = tl.load(
                     C_ptr + b * stride_cb + offs_t[:, None] * stride_ct + g * stride_cg + offs_n1[None, :] * stride_cn,
                     mask=valid_t[:, None], other=0.0,
@@ -1080,6 +1108,7 @@ if triton is not None:
     @triton.autotune(
         configs=[
             triton.Config({}, num_warps=4, num_stages=1),
+            triton.Config({}, num_warps=8, num_stages=1),
             triton.Config({}, num_warps=4, num_stages=2),
             triton.Config({}, num_warps=8, num_stages=2),
         ],

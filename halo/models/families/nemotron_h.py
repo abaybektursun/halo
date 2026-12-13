@@ -15,6 +15,18 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.kernels.nemotron_h_causal_conv1d import (
+    can_use_triton_nemotron_h_causal_conv1d,
+    fused_nemotron_h_causal_conv1d,
+)
+from halo.kernels.nemotron_h_gated_rmsnorm import (
+    can_use_triton_nemotron_h_gated_rmsnorm,
+    fused_nemotron_h_gated_rmsnorm,
+)
+from halo.kernels.nemotron_h_relu2 import (
+    can_use_triton_nemotron_h_relu2,
+    fused_nemotron_h_relu2,
+)
 from halo.kernels.triton_mamba2_ssd import (
     mamba2_ssd_enabled,
     mamba2_ssd_supported,
@@ -263,6 +275,94 @@ def _patch_mamba_mixer() -> None:
     patch_layer_forward(mixer_cls, forward)
 
 
+def _patch_gated_rmsnorm() -> None:
+    """Dispatch ``NemotronHRMSNormGated.forward`` (``norm_before_gate=False``) to the fused Triton kernel on CUDA."""
+    norm_cls = nemotron_modeling.NemotronHRMSNormGated
+    original_forward = norm_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states, gate=None):
+        if (
+            gate is not None
+            and not getattr(self, "norm_before_gate", False)
+            and not self._forward_hooks
+            and not self._forward_pre_hooks
+            and not self._backward_hooks
+            and not self._backward_pre_hooks
+            and not hasattr(self, "_fsdp_state")
+            and can_use_triton_nemotron_h_gated_rmsnorm(
+                hidden_states,
+                gate,
+                self.weight,
+                self.group_size,
+                self.variance_epsilon,
+            )
+        ):
+            return fused_nemotron_h_gated_rmsnorm(
+                hidden_states,
+                gate,
+                self.weight,
+                self.group_size,
+                self.variance_epsilon,
+            )
+        return original_forward(self, hidden_states, gate=gate)
+
+    patch_layer_forward(norm_cls, forward)
+
+
+def _patch_mlp() -> None:
+    """Dispatch ``NemotronHMLP.forward`` relu2 activation to the fused Triton kernel on CUDA."""
+    mlp_cls = nemotron_modeling.NemotronHMLP
+    original_forward = mlp_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, x):
+        if (
+            type(self.act_fn).__name__ == "ReLUSquaredActivation"
+            and not self.act_fn._forward_hooks
+            and not self.act_fn._forward_pre_hooks
+            and not self.act_fn._backward_hooks
+            and not self.act_fn._backward_pre_hooks
+        ):
+            up = self.up_proj(x)
+            if can_use_triton_nemotron_h_relu2(up):
+                return self.down_proj(fused_nemotron_h_relu2(up))
+            return self.down_proj(self.act_fn(up))
+        return original_forward(self, x)
+
+    patch_layer_forward(mlp_cls, forward)
+
+
+def _patch_causal_conv1d() -> None:
+    """Dispatch ``nemotron_modeling.causal_conv1d_fn`` to the fused Triton kernel on CUDA."""
+    original_conv1d_fn = nemotron_modeling.causal_conv1d_fn
+
+    @functools.wraps(original_conv1d_fn)
+    def fused_conv1d_fn(hidden_states, weight, bias=None, activation=None, **kwargs):
+        seq_idx = kwargs.get("seq_idx")
+        if (
+            not kwargs.get("return_final_states", False)
+            and kwargs.get("initial_states") is None
+            and can_use_triton_nemotron_h_causal_conv1d(
+                hidden_states,
+                weight,
+                bias=bias,
+                activation=activation,
+                seq_idx=seq_idx,
+            )
+        ):
+            return fused_nemotron_h_causal_conv1d(
+                hidden_states,
+                weight,
+                bias=bias,
+                activation=activation,
+                seq_idx=seq_idx,
+            )
+        return original_conv1d_fn(hidden_states, weight, bias=bias, activation=activation, **kwargs)
+
+    nemotron_modeling.causal_conv1d_fn = fused_conv1d_fn
+
+
 def _require_peft_mamba_target_check():
     check = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
     if check is None:
@@ -405,12 +505,22 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         mixer_cls.forward, ("self", "hidden_states", "cache", "attention_mask", "kwargs"), patch
     )
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
+    )
+    verify_upstream_parameters(nemotron_modeling.NemotronHMLP.forward, ("self", "x"), patch)
+    verify_upstream_parameters(
+        nemotron_modeling.causal_conv1d_fn, ("hidden_states", "weight", "bias", "activation", "kwargs"), patch
+    )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    _patch_gated_rmsnorm()
+    _patch_mlp()
+    _patch_causal_conv1d()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(warm_nemotron_ssd)

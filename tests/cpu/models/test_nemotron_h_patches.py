@@ -36,13 +36,18 @@ from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model, w
 _SEED = 1234
 _COMPOSITE = TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]
 _MIXER = nemotron_modeling.NemotronHMamba2Mixer
+_NORM_GATED = nemotron_modeling.NemotronHRMSNormGated
+_MLP = nemotron_modeling.NemotronHMLP
 _SCALE = radio_modeling.RadioLayerScale
 # The module's attributes as a fresh process holds them; workers collect before any test runs a patch.
 _STOCK_ATTRIBUTES = {
     (nemotron_modeling, "mamba2_chunk_scan"): nemotron_modeling.mamba2_chunk_scan,
     (nemotron_modeling, "mamba2_split_conv1d_scan_combined"): nemotron_modeling.mamba2_split_conv1d_scan_combined,
+    (nemotron_modeling, "causal_conv1d_fn"): nemotron_modeling.causal_conv1d_fn,
     (_MIXER, "__init__"): _MIXER.__init__,
     (_MIXER, "forward"): _MIXER.forward,
+    (_NORM_GATED, "forward"): _NORM_GATED.forward,
+    (_MLP, "forward"): _MLP.forward,
     (_SCALE, "__init__"): _SCALE.__init__,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): peft_tuners_utils._check_lora_target_modules_mamba,
 }
@@ -578,12 +583,24 @@ def test_a_training_step_leaves_the_layer_scale_alone(patched):
     "owner_name",
     [
         (nemotron_modeling, "mamba2_chunk_scan"),
+        (nemotron_modeling, "causal_conv1d_fn"),
         (_MIXER, "__init__"),
         (_MIXER, "forward"),
+        (_NORM_GATED, "forward"),
+        (_MLP, "forward"),
         (_SCALE, "__init__"),
         (peft_tuners_utils, "_check_lora_target_modules_mamba"),
     ],
-    ids=["chunk_scan", "mixer_init", "mixer_forward", "layer_scale_init", "peft_mamba_check"],
+    ids=[
+        "chunk_scan",
+        "causal_conv1d_fn",
+        "mixer_init",
+        "mixer_forward",
+        "norm_gated_forward",
+        "mlp_forward",
+        "layer_scale_init",
+        "peft_mamba_check",
+    ],
 )
 def test_a_moved_upstream_signature_refuses_every_patch(stock, monkeypatch, owner_name):
     owner, name = owner_name
@@ -609,11 +626,22 @@ def test_a_peft_release_without_the_mamba_target_check_refuses_every_patch(stock
 
 def test_the_patches_apply_once(stock):
     apply_nemotron_h_patches()
-    patched = (_MIXER.forward, _MIXER.__init__, _SCALE.__init__, peft_tuners_utils._check_lora_target_modules_mamba)
-    apply_nemotron_h_patches()
-    assert (
+    patched = (
+        nemotron_modeling.causal_conv1d_fn,
         _MIXER.forward,
         _MIXER.__init__,
+        _NORM_GATED.forward,
+        _MLP.forward,
+        _SCALE.__init__,
+        peft_tuners_utils._check_lora_target_modules_mamba,
+    )
+    apply_nemotron_h_patches()
+    assert (
+        nemotron_modeling.causal_conv1d_fn,
+        _MIXER.forward,
+        _MIXER.__init__,
+        _NORM_GATED.forward,
+        _MLP.forward,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
     ) == patched

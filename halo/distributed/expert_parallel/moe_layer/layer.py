@@ -55,6 +55,10 @@ class EPMoELayerBase(
     # quantized banks; ``roster.frozen_bank_families`` unions the families that do.
     SUPPORTS_FROZEN_BANKS: ClassVar[bool] = False
 
+    # Whether this EP layer overlaps the shared-expert FFN on a side stream by default when
+    # ``HALO_EP_SHARED_OVERLAP`` is unset. Explicit ``HALO_EP_SHARED_OVERLAP=0`` / ``=1`` always wins.
+    _SHARED_OVERLAP_DEFAULT: bool = False
+
     # The family's checkpoint name, which becomes the export key in ``replicated_named_params``; resolved per instance
     # from ``FAMILY.shared_expert_attrs`` for a family that declares one.
     _shared_expert_attr: str = "shared_experts"
@@ -275,6 +279,10 @@ class EPMoELayerBase(
                 out += [(f"{prefix}.{n}", p) for n, p in mod.named_parameters()]
         return out
 
+    def _shared_overlap_enabled(self) -> bool:
+        """Resolve ``HALO_EP_SHARED_OVERLAP`` with per-family default (explicit env var always wins)."""
+        return env_flag("HALO_EP_SHARED_OVERLAP", self._SHARED_OVERLAP_DEFAULT)
+
     def _dispatch_compute_combine_shared(
         self,
         flat: torch.Tensor,
@@ -289,13 +297,14 @@ class EPMoELayerBase(
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
-        if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
+        if self._shared_overlap_enabled() and flat.is_cuda:
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _shared_overlap_streams:
                 _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
             side = _shared_overlap_streams[idx]
             current = torch.cuda.current_stream()
             side.wait_stream(current)
+            flat.record_stream(side)
             with torch.cuda.stream(side):
                 shared = shared_fn()
             routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
