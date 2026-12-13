@@ -4,6 +4,7 @@ buffer and the open, send and close of an update, over the engine steps a subcla
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import torch
 
@@ -95,21 +96,77 @@ class UpdateStream(ABC):
         if self._snapshot_event is not None:
             self._snapshot_event.synchronize()
 
+    def _can_pipeline_chunks(self) -> bool:
+        """Whether chunks 1..N may transmit on a dedicated background worker while the caller gathers the next chunk."""
+        return False
+
+    def _broadcast_pipelined_chunk(
+        self, chunk: list[tuple[str, torch.Tensor]], source_ready: torch.cuda.Event | None
+    ) -> None:
+        """Broadcast one pipelined non-final chunk on the worker thread using its immutable ``source_ready`` event."""
+        self._broadcast_chunk(chunk, False)
+
+    def _drain_pending_transmit(self, *, suppress_error: bool = False) -> None:
+        """Wait for any in-flight background chunk transmission and surface its error unless suppressed."""
+        pending = self._pending_transmit
+        self._pending_transmit = None
+        if pending is None:
+            return
+        try:
+            pending.result()
+        except BaseException:
+            if not suppress_error:
+                raise
+        else:
+            self._chunks_sent += 1
+
+    def _shutdown_pipeline_executor(self) -> None:
+        self._drain_pending_transmit(suppress_error=True)
+        executor = self._pipeline_executor
+        self._pipeline_executor = None
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+    def _submit_pipelined_chunk(
+        self, chunk: list[tuple[str, torch.Tensor]], source_ready: torch.cuda.Event | None
+    ) -> None:
+        """Drain the previous in-flight chunk and enqueue ``chunk`` on the single-worker sender thread."""
+        self._drain_pending_transmit()
+        if self._pipeline_executor is None:
+            self._pipeline_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="halo-weight-sync")
+
+        def _worker() -> None:
+            try:
+                self._broadcast_pipelined_chunk(chunk, source_ready)
+            except BaseException:
+                if self._chunks_sent:
+                    self._mark_unusable()
+                raise
+
+        self._pending_transmit = self._pipeline_executor.submit(_worker)
+
     def flush_chunk(self) -> None:
         """Send what is buffered as one chunk into the open update; an incomplete co-load group stays buffered."""
         chunk, held = split_co_loaded(self._param_buffer, self._co_load_groups)
         if not chunk:
             return
-        # Completed before the quiesce, so a sticky CUDA error here leaves the engine serving.
-        self.complete_snapshots()
-        self._open_update()
-        self._transmit_chunk(chunk)
-        # Dropped only once on the wire, as a replayable failed chunk is re-sent by the reconnect path.
+        if self._chunks_sent > 0 and self._can_pipeline_chunks():
+            # Detach an immutable per-chunk event so subsequent buffer_param calls never race with the worker thread.
+            chunk_event = self._snapshot_event
+            self._snapshot_event = None
+            self._submit_pipelined_chunk(chunk, chunk_event)
+        else:
+            # Completed before the quiesce, so a sticky CUDA error here leaves the engine serving.
+            self.complete_snapshots()
+            self._open_update()
+            self._transmit_chunk(chunk)
+        # Dropped only once on the wire (or held by the worker), as a replayable failed chunk 0 is re-sent by reconnect.
         self._param_buffer = held
         self._buffered_bytes = sum(snapshot.nbytes for _, snapshot in held)
 
     def finish_weight_update(self) -> None:
         """Send the tail chunk, close the update and resume the engine(s); no-op if nothing was buffered."""
+        self._drain_pending_transmit()
         if not self._param_buffer and not self._update_open:
             return
         # A group still incomplete at the tail never completes, and the engine drops a lone half silently.
@@ -134,6 +191,9 @@ class UpdateStream(ABC):
         # Non-zero means the engine is partly rewritten.
         self._chunks_sent = 0
         self._snapshot_event: torch.cuda.Event | None = None
+        self._pending_transmit: Future | None = None
+        if not hasattr(self, "_pipeline_executor"):
+            self._pipeline_executor: ThreadPoolExecutor | None = None
 
     def _open_update(self) -> None:
         if self._update_open:

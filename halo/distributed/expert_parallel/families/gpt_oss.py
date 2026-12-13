@@ -143,11 +143,19 @@ class EPGptOssMoELayer(EPMoELayerBase):
         sorted_expert_ids: torch.Tensor,
         output_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias."""
+        """Three grouped GEMM calls (gate, up, down) with de-interleaved weights; fuses gate/up expert biases directly
+        into ``GluCombine.gptoss`` on CUDA to eliminate two full HBM passes per layer."""
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
-        gate = self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids)
-        up = self._grouped_proj_with_bias(sorted_tokens, up_attr, offs, output_dtype, sorted_expert_ids)
-        gated = self._gptoss_glu(gate, up)
+        gate_bias = getattr(self, f"{gate_attr}_bias", None)
+        up_bias = getattr(self, f"{up_attr}_bias", None)
+        if gate_bias is not None and up_bias is not None and sorted_tokens.is_cuda and fused_glu_enabled():
+            gate = self._expert_proj(sorted_tokens, gate_attr, offs, output_dtype)
+            up = self._expert_proj(sorted_tokens, up_attr, offs, output_dtype)
+            gated = self._gptoss_glu.with_expert_bias(gate, up, gate_bias, up_bias, sorted_expert_ids)
+        else:
+            gate = self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids)
+            up = self._grouped_proj_with_bias(sorted_tokens, up_attr, offs, output_dtype, sorted_expert_ids)
+            gated = self._gptoss_glu(gate, up)
         return self._grouped_proj_with_bias(gated.to(output_dtype), "down_proj", offs, output_dtype, sorted_expert_ids)
 
     def _grouped_proj_with_bias(

@@ -17,6 +17,8 @@ from halo.runtime.ranks import has_process_group, is_multi_rank_run
 _NCCL_UNSUPPORTED_DTYPES = (torch.int16, torch.uint16)
 # Per-round bytes :func:`gather_on_rank0` holds on each rank's collective device; a larger gather takes more rounds.
 _GATHER_WINDOW_BYTES = 64 * 1024 * 1024
+# Window for zero-alloc EP=2 CUDA peer broadcast (256 MiB: 1 call for down_proj, 2 for pre-interleaved gate_up_proj).
+_CUDA_BROADCAST_WINDOW_BYTES = 256 * 1024 * 1024
 
 _Combined = TypeVar("_Combined")
 
@@ -219,6 +221,41 @@ def _gather_span(
         dist.reduce(window, dst=dst, group=group)
 
 
+def _gather_ep2_peer_broadcast(
+    sends: torch.Tensor,
+    position: int,
+    dst: int,
+    dst_pos: int,
+    group: dist.ProcessGroup | None,
+    wire: torch.Tensor | None,
+    *,
+    window_bytes: int = _CUDA_BROADCAST_WINDOW_BYTES,
+) -> None:
+    """COLLECTIVE (rank-uniform for ``world_size == 2``): ``dst`` copies its own span locally and receives the single
+    peer's span directly via ``dist.broadcast`` with zero ``zero_()`` writes and zero scratch allocations in normal
+    execution. When ``wire`` is ``None`` on ``dst`` (OOM recovery with ``receive=False``), allocates a bounded window
+    scratch so both ranks still enter identical collectives."""
+    chunk_bytes = sends.numel()
+    dst_begin = dst_pos * chunk_bytes
+    peer_pos = 1 - dst_pos
+    peer_begin = peer_pos * chunk_bytes
+    peer_global = peer_pos if group is None else dist.get_global_rank(group, peer_pos)
+    if wire is not None:
+        wire[dst_begin : dst_begin + chunk_bytes].copy_(sends)
+    scratch: torch.Tensor | None = None
+    for start in range(0, chunk_bytes, window_bytes):
+        stop = min(start + window_bytes, chunk_bytes)
+        if position == peer_pos:
+            buf = sends[start:stop]
+        elif wire is not None:
+            buf = wire[peer_begin + start : peer_begin + stop]
+        else:
+            if scratch is None:
+                scratch = torch.empty(min(chunk_bytes, window_bytes), dtype=torch.uint8, device=sends.device)
+            buf = scratch[: stop - start]
+        dist.broadcast(buf, src=peer_global, group=group)
+
+
 def gather_cat_to_rank(
     tensor: torch.Tensor, group: dist.ProcessGroup | None, world_size: int, *, dst: int, receive: bool = True
 ) -> torch.Tensor | None:
@@ -226,8 +263,8 @@ def gather_cat_to_rank(
     along dim 0 in group-rank order, on ``dst`` only (None elsewhere, and on ``dst`` without ``receive``). Like
     :func:`gather_on_rank0` it SUM-reduces windows of the bytes over the communicator's existing ring, each rank
     contributing zeros outside its own span, so the result is bit exact and no rank but ``dst`` holds more than a window.
-    When ``HALO_FAST_WEIGHT_SYNC`` is enabled, ``dst`` copies its own span locally and the ring only reduces peers'
-    spans (cutting EP=2 reduce traffic in half).
+    When ``HALO_FAST_WEIGHT_SYNC`` is enabled, ``dst`` copies its own span locally and the ring only moves peers' spans
+    (using zero-alloc ``dist.broadcast`` on CUDA EP=2, and peer-only ``dist.reduce`` elsewhere).
     ``dst`` allocates its result before the collective, so a raise out of it means it never entered and a caller can
     free memory and call again with ``receive=False`` in step with its peers, which discards the result."""
     if world_size <= 1:
@@ -239,21 +276,29 @@ def gather_cat_to_rank(
     total = chunk_bytes * world_size
     begin, end = position * chunk_bytes, (position + 1) * chunk_bytes
     result = None
+    wire: torch.Tensor | None = None
     if receive and dist.get_rank() == dst:
         result = torch.empty(
             (tensor.shape[0] * world_size, *tensor.shape[1:]), dtype=tensor.dtype, device=tensor.device
         )
         wire = result.view(-1).view(torch.uint8)
-    else:
-        scratch = torch.empty(min(total, _GATHER_WINDOW_BYTES), dtype=torch.uint8, device=tensor.device)
+
+    if fast_weight_sync_enabled() and world_size == 2 and tensor.is_cuda:
+        dst_pos = dst if group is None else dist.get_group_rank(group, dst)
+        _gather_ep2_peer_broadcast(sends, position, dst, dst_pos, group, wire)
+        return result
+
+    scratch = (
+        None if result is not None else torch.empty(min(total, _GATHER_WINDOW_BYTES), dtype=torch.uint8, device=tensor.device)
+    )
 
     def window_of(start: int, stop: int) -> torch.Tensor:
-        return wire[start:stop] if result is not None else scratch[: stop - start]
+        return wire[start:stop] if wire is not None else scratch[: stop - start]
 
     if fast_weight_sync_enabled():
         dst_pos = dst if group is None else dist.get_group_rank(group, dst)
         dst_begin, dst_end = dst_pos * chunk_bytes, (dst_pos + 1) * chunk_bytes
-        if result is not None:
+        if wire is not None:
             wire[dst_begin:dst_end].copy_(sends)
         if dst_begin > 0:
             _gather_span(sends, begin, end, 0, dst_begin, dst=dst, group=group, window_of=window_of)

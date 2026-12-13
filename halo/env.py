@@ -124,9 +124,20 @@ def weight_sync_gather_ahead() -> int:
 
 
 def fast_weight_sync_enabled() -> bool:
-    """Fast weight-sync path (coalesced FSDP2 unsharding with prefetch, peer-only EP ring reduce, owned zero-copy
-    snapshots, single-tensor zero-copy staging, and 2-slot CUDA staging ring); ``0`` keeps the baseline path."""
+    """Fast weight-sync path (coalesced FSDP2 unsharding with prefetch, peer-only EP gather, pre-gather Triton
+    interleave, owned zero-copy snapshots, VRAM-aware multi-buffer chunking, THM-G3 variable k-slot circular staging
+    ring, and depth-1 async chunk pipelining); ``0`` keeps the baseline path."""
     return env_flag("HALO_FAST_WEIGHT_SYNC", True)
+
+
+def weight_sync_ring_slots() -> int:
+    """Target live slot multiplicity ``k`` in the THM-G3 variable-size circular staging ring (``>= 2``, default 3)."""
+    return max(2, env_positive_int("HALO_WEIGHT_SYNC_RING_SLOTS", 3))
+
+
+def weight_sync_async_pipeline_enabled() -> bool:
+    """Overlap chunks 1..N vLLM NCCL broadcast + unpack with the next chunk's trainer EP/FSDP2 gather."""
+    return fast_weight_sync_enabled() and env_flag("HALO_WEIGHT_SYNC_ASYNC_PIPELINE", True)
 
 
 def watchdog_bounded_seconds() -> float:

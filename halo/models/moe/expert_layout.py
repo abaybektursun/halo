@@ -9,6 +9,8 @@ from dataclasses import dataclass
 
 import torch
 
+from halo.kernels.interleave_gate_up import fused_interleave_gate_up
+
 # Fused 3-D expert tensor names (dim 0 = expert) as an HF checkpoint spells them, longest first so a suffix
 # matcher never reads a ``_bias`` name as its weight. ``up_proj`` is a gateless expert's bank.
 HF_FUSED_EXPERT_KEYS: tuple[str, ...] = ("gate_up_proj_bias", "down_proj_bias", "gate_up_proj", "down_proj", "up_proj")
@@ -76,9 +78,11 @@ class ExpertLayout:
             )
 
 
-def interleave_gate_up(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+def interleave_gate_up(
+    gate: torch.Tensor, up: torch.Tensor, *, out: torch.Tensor | None = None
+) -> torch.Tensor:
     """``[g0, u0, g1, u1, ...]`` along the last axis, for weights ``[E, H, M]`` and biases ``[E, M]`` alike."""
-    return torch.stack((gate, up), dim=-1).flatten(-2)
+    return fused_interleave_gate_up(gate, up, out=out)
 
 
 def split_interleaved_gate_up(interleaved: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

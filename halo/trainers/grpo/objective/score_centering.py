@@ -8,6 +8,10 @@ from dataclasses import dataclass, fields
 import torch
 
 from halo.configs.grpo import ScoreCenteringWeights
+from halo.kernels.grpo_score_centering import (
+    fused_grpo_score_centering_enabled,
+    fused_grpo_score_centering_tis,
+)
 
 TOPK_IDS_KEY = "rollout_topk_ids"
 """Batch key of the sampler's candidate ids: int32 ``[rows, completion_width, K]``, unused slots -1."""
@@ -91,6 +95,24 @@ def centered_logps(
     sampler log-prob is not finite, returns ``lp_y``: its plain score, with no weight. The tail masses are floored at
     ``eps``, so the cancellation is exact for a full head and approximate for a true tail that differs from the
     trainer's rescaled one."""
+    if weights == "tis" and fused_grpo_score_centering_enabled() and lp_y.is_cuda:
+        centered, correction, mass_p, mass_q, rho, weight = fused_grpo_score_centering_tis(
+            lp_y,
+            lp_head,
+            q_y,
+            q_head,
+            head_mask,
+            active,
+            tis_clip=tis_clip,
+            eps=eps,
+        )
+        return centered, ScoreCenteringMetrics(
+            correction=correction,
+            head_mass=mass_p,
+            sampler_head_mass=mass_q,
+            tail_ratio=rho,
+            weight=weight,
+        )
     usable = active & torch.isfinite(q_y)
     slot = head_mask & usable.unsqueeze(-1) & torch.isfinite(lp_head.detach())
     with torch.no_grad():

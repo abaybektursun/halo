@@ -10,7 +10,7 @@ from typing import NoReturn
 import requests
 import torch
 
-from halo.env import parse_flag
+from halo.env import parse_flag, weight_sync_async_pipeline_enabled
 from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS, MUSE_SPARK
 from halo.weight_sync.chunking import describe_chunk
 from halo.weight_sync.clients.base import (
@@ -28,6 +28,7 @@ from halo.weight_sync.clients.base import (
     unservable_bailing_model_types,
 )
 from halo.weight_sync.clients.server_calls import AsyncCall, announced_wait
+from halo.weight_sync.g3_schedule import recommended_vllm_chunk_bytes
 from halo.weight_sync.staging import PackedChunkStager, StagedChunk
 from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S
 from halo.weight_sync.transport.packed_broadcast import PACKED_BUFFER_BYTES, PACKED_NUM_BUFFERS, broadcast_packed
@@ -371,6 +372,17 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             "/update_weights",
             timeout=CHUNK_SYNC_TIMEOUT_S,
             json={"update_info": {"names": names, "dtype_names": dtype_names, "shapes": shapes}},
+        )
+
+    def _chunk_budget(self) -> int:
+        return recommended_vllm_chunk_bytes(self._sync_device, super()._chunk_budget())
+
+    def _can_pipeline_chunks(self) -> bool:
+        return (
+            weight_sync_async_pipeline_enabled()
+            and self._owns_stager
+            and self._sync_device is not None
+            and self._sync_device.type == "cuda"
         )
 
     def send_staged(self, staged: StagedChunk) -> None:

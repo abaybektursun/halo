@@ -649,6 +649,10 @@ class WeightSyncClientBase(UpdateStream, ABC):
         self._group_instance = None
         self._reset_transport_state()
 
+    def _chunk_budget(self) -> int:
+        """Byte budget of one streamed chunk for this client."""
+        return WEIGHT_SYNC_CHUNK_BYTES
+
     def update_named_param(self, name: str, weights: torch.Tensor, *, owned: bool = False):
         """Buffer a snapshot of one gathered param, sending the pending chunk first when it would overflow; ``owned``
         marks a tensor made for this push, which needs no copy."""
@@ -657,7 +661,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
             weights,
             device=self.sync_device,
             buffered_bytes=self._buffered_bytes,
-            budget=WEIGHT_SYNC_CHUNK_BYTES,
+            budget=self._chunk_budget(),
             flush=self.flush_chunk,
             owned=owned,
         )
@@ -666,6 +670,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
     def abort_weight_update(self):
         """Close an update the sync opened but cannot finish and drop the buffer; never raises. Once a chunk went
         out there is no state to return to, so the engine stays paused (:meth:`_mark_unusable`)."""
+        self._drain_pending_transmit(suppress_error=True)
         self.drain_param_buffer()
         self.release_chunk_staging()
         if not self._update_open:
@@ -684,6 +689,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
         """Close an interrupted update, lift the pause and release the transport; ``at_exit`` is the exit hook's
         call. An engine an abort left unservable keeps its pause."""
         self.abort_weight_update()
+        self._shutdown_pipeline_executor()
         if self._paused:
             self._lift_pause(HTTP_PROBE_TIMEOUT_S, context="at close_communicator")
         if self._transport is not None:
@@ -697,6 +703,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
         """Drop the communicator of a server known to have restarted, with no request to the server and no handshake
         with the old peer, which is gone. The new server holds no pause, update or group of this client's. Open updates
         are not closed, so the client must be discarded afterwards."""
+        self._shutdown_pipeline_executor()
         self._paused = False
         if self._transport is not None:
             self._release_transport(at_exit=False, peer_gone=True)
@@ -839,6 +846,22 @@ class WeightSyncClientBase(UpdateStream, ABC):
         declared = self.declare_chunk(chunk, final)
         try:
             self.send_chunk(chunk)
+            declared.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
+        except Exception as e:
+            self._fail_chunk(e, declared)
+
+    def _broadcast_pipelined_chunk(
+        self, chunk: list[tuple[str, torch.Tensor]], source_ready: torch.cuda.Event | None
+    ) -> None:
+        """Declare and broadcast one pipelined chunk on the worker thread, binding ``_sync_device`` and synchronizing
+        staging through the chunk's immutable ``source_ready`` event."""
+        device = self._sync_device
+        if device is not None and device.type == "cuda":
+            torch.cuda.set_device(device)
+        self.prepare_chunk_send(chunk)
+        declared = self.declare_chunk(chunk, False)
+        try:
+            self.send_staged(self._stager.stage(chunk, source_ready=source_ready))
             declared.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
         except Exception as e:
             self._fail_chunk(e, declared)

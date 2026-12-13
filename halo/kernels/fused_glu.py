@@ -205,6 +205,108 @@ def _glu_bwd_kernel(
         tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
 
 
+@triton.jit(do_not_specialize=["n_rows"])
+def _glu_bias_fwd_kernel(
+    gate_ptr,
+    up_ptr,
+    gate_bias_ptr,
+    up_bias_ptr,
+    eids_ptr,
+    out_ptr,
+    n_rows,
+    width,
+    stride_gate,
+    stride_up,
+    alpha,
+    limit,
+    ACTIVATION: tl.constexpr,
+    CLAMP_ACTIVATED: tl.constexpr,
+    UP_PLUS_ONE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    col_mask = cols < width
+    for r in tl.static_range(ROWS):
+        row = row0 + r
+        if row < n_rows:
+            eid = tl.load(eids_ptr + row).to(tl.int64)
+            gb = tl.load(gate_bias_ptr + eid * width + cols, mask=col_mask, other=0.0).to(tl.float32)
+            ub = tl.load(up_bias_ptr + eid * width + cols, mask=col_mask, other=0.0).to(tl.float32)
+            gate = tl.load(gate_ptr + row * stride_gate + cols, mask=col_mask, other=0.0).to(tl.float32) + gb
+            up = tl.load(up_ptr + row * stride_up + cols, mask=col_mask, other=0.0).to(tl.float32) + ub
+            if ACTIVATION == 0:
+                out = gate * tl.sigmoid(gate) * up
+            elif ACTIVATION == 1:
+                activated, _ = _gelu_tanh_terms(gate)
+                out = activated * up
+            else:
+                activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+                out = activated * up_g
+            tl.store(out_ptr + row * width + cols, out, mask=col_mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _glu_bias_bwd_kernel(
+    gate_ptr,
+    up_ptr,
+    gate_bias_ptr,
+    up_bias_ptr,
+    eids_ptr,
+    dout_ptr,
+    dgate_ptr,
+    dup_ptr,
+    n_rows,
+    width,
+    stride_gate,
+    stride_up,
+    stride_dgate,
+    stride_dup,
+    alpha,
+    limit,
+    ACTIVATION: tl.constexpr,
+    CLAMP_ACTIVATED: tl.constexpr,
+    UP_PLUS_ONE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    col_mask = cols < width
+    for r in tl.static_range(ROWS):
+        row = row0 + r
+        if row < n_rows:
+            eid = tl.load(eids_ptr + row).to(tl.int64)
+            gb = tl.load(gate_bias_ptr + eid * width + cols, mask=col_mask, other=0.0).to(tl.float32)
+            ub = tl.load(up_bias_ptr + eid * width + cols, mask=col_mask, other=0.0).to(tl.float32)
+            gate = tl.load(gate_ptr + row * stride_gate + cols, mask=col_mask, other=0.0).to(tl.float32) + gb
+            up = tl.load(up_ptr + row * stride_up + cols, mask=col_mask, other=0.0).to(tl.float32) + ub
+            dout = tl.load(dout_ptr + row * width + cols, mask=col_mask, other=0.0).to(tl.float32)
+            if ACTIVATION == 0:
+                sigmoid = tl.sigmoid(gate)
+                activated = gate * sigmoid
+                dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
+                dup = dout * activated
+            elif ACTIVATION == 1:
+                activated, tanh_inner = _gelu_tanh_terms(gate)
+                inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
+                activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
+                dgate = dout * up * activation_grad
+                dup = dout * activated
+            else:
+                activated, up_g, gate_a, s, glu = _clamped_glu_terms(
+                    gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE
+                )
+                dglu = s + gate_a * alpha * s * (1.0 - s)
+                up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
+                gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
+                dgate = dout * up_g * dglu * gate_in
+                dup = dout * activated * up_in
+            tl.store(dgate_ptr + row * stride_dgate + cols, dgate, mask=col_mask)
+            tl.store(dup_ptr + row * stride_dup + cols, dup, mask=col_mask)
+
+
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
     if t.stride(-1) != 1:
         t = t.contiguous()
@@ -299,6 +401,98 @@ class _FusedPackedGLU(torch.autograd.Function):
         return grad.view(ctx.shape), None
 
 
+class _FusedGLUWithExpertBias(torch.autograd.Function):
+    """Fuses per-expert ``gate_bias[eids]`` and ``up_bias[eids]`` into the GLU forward and backward kernels, sharing
+    one atomic-free ``onehot @ grad`` GEMM reduction across both biases in backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        gate_bias: torch.Tensor,
+        up_bias: torch.Tensor,
+        eids: torch.Tensor,
+        combine: GluCombine,
+    ) -> torch.Tensor:
+        shape = gate.shape
+        gate2d, up2d = _as_rows(gate), _as_rows(up)
+        gb = gate_bias.contiguous()
+        ub = up_bias.contiguous()
+        eids1d = eids.reshape(-1).contiguous()
+        n_rows, width = gate2d.shape
+        out = torch.empty((n_rows, width), device=gate2d.device, dtype=gate2d.dtype)
+        if n_rows > 0 and width > 0:
+            grid, tile = _glu_launch(n_rows, width)
+            _glu_bias_fwd_kernel[grid](
+                gate2d,
+                up2d,
+                gb,
+                ub,
+                eids1d,
+                out,
+                n_rows,
+                width,
+                gate2d.stride(0),
+                up2d.stride(0),
+                **_kernel_args(combine),
+                **tile,
+            )
+        ctx.save_for_backward(gate2d, up2d, gb, ub, eids1d)
+        ctx.combine, ctx.shape = combine, shape
+        ctx.num_experts = gb.shape[0]
+        return out.view(shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        gate, up, gb, ub, eids1d = ctx.saved_tensors
+        n_rows, width = gate.shape
+        dgate = torch.empty_like(gate, memory_format=torch.contiguous_format)
+        dup = torch.empty_like(up, memory_format=torch.contiguous_format)
+        if n_rows > 0 and width > 0:
+            grid, tile = _glu_launch(n_rows, width)
+            _glu_bias_bwd_kernel[grid](
+                gate,
+                up,
+                gb,
+                ub,
+                eids1d,
+                grad_out.contiguous().view(n_rows, width),
+                dgate,
+                dup,
+                n_rows,
+                width,
+                gate.stride(0),
+                up.stride(0),
+                dgate.stride(0),
+                dup.stride(0),
+                **_kernel_args(ctx.combine),
+                **tile,
+            )
+        need_gb, need_ub = ctx.needs_input_grad[2], ctx.needs_input_grad[3]
+        d_gb = d_ub = None
+        if need_gb or need_ub:
+            if n_rows == 0:
+                if need_gb:
+                    d_gb = torch.zeros_like(gb)
+                if need_ub:
+                    d_ub = torch.zeros_like(ub)
+            else:
+                onehot = (torch.arange(ctx.num_experts, device=eids1d.device).unsqueeze(1) == eids1d).to(dgate.dtype)
+                if need_gb:
+                    d_gb = (onehot @ dgate).to(gb.dtype)
+                if need_ub:
+                    d_ub = (onehot @ dup).to(ub.dtype)
+        return (
+            dgate.view(ctx.shape) if ctx.needs_input_grad[0] else None,
+            dup.view(ctx.shape) if ctx.needs_input_grad[1] else None,
+            d_gb,
+            d_ub,
+            None,
+            None,
+        )
+
+
 def fused_glu_enabled() -> bool:
     return _FUSED_GLU_ENABLED
 
@@ -348,6 +542,19 @@ class GluCombine:
         if gate_up.is_cuda and fused_glu_enabled():
             return _FusedPackedGLU.apply(gate_up, self)
         return self._eager(*gate_up.chunk(2, dim=-1))
+
+    def with_expert_bias(
+        self,
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        gate_bias: torch.Tensor,
+        up_bias: torch.Tensor,
+        eids: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute ``combine(gate + gate_bias[eids], up + up_bias[eids])`` fused in one kernel on CUDA."""
+        if gate.is_cuda and fused_glu_enabled() and not torch.compiler.is_compiling():
+            return _FusedGLUWithExpertBias.apply(gate, up, gate_bias, up_bias, eids, self)
+        return self._eager(gate + gate_bias.index_select(0, eids), up + up_bias.index_select(0, eids))
 
     def _eager(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         if self.activation == _SILU:

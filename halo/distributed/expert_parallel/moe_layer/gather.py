@@ -12,8 +12,14 @@ from typing import ClassVar
 import torch
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.env import fast_weight_sync_enabled
 from halo.models.introspection.param_roles import persistent_buffers
-from halo.models.moe.expert_layout import ExpertLayout, to_hub_expert_tensors
+from halo.models.moe.expert_layout import (
+    ExpertLayout,
+    ExpertLayoutKind,
+    interleave_gate_up,
+    to_hub_expert_tensors,
+)
 from halo.models.moe.expert_lora_spec import expert_lora_delta
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.collectives import all_gather_cat, gather_cat_to_rank, group_holds_rank
@@ -158,6 +164,25 @@ class EPGatherMixin:
                     lora_b = materialize_dtensor(getattr(self, f"{attr}_lora_B").data)
                     delta = expert_lora_delta(lora_a, lora_b, self.expert_lora_scaling)
                     local[attr] = (local[attr].float() + delta).to(local[attr].dtype)
+            # Pre-gather local interleave for INTERLEAVED_GLU (GPT-OSS) when expert_tp_size == 1:
+            # cat_dim0(interleave(g_r, u_r)) == interleave(cat_dim0(g_r), cat_dim0(u_r)) bit-for-bit,
+            # parallelizing interleave across EP ranks, halving gate/up collectives, and eliminating
+            # post-gather allocation/copy on the forwarding rank.
+            if (
+                fast_weight_sync_enabled()
+                and layout.kind is ExpertLayoutKind.INTERLEAVED_GLU
+                and self.expert_tp_size == 1
+            ):
+                if "gate_proj_gmm" in local and "up_proj_gmm" in local:
+                    gate_t = local.pop("gate_proj_gmm")
+                    up_t = local.pop("up_proj_gmm")
+                    local["gate_up_proj"] = interleave_gate_up(gate_t, up_t)
+                    del gate_t, up_t
+                if "gate_proj_gmm_bias" in local and "up_proj_gmm_bias" in local:
+                    gate_b = local.pop("gate_proj_gmm_bias")
+                    up_b = local.pop("up_proj_gmm_bias")
+                    local["gate_up_proj_bias"] = interleave_gate_up(gate_b, up_b)
+                    del gate_b, up_b
             gathered = self.gather_expert_tensors(local, retain=retain, dst=dst)
             del local
             ready = None

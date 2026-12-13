@@ -8,6 +8,8 @@ import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from halo.kernels.selective_logprobs import can_use_triton_selective_logprobs, fused_selective_logprobs
+
 # fp32 elements per chunk of a [tokens, V] plane, as a fixed row count would scale the held state with the vocabulary.
 # 128M elements = 512 MB fp32, i.e. 4096 rows at V=32k.
 LOGIT_CHUNK_ELEMENTS = 128 * 1024 * 1024
@@ -81,6 +83,8 @@ def selective_logprobs(
         )
     if row_mask is not None and row_mask.shape != index.shape:
         raise ValueError(f"row_mask {tuple(row_mask.shape)} must match index {tuple(index.shape)}.")
+    if can_use_triton_selective_logprobs(logits, index, row_mask):
+        return fused_selective_logprobs(logits, index, row_mask)
     logps = map_token_chunks(_logprob_chunk, logits, index)
     return logps if row_mask is None else logps.masked_fill(row_mask == 0, 0.0)
 
