@@ -10,6 +10,10 @@ from peft.utils.constants import INCLUDE_LINEAR_LAYERS_SHORTHAND
 from torch.autograd.function import once_differentiable
 
 from halo.kernels.fp32_matmul import GEMM_ALIGNMENT, bmm_fp32, wide_dtype
+from halo.kernels.glm5_dsa_indexer_scores import (
+    can_use_triton_glm5_dsa_indexer_scores,
+    fused_glm5_dsa_indexer_scores,
+)
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.config_access import text_config
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -97,11 +101,17 @@ def tree_key_selection(indexer, hidden_states: torch.Tensor, q_resid: torch.Tens
     rows = []
     for start, stop, low, high in _query_chunk_pools(links, pool, tokens, chunk):
         queries = torch.arange(start, stop, device=hidden_states.device)
-        scores = torch.matmul(query[start:stop].float(), pool_keys[low:high].float().T)
-        scores = scores.mul_(indexer.softmax_scale).relu_()
-        scores = torch.matmul(weights[start:stop].unsqueeze(-2), scores).squeeze(-2)
         visible = (ends[low:high] <= queries[:, None]) & (queries[:, None] < end_bound[low:high])
-        scores = scores.masked_fill(~visible, torch.finfo(scores.dtype).min)
+        q_chunk = query[start:stop]
+        pk_chunk = pool_keys[low:high]
+        w_chunk = weights[start:stop]
+        if can_use_triton_glm5_dsa_indexer_scores(q_chunk, pk_chunk, w_chunk, visible):
+            scores = fused_glm5_dsa_indexer_scores(q_chunk, pk_chunk, w_chunk, visible, float(indexer.softmax_scale))
+        else:
+            scores = torch.matmul(q_chunk.float(), pk_chunk.float().T)
+            scores = scores.mul_(indexer.softmax_scale).relu_()
+            scores = torch.matmul(w_chunk.unsqueeze(-2), scores).squeeze(-2)
+            scores = scores.masked_fill(~visible, torch.finfo(scores.dtype).min)
         picked = scores.sort(dim=-1, descending=True, stable=True).indices[:, : min(select, high - low)]
         keys = members[low:high][picked].masked_fill(~visible.gather(-1, picked)[..., None], -1).flatten(-2)
         if tail:

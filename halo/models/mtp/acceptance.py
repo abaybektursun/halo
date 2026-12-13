@@ -9,6 +9,10 @@ from typing import NamedTuple
 import torch
 
 from halo.kernels.logprobs import at_least_fp32
+from halo.kernels.mtp_draft_acceptance import (
+    can_use_triton_mtp_draft_acceptance,
+    fused_mtp_draft_acceptance,
+)
 
 # The world fractions a gate reads, as ``_record_loss_metrics`` names them and an eval log prefixes them.
 MTP_ACCEPTANCE_TV = "mtp_acceptance_tv"
@@ -43,10 +47,20 @@ def score_drafts(
     for trunk, draft, target in zip(
         trunk_rows.split(chunk_rows), draft_rows.split(chunk_rows), targets.split(chunk_rows), strict=True
     ):
-        p = torch.softmax(at_least_fp32(project(trunk)), dim=-1)
-        q = torch.softmax(at_least_fp32(project(draft)), dim=-1)
-        drafted = q.argmax(dim=-1, keepdim=True)
-        overlap = overlap + torch.minimum(p, q).sum()
-        greedy = greedy + p.gather(-1, drafted).sum()
-        top1 = top1 + (drafted.squeeze(-1) == target).sum()
+        logits_target = project(trunk)
+        logits_draft = project(draft)
+        if can_use_triton_mtp_draft_acceptance(logits_target, logits_draft, target):
+            accepted_prob, top1_target_prob, top1_exact = fused_mtp_draft_acceptance(
+                logits_target, logits_draft, target
+            )
+            overlap = overlap + accepted_prob.sum()
+            greedy = greedy + top1_target_prob.sum()
+            top1 = top1 + top1_exact.sum()
+        else:
+            p = torch.softmax(at_least_fp32(logits_target), dim=-1)
+            q = torch.softmax(at_least_fp32(logits_draft), dim=-1)
+            drafted = q.argmax(dim=-1, keepdim=True)
+            overlap = overlap + torch.minimum(p, q).sum()
+            greedy = greedy + p.gather(-1, drafted).sum()
+            top1 = top1 + (drafted.squeeze(-1) == target).sum()
     return MtpAcceptance(overlap, greedy, top1, targets.new_tensor(targets.numel()))

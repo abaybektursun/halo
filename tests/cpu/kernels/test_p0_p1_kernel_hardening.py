@@ -44,12 +44,14 @@ from halo.kernels import (
     fused_glu,
     fused_profile,
     fused_rope_qk_norm,
+    glm5_dsa_indexer_scores,
     grpo_score_centering,
     inkling2_gated_out_proj,
     inkling2_l2clip_norms,
     inkling2_moe_fused_swiglu,
     inkling2_topk_router,
     message_gate,
+    mtp_draft_acceptance,
     muse_spark_residual_gate,
     nemotron_h_gated_rmsnorm,
     qsa_block_scores_select,
@@ -429,6 +431,8 @@ def test_f11_f20_runtime_all_promoted_toggle_disables_all_20_kernels(monkeypatch
         "HALO_FUSED_QWEN4_PLE_GATE_NORM": qwen4_ple_gate_norm.fused_qwen4_ple_gate_norm_enabled,
         "HALO_FUSED_NEMOTRON_H_GATED_RMSNORM": nemotron_h_gated_rmsnorm.fused_nemotron_h_gated_rmsnorm_enabled,
         "HALO_FUSED_EP_SOFTMAX_TOPK_ROUTER": ep_softmax_topk_router.fused_ep_softmax_topk_router_enabled,
+        "HALO_FUSED_GLM5_DSA_INDEXER_SCORES": glm5_dsa_indexer_scores.fused_glm5_dsa_indexer_scores_enabled,
+        "HALO_FUSED_MTP_DRAFT_ACCEPTANCE": mtp_draft_acceptance.fused_mtp_draft_acceptance_enabled,
     }
     assert set(enabled_fns) == set(fused_profile.DEFAULT_ON_FUSED_KERNEL_FLAGS)
 

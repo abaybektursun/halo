@@ -7,6 +7,10 @@ import torch
 import torch.nn.functional as F
 from transformers.models.glm5_next import modeling_glm5_next
 
+from halo.kernels.glm5_dsa_indexer_scores import (
+    can_use_triton_glm5_dsa_indexer_scores,
+    fused_glm5_dsa_indexer_scores,
+)
 from halo.models.attention import tree_sparse
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -31,7 +35,7 @@ def select_keys_in_query_chunks(
     weights = indexer.weights_proj(hidden_states.to(indexer.weights_proj.weight.dtype)).float() * indexer.n_heads**-0.5
 
     pools = pool_keys.shape[1]
-    pool_keys = pool_keys.transpose(-1, -2).float().unsqueeze(1)
+    pool_keys_t: torch.Tensor | None = None
     pool_end = pool_indices[..., -1].clamp(0, seq_len - 1)
     select_k = min(indexer.index_topk // indexer.index_kpool, pools)
     # One row a call: rows scored together broadcast the pool keys to a [rows, queries, head_dim, pools] copy,
@@ -44,12 +48,25 @@ def select_keys_in_query_chunks(
         row_keys = []
         for start in range(0, seq_len, chunk):
             queries = slice(start, start + chunk)
-            scores = torch.matmul(query[one, queries].float(), pool_keys[one]).mul_(indexer.softmax_scale).relu_()
-            scores = torch.matmul(weights[one, queries].unsqueeze(-2), scores).squeeze(-2)
+            query_len = min(start + chunk, seq_len) - start
             # A pool is selectable only if its final token is visible to the query.
-            visible = visible_tokens[one, queries].gather(-1, pool_end[one, None, :].expand(-1, scores.shape[1], -1))
+            visible = visible_tokens[one, queries].gather(-1, pool_end[one, None, :].expand(-1, query_len, -1))
             candidates = visible & pool_valid[one, None]
-            selected = scores.masked_fill(~candidates, torch.finfo(scores.dtype).min).topk(select_k, dim=-1).indices
+            q_chunk = query[row, queries]
+            w_chunk = weights[row, queries]
+            if can_use_triton_glm5_dsa_indexer_scores(q_chunk, pool_keys[row], w_chunk, candidates[0]):
+                masked_scores = fused_glm5_dsa_indexer_scores(
+                    q_chunk, pool_keys[row], w_chunk, candidates[0], float(indexer.softmax_scale)
+                ).unsqueeze(0)
+            else:
+                if pool_keys_t is None:
+                    pool_keys_t = pool_keys.transpose(-1, -2).float().unsqueeze(1)
+                scores = (
+                    torch.matmul(query[one, queries].float(), pool_keys_t[one]).mul_(indexer.softmax_scale).relu_()
+                )
+                scores = torch.matmul(weights[one, queries].unsqueeze(-2), scores).squeeze(-2)
+                masked_scores = scores.masked_fill(~candidates, torch.finfo(scores.dtype).min)
+            selected = masked_scores.topk(select_k, dim=-1).indices
             keys = pool_indices[row][selected].masked_fill(~candidates.gather(-1, selected)[..., None], -1)
             row_keys.append(keys.flatten(-2))
         rows.append(torch.cat(row_keys, dim=1))

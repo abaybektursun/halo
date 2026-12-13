@@ -8,7 +8,16 @@ from functools import partial
 from typing import Any
 
 import httpx
-from ddgs import DDGS
+
+try:
+    from ddgs import DDGS
+except ModuleNotFoundError as _ddgs_import_error:
+    if _ddgs_import_error.name not in ("ddgs",) and not (_ddgs_import_error.name or "").startswith("ddgs."):
+        raise
+    _ddgs_err: ModuleNotFoundError | None = _ddgs_import_error
+    DDGS = None  # type: ignore[assignment]
+else:
+    _ddgs_err = None
 
 from halo.env import env_flag, env_str
 
@@ -32,6 +41,10 @@ def _format_results(results: list[dict[str, Any]], max_results: int) -> str:
 
 
 def _search_duckduckgo(query: str, max_results: int) -> list[dict[str, Any]]:
+    if DDGS is None:
+        raise ImportError(
+            "DuckDuckGo web_search requires the optional 'ddgs' package; install 'ddgs' to use backend='duckduckgo'."
+        ) from _ddgs_err
     raw = DDGS().text(query, max_results=max_results)
     return [{"title": r.get("title", ""), "url": r.get("href", ""), "snippet": r.get("body", "")} for r in raw]
 

@@ -248,11 +248,27 @@ KERNEL_BENCH_SPECS: tuple[KernelBenchSpec, ...] = (
         "fwd+bwd",
         "M=2048, E=128, K=8 bf16",
     ),
+    KernelBenchSpec(
+        25,
+        "HALO_FUSED_GLM5_DSA_INDEXER_SCORES",
+        "halo.kernels.glm5_dsa_indexer_scores",
+        "GLM-5 DSA K-Pool Indexer Scores",
+        "fwd",
+        "Q=2048, P=1024, H=32, D=128 bf16",
+    ),
+    KernelBenchSpec(
+        26,
+        "HALO_FUSED_MTP_DRAFT_ACCEPTANCE",
+        "halo.kernels.mtp_draft_acceptance",
+        "MTP Draft Acceptance Metrics",
+        "fwd",
+        "M=1024, V=131072 bf16",
+    ),
 )
 
 
 def get_registered_kernel_flags() -> tuple[str, ...]:
-    """Return the exact ordered tuple of all 24 kernel flags covered by this benchmark registry."""
+    """Return the exact ordered tuple of all 26 kernel flags covered by this benchmark registry."""
     return tuple(spec.flag for spec in KERNEL_BENCH_SPECS)
 
 
@@ -264,7 +280,7 @@ def validate_registry_completeness() -> dict[str, Any]:
     extra = [f for f in reg_flags if f not in expected]
     if missing or extra or len(reg_flags) != len(expected):
         raise AssertionError(
-            f"24-kernel benchmark registry mismatch: missing={missing}, extra={extra}, "
+            f"{len(expected)}-kernel benchmark registry mismatch: missing={missing}, extra={extra}, "
             f"registered={len(reg_flags)}, expected={len(expected)}"
         )
     spec_modules = {s.env_var: s.module for s in FUSED_KERNEL_SPECS}
@@ -344,6 +360,8 @@ def _tensor_pair_metrics(cand: torch.Tensor, ref: torch.Tensor, *, sort_last_dim
         rf = rf.sort(dim=-1, descending=True).values
     max_abs = float((cf - rf).abs().max().item()) if cf.numel() else 0.0
     denom = float(torch.linalg.vector_norm(rf).item())
+    if not torch.isfinite(torch.tensor(denom)):
+        denom = float(torch.linalg.vector_norm(rf.double()).item())
     num = float(torch.linalg.vector_norm(cf - rf).item())
     rel_l2 = num / denom if denom > 1e-12 else num
     return max_abs, rel_l2
@@ -363,7 +381,7 @@ def _extract_primary_tensor(out: Any) -> torch.Tensor:
 
 
 def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Callable[[], Any], Callable[[], Any]]:
-    """Build matched ``(eager_fn, fused_fn)`` callables for one of the 24 default-on kernels."""
+    """Build matched ``(eager_fn, fused_fn)`` callables for one of the 26 default-on kernels."""
     torch.manual_seed(1000 + spec.index)
     torch.cuda.manual_seed_all(1000 + spec.index)
     flag = spec.flag
@@ -977,6 +995,46 @@ def _build_kernel_pair(spec: KernelBenchSpec, device: torch.device) -> tuple[Cal
 
         return eager, fused
 
+    if flag == "HALO_FUSED_GLM5_DSA_INDEXER_SCORES":
+        from halo.kernels.glm5_dsa_indexer_scores import (  # noqa: PLC0415
+            eager_glm5_dsa_indexer_scores,
+            fused_glm5_dsa_indexer_scores,
+        )
+
+        q = torch.randn((2048, 32, 128), device=device, dtype=torch.bfloat16)
+        pk = torch.randn((1024, 128), device=device, dtype=torch.bfloat16)
+        w = torch.randn((2048, 32), device=device, dtype=torch.float32) * (32.0**-0.5)
+        q_idx = torch.arange(2048, device=device)[:, None]
+        p_end = (torch.arange(1024, device=device)[None, :] + 1) * 2 - 1
+        vis = p_end <= q_idx
+        scale = 128.0**-0.5
+
+        def eager():
+            return eager_glm5_dsa_indexer_scores(q, pk, w, vis, scale)
+
+        def fused():
+            return fused_glm5_dsa_indexer_scores(q, pk, w, vis, scale)
+
+        return eager, fused
+
+    if flag == "HALO_FUSED_MTP_DRAFT_ACCEPTANCE":
+        from halo.kernels.mtp_draft_acceptance import (  # noqa: PLC0415
+            eager_mtp_draft_acceptance,
+            fused_mtp_draft_acceptance,
+        )
+
+        lt = torch.randn((1024, 131072), device=device, dtype=torch.bfloat16)
+        ld = torch.randn((1024, 131072), device=device, dtype=torch.bfloat16)
+        tids = torch.randint(0, 131072, (1024,), device=device, dtype=torch.long)
+
+        def eager():
+            return eager_mtp_draft_acceptance(lt, ld, tids)
+
+        def fused():
+            return fused_mtp_draft_acceptance(lt, ld, tids)
+
+        return eager, fused
+
     raise KeyError(f"No microbenchmark builder registered for {flag!r}")
 
 
@@ -1029,7 +1087,7 @@ def _run_sdpo_multistep_arm(
 
 
 def render_markdown_table(report: dict[str, Any]) -> str:
-    """Render the unified 24-kernel table + optional SDPO multistep/VRAM-scaling summary in Markdown."""
+    """Render the unified 26-kernel table + optional SDPO multistep/VRAM-scaling summary in Markdown."""
     gpu = report["gpu"]
     total_k = len(KERNEL_BENCH_SPECS)
     lines = [
@@ -1058,7 +1116,11 @@ def render_markdown_table(report: dict[str, Any]) -> str:
             arm_lbl = (
                 "ON+Recompute"
                 if item.get("moe_recompute_act")
-                else ("24/25 ON" if item.get("fused_on") else "0/25 OFF")
+                else (
+                    f"{len(DEFAULT_ON_FUSED_KERNEL_FLAGS)}/{len(FUSED_KERNEL_SPECS)} ON"
+                    if item.get("fused_on")
+                    else f"0/{len(FUSED_KERNEL_SPECS)} OFF"
+                )
             )
             lines.append(
                 f"| {item['seq_len']} | {item['steps']} | `{arm_lbl}` | {'PASS' if item.get('passed') else 'FAIL'} |"
@@ -1190,14 +1252,14 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Benchmark ALL 24 default-on baked Halo production kernels ON vs OFF + optional multi-step "
+            "Benchmark ALL 26 default-on baked Halo production kernels ON vs OFF + optional multi-step "
             "SDPO training curve and L=1024/2048 VRAM scaling."
         )
     )
     parser.add_argument("--warmup", type=int, default=10, help="Warmup iterations per kernel (default: 10).")
     parser.add_argument("--iters", type=int, default=30, help="Timed L2-flushed iterations per kernel (default: 30).")
     parser.add_argument("--l2-flush-mb", type=int, default=256, help="L2 flush buffer size in MiB (default: 256).")
-    parser.add_argument("--only", default=None, help="Optional comma-separated subset of flags or indices (1..24).")
+    parser.add_argument("--only", default=None, help="Optional comma-separated subset of flags or indices (1..26).")
     parser.add_argument(
         "--sdpo-multistep",
         type=int,
@@ -1216,9 +1278,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Model ID for --sdpo-multistep (default: thinkingmachines/Inkling-2-Mini).",
     )
     parser.add_argument(
-        "--list-kernels", action="store_true", default=False, help="Print all 24 kernel specs and exit."
+        "--list-kernels", action="store_true", default=False, help="Print all 26 kernel specs and exit."
     )
-    parser.add_argument("--dry-run", action="store_true", default=False, help="Emit synthetic 24-kernel table on CPU.")
+    parser.add_argument("--dry-run", action="store_true", default=False, help="Emit synthetic 26-kernel table on CPU.")
     parser.add_argument("--output-json", default=None, help="Optional JSON report output path.")
     parser.add_argument("--output-md", default=None, help="Optional Markdown table output path.")
     return parser.parse_args(argv)

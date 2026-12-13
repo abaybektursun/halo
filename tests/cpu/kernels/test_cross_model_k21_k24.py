@@ -85,8 +85,8 @@ def test_k21_k24_registry_and_runtime_all_promoted_toggle(monkeypatch: pytest.Mo
             k24_mod.fused_ep_softmax_topk_router_enabled,
         ),
     )
-    assert len(DEFAULT_ON_FUSED_KERNEL_FLAGS) == 24
-    assert len(FUSED_KERNEL_SPECS) == 25
+    assert len(DEFAULT_ON_FUSED_KERNEL_FLAGS) == 26
+    assert len(FUSED_KERNEL_SPECS) == 27
 
     monkeypatch.delenv(ALL_PROMOTED_ENV_VAR, raising=False)
     for flag, mod_name, fn in expected_specs:

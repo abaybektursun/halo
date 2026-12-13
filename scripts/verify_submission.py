@@ -16,11 +16,11 @@
 """Turnkey single-command judge verification harness for Halo Inkling-2-Mini submission (`--mode cpu|gpu|full`).
 
 Modes:
-  - ``cpu``: Verifies 24/25 ``fused_profile_status()`` defaults & ``HALO_FUSED_ALL_PROMOTED=0/1`` toggles,
-    24/24 kernel benchmark registry bijection, core CPU tests (Option-A loader + 192E export + IFEval 100 +
+  - ``cpu``: Verifies 26/27 ``fused_profile_status()`` defaults & ``HALO_FUSED_ALL_PROMOTED=0/1`` toggles,
+    26/26 kernel benchmark registry bijection, core CPU tests (Option-A loader + 192E export + IFEval 100 +
     Theseus), Lean 4.36 ``competition/formal_spine/scripts/verify_all.sh`` (49/49), and
     ``scripts/verify_submission_integrity.py``.
-  - ``gpu``: Verifies arch-aware auto-dispatch (SM90 vs SM100/SM103/SM120), benchmarks ALL 24 default-on
+  - ``gpu``: Verifies arch-aware auto-dispatch (SM90 vs SM100/SM103/SM120), benchmarks ALL 26 default-on
     baked kernels ON vs OFF via ``bench_all_20_kernels_table.py``, and optionally runs live SDPO & decode A/B.
   - ``full``: Runs both ``cpu`` and ``gpu`` verification suites and emits ONE unified JSON + Markdown receipt.
 """
@@ -72,7 +72,7 @@ def _utc_now() -> str:
 
 
 def check_fused_profile_contract() -> dict[str, Any]:
-    """Verify 24/25 default-on fused kernel profile, 0/1 global toggle, and 24-kernel bench registry."""
+    """Verify 26/27 default-on fused kernel profile, 0/1 global toggle, and 26-kernel bench registry."""
     all_flags = [ALL_PROMOTED_ENV_VAR, *(s.env_var for s in FUSED_KERNEL_SPECS)]
     saved = {var: os.environ.get(var) for var in all_flags}
     try:
@@ -94,15 +94,18 @@ def check_fused_profile_contract() -> dict[str, Any]:
     off_on_count = sum(1 for v in off_status.values() if v)
     on_on_count = sum(1 for v in on_status.values() if v)
     reg = validate_registry_completeness()
+    expected_total = len(FUSED_KERNEL_SPECS)
+    expected_default_on = len(DEFAULT_ON_FUSED_KERNEL_FLAGS)
+    expected_opt_in = len(OPT_IN_FUSED_KERNEL_FLAGS)
     passed = (
-        len(FUSED_KERNEL_SPECS) == 25
-        and len(DEFAULT_ON_FUSED_KERNEL_FLAGS) == 24
-        and len(OPT_IN_FUSED_KERNEL_FLAGS) == 1
-        and default_on_count == 24
+        expected_total == 27
+        and expected_default_on == 26
+        and expected_opt_in == 1
+        and default_on_count == expected_default_on
         and off_on_count == 0
-        and on_on_count == 25
+        and on_on_count == expected_total
         and reg["complete"] is True
-        and reg["count"] == 24
+        and reg["count"] == expected_default_on
     )
     return {
         "passed": passed,
@@ -130,7 +133,7 @@ def _run_subprocess_gate(cmd: list[str], *, cwd: Path, env: dict[str, str] | Non
 
 def run_cpu_checks(args: argparse.Namespace) -> dict[str, Any]:
     checks: dict[str, Any] = {}
-    checks["fused_profile_24_of_25"] = check_fused_profile_contract()
+    checks["fused_profile_26_of_27"] = check_fused_profile_contract()
 
     if args.skip_pytest:
         checks["cpu_unit_tests"] = {"skipped": True, "passed": True}
