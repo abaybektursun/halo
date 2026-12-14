@@ -7,7 +7,7 @@
 # are. Section 7 also says which submission is judged.
 #
 # You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
+# Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC). Pull requests are not submissions, and nothing replies when you push. The judges
 # rerun and measure your submission after the cutoff.
 #
 # Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
@@ -34,7 +34,7 @@ partner_tracks: []
 title: "1.632x H200 Muse-Glimmer-30B LoRA SFT via cuBLAS+Triton SoftcapLinearCE, 4x-Philox LoRA, THM-G1 Selective GC, and Fused Triton Stack"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Accelerates Muse-Glimmer-30B 1-GPU LoRA SFT by 1.6321x geomean on H200 (2,401.3 -> 3,919.0 tok/s/GPU; up to 2.056x at seq 2k batch 1 and 1.948x at seq 4k batch 1) while unlocking seq 32k batch 1 (3,237.3 tok/s/GPU at 116.8 GiB where base OOMs) with all judging.py parity checks passing: (1) zero-sync chunked SoftcapLinearCE (halo/kernels/softcap_linear_ce.py) pairing Hopper cuBLAS WGMMA fwd_u/dh GEMMs with persistent-CTA FP32 tanh softcap + online softmax + analytical sech^2 backward (THM-B9, THM-D3/D7, 192E SFU exp2 & L2 eviction hints); (2) shared-input 4x-Philox zero-saved-activation + cuBLAS LoRA projections (halo/kernels/fused_lora.py, halo/models/families/muse_glimmer_lora.py) eliminating saved dropout activations and add/scale churn across QKV/GateUp/O/Down; (3) HBM-budgeted suffix-freeing selective activation checkpointing (THM-G1, halo/models/families/muse_glimmer_selective_gc.py) with expandable_segments calibration and 96% high-water backoff; (4) fused Triton RMSNorm (192E BLOCK_D=2048/8-warp multi-pass), QK-Norm+RoPE, SigmoidGate, and GLU kernels plus sm_90 multi-tensor AdamWBF16 (728 -> 3 launches/step) and single-rank fused grad_norm; and (5) single-pass Rust Rayon plain-text offline tokenization (halo/data/preprocessed/tokenization.py)."
+description: "Accelerates Muse-Glimmer-30B 1-GPU LoRA SFT by 1.6321x geomean on H200 (2,401.3 -> 3,919.0 tok/s/GPU; up to 2.056x at seq 2k batch 1 and 1.948x at seq 4k batch 1) while unlocking seq 32k batch 1 (3,237.3 tok/s/GPU at 116.8 GiB where base OOMs) with all judging.py parity checks passing: (1) zero-sync chunked SoftcapLinearCE (halo/kernels/softcap_linear_ce.py) pairing Hopper cuBLAS WGMMA fwd_u/dh GEMMs with persistent-CTA FP32 tanh softcap + online softmax + analytical sech^2 backward (THM-B9, THM-D3/D7, SFU exp2 & L2 eviction hints); (2) shared-input 4x-Philox zero-saved-activation + cuBLAS LoRA projections (halo/kernels/fused_lora.py, halo/models/families/muse_glimmer_lora.py) eliminating saved dropout activations and add/scale churn across QKV/GateUp/O/Down; (3) HBM-budgeted suffix-freeing selective activation checkpointing (THM-G1, halo/models/families/muse_glimmer_selective_gc.py) with expandable_segments calibration and 96% high-water backoff; (4) fused Triton RMSNorm (BLOCK_D=2048/8-warp multi-pass with L2 eviction hints), QK-Norm+RoPE, SigmoidGate, and GLU kernels plus sm_90 multi-tensor AdamWBF16 (728 -> 3 launches/step) and single-rank fused grad_norm; and (5) single-pass Rust Rayon plain-text offline tokenization (halo/data/preprocessed/tokenization.py)."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -44,7 +44,8 @@ base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
 # ------------------------------------------------------------------------------------------------------------
-# We run this from a clean checkout on the public Halo image, on a single node, and compare with what you
+# We run this from a clean checkout on the public Halo image of the release base_commit is on (1.3.0 before the
+# branch moved to 1.3.1, 1.3.1 after), on a single node, and compare with what you
 # report in section 3. Apart from retraining and evaluating a model, the whole rerun has 30 minutes. In that
 # time your command runs at least twice on the base commit and twice on yours, so keep it to a few minutes.
 # The same command runs on the base commit, so use only scripts and config keys that exist there: Halo refuses

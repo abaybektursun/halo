@@ -14,10 +14,10 @@
 
 Delivers an end-to-end **1.6321x (+63.21%)** H200 geomean speedup on `muse-glimmer-30b-sft-lora-1gpu` while unlocking `seq 32k, batch 1` (which OOMs on base) with all `judging.py` loss, digest, and update checks passing:
 
-- **Zero-Sync Chunked `SoftcapLinearCE` (`halo/kernels/softcap_linear_ce.py`):** Compacts active tokens without host syncs and pairs Hopper cuBLAS WGMMA `fwd_u`/`dh` GEMMs with a persistent-CTA FP32 `tanh` softcap + online softmax + analytical `sech^2 = 4e/(1+e)^2` backward kernel (retaining `THM-B9` outer-V FP32-promoting Triton fallback for `fp32`/bias/interpret paths). Integrates `THM-D3/D7` overflow-free odd FP32 `tanh` and `192E` Champion `op_softcap_ce` SFU `exp2` + L2 cache eviction hints (`34.2 ms` at `M=4096` vs `138.9 ms` unoptimized Triton; eliminates `[B*S, 202048]` FP32 logit materialization).
-- **Zero-Saved-Activation `4x-Philox` + cuBLAS Shared-Input LoRA (`halo/kernels/fused_lora.py`, `halo/models/families/muse_glimmer_lora.py`):** Fuses shared-input QKV/GateUp and O/Down frozen-base LoRA projections via cuBLAS `mm`/`addmm_` epilogues and vectorized 1D `tl.rand4x` Philox dropout/masked-add recomputation, cutting LoRA activation HBM by ~53% per layer and eliminating `AUnaryFunctor`/`CUDAFunctor_add` churn.
-- **Calibrated `THM-G1` Selective Activation Checkpointing (`halo/models/families/muse_glimmer_selective_gc.py`):** Suffix-freeing HBM peak recurrence (`eff_head_peak + sum(saved[N-K:N]) + bwd_workspace`) with `expandable_segments` fragmentation calibration and a 96% reserved-HBM self-healing backoff guard skips recompute on the maximal safe suffix of the 52 decoder layers.
-- **Fused Muse Glimmer Triton Ops & Optimizer (`halo/kernels/muse_glimmer_rmsnorm.py`, `halo/kernels/muse_glimmer_ops.py`, `halo/kernels/grad_norm.py`, `halo/optimizers/adamw_bf16.py`):** Applies `192E` Champion `op_meta_rmsnorm` (`BLOCK_D=2048, num_warps=8`, 16-element alignment & L2 eviction hints), fused QK-Norm+RoPE, SigmoidGate, and GLU kernels; enables `sm_90` multi-tensor `AdamWBF16` (`728 -> 3` launches/step); and fuses single-rank `grad_norm` clipping.
+- **Zero-Sync Chunked `SoftcapLinearCE` (`halo/kernels/softcap_linear_ce.py`):** Compacts active tokens without host syncs and pairs Hopper cuBLAS WGMMA `fwd_u`/`dh` GEMMs with a persistent-CTA FP32 `tanh` softcap + online softmax + analytical `sech^2 = 4e/(1+e)^2` backward kernel (retaining `THM-B9` outer-V FP32-promoting Triton fallback for `fp32`/bias/interpret paths). Integrates `THM-D3/D7` overflow-free odd FP32 `tanh`, SFU `exp2`, and L2 cache eviction hints, eliminating `[B*S, 202048]` FP32 logit materialization.
+- **Zero-Saved-Activation `4x-Philox` + cuBLAS Shared-Input LoRA (`halo/kernels/fused_lora.py`, `halo/models/families/muse_glimmer_lora.py`):** Fuses shared-input QKV/GateUp and O/Down frozen-base LoRA projections via cuBLAS `mm`/`addmm_` epilogues and vectorized 1D `tl.rand4x` Philox dropout/masked-add recomputation, eliminating saved dropout activations and elementwise `AUnaryFunctor`/`CUDAFunctor_add` churn.
+- **Calibrated `THM-G1` Selective Activation Checkpointing (`halo/models/families/muse_glimmer_selective_gc.py`):** Suffix-freeing HBM peak recurrence (`eff_head_peak + sum(saved[N-K:N]) + bwd_workspace`) with `expandable_segments` fragmentation calibration and a 96% reserved-HBM self-healing backoff guard skips recompute on the maximal safe suffix of decoder layers.
+- **Fused Muse Glimmer Triton Ops & Optimizer (`halo/kernels/muse_glimmer_rmsnorm.py`, `halo/kernels/muse_glimmer_ops.py`, `halo/kernels/grad_norm.py`, `halo/optimizers/adamw_bf16.py`):** Uses multi-pass fused Triton RMSNorm (`BLOCK_D=2048, num_warps=8`, 16-element alignment & L2 eviction hints), fused QK-Norm+RoPE, SigmoidGate, and GLU kernels; enables `sm_90` multi-tensor `AdamWBF16` (`728 -> 3` launches/step); and fuses single-rank `grad_norm` clipping.
 - **Offline Tokenization (`halo/data/preprocessed/tokenization.py`):** Single-pass Rust Rayon `encode_batch_fast` with PyArrow `string_view` casting and streaming disk-backed Arrow output.
 
 ## Result
@@ -38,16 +38,19 @@ Artifacts: `competition/artifacts/muse-glimmer-30b-sft-lora-1gpu/` (`result.json
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py run muse-glimmer-30b-sft-lora-1gpu \
-  --base 2e91de0e3aab1387d608845ecc3ec119c7924775
-python scripts/benchmarks/reference/compare.py report <root>/results/muse-glimmer-30b-sft-lora-1gpu
+python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1
 ```
 
-Single-point check: `python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1` (1x H200, `hopper-1.3.0`).
+1x NVIDIA H200 (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`), config `scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-lora-1gpu.yaml`, `5` minutes per single-point launch. Full 12-point sweep:
+
+```bash
+python scripts/benchmarks/reference/compare.py run muse-glimmer-30b-sft-lora-1gpu \
+  --base 2e91de0e3aab1387d608845ecc3ec119c7924775
+```
 
 ## What it builds on
 
-Halo (`base_commit: 2e91de0e3aab1387d608845ecc3ec119c7924775`), PyTorch, Triton, FlashAttention-3, HuggingFace Transformers/PEFT/Tokenizers, PyArrow, and `liger-kernel`.
+Nothing beyond Halo's existing dependencies (`base_commit: 2e91de0e3aab1387d608845ecc3ec119c7924775`).
 
 ## Limits
 
