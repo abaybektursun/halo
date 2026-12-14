@@ -15,18 +15,19 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Replaces Halo's eager FP32 Mamba-2 SSD fallback and memory-bound Nemotron-H / GRPO kernels on CUDA with a loss-preserving, spill-free Triton kernel stack:
+Combines rank-consensus selective activation checkpointing with a loss-preserving, spill-free Triton kernel stack for Nemotron-H Mamba-2/MoE offline GRPO:
 
-1. **Segment-aware Triton Mamba-2 SSD (`halo/kernels/triton_mamba2_ssd.py`, `halo/models/families/nemotron_h.py`, gated by `HALO_MAMBA2_SSD=1`):** Replaces `_grouped_chunk_scan` and `_scan_documents` using TwoSum `(hi, lo)` decay accumulation, 2-slice prescaled Ozaki `fp32` tensor-core GEMMs, packed `seq_idx` / `position_ids` isolation without host syncs, and spill-eradicated split backward kernels (`_k6a_chunk_bwd_dx_da`, `_k6c_chunk_bwd_db`, `_k6b_chunk_bwd_dc`). Formal audit isolated 7 segment-boundary `0.0 * (-inf) = NaN` hazards (`BUG-5`, fixed via masked select guards) and proved `BN_BWD=32` was silently disabling Hopper WGMMA / Blackwell `tcgen05` across all 9 backward SSD GEMMs, unlocking `BN_BWD=64` with SMEM pruning.
-2. **Zero-transpose Causal Depthwise Conv1d + SiLU (`halo/kernels/nemotron_h_causal_conv1d.py`):** Guided by `THM-A9`, fuses causal depthwise conv1d + SiLU directly on strided channel-last views with per-document `seq_idx` isolation, zero saved `v` HBM, and deterministic atomic-free split-T backward.
-3. **Fused Nemotron-H & GRPO kernels:** Adds fused gated RMSNorm (`nemotron_h_gated_rmsnorm.py`), fused ReLU^2 (`nemotron_h_relu2.py`), router GEMM + EP group-limited top-k (`nemotron_h_router_gemm.py`, `ep_group_limited_topk.py`), selective log-probs (`selective_logprobs.py`), GRPO score centering (`grpo_score_centering.py`), and multi-tensor `grad_norm` (`grad_norm.py`).
+1. **THM-G1 Rank-Consensus Selective Gradient Checkpointing (`halo/models/families/nemotron_h_selective_gc.py`, `halo/models/families/nemotron_h.py`, gated by `HALO_NEMOTRON_SELECTIVE_GC=1`):** Replaces uniform full-layer gradient checkpointing with a DP-synchronized activation-budget planner that selects the highest recompute-to-memory-ratio Nemotron-H blocks to keep uncheckpointed while enforcing rank-uniform collective consensus across EP/DP ranks, eliminating redundant backward recomputation while holding peak VRAM at `61.8 GiB`.
+2. **Fused Zero-Spill Triton `chunked_head_logprobs` (`halo/kernels/head_logprobs.py`):** Fuses the chunked LM-head log-probability / online-softmax forward and atomic-free backward passes in Triton without materializing full vocabulary softmax tensors in HBM.
+3. **Zero-Spill Segment-Aware Triton Mamba-2 SSD (`halo/kernels/triton_mamba2_ssd.py`, `HALO_MAMBA2_SSD=1`):** Replaces `_grouped_chunk_scan` and `_scan_documents` using TwoSum `(hi, lo)` decay accumulation, 2-slice prescaled Ozaki `fp32` tensor-core GEMMs, packed `seq_idx` isolation without host syncs, `BUG-5` segment-boundary `0.0 * (-inf)` NaN select guards, WGMMA / `tcgen05` `BN_BWD=64` tile unlock, and spill-eradicated split backward kernels.
+4. **Fused Nemotron-H & GRPO kernels:** `THM-A9` zero-transpose strided channel-last `causal_conv1d + SiLU` (`nemotron_h_causal_conv1d.py`), fused gated RMSNorm (`nemotron_h_gated_rmsnorm.py`), fused `ReLU^2` (`nemotron_h_relu2.py`), router GEMM + EP group-limited top-k (`nemotron_h_router_gemm.py`, `ep_group_limited_topk.py`), selective log-probs (`selective_logprobs.py`), GRPO score centering (`grpo_score_centering.py`), and multi-tensor `grad_norm` (`grad_norm.py`).
 
 ## Result
 
-Official 8× NVIDIA H200 `compare.py run nemotron-3.5-lightning-offline-grpo-ep8` (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`, 100 steps, 1 discarded warm-up per side, 3 interleaved repeats per side, `seed: 42`, base `2e91de0e3aab1387d608845ecc3ec119c7924775`):
+Official 8× NVIDIA B200 `compare.py run nemotron-3.5-lightning-offline-grpo-ep8` (`public.ecr.aws/whitecircle/halo:blackwell-1.3.0`, 100 steps, 1 discarded warm-up per side, 3 interleaved repeats per side, `seed: 42`, base `2e91de0e3aab1387d608845ecc3ec119c7924775`):
 
-- **Throughput:** `4.99 → 6.21 samples/s/GPU` (**`1.2449×`**, **`+24.49%`** outside noise).
-- **Peak allocated memory:** `44.1 → 44.0 GiB`.
+- **Throughput:** `3.31 → 6.06 samples/s/GPU` (**`1.8285×`**, **`+82.85%`** outside noise).
+- **Peak allocated memory:** `40.1 → 61.8 GiB`.
 - **Checks:** **ALL PASS** on every repeat (`finite_loss`, `batch_digests`, `step1_loss`, `loss_mean`); step-1 grad norm `0.5 / 0.5`; update record `378 / 378` exact match.
 - Artifacts: `competition/artifacts/nemotron-3.5-lightning-offline-grpo-ep8/` (`result.json`, `compare_report.txt`, and median base/head launch logs).
 
@@ -36,7 +37,7 @@ Official 8× NVIDIA H200 `compare.py run nemotron-3.5-lightning-offline-grpo-ep8
 python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-offline-grpo-ep8 --point 6144x8
 ```
 
-Requires 8 `H200` GPUs on one node (`nemotron-3.5-lightning-offline-grpo-ep8`, `seed: 42`, `repeats: 3`).
+Requires 8 `B200` GPUs on one node (`nemotron-3.5-lightning-offline-grpo-ep8`, `seed: 42`, `repeats: 3`).
 
 ## What it builds on
 
@@ -44,7 +45,7 @@ Nothing beyond Halo (`base_commit: 2e91de0e3aab1387d608845ecc3ec119c7924775`), P
 
 ## Limits
 
-Triton Mamba-2 SSD supports CUDA `bf16`/`fp16`/`fp32` with `chunk_size` in `{64, 128}`, `head_dim`/`state_size` in `{16, 32, 64, 128}`, and `heads_per_group <= 32`, falling back cleanly to Halo's eager path otherwise.
+Triton Mamba-2 SSD supports CUDA `bf16`/`fp16`/`fp32` with `chunk_size` in `{64, 128}`, `head_dim`/`state_size` in `{16, 32, 64, 128}`, and `heads_per_group <= 32`, falling back cleanly to Halo's eager path otherwise. Selective GC adapts dynamically to available GPU VRAM headroom.
 
 ## Acknowledgment
 
