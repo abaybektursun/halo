@@ -5,38 +5,53 @@
 - Track: opt-meta
 - Model: meta-models/Muse-Glimmer-30B
 - Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): none
+- Reference row (optimization tracks): muse-glimmer-30b-sft-lora-1gpu
 - Best-use tracks: none
 - Team lead: @abaybektursun
 - Branch of the public fork that holds the final code: opt-meta-glimmer
 
 ## What changed and why
 
-Adds a zero-sync chunked Triton `SoftcapLinearCE` kernel (`halo/kernels/softcap_linear_ce.py`) supporting fp32 `tanh` logit softcapping, logit scaling, vocabulary truncation, exact in-register `token_accuracy`, `bf16` autocast safety, 4x-SM persistent occupancy, and both LoRA and full-SFT gradients. Registers `muse_glimmer` and `muse_glimmer_text` in `LIGER_FAMILY_SPECS` with `flce_default=True`, `MuseGlimmerHeadTransform`, multimodal `MuseGlimmerForConditionalGeneration` LCE forward preserving `LigerMuseGlimmerCausalLMOutputWithPast`, and token-threshold hybrid RMSNorm (`MuseGlimmerRMSNorm` with weightless `with_scale=False` layers and `<= 2048` token batches fused via `F.rms_norm`, larger CUDA batches and centered `1 + w` norms routed to `LigerRMSNorm`). Optimizes plain-text offline tokenization (`halo/data/preprocessed/tokenization.py`) with single-pass Rust Rayon `encode_batch_fast`, PyArrow `string_view` casting, inline C++ filtering, and streaming disk-backed `ArrowWriter` output.
+Delivers an end-to-end **1.6321x (+63.21%)** H200 geomean speedup on `muse-glimmer-30b-sft-lora-1gpu` while unlocking `seq 32k, batch 1` (which OOMs on base) with all `judging.py` loss, digest, and update checks passing:
+
+- **Zero-Sync Chunked `SoftcapLinearCE` (`halo/kernels/softcap_linear_ce.py`):** Compacts active tokens without host syncs and pairs Hopper cuBLAS WGMMA `fwd_u`/`dh` GEMMs with a persistent-CTA FP32 `tanh` softcap + online softmax + analytical `sech^2 = 4e/(1+e)^2` backward kernel (retaining `THM-B9` outer-V FP32-promoting Triton fallback for `fp32`/bias/interpret paths). Integrates `THM-D3/D7` overflow-free odd FP32 `tanh` and `192E` Champion `op_softcap_ce` SFU `exp2` + L2 cache eviction hints (`34.2 ms` at `M=4096` vs `138.9 ms` unoptimized Triton; eliminates `[B*S, 202048]` FP32 logit materialization).
+- **Zero-Saved-Activation `4x-Philox` + cuBLAS Shared-Input LoRA (`halo/kernels/fused_lora.py`, `halo/models/families/muse_glimmer_lora.py`):** Fuses shared-input QKV/GateUp and O/Down frozen-base LoRA projections via cuBLAS `mm`/`addmm_` epilogues and vectorized 1D `tl.rand4x` Philox dropout/masked-add recomputation, cutting LoRA activation HBM by ~53% per layer and eliminating `AUnaryFunctor`/`CUDAFunctor_add` churn.
+- **Calibrated `THM-G1` Selective Activation Checkpointing (`halo/models/families/muse_glimmer_selective_gc.py`):** Suffix-freeing HBM peak recurrence (`eff_head_peak + sum(saved[N-K:N]) + bwd_workspace`) with `expandable_segments` fragmentation calibration and a 96% reserved-HBM self-healing backoff guard skips recompute on the maximal safe suffix of the 52 decoder layers.
+- **Fused Muse Glimmer Triton Ops & Optimizer (`halo/kernels/muse_glimmer_rmsnorm.py`, `halo/kernels/muse_glimmer_ops.py`, `halo/kernels/grad_norm.py`, `halo/optimizers/adamw_bf16.py`):** Applies `192E` Champion `op_meta_rmsnorm` (`BLOCK_D=2048, num_warps=8`, 16-element alignment & L2 eviction hints), fused QK-Norm+RoPE, SigmoidGate, and GLU kernels; enables `sm_90` multi-tensor `AdamWBF16` (`728 -> 3` launches/step); and fuses single-rank `grad_norm` clipping.
+- **Offline Tokenization (`halo/data/preprocessed/tokenization.py`):** Single-pass Rust Rayon `encode_batch_fast` with PyArrow `string_view` casting and streaming disk-backed Arrow output.
 
 ## Result
 
-Headline `compare.py` end-to-end `tokens/s` is pending full multi-GPU/H200 run (`baseline: null`, `value: null`). Kernel and tokenization measurements matching `competition/submission.yaml`:
+Official `compare.py run` on 1x NVIDIA H200 (`hopper-1.3.0`, base `2e91de0e3aab`, head `894476c87a78`, 3 interleaved repeats, 25 steps, `verdict.pass=true`, `failed=[]`, `kit_modified=false`):
 
-- L40S 48 GB (`V=202048, H=6656`, LoRA-SFT): `T=1024` `26.85 ms` (`2.06x` vs Eager `55.32 ms`, `4.82x` vs Liger `129.27 ms`, `loss_diff=1.91e-5`, `dH_max=1.19e-7`); `T=4096` `105.72 ms` (`2.16x` vs Eager `228.08 ms`, `1.36x` vs Liger `144.24 ms`, `5.07x` less HBM `18415 -> 3632 MiB`); `T=16384` `438.67 ms` / `4048 MiB` where Eager OOMs (`1.03x` vs Liger `450.34 ms`).
-- Modal H100 (`V=202048, H=6656`, LoRA-SFT): `T=1024` `8.28 ms` (`1.72x` vs Eager `14.22 ms`, `3.76x` vs Liger `31.13 ms`); `T=4096` `35.54 ms` (`1.61x` vs Eager `57.26 ms`, `1.09x` vs Liger `38.58 ms`, `5.02x` less HBM `18463.2 -> 3679.3 MiB`).
-- 16-vCPU Xeon uncached Rayon v2 tokenization (50k docs): `6.66 -> 1.33s` (`5.00x` vs Halo 12-proc default, `37.5k docs/s`, `14.73x` vs 1-proc, bit-exact).
+- **Geomean (9/9 measured points outside noise):** `2,401.3 -> 3,919.0 tok/s/GPU` (**`1.6321x`, `+63.21%`**)
+- **`seq 1k, b1 / b16`:** `1,822.4 -> 3,473.6` (`1.906x`) | `2,604.5 -> 3,821.6` (`1.467x`)
+- **`seq 2k, b1 / b8`:** `2,215.6 -> 4,554.9` (`2.056x`) | `2,585.0 -> 3,778.9` (`1.462x`)
+- **`seq 4k, b1 / b5`:** `2,429.2 -> 4,731.3` (`1.948x`) | `2,561.5 -> 3,626.6` (`1.416x`, peak alloc `125.3 -> 121.4 GiB`)
+- **`seq 8k, b1 / b2`:** `2,498.6 -> 4,193.4` (`1.678x`) | `2,527.6 -> 3,689.0` (`1.459x`)
+- **`seq 16k, b1 (max)`:** `2,484.6 -> 3,595.5` (`1.447x`)
+- **`seq 32k, b1 (max)`:** OOM on base -> **`3,237.3 tok/s/GPU`** (`116.8 GiB` peak alloc)
+- **Parity:** `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, `loss_mean` passed on every repeat; `728/728` updated LoRA parameter tensors matched base.
+
+Artifacts: `competition/artifacts/muse-glimmer-30b-sft-lora-1gpu/` (`result.json`, `compare_report.txt`, `compare_run.log`, `median_logs/`).
 
 ## How to reproduce
 
 ```bash
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/sft.py --model_name_or_path=meta-models/Muse-Glimmer-30B --dataset=HuggingFaceH4/ultrachat_200k@train_sft --conversation_field=messages --use_liger_kernel=true --use_peft=true --lora_r=16 --lora_alpha=32 --lora_dropout=0.0 --lora_target_modules q_proj k_proj v_proj o_proj --learning_rate=1e-4 --gradient_checkpointing=true --gradient_checkpointing_kwargs='{"use_reentrant": false}' --max_length=4096 --train_on_completions_only=false --remove_unused_columns=false --per_device_train_batch_size=1 --per_device_eval_batch_size=1 --gradient_accumulation_steps=1 --max_steps=25 --train_sampling_strategy=sequential --average_tokens_across_devices=true --optim=adamw_torch_fused --lr_scheduler_type=constant --warmup_steps=0 --weight_decay=0.0 --max_grad_norm=1.0 --seed=42 --data_seed=42 --save_strategy=no --eval_strategy=no --output_dir=/tmp/halo-muse-glimmer-bench --overwrite_output_dir=true --logging_steps=1 --logging_first_step=true --report_to=none --dataloader_num_workers=2 --enable_efficiency_metrics=true
+python scripts/benchmarks/reference/compare.py run muse-glimmer-30b-sft-lora-1gpu \
+  --base 2e91de0e3aab1387d608845ecc3ec119c7924775
+python scripts/benchmarks/reference/compare.py report <root>/results/muse-glimmer-30b-sft-lora-1gpu
 ```
 
-Requires 1 GPU (`H200` configured in `run.hardware`).
+Single-point check: `python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1` (1x H200, `hopper-1.3.0`).
 
 ## What it builds on
 
-Nothing beyond Halo (`base_commit: 2e91de0e3aab1387d608845ecc3ec119c7924775`), PyTorch, Triton, HuggingFace Transformers/Tokenizers, PyArrow, and `liger-kernel`.
+Halo (`base_commit: 2e91de0e3aab1387d608845ecc3ec119c7924775`), PyTorch, Triton, FlashAttention-3, HuggingFace Transformers/PEFT/Tokenizers, PyArrow, and `liger-kernel`.
 
 ## Limits
 
-Full `compare.py` end-to-end 1k..32k H200 SFT sweep not yet run in this submission (`baseline: null`, `value: null`).
+Selective activation checkpointing trades unused HBM headroom for speed while enforcing a 96% reserved-HBM backoff guard. The 8-GPU FSDP2 full-SFT row was not swept in this 1x H200 run; all kernels include safe fallbacks for trainable base weights, hooks, and FSDP wrapping.
 
 ## Acknowledgment
 

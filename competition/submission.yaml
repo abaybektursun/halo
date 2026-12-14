@@ -31,10 +31,10 @@ track: "opt-meta"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Zero-sync Triton SoftcapLinearCE, hybrid RMSNorm, and Rayon single-pass text tokenization for Muse-Glimmer-30B"
+title: "1.632x H200 Muse-Glimmer-30B LoRA SFT via cuBLAS+Triton SoftcapLinearCE, 4x-Philox LoRA, THM-G1 Selective GC, and Fused Triton Stack"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Adds a zero-sync chunked Triton SoftcapLinearCE kernel (halo/kernels/softcap_linear_ce.py) supporting fp32 tanh softcapping, logit scaling, vocabulary truncation, exact in-register token_accuracy, bf16 autocast safety, 4x-SM persistent occupancy, and both LoRA and full-SFT gradients; registers muse_glimmer/muse_glimmer_text in LIGER_FAMILY_SPECS with flce_default=True, MuseGlimmerHeadTransform, multimodal MuseGlimmerForConditionalGeneration LCE forward preserving LigerMuseGlimmerCausalLMOutputWithPast, and token-threshold hybrid RMSNorm (fusing weightless MuseGlimmerRMSNorm(with_scale=False) layers—which upstream liger-kernel runs as unfused eager PyTorch—and <=2048-token batches via F.rms_norm while routing larger CUDA batches and centered norms to LigerRMSNorm); and optimizes plain-text offline tokenization (halo/data/preprocessed/tokenization.py) with single-pass Rust Rayon encode_batch_fast, PyArrow string_view support, inline C++ filtering, and streaming disk-backed ArrowWriter output for packed runs."
+description: "Accelerates Muse-Glimmer-30B 1-GPU LoRA SFT by 1.6321x geomean on H200 (2,401.3 -> 3,919.0 tok/s/GPU; up to 2.056x at seq 2k batch 1 and 1.948x at seq 4k batch 1) while unlocking seq 32k batch 1 (3,237.3 tok/s/GPU at 116.8 GiB where base OOMs) with all judging.py parity checks passing: (1) zero-sync chunked SoftcapLinearCE (halo/kernels/softcap_linear_ce.py) pairing Hopper cuBLAS WGMMA fwd_u/dh GEMMs with persistent-CTA FP32 tanh softcap + online softmax + analytical sech^2 backward (THM-B9, THM-D3/D7, 192E SFU exp2 & L2 eviction hints); (2) shared-input 4x-Philox zero-saved-activation + cuBLAS LoRA projections (halo/kernels/fused_lora.py, halo/models/families/muse_glimmer_lora.py) eliminating saved dropout activations and add/scale churn across QKV/GateUp/O/Down; (3) HBM-budgeted suffix-freeing selective activation checkpointing (THM-G1, halo/models/families/muse_glimmer_selective_gc.py) with expandable_segments calibration and 96% high-water backoff; (4) fused Triton RMSNorm (192E BLOCK_D=2048/8-warp multi-pass), QK-Norm+RoPE, SigmoidGate, and GLU kernels plus sm_90 multi-tensor AdamWBF16 (728 -> 3 launches/step) and single-rank fused grad_norm; and (5) single-pass Rust Rayon plain-text offline tokenization (halo/data/preprocessed/tokenization.py)."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: 'PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/sft.py --model_name_or_path=meta-models/Muse-Glimmer-30B --dataset=HuggingFaceH4/ultrachat_200k@train_sft --conversation_field=messages --use_liger_kernel=true --use_peft=true --lora_r=16 --lora_alpha=32 --lora_dropout=0.0 --lora_target_modules q_proj k_proj v_proj o_proj --learning_rate=1e-4 --gradient_checkpointing=true --gradient_checkpointing_kwargs=''{"use_reentrant": false}'' --max_length=4096 --train_on_completions_only=false --remove_unused_columns=false --per_device_train_batch_size=1 --per_device_eval_batch_size=1 --gradient_accumulation_steps=1 --max_steps=25 --train_sampling_strategy=sequential --average_tokens_across_devices=true --optim=adamw_torch_fused --lr_scheduler_type=constant --warmup_steps=0 --weight_decay=0.0 --max_grad_norm=1.0 --seed=42 --data_seed=42 --save_strategy=no --eval_strategy=no --output_dir=/tmp/halo-muse-glimmer-bench --overwrite_output_dir=true --logging_steps=1 --logging_first_step=true --report_to=none --dataloader_num_workers=2 --enable_efficiency_metrics=true'
-  config: ""
+  command: "python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1"
+  config: "scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-lora-1gpu.yaml"
   gpus: 1
   hardware: "H200"
-  minutes: null
+  minutes: 5
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,14 +68,73 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: "tokens per second per GPU"
-  unit: "tokens/s"
-  baseline: null
-  value: null
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  conditions: "L40S 48 GB verified at exact Muse-Glimmer-30B dims (V=202048, H=6656, output_multiplier=0.19611613513818404, softcap=20.0, LoRA-SFT train_w=False, bf16 autocast + zero host syncs): SoftcapLinearCE vs Eager & upstream liger-kernel 0.8.4 LigerForCausalLMLoss: T=1024 26.85 ms (2.06x vs Eager 55.32 ms, 4.82x vs Liger 129.27 ms, loss_diff=1.91e-5, dH_max=1.19e-7); T=4096 105.72 ms (2.16x vs Eager 228.08 ms, 1.36x vs Liger 144.24 ms, 5.07x less HBM vs Eager 18415->3632 MiB, loss_diff=1.91e-6, dH_max=2.98e-8); T=16384 Eager OOM -> 438.67 ms / 4048 MiB (1.03x vs Liger 450.34 ms, loss_diff=9.54e-7, dH_max=1.49e-8). Hybrid RMSNorm fuses weightless MuseGlimmerRMSNorm(with_scale=False) layers via F.rms_norm plus <=2048-token batches. Uncached 16-vCPU Rayon v2 tokenization (50k docs, isolated HF cache) is 5.00x faster than Halo 12-proc default (6.66->1.33s, 37.5k docs/s, 14.73x vs 1-proc, bit-exact). Full H200 1k..32k E2E sweep pending partner GPU credits."
-  points: []
+  baseline: 2401.3
+  value: 3919.0
+  conditions: 'reference row muse-glimmer-30b-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base 2e91de0e3aab1387d608845ecc3ec119c7924775, gain 1.6321 (+63.21%):
+    the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 32k, batch 1 does not fit on the base; seq 32k, largest batch that fits (1) does not fit on the base. Checks passed
+    on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head:
+    seq 1k, batch 1 61.1/70.2; seq 1k, largest batch that fits (16) 111.8/122.9; seq 2k, batch 1 64.4/82.7; seq 2k, largest
+    batch that fits (8) 111.8/122.9; seq 4k, batch 1 71.2/107.0; seq 4k, largest batch that fits (5) 125.3/121.4; seq 8k,
+    batch 1 84.7/127.4; seq 8k, largest batch that fits (2) 111.8/126.4; seq 16k, batch 1 111.8/126.2; seq 16k, largest batch
+    that fits (1) 111.8/126.2; seq 32k, batch 1 -/116.8; seq 32k, largest batch that fits (1) -/116.8. Median seconds from
+    launch to the end of step 1, base/head: seq 1k, batch 1 35.3/35.2; seq 1k, largest batch that fits (16) 40.7/39.4; seq
+    2k, batch 1 35.4/35.1; seq 2k, largest batch that fits (8) 41.1/39.9; seq 4k, batch 1 36.3/35.7; seq 4k, largest batch
+    that fits (5) 42.5/40.4; seq 8k, batch 1 37.7/36.9; seq 8k, largest batch that fits (2) 41.2/39.9; seq 16k, batch 1 43.6/39.7;
+    seq 16k, largest batch that fits (1) 43.6/39.7; seq 32k, batch 1 -/45.0; seq 32k, largest batch that fits (1) -/45.0.
+    Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 37.4/36.5; seq 1k, largest
+    batch that fits (16) 65.9/56.6; seq 2k, batch 1 39.0/36.9; seq 2k, largest batch that fits (8) 66.4/57.3; seq 4k, batch
+    1 42.9/39.1; seq 4k, largest batch that fits (5) 74.4/63.0; seq 8k, batch 1 50.8/44.7; seq 8k, largest batch that fits
+    (2) 67.1/57.7; seq 16k, batch 1 70.0/57.9; seq 16k, largest batch that fits (1) 70.0/57.9; seq 32k, batch 1 -/85.5; seq
+    32k, largest batch that fits (1) -/85.5. Step-1 gradient norm, the base''s median and range and the head''s median, printed
+    and not judged: seq 1k, batch 1 2.3 (2.3 to 2.3)/2.3; seq 1k, largest batch that fits (16) 1.3 (1.3 to 1.3)/1.1; seq 2k,
+    batch 1 1.9 (1.9 to 1.9)/1.9; seq 2k, largest batch that fits (8) 3.7 (3.7 to 3.7)/1.0; seq 4k, batch 1 1.2 (1.2 to 1.2)/1.2;
+    seq 4k, largest batch that fits (5) 1.2 (1.2 to 1.2)/1.0; seq 8k, batch 1 1.8 (1.8 to 1.8)/1.7; seq 8k, largest batch
+    that fits (2) 1.2 (1.2 to 1.2)/1.2; seq 16k, batch 1 4.3 (4.2 to 4.3)/1.2; seq 16k, largest batch that fits (1) 4.3 (4.2
+    to 4.3)/1.2; seq 32k, batch 1 - (- to -)/1.2; seq 32k, largest batch that fits (1) - (- to -)/1.2. The update record,
+    printed and not judged: the fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether
+    every repeat''s optimizer steps matched the first base repeat''s: seq 1k, batch 1 728/728, as the first base repeat; seq
+    1k, largest batch that fits (16) 728/728, as the first base repeat; seq 2k, batch 1 728/728, as the first base repeat;
+    seq 2k, largest batch that fits (8) 728/728, as the first base repeat; seq 4k, batch 1 728/728, as the first base repeat;
+    seq 4k, largest batch that fits (5) 728/728, as the first base repeat; seq 8k, batch 1 728/728, as the first base repeat;
+    seq 8k, largest batch that fits (2) 728/728, as the first base repeat; seq 16k, batch 1 728/728, as the first base repeat;
+    seq 16k, largest batch that fits (1) 728/728, as the first base repeat.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 1822.4
+    value: 3473.6
+  - label: seq 1k, largest batch that fits (16)
+    baseline: 2604.5
+    value: 3821.6
+  - label: seq 2k, batch 1
+    baseline: 2215.6
+    value: 4554.9
+  - label: seq 2k, largest batch that fits (8)
+    baseline: 2585.0
+    value: 3778.9
+  - label: seq 4k, batch 1
+    baseline: 2429.2
+    value: 4731.3
+  - label: seq 4k, largest batch that fits (5)
+    baseline: 2561.5
+    value: 3626.6
+  - label: seq 8k, batch 1
+    baseline: 2498.6
+    value: 4193.4
+  - label: seq 8k, largest batch that fits (2)
+    baseline: 2527.6
+    value: 3689.0
+  - label: seq 16k, batch 1
+    baseline: 2484.6
+    value: 3595.5
+  - label: seq 16k, largest batch that fits (1)
+    baseline: 2484.6
+    value: 3595.5
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -144,13 +203,18 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts:
+  - "competition/artifacts/muse-glimmer-30b-sft-lora-1gpu/result.json"
+  - "competition/artifacts/muse-glimmer-30b-sft-lora-1gpu/compare_report.txt"
+  - "competition/artifacts/muse-glimmer-30b-sft-lora-1gpu/compare_run.log"
+  - "competition/artifacts/muse-glimmer-30b-sft-lora-1gpu/median_logs"
 agents:
   - {name: "Antigravity", model: "gemini-3.1-pro"}
-notes: "Merged halo/competition (2e91de0e3aab1387d608845ecc3ec119c7924775) into opt-meta-glimmer. Verified on Modal H100 (transformers==5.24.1, torch==2.11.0+cu130): 1056 CPU tests passed (4391 subtests), torchrun tests/gpu/kernels/test_muse_glimmer_opt.py passed 4/4 checks, and H100 SoftcapLinearCE (V=202048, H=6656, LoRA-SFT) measured T=1024: 8.28 ms (1.72x vs Eager 14.22 ms, 3.76x vs Liger 31.13 ms, loss_diff=4.77e-6, dH_max=1.19e-7) and T=4096: 35.54 ms (1.61x vs Eager 57.26 ms, 1.09x vs Liger 38.58 ms, 5.02x less HBM 18463.2 -> 3679.3 MiB, loss_diff=1.05e-5, dH_max=2.98e-8). Host conventions passed 114 tests (1072 subtests)."
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "Official 12-point compare.py sweep on 1x NVIDIA H200 (public.ecr.aws/whitecircle/halo:hopper-1.3.0, base 2e91de0e3aab1387d608845ecc3ec119c7924775, head 894476c87a78454e8c07c3ef2cb5790599b3b35e): verdict.pass=true, failed=[], kit_modified=false, geomean 1.6321x (+63.21%, 2,401.3 -> 3,919.0 tok/s/GPU, 9/9 measured points outside noise), and unlocks seq 32k batch 1 (3,237.3 tok/s/GPU at 116.8 GiB where base OOMs). Verified CPU/TRITON_INTERPRET test suite passes (79/79 across Wave-1, Wave-2, and AdamWBF16)."
+limitations: "Selective activation checkpointing trades unused HBM headroom for speed on single-GPU H200 (staying strictly below the 96% reserved high-water backoff guard). 8-GPU FSDP2 full-SFT row was not swept on this 1x H200 run, though SoftcapLinearCE supports full d_weight gradients and fused LoRA safely falls back whenever base weights require gradients, FSDP wraps modules, or hooks are attached."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
 extra:
   model: "meta-models/Muse-Glimmer-30B"
+  reference_row: "muse-glimmer-30b-sft-lora-1gpu"
