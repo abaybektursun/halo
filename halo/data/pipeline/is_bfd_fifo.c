@@ -10,6 +10,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !defined(HALO_BFD_1) && !defined(HALO_BFD_2)
+#define HALO_BFD_1 1
+#define HALO_BFD_2 1
+#define HALO_BFD_INT static
+#else
+#define HALO_BFD_INT __attribute__((visibility("hidden")))
+#endif
+
 typedef int32_t i32;
 typedef int64_t i64;
 typedef uint32_t u32;
@@ -88,6 +96,26 @@ typedef struct {
     i64 *bin_tok_off;
 } BatchPlan;
 
+HALO_BFD_INT void halo_bfd_ws_free(PackerWS *ws);
+HALO_BFD_INT int halo_bfd_ws_ensure_bins(PackerWS *ws, i64 max_bins);
+HALO_BFD_INT void halo_bfd_plan_free(BatchPlan *bp);
+HALO_BFD_INT i32 halo_bfd_plan_one_batch(
+    PackerWS *ws, const void *off_ptr, int off_is_i64, i64 r0, i64 r1,
+    i32 C, i32 overflow_mode, const u8 *bitmap, i64 bit_off, BatchPlan *bp
+);
+HALO_BFD_INT i32 halo_bfd_plan_one_batch_chunked(
+    PackerWS *ws,
+    void *const *chunk_offs,
+    const i64 *chunk_row_base,
+    i32 num_chunks,
+    i64 r0,
+    i64 r1,
+    i32 C,
+    i32 overflow_mode,
+    BatchPlan *bp
+);
+
+#ifdef HALO_BFD_1
 static void succ_free(Succ64 *s) {
     for (int l = 0; l < s->levels; ++l) {
         free(s->lv[l]);
@@ -163,7 +191,7 @@ static inline i64 succ_next(const Succ64 *s, i64 i) {
     return i;
 }
 
-static void ws_free(PackerWS *ws) {
+HALO_BFD_INT void halo_bfd_ws_free(PackerWS *ws) {
     if (!ws) return;
     succ_free(&ws->succ);
     free(ws->b_head);
@@ -203,7 +231,7 @@ static int ws_ensure_c(PackerWS *ws, i32 C) {
     return 0;
 }
 
-static int ws_ensure_bins(PackerWS *ws, i64 max_bins) {
+HALO_BFD_INT int halo_bfd_ws_ensure_bins(PackerWS *ws, i64 max_bins) {
     if (max_bins <= ws->cap_bins) return 0;
     i64 nc = max_bins < 1024 ? 1024 : max_bins;
     i32 *bn = (i32 *)malloc((size_t)nc * sizeof(i32));
@@ -243,7 +271,7 @@ static int cmp_item_desc(const void *pa, const void *pb) {
     return (a->orig_idx > b->orig_idx) - (a->orig_idx < b->orig_idx);
 }
 
-static void plan_free(BatchPlan *bp) {
+HALO_BFD_INT void halo_bfd_plan_free(BatchPlan *bp) {
     free(bp->item_src);
     free(bp->item_w);
     free(bp->item_bin);
@@ -251,8 +279,10 @@ static void plan_free(BatchPlan *bp) {
     free(bp->bin_tok_off);
     memset(bp, 0, sizeof(*bp));
 }
+#define plan_free halo_bfd_plan_free
+#define ws_ensure_bins halo_bfd_ws_ensure_bins
 
-static i32 plan_one_batch(
+HALO_BFD_INT i32 halo_bfd_plan_one_batch(
     PackerWS *ws,
     const void *off_ptr,
     int off_is_i64,
@@ -444,6 +474,218 @@ static i32 plan_one_batch(
     bp->total_tokens = rt;
     return HALO_OK;
 }
+
+static inline i32 find_chunk_for_row(const i64 *row_base, i32 num_chunks, i64 r) {
+    i32 lo = 0, hi = num_chunks - 1;
+    while (lo < hi) {
+        i32 mid = lo + ((hi - lo) >> 1);
+        if (r < row_base[mid + 1]) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo;
+}
+
+/* Zero-copy multi-chunk int32-offset planner: packs ((i64)chunk_idx << 32) | (u32)local_tok_off into item_src. */
+HALO_BFD_INT i32 halo_bfd_plan_one_batch_chunked(
+    PackerWS *ws,
+    void *const *chunk_offs,
+    const i64 *chunk_row_base,
+    i32 num_chunks,
+    i64 r0,
+    i64 r1,
+    i32 C,
+    i32 overflow_mode,
+    BatchPlan *bp
+) {
+    memset(bp, 0, sizeof(*bp));
+    i32 c_start = find_chunk_for_row(chunk_row_base, num_chunks, r0);
+    i64 M = 0;
+    {
+        i32 c = c_start;
+        for (i64 i = r0; i < r1; ++i) {
+            while (i >= chunk_row_base[c + 1]) c++;
+            i64 lr = i - chunk_row_base[c];
+            const i32 *co = (const i32 *)chunk_offs[c];
+            i64 d = (i64)co[lr + 1] - (i64)co[lr];
+            if (d < 0) return HALO_E_NONMONO;
+            if (d == 0) continue;
+            if (overflow_mode == 0 || d <= C) ++M;
+            else M += d / C + ((d % C) > 0 ? 1 : 0);
+        }
+    }
+    if (M == 0) return HALO_OK;
+    if (M > (i64)INT32_MAX) return HALO_E_OVERFLOW_I32;
+    if (ws_ensure_c(ws, C) != 0 || ws_ensure_bins(ws, M) != 0) return HALO_E_OOM;
+
+    bp->item_src = (i64 *)malloc((size_t)M * sizeof(i64));
+    bp->item_w = (i32 *)malloc((size_t)M * sizeof(i32));
+    bp->item_bin = (i32 *)malloc((size_t)M * sizeof(i32));
+    if (!bp->item_src || !bp->item_w || !bp->item_bin) {
+        plan_free(bp);
+        return HALO_E_OOM;
+    }
+
+    if (C <= 16384 || 4 * M >= (i64)C) {
+        i32 *hist = ws->hist;
+        i32 *pos = ws->pos;
+        memset(hist, 0, (size_t)(C + 1) * sizeof(i32));
+        i32 c = c_start;
+        for (i64 i = r0; i < r1; ++i) {
+            while (i >= chunk_row_base[c + 1]) c++;
+            i64 lr = i - chunk_row_base[c];
+            const i32 *co = (const i32 *)chunk_offs[c];
+            i64 d = (i64)co[lr + 1] - (i64)co[lr];
+            if (d <= 0) continue;
+            if (overflow_mode == 0 || d <= C) {
+                ++hist[d > C ? C : (i32)d];
+            } else {
+                i64 f = d / C;
+                i32 rem = (i32)(d - f * C);
+                hist[C] += (i32)f;
+                if (rem > 0) ++hist[rem];
+            }
+        }
+        i32 run = 0;
+        for (i32 v = C; v >= 1; --v) { pos[v] = run; run += hist[v]; }
+        c = c_start;
+        for (i64 i = r0; i < r1; ++i) {
+            while (i >= chunk_row_base[c + 1]) c++;
+            i64 lr = i - chunk_row_base[c];
+            const i32 *co = (const i32 *)chunk_offs[c];
+            i64 o0 = (i64)co[lr];
+            i64 d = (i64)co[lr + 1] - o0;
+            if (d <= 0) continue;
+            u64 c_hi = (u64)(u32)c << 32;
+            if (overflow_mode == 0 || d <= C) {
+                i32 w = d > C ? C : (i32)d;
+                i32 p = pos[w]++;
+                bp->item_src[p] = (i64)(c_hi | (u32)o0);
+                bp->item_w[p] = w;
+            } else {
+                i64 f = d / C;
+                i32 rem = (i32)(d - f * C);
+                for (i64 q = 0; q < f; ++q) {
+                    i32 p = pos[C]++;
+                    bp->item_src[p] = (i64)(c_hi | (u32)(o0 + q * C));
+                    bp->item_w[p] = C;
+                }
+                if (rem > 0) {
+                    i32 p = pos[rem]++;
+                    bp->item_src[p] = (i64)(c_hi | (u32)(o0 + f * C));
+                    bp->item_w[p] = rem;
+                }
+            }
+        }
+    } else {
+        Item *items = (Item *)malloc((size_t)M * sizeof(Item));
+        if (!items) { plan_free(bp); return HALO_E_OOM; }
+        i32 k = 0;
+        i32 c = c_start;
+        for (i64 i = r0; i < r1; ++i) {
+            while (i >= chunk_row_base[c + 1]) c++;
+            i64 lr = i - chunk_row_base[c];
+            const i32 *co = (const i32 *)chunk_offs[c];
+            i64 o0 = (i64)co[lr];
+            i64 d = (i64)co[lr + 1] - o0;
+            if (d <= 0) continue;
+            u64 c_hi = (u64)(u32)c << 32;
+            if (overflow_mode == 0 || d <= C) {
+                items[k].src_off = (i64)(c_hi | (u32)o0);
+                items[k].w = d > C ? C : (i32)d;
+                items[k].orig_idx = k;
+                ++k;
+            } else {
+                i64 f = d / C;
+                i32 rem = (i32)(d - f * C);
+                for (i64 q = 0; q < f; ++q) {
+                    items[k].src_off = (i64)(c_hi | (u32)(o0 + q * C));
+                    items[k].w = C;
+                    items[k].orig_idx = k;
+                    ++k;
+                }
+                if (rem > 0) {
+                    items[k].src_off = (i64)(c_hi | (u32)(o0 + f * C));
+                    items[k].w = rem;
+                    items[k].orig_idx = k;
+                    ++k;
+                }
+            }
+        }
+        qsort(items, (size_t)M, sizeof(Item), cmp_item_desc);
+        for (i64 j = 0; j < M; ++j) {
+            bp->item_src[j] = items[j].src_off;
+            bp->item_w[j] = items[j].w;
+        }
+        free(items);
+    }
+
+    i32 nbins = 0;
+    i32 *b_head = ws->b_head;
+    i32 *b_tail = ws->b_tail;
+    i32 *bin_next = ws->bin_next;
+    i32 *bin_pieces = ws->bin_pieces;
+    i64 *bin_tokens = ws->bin_tokens;
+
+    for (i64 k = 0; k < M; ++k) {
+        i32 w = bp->item_w[k];
+        i64 r = (w < C) ? succ_next(&ws->succ, w) : -1;
+        i32 b;
+        if (r >= 0 && r < C) {
+            b = b_head[r];
+            i32 nxt = bin_next[b];
+            b_head[r] = nxt;
+            if (nxt < 0) { b_tail[r] = -1; succ_clear(&ws->succ, r); }
+        } else {
+            b = nbins++;
+            bin_pieces[b] = 0;
+            bin_tokens[b] = 0;
+            r = C;
+        }
+        bp->item_bin[k] = b;
+        bin_pieces[b] += 1;
+        bin_tokens[b] += w;
+        i32 nr = (i32)r - w;
+        if (nr > 0) {
+            bin_next[b] = -1;
+            if (b_head[nr] < 0) {
+                b_head[nr] = b;
+                b_tail[nr] = b;
+                succ_set(&ws->succ, nr);
+            } else {
+                bin_next[b_tail[nr]] = b;
+                b_tail[nr] = b;
+            }
+        }
+    }
+
+    bp->bin_piece_off = (i32 *)malloc((size_t)(nbins + 1) * sizeof(i32));
+    bp->bin_tok_off = (i64 *)malloc((size_t)(nbins + 1) * sizeof(i64));
+    if (!bp->bin_piece_off || !bp->bin_tok_off) { plan_free(bp); return HALO_E_OOM; }
+
+    i32 rp = 0;
+    i64 rt = 0;
+    for (i32 b = 0; b < nbins; ++b) {
+        bp->bin_piece_off[b] = rp;
+        bp->bin_tok_off[b] = rt;
+        rp += bin_pieces[b];
+        rt += bin_tokens[b];
+    }
+    bp->bin_piece_off[nbins] = rp;
+    bp->bin_tok_off[nbins] = rt;
+    bp->nbins = nbins;
+    bp->M = M;
+    bp->total_tokens = rt;
+    return HALO_OK;
+}
+#endif /* HALO_BFD_1 */
+
+#ifdef HALO_BFD_2
+#ifndef plan_free
+#define plan_free halo_bfd_plan_free
+#define ws_ensure_bins halo_bfd_ws_ensure_bins
+#endif
+#define ws_free halo_bfd_ws_free
+#define plan_one_batch halo_bfd_plan_one_batch
 
 static void scatter_one_batch(
     PackerWS *ws,
@@ -832,3 +1074,224 @@ i32 halo_pack_bfd_batches_arrow(
     free(ws_arr);
     return st;
 }
+
+/* ============================================================================
+ * Zero-Copy Multi-Chunk Single-Column BFD-FIFO Batch Packer (zero combine_chunks!)
+ * ============================================================================ */
+static void scatter_one_batch_chunked(
+    PackerWS *ws,
+    const BatchPlan *bp,
+    void *const *chunk_vals,
+    size_t elem_bytes,
+    ArrowPackedResult *res
+) {
+    i32 B = (i32)bp->nbins;
+    if (B == 0) return;
+
+    i64 bb = bp->bin_base;
+    i64 pb = bp->piece_base;
+    i64 tb = bp->tok_base;
+
+    i32 *sl_off = (i32 *)res->seq_len_offsets;
+    i32 *out_off32 = (i32 *)res->out_offsets_i32;
+    i32 *cur_p = ws->cur_piece;
+    i64 *cur_t = ws->cur_tok;
+
+    for (i32 b = 0; b < B; ++b) {
+        i32 gp = (i32)(pb + bp->bin_piece_off[b]);
+        i64 gt = tb + bp->bin_tok_off[b];
+        cur_p[b] = gp;
+        cur_t[b] = gt;
+        sl_off[bb + b] = gp;
+        out_off32[bb + b] = (i32)gt;
+    }
+
+    i32 *sl32 = (i32 *)res->seq_len_vals_i32;
+    u8 *dst0 = (u8 *)res->col_values[0];
+    i64 M = bp->M;
+    for (i64 k = 0; k < M; ++k) {
+        i32 b = bp->item_bin[k];
+        i32 w = bp->item_w[k];
+        i32 p = cur_p[b]++;
+        i64 t = cur_t[b];
+        cur_t[b] = t + w;
+        sl32[p] = w;
+        u64 packed = (u64)bp->item_src[k];
+        u32 ci = (u32)(packed >> 32);
+        u32 loff = (u32)(packed & 0xFFFFFFFFu);
+        memcpy(dst0 + (size_t)t * elem_bytes, (const u8 *)chunk_vals[ci] + (size_t)loff * elem_bytes, (size_t)w * elem_bytes);
+    }
+}
+
+typedef struct {
+    void *const *chunk_offs;
+    void *const *chunk_vals;
+    const i64 *chunk_row_base;
+    i32 num_chunks;
+    i64 N;
+    i32 C;
+    i32 overflow_mode;
+    i64 batch_size;
+    i64 G;
+    size_t elem_bytes;
+    BatchPlan *plans;
+    PackerWS *ws_arr;
+    ArrowPackedResult *res;
+    i64 next_g;
+    i32 err;
+    int phase;
+} ChunkedBatchJob;
+
+typedef struct {
+    ChunkedBatchJob *job;
+    int tid;
+} ChunkedWorkerArg;
+
+static void *chunked_batch_worker_fn(void *arg) {
+    ChunkedWorkerArg *wa = (ChunkedWorkerArg *)arg;
+    ChunkedBatchJob *job = wa->job;
+    PackerWS *ws = &job->ws_arr[wa->tid];
+    for (;;) {
+        if (__atomic_load_n(&job->err, __ATOMIC_RELAXED) != HALO_OK) break;
+        i64 g = __atomic_fetch_add(&job->next_g, 1, __ATOMIC_RELAXED);
+        if (g >= job->G) break;
+        if (job->phase == 0) {
+            i64 r0 = g * job->batch_size;
+            i64 r1 = r0 + job->batch_size;
+            if (r1 > job->N) r1 = job->N;
+            i32 st = halo_bfd_plan_one_batch_chunked(
+                ws, job->chunk_offs, job->chunk_row_base, job->num_chunks,
+                r0, r1, job->C, job->overflow_mode, &job->plans[g]
+            );
+            if (st != HALO_OK) {
+                i32 expected = HALO_OK;
+                __atomic_compare_exchange_n(&job->err, &expected, st, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+                break;
+            }
+        } else {
+            if (ws_ensure_bins(ws, job->plans[g].nbins) != 0) {
+                i32 expected = HALO_OK;
+                __atomic_compare_exchange_n(&job->err, &expected, HALO_E_OOM, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+                break;
+            }
+            scatter_one_batch_chunked(ws, &job->plans[g], job->chunk_vals, job->elem_bytes, job->res);
+        }
+    }
+    return NULL;
+}
+
+static void run_chunked_pool(ChunkedBatchJob *job, int P) {
+    if (P <= 1) {
+        ChunkedWorkerArg wa = {job, 0};
+        chunked_batch_worker_fn(&wa);
+        return;
+    }
+    pthread_t *threads = (pthread_t *)malloc((size_t)(P - 1) * sizeof(pthread_t));
+    ChunkedWorkerArg *args = (ChunkedWorkerArg *)malloc((size_t)P * sizeof(ChunkedWorkerArg));
+    if (!threads || !args) {
+        free(threads); free(args);
+        ChunkedWorkerArg wa = {job, 0};
+        chunked_batch_worker_fn(&wa);
+        return;
+    }
+    for (int t = 0; t < P; ++t) { args[t].job = job; args[t].tid = t; }
+    int created = 0;
+    for (int t = 1; t < P; ++t) {
+        if (pthread_create(&threads[created], NULL, chunked_batch_worker_fn, &args[t]) == 0) created++;
+    }
+    chunked_batch_worker_fn(&args[0]);
+    for (int i = 0; i < created; ++i) pthread_join(threads[i], NULL);
+    free(threads); free(args);
+}
+
+i32 halo_pack_bfd_batches_chunked_arrow(
+    void *const *chunk_offs,
+    void *const *chunk_vals,
+    const i64 *chunk_rows,
+    i32 num_chunks,
+    i64 seq_length,
+    i32 overflow_mode,
+    i64 batch_size,
+    i32 elem_bytes,
+    i32 num_threads,
+    ArrowPackedResult *out_res
+) {
+    if (!out_res || seq_length < 1 || seq_length > (1LL << 26) || batch_size < 1 || elem_bytes < 1 || num_chunks < 1) {
+        return HALO_E_BADARG;
+    }
+    memset(out_res, 0, sizeof(*out_res));
+    i64 *row_base = (i64 *)malloc((size_t)(num_chunks + 1) * sizeof(i64));
+    if (!row_base) return HALO_E_OOM;
+    i64 N = 0;
+    for (i32 c = 0; c < num_chunks; ++c) {
+        row_base[c] = N;
+        N += chunk_rows[c];
+    }
+    row_base[num_chunks] = N;
+    i32 eb_arr[1] = {elem_bytes};
+    if (N == 0) {
+        free(row_base);
+        return alloc_result(out_res, 0, 0, 0, 1, eb_arr, 0, 1);
+    }
+
+    i64 G = (N + batch_size - 1) / batch_size;
+    int P = num_threads > 0 ? num_threads : 1;
+    if ((i64)P > G) P = (int)G;
+    if (P < 1) P = 1;
+
+    BatchPlan *plans = (BatchPlan *)calloc((size_t)G, sizeof(BatchPlan));
+    PackerWS *ws_arr = (PackerWS *)calloc((size_t)P, sizeof(PackerWS));
+    if (!plans || !ws_arr) {
+        free(row_base); free(plans); free(ws_arr);
+        return HALO_E_OOM;
+    }
+
+    ChunkedBatchJob job;
+    memset(&job, 0, sizeof(job));
+    job.chunk_offs = chunk_offs;
+    job.chunk_vals = chunk_vals;
+    job.chunk_row_base = row_base;
+    job.num_chunks = num_chunks;
+    job.N = N;
+    job.C = (i32)seq_length;
+    job.overflow_mode = overflow_mode;
+    job.batch_size = batch_size;
+    job.G = G;
+    job.elem_bytes = (size_t)elem_bytes;
+    job.plans = plans;
+    job.ws_arr = ws_arr;
+    job.res = out_res;
+    job.err = HALO_OK;
+    job.phase = 0;
+
+    run_chunked_pool(&job, P);
+    i32 st = job.err;
+    if (st == HALO_OK) {
+        i64 total_bins = 0, total_pieces = 0, total_tokens = 0;
+        for (i64 g = 0; g < G; ++g) {
+            plans[g].bin_base = total_bins;
+            plans[g].piece_base = total_pieces;
+            plans[g].tok_base = total_tokens;
+            total_bins += plans[g].nbins;
+            total_pieces += plans[g].M;
+            total_tokens += plans[g].total_tokens;
+        }
+        st = alloc_result(out_res, total_bins, total_pieces, total_tokens, 1, eb_arr, 0, P);
+        if (st == HALO_OK && total_bins > 0) {
+            ((i32 *)out_res->seq_len_offsets)[total_bins] = (i32)total_pieces;
+            ((i32 *)out_res->out_offsets_i32)[total_bins] = (i32)total_tokens;
+            job.next_g = 0;
+            job.phase = 1;
+            run_chunked_pool(&job, P);
+            st = job.err;
+        }
+    }
+
+    for (i64 g = 0; g < G; ++g) plan_free(&plans[g]);
+    for (int t = 0; t < P; ++t) ws_free(&ws_arr[t]);
+    free(plans);
+    free(ws_arr);
+    free(row_base);
+    return st;
+}
+#endif /* HALO_BFD_2 */

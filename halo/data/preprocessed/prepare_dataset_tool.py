@@ -3,6 +3,7 @@ arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -11,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 
 import pyarrow as pa
+import pyarrow.ipc as pa_ipc
 import pyarrow.parquet as pq
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
@@ -39,6 +41,7 @@ from halo.data.pipeline.map_cache_key import stamp_cache_key
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig
 from halo.data.preprocessed.preparation import _write_artifact, preprocess_dataset
+from halo.data.preprocessed.shard_index import write_stamped_sidecar
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.paths import (
@@ -308,6 +311,56 @@ def bake(
     logger.info("=" * 60)
 
 
+def _write_fast_unsharded_artifact(
+    rows: Dataset,
+    metadata: PreprocessedDatasetMetadata,
+    config: PreprocessingConfig,
+    output_dir: str,
+    num_proc: int,
+) -> None:
+    """Write a single-split HF DatasetDict to disk using parallel Arrow IPC stream shards (~8x faster than serial)."""
+    n_rows = len(rows)
+    if rows._indices is not None or n_rows < 2048 or num_proc < 2:
+        _write_artifact({"train": rows}, metadata, config, output_dir)
+        return
+
+    table = rows.data.table
+    schema = table.schema
+    n_files = min(8, num_proc, max(1, n_rows // 1024))
+    split_dir = os.path.join(output_dir, "train")
+    os.makedirs(split_dir, exist_ok=True)
+
+    def _write_shard(idx: int) -> str:
+        s0 = (n_rows * idx) // n_files
+        s1 = (n_rows * (idx + 1)) // n_files
+        sub = table.slice(s0, s1 - s0)
+        fname = f"data-{idx:05d}-of-{n_files:05d}.arrow"
+        fpath = os.path.join(split_dir, fname)
+        with pa.OSFile(fpath, "wb") as sink, pa_ipc.new_stream(sink, schema) as writer:
+            writer.write_table(sub)
+        return fname
+
+    with ThreadPoolExecutor(max_workers=n_files) as pool:
+        filenames = list(pool.map(_write_shard, range(n_files)))
+
+    rows.info.write_to_directory(split_dir)
+    state = {
+        "_data_files": [{"filename": fn} for fn in filenames],
+        "_fingerprint": rows._fingerprint,
+        "_format_columns": rows._format_columns,
+        "_format_kwargs": rows._format_kwargs,
+        "_format_type": rows._format_type,
+        "_output_all_columns": rows._output_all_columns,
+        "_split": str(rows.split) if rows.split is not None else None,
+    }
+    with open(os.path.join(split_dir, "state.json"), "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+    with open(os.path.join(output_dir, "dataset_dict.json"), "w", encoding="utf-8") as f:
+        json.dump({"splits": ["train"]}, f)
+    write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
+    logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")
+
+
 def _try_fast_bake_local_parquet(
     args: PrepareDatasetArguments,
     config: PreprocessingConfig,
@@ -401,6 +454,7 @@ def _try_fast_bake_local_parquet(
             num_threads=num_proc,
             include_attention_mask=not config.pack_sequences,
             lazy_backend_fn=_lazy_backend,
+            zero_copy_chunks=config.pack_sequences,
         )
         if encoded is None:
             return False
@@ -459,7 +513,7 @@ def _try_fast_bake_local_parquet(
             total_test_examples=0,
             config=asdict(config),
         )
-        _write_artifact({"train": rows}, metadata, config, output_dir)
+        _write_fast_unsharded_artifact(rows, metadata, config, output_dir, num_proc)
 
     logger.info("=" * 60)
     logger.info("Preprocessing Complete")

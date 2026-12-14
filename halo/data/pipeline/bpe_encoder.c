@@ -1,24 +1,60 @@
-/* Pure-C99 + optional AVX-512/AES-NI multi-threaded ByteLevel BPE encoder & fused Snappy Parquet reader.
+/* Pure-C99 + zero-header AVX-512/AES-NI multi-threaded ByteLevel BPE encoder & fused Snappy Parquet reader.
  * Bit-exact parity with HuggingFace `tokenizers` ByteLevel BPE (GPT-4/Qwen2/Qwen3, Llama-3, and
  * Mistral Small 4 Tekken regexes; optional NFC normalizer; ignore_merges; LeftmostLongest added tokens;
- * full BMP + non-BMP Unicode) with lazy compilation and automatic HF/PyArrow fallback. */
+ * full BMP + non-BMP Unicode) with fast multi-TU cold compilation and automatic HF/PyArrow fallback. */
 
 #define _GNU_SOURCE
-#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if !defined(HALO_PART_1) && !defined(HALO_PART_2A) && !defined(HALO_PART_2B) && !defined(HALO_PART_2C) && \
+    !defined(HALO_PART_3A) && !defined(HALO_PART_3B) && !defined(HALO_PART_3C) && !defined(HALO_PART_3D) && !defined(HALO_PART_3E) && \
+    !defined(HALO_PART_4A) && !defined(HALO_PART_4B) && !defined(HALO_PART_4C)
+#define HALO_PART_1  1
+#define HALO_PART_2A 1
+#define HALO_PART_2B 1
+#define HALO_PART_2C 1
+#define HALO_PART_3A 1
+#define HALO_PART_3B 1
+#define HALO_PART_3C 1
+#define HALO_PART_3D 1
+#define HALO_PART_3E 1
+#define HALO_PART_4A 1
+#define HALO_PART_4B 1
+#define HALO_PART_4C 1
+#define HALO_INTERNAL static
+#else
+#define HALO_INTERNAL __attribute__((visibility("hidden")))
+#endif
+
+#if defined(HALO_PART_2B) || defined(HALO_PART_4B)
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #if defined(__AVX512VL__) && defined(__AVX512BW__) && defined(__AVX512F__) && defined(__AES__)
+#if defined(__GNUC__) && !defined(__clang__)
+#define HALO_USE_AVX512 1
+#define HALO_USE_GCC_BUILTINS 1
+#else
 #include <immintrin.h>
 #define HALO_USE_AVX512 1
+#define HALO_USE_GCC_BUILTINS 0
+#endif
 #else
 #define HALO_USE_AVX512 0
+#define HALO_USE_GCC_BUILTINS 0
+#endif
+
+#if defined(__SSSE3__) && defined(__GNUC__) && !defined(__clang__)
+#define HALO_USE_PSHUFB_GCC 1
+#else
+#define HALO_USE_PSHUFB_GCC 0
 #endif
 
 typedef int32_t i32;
@@ -28,14 +64,11 @@ typedef uint64_t u64;
 typedef uint16_t u16;
 typedef uint8_t u8;
 
-#if !defined(HALO_PART_1) && !defined(HALO_PART_2) && !defined(HALO_PART_3) && !defined(HALO_PART_4)
-#define HALO_PART_1 1
-#define HALO_PART_2 1
-#define HALO_PART_3 1
-#define HALO_PART_4 1
-#define HALO_INTERNAL static
-#else
-#define HALO_INTERNAL __attribute__((visibility("hidden")))
+#if HALO_USE_GCC_BUILTINS || HALO_USE_PSHUFB_GCC
+typedef char      halo_v16qi __attribute__((vector_size(16)));
+typedef char      halo_v32qi __attribute__((vector_size(32)));
+typedef char      halo_v64qi __attribute__((vector_size(64)));
+typedef long long halo_v2di  __attribute__((vector_size(16)));
 #endif
 
 /* 7-way disjoint Unicode classes matching Rust `tokenizers` regex engine:
@@ -665,7 +698,75 @@ extern int halo_decode_cp_raw(const u8 *s, size_t len, size_t pos, u32 *out_cp, 
 #endif
 #define decode_cp_raw halo_decode_cp_raw
 
-/* --- Fast hashing utilities --- */
+/* --- Zero-header AVX-512/AES-NI + fast hashing utilities --- */
+#if HALO_USE_AVX512
+static inline u64 hash_aes_v16_bytes(const u8 *p, size_t n) {
+#if HALO_USE_GCC_BUILTINS
+    const halo_v2di k1 = { (long long)0x517cc1b727220a95ULL, (long long)0x9e3779b97f4a7c15ULL };
+    halo_v2di st = { (long long)0x2545f4914f6cdd1dULL, (long long)(n * 0xff51afd7ed558ccdULL) };
+    halo_v16qi zero = {0};
+    if (__builtin_expect(n <= 16, 1)) {
+        u16 m = (n == 16) ? (u16)0xFFFFu : (u16)((1u << n) - 1u);
+        halo_v16qi v0 = __builtin_ia32_loaddquqi128_mask((const char *)p, zero, m);
+        st = __builtin_ia32_aesenc128(st ^ (halo_v2di)v0, k1);
+        st = __builtin_ia32_aesenc128(st, k1);
+    } else {
+        halo_v16qi v0;
+        memcpy(&v0, p, 16);
+        size_t rem = n - 16;
+        u16 m = (rem == 16) ? (u16)0xFFFFu : (u16)((1u << rem) - 1u);
+        halo_v16qi v1 = __builtin_ia32_loaddquqi128_mask((const char *)(p + 16), zero, m);
+        st = __builtin_ia32_aesenc128(st ^ (halo_v2di)v0, k1);
+        st = __builtin_ia32_aesenc128(st ^ (halo_v2di)v1, k1);
+        st = __builtin_ia32_aesenc128(st, k1);
+    }
+    return ((u64)st[0] ^ (u64)st[1]) | 1ULL;
+#else
+    const __m128i k1 = _mm_set_epi64x((long long)0x9e3779b97f4a7c15ULL, (long long)0x517cc1b727220a95ULL);
+    __m128i state = _mm_set_epi64x((long long)(n * 0xff51afd7ed558ccdULL), (long long)0x2545f4914f6cdd1dULL);
+    if (__builtin_expect(n <= 16, 1)) {
+        __mmask16 m = (n == 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << n) - 1u);
+        __m128i v0 = _mm_maskz_loadu_epi8(m, p);
+        state = _mm_aesenc_si128(_mm_xor_si128(state, v0), k1);
+        state = _mm_aesenc_si128(state, k1);
+    } else {
+        __m128i v0 = _mm_loadu_si128((const __m128i *)p);
+        size_t rem = n - 16;
+        __mmask16 m = (rem == 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << rem) - 1u);
+        __m128i v1 = _mm_maskz_loadu_epi8(m, p + 16);
+        state = _mm_aesenc_si128(_mm_xor_si128(state, v0), k1);
+        state = _mm_aesenc_si128(_mm_xor_si128(state, v1), k1);
+        state = _mm_aesenc_si128(state, k1);
+    }
+    u64 lo = (u64)_mm_cvtsi128_si64(state);
+    u64 hi = (u64)_mm_extract_epi64(state, 1);
+    return (lo ^ hi) | 1ULL;
+#endif
+}
+
+#if HALO_USE_GCC_BUILTINS
+static inline halo_v16qi halo_load_key15(const u8 *p, size_t n) {
+    halo_v16qi zero = {0};
+    u16 m = (u16)((1u << n) - 1u);
+    return __builtin_ia32_loaddquqi128_mask((const char *)p, zero, m);
+}
+
+static inline u64 halo_hash_v16(halo_v16qi v0, size_t n) {
+    const halo_v2di k1 = { (long long)0x517cc1b727220a95ULL, (long long)0x9e3779b97f4a7c15ULL };
+    halo_v2di st = { (long long)0x2545f4914f6cdd1dULL, (long long)(n * 0xff51afd7ed558ccdULL) };
+    st = __builtin_ia32_aesenc128(st ^ (halo_v2di)v0, k1);
+    st = __builtin_ia32_aesenc128(st, k1);
+    return ((u64)st[0] ^ (u64)st[1]) | 1ULL;
+}
+
+static inline int halo_eq_v16_mem(halo_v16qi va, const u8 *b16) {
+    halo_v16qi vb;
+    memcpy(&vb, b16, 16);
+    return __builtin_ia32_cmpb128_mask(va, vb, 4, (u16)0xFFFFu) == 0;
+}
+#endif
+#endif
+
 static inline u64 hash_bytes_scalar(const u8 *p, size_t n) {
     u64 h = 14695981039346656037ULL ^ ((u64)n * 0x9e3779b97f4a7c15ULL);
     size_t i = 0;
@@ -695,27 +796,7 @@ static inline u64 hash_bytes_scalar(const u8 *p, size_t n) {
 
 static inline u64 hash_bytes_fast(const u8 *p, size_t n) {
 #if HALO_USE_AVX512
-    if (__builtin_expect(n <= 32, 1)) {
-        const __m128i k1 = _mm_set_epi64x((long long)0x9e3779b97f4a7c15ULL, (long long)0x517cc1b727220a95ULL);
-        __m128i state = _mm_set_epi64x((long long)(n * 0xff51afd7ed558ccdULL), (long long)0x2545f4914f6cdd1dULL);
-        if (__builtin_expect(n <= 16, 1)) {
-            __mmask16 m = (n == 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << n) - 1u);
-            __m128i v0 = _mm_maskz_loadu_epi8(m, p);
-            state = _mm_aesenc_si128(_mm_xor_si128(state, v0), k1);
-            state = _mm_aesenc_si128(state, k1);
-        } else {
-            __m128i v0 = _mm_loadu_si128((const __m128i *)p);
-            size_t rem = n - 16;
-            __mmask16 m = (rem == 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << rem) - 1u);
-            __m128i v1 = _mm_maskz_loadu_epi8(m, p + 16);
-            state = _mm_aesenc_si128(_mm_xor_si128(state, v0), k1);
-            state = _mm_aesenc_si128(_mm_xor_si128(state, v1), k1);
-            state = _mm_aesenc_si128(state, k1);
-        }
-        u64 lo = (u64)_mm_cvtsi128_si64(state);
-        u64 hi = (u64)_mm_extract_epi64(state, 1);
-        return (lo ^ hi) | 1ULL;
-    }
+    if (__builtin_expect(n <= 32, 1)) return hash_aes_v16_bytes(p, n);
 #endif
     return hash_bytes_scalar(p, n);
 }
@@ -727,13 +808,18 @@ static inline u64 hash_pair(u64 key) {
     return key;
 }
 
-/* --- Open-addressed VocabMap (direct single-token fast lookup for both ignore_merges and proven-canonical BPE) --- */
+/* --- Open-addressed VocabMap with inline 16-byte keys (zero arena indirection on 99.8% of lookups) --- */
+#define VMAP_INLINE_MAX 16
+
 typedef struct {
     u64 hash;
-    u32 off;
-    u32 len;
     i32 id;
-} VocabSlot;
+    u32 len;
+    union {
+        u8  inl[VMAP_INLINE_MAX];
+        u32 off;
+    } u;
+} VocabSlot; /* 32 bytes */
 
 typedef struct {
     VocabSlot *slots;
@@ -744,92 +830,56 @@ typedef struct {
     size_t arena_cap;
 } VocabMap;
 
-static int vmap_init(VocabMap *vm, size_t cap) {
-    memset(vm, 0, sizeof(*vm));
-    vm->cap = cap;
-    vm->slots = (VocabSlot *)calloc(cap, sizeof(VocabSlot));
-    vm->arena_cap = 1 << 21;
-    vm->arena = (u8 *)malloc(vm->arena_cap);
-    if (!vm->slots || !vm->arena) {
-        free(vm->slots); free(vm->arena);
-        memset(vm, 0, sizeof(*vm));
-        return -1;
-    }
-    return 0;
-}
-
-static void vmap_free(VocabMap *vm) {
-    free(vm->slots);
-    free(vm->arena);
-    memset(vm, 0, sizeof(*vm));
-}
-
-static int vmap_grow(VocabMap *vm) {
-    size_t ncap = vm->cap * 2;
-    VocabSlot *ns = (VocabSlot *)calloc(ncap, sizeof(VocabSlot));
-    if (!ns) return -1;
-    size_t mask = ncap - 1;
-    for (size_t i = 0; i < vm->cap; ++i) {
-        if (vm->slots[i].hash == 0) continue;
-        size_t idx = (size_t)vm->slots[i].hash & mask;
-        while (ns[idx].hash != 0) idx = (idx + 1) & mask;
-        ns[idx] = vm->slots[i];
-    }
-    free(vm->slots);
-    vm->slots = ns;
-    vm->cap = ncap;
-    return 0;
-}
-
-static int vmap_insert(VocabMap *vm, const u8 *s, size_t len, i32 id) {
-    if ((vm->size + 1) * 10 >= vm->cap * 6) {
-        if (vmap_grow(vm) != 0) return -1;
-    }
-    if (vm->arena_len + len > vm->arena_cap) {
-        size_t nc = vm->arena_cap * 2;
-        while (nc < vm->arena_len + len) nc *= 2;
-        u8 *na = (u8 *)realloc(vm->arena, nc);
-        if (!na) return -1;
-        vm->arena = na;
-        vm->arena_cap = nc;
-    }
-    u64 h = hash_bytes_fast(s, len);
-    size_t mask = vm->cap - 1;
-    size_t idx = (size_t)h & mask;
-    while (vm->slots[idx].hash != 0) {
-        if (vm->slots[idx].hash == h && vm->slots[idx].len == len &&
-            memcmp(vm->arena + vm->slots[idx].off, s, len) == 0) {
-            vm->slots[idx].id = id;
-            return 0;
-        }
-        idx = (idx + 1) & mask;
-    }
-    u32 off = (u32)vm->arena_len;
-    memcpy(vm->arena + off, s, len);
-    vm->arena_len += len;
-    vm->slots[idx].hash = h;
-    vm->slots[idx].off = off;
-    vm->slots[idx].len = (u32)len;
-    vm->slots[idx].id = id;
-    vm->size++;
-    return 0;
-}
+HALO_INTERNAL int halo_vmap_init(VocabMap *vm, size_t cap);
+HALO_INTERNAL void halo_vmap_free(VocabMap *vm);
+HALO_INTERNAL int halo_vmap_insert(VocabMap *vm, const u8 *s, size_t len, i32 id);
+#define vmap_init halo_vmap_init
+#define vmap_free halo_vmap_free
+#define vmap_insert halo_vmap_insert
 
 static inline i32 vmap_find_hashed(const VocabMap *vm, const u8 *s, size_t len, u64 h) {
     size_t mask = vm->cap - 1;
     size_t idx = (size_t)h & mask;
     const VocabSlot *slots = vm->slots;
-    const u8 *arena = vm->arena;
+    if (__builtin_expect(len <= VMAP_INLINE_MAX, 1)) {
+        for (;;) {
+            u64 sh = slots[idx].hash;
+            if (sh == 0) return -1;
+            if (sh == h && slots[idx].len == (u32)len &&
+                memcmp(slots[idx].u.inl, s, len) == 0) {
+                return slots[idx].id;
+            }
+            idx = (idx + 1) & mask;
+        }
+    } else {
+        const u8 *arena = vm->arena;
+        for (;;) {
+            u64 sh = slots[idx].hash;
+            if (sh == 0) return -1;
+            if (sh == h && slots[idx].len == (u32)len &&
+                memcmp(arena + slots[idx].u.off, s, len) == 0) {
+                return slots[idx].id;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
+#if HALO_USE_GCC_BUILTINS
+static inline i32 vmap_find_v16(const VocabMap *vm, halo_v16qi v0, size_t len, u64 h) {
+    size_t mask = vm->cap - 1;
+    size_t idx = (size_t)h & mask;
+    const VocabSlot *slots = vm->slots;
     for (;;) {
         u64 sh = slots[idx].hash;
         if (sh == 0) return -1;
-        if (sh == h && slots[idx].len == (u32)len &&
-            memcmp(arena + slots[idx].off, s, len) == 0) {
+        if (sh == h && slots[idx].len == (u32)len && halo_eq_v16_mem(v0, slots[idx].u.inl)) {
             return slots[idx].id;
         }
         idx = (idx + 1) & mask;
     }
 }
+#endif
 
 static inline i32 vmap_find(const VocabMap *vm, const u8 *s, size_t len) {
     return vmap_find_hashed(vm, s, len, hash_bytes_fast(s, len));
@@ -862,8 +912,15 @@ typedef struct {
     i32 merged_id;
 } MergeSlot;
 
+#define MERGE_BLOOM_WORDS 32768u /* 256 KB = 2M bits (blocked 2-bit L2 Bloom filter, ~1.8% FPR) */
+#define MERGE_BLOOM_MASK  (MERGE_BLOOM_WORDS - 1u)
+
 typedef struct {
     i32 byte_to_id[256];
+    u32 ascii_pair[128 * 128]; /* 64 KB: bit 31==0 -> merged id; bit 31==1 -> unmerged (byte_to_id[a], byte_to_id[b]) */
+    u32 bp_rank[128 * 128];    /* 64 KB: initial ASCII byte-pair merge rank (UINT32_MAX if none) */
+    i32 bp_merged[128 * 128];  /* 64 KB: initial ASCII byte-pair merged token id */
+    u64 merge_bloom[MERGE_BLOOM_WORDS]; /* 256 KB L2 Bloom filter rejecting ~98% non-mergeable pairs */
     MergeSlot *merges;
     size_t merge_mask;
     VocabMap vmap;
@@ -885,8 +942,13 @@ typedef struct {
 
 static inline const MergeSlot *merge_lookup(const BpeModel *m, i32 a, i32 b) {
     u64 key = ((u64)(u32)a << 32) | (u32)b;
+    u64 h = hash_pair(key);
+    u64 bmask = (1ULL << (h & 63u)) | (1ULL << ((h >> 6) & 63u));
+    if (__builtin_expect((m->merge_bloom[(h >> 16) & MERGE_BLOOM_MASK] & bmask) != bmask, 1)) {
+        return NULL;
+    }
     size_t mask = m->merge_mask;
-    size_t idx = (size_t)hash_pair(key) & mask;
+    size_t idx = (size_t)h & mask;
     const MergeSlot *tab = m->merges;
     for (;;) {
         u64 k = tab[idx].key;
@@ -897,9 +959,9 @@ static inline const MergeSlot *merge_lookup(const BpeModel *m, i32 a, i32 b) {
 }
 
 /* Shared ThreadCtx & Job structs across Part 3 (BPE/Arrow) and Part 4 (Parquet/Finalize) */
-#define WSET_COUNT 8192
-#define WSET_MASK  (WSET_COUNT - 1)
-#define W32_MAX_BYTES 14
+#define W2_COUNT 16384    /* 1 MB L2-resident 2-way cache (32,768 slots) */
+#define W2_MASK  (W2_COUNT - 1)
+#define W32_MAX_BYTES 15
 #define W32_MAX_TOKS  3
 
 #define W64_COUNT 1024
@@ -908,16 +970,16 @@ static inline const MergeSlot *merge_lookup(const BpeModel *m, i32 a, i32 b) {
 #define W64_MAX_TOKS  6
 
 typedef struct {
-    u32 tag;
-    u8  len;
-    u8  ntoks;
-    u8  bytes[W32_MAX_BYTES];
+    u8  bytes[16]; /* zero-padded bytes[0..len-1] */
+    u8  len;       /* 1..15 (0 = empty slot) */
+    u8  ntoks;     /* 1..3 */
+    u16 pad;
     i32 toks[W32_MAX_TOKS];
-} WordSlot32;
+} WordSlot32; /* 32 bytes */
 
 typedef struct __attribute__((aligned(64))) {
     WordSlot32 way[2];
-} WordSet64;
+} WordSet64; /* 64 bytes = 1 cache line */
 
 typedef struct __attribute__((aligned(64))) {
     u64 hash;
@@ -934,7 +996,7 @@ typedef struct {
 } HeapNode;
 
 typedef struct {
-    WordSet64 *wsets;
+    WordSet64 *w2;
     WordSlot64 *wlong;
     i32 *out_buf;
     size_t out_len;
@@ -997,7 +1059,108 @@ typedef struct {
 
 void halo_bpe_job_free(void *job_ptr);
 
-#ifdef HALO_PART_2
+typedef struct {
+    const char *p;
+    const char *end;
+} JsonCur;
+
+HALO_INTERNAL int halo_build_added_trie(
+    const char *const *tokens, const i32 *lens, const i32 *ids, i32 n, AddedTrie *out
+);
+HALO_INTERNAL void halo_free_added_trie(AddedTrie *t);
+HALO_INTERNAL int halo_read_json_string(JsonCur *c, u8 **buf, size_t *out_len, size_t *cap);
+HALO_INTERNAL int halo_skip_json_value(JsonCur *c);
+HALO_INTERNAL int halo_read_json_i64(JsonCur *c, i64 *out);
+HALO_INTERNAL ssize_t halo_bytelevel_utf8_to_raw(const u8 *src, size_t src_len, u8 **dst, size_t *dst_cap);
+
+#ifdef HALO_PART_2A
+HALO_INTERNAL int halo_vmap_init(VocabMap *vm, size_t cap) {
+    memset(vm, 0, sizeof(*vm));
+    vm->cap = cap;
+    vm->slots = (VocabSlot *)calloc(cap, sizeof(VocabSlot));
+    vm->arena_cap = 1 << 18;
+    vm->arena = (u8 *)malloc(vm->arena_cap);
+    if (!vm->slots || !vm->arena) {
+        free(vm->slots); free(vm->arena);
+        memset(vm, 0, sizeof(*vm));
+        return -1;
+    }
+    return 0;
+}
+
+HALO_INTERNAL void halo_vmap_free(VocabMap *vm) {
+    free(vm->slots);
+    free(vm->arena);
+    memset(vm, 0, sizeof(*vm));
+}
+
+static int vmap_grow(VocabMap *vm) {
+    size_t ncap = vm->cap * 2;
+    VocabSlot *ns = (VocabSlot *)calloc(ncap, sizeof(VocabSlot));
+    if (!ns) return -1;
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < vm->cap; ++i) {
+        if (vm->slots[i].hash == 0) continue;
+        size_t idx = (size_t)vm->slots[i].hash & mask;
+        while (ns[idx].hash != 0) idx = (idx + 1) & mask;
+        ns[idx] = vm->slots[i];
+    }
+    free(vm->slots);
+    vm->slots = ns;
+    vm->cap = ncap;
+    return 0;
+}
+
+HALO_INTERNAL int halo_vmap_insert(VocabMap *vm, const u8 *s, size_t len, i32 id) {
+    if ((vm->size + 1) * 10 >= vm->cap * 6) {
+        if (vmap_grow(vm) != 0) return -1;
+    }
+    u64 h = hash_bytes_fast(s, len);
+    size_t mask = vm->cap - 1;
+    size_t idx = (size_t)h & mask;
+    if (len <= VMAP_INLINE_MAX) {
+        while (vm->slots[idx].hash != 0) {
+            if (vm->slots[idx].hash == h && vm->slots[idx].len == (u32)len &&
+                memcmp(vm->slots[idx].u.inl, s, len) == 0) {
+                vm->slots[idx].id = id;
+                return 0;
+            }
+            idx = (idx + 1) & mask;
+        }
+        memset(vm->slots[idx].u.inl, 0, VMAP_INLINE_MAX);
+        memcpy(vm->slots[idx].u.inl, s, len);
+        vm->slots[idx].hash = h;
+        vm->slots[idx].len = (u32)len;
+        vm->slots[idx].id = id;
+        vm->size++;
+        return 0;
+    }
+    if (vm->arena_len + len > vm->arena_cap) {
+        size_t nc = vm->arena_cap * 2;
+        while (nc < vm->arena_len + len) nc *= 2;
+        u8 *na = (u8 *)realloc(vm->arena, nc);
+        if (!na) return -1;
+        vm->arena = na;
+        vm->arena_cap = nc;
+    }
+    while (vm->slots[idx].hash != 0) {
+        if (vm->slots[idx].hash == h && vm->slots[idx].len == (u32)len &&
+            memcmp(vm->arena + vm->slots[idx].u.off, s, len) == 0) {
+            vm->slots[idx].id = id;
+            return 0;
+        }
+        idx = (idx + 1) & mask;
+    }
+    u32 off = (u32)vm->arena_len;
+    memcpy(vm->arena + off, s, len);
+    vm->arena_len += len;
+    vm->slots[idx].hash = h;
+    vm->slots[idx].u.off = off;
+    vm->slots[idx].len = (u32)len;
+    vm->slots[idx].id = id;
+    vm->size++;
+    return 0;
+}
 typedef struct {
     u8 *ch;
     u32 *child;
@@ -1007,7 +1170,7 @@ typedef struct {
     i32 tok_id;
 } BuildNode;
 
-static int build_added_trie(
+HALO_INTERNAL int halo_build_added_trie(
     const char *const *toks,
     const i32 *lens,
     const i32 *ids,
@@ -1106,18 +1269,13 @@ fail:
     return -1;
 }
 
-static void free_added_trie(AddedTrie *t) {
+HALO_INTERNAL void halo_free_added_trie(AddedTrie *t) {
     free(t->nodes);
     free(t->edges);
     memset(t, 0, sizeof(*t));
 }
 
 /* --- Minimal strict JSON reader for model.vocab and model.merges --- */
-typedef struct {
-    const char *p;
-    const char *end;
-} JsonCur;
-
 static inline void skip_ws(JsonCur *c) {
     while (c->p < c->end) {
         u8 ch = (u8)*c->p;
@@ -1171,7 +1329,7 @@ static int append_utf8(u8 **buf, size_t *len, size_t *cap, u32 cp) {
     return 0;
 }
 
-static int read_json_string(JsonCur *c, u8 **buf, size_t *out_len, size_t *cap) {
+HALO_INTERNAL int halo_read_json_string(JsonCur *c, u8 **buf, size_t *out_len, size_t *cap) {
     skip_ws(c);
     if (c->p >= c->end || *c->p != '"') return -1;
     c->p++;
@@ -1238,7 +1396,7 @@ static int read_json_string(JsonCur *c, u8 **buf, size_t *out_len, size_t *cap) 
     return -1;
 }
 
-static int skip_json_value(JsonCur *c);
+HALO_INTERNAL int halo_skip_json_value(JsonCur *c);
 
 static int skip_json_string(JsonCur *c) {
     if (c->p >= c->end || *c->p != '"') return -1;
@@ -1254,7 +1412,7 @@ static int skip_json_string(JsonCur *c) {
     return -1;
 }
 
-static int skip_json_value(JsonCur *c) {
+HALO_INTERNAL int halo_skip_json_value(JsonCur *c) {
     skip_ws(c);
     if (c->p >= c->end) return -1;
     char ch = *c->p;
@@ -1269,7 +1427,7 @@ static int skip_json_value(JsonCur *c) {
             skip_ws(c);
             if (c->p >= c->end || *c->p != ':') return -1;
             c->p++;
-            if (skip_json_value(c) != 0) return -1;
+            if (halo_skip_json_value(c) != 0) return -1;
             skip_ws(c);
             if (c->p >= c->end) return -1;
             if (*c->p == ',') { c->p++; continue; }
@@ -1282,7 +1440,7 @@ static int skip_json_value(JsonCur *c) {
         skip_ws(c);
         if (c->p < c->end && *c->p == ']') { c->p++; return 0; }
         for (;;) {
-            if (skip_json_value(c) != 0) return -1;
+            if (halo_skip_json_value(c) != 0) return -1;
             skip_ws(c);
             if (c->p >= c->end) return -1;
             if (*c->p == ',') { c->p++; continue; }
@@ -1298,7 +1456,7 @@ static int skip_json_value(JsonCur *c) {
     return 0;
 }
 
-static int read_json_i64(JsonCur *c, i64 *out) {
+HALO_INTERNAL int halo_read_json_i64(JsonCur *c, i64 *out) {
     skip_ws(c);
     if (c->p >= c->end) return -1;
     int neg = 0;
@@ -1313,7 +1471,7 @@ static int read_json_i64(JsonCur *c, i64 *out) {
     return 0;
 }
 
-static ssize_t bytelevel_utf8_to_raw(const u8 *src, size_t src_len, u8 **dst, size_t *dst_cap) {
+HALO_INTERNAL ssize_t halo_bytelevel_utf8_to_raw(const u8 *src, size_t src_len, u8 **dst, size_t *dst_cap) {
     if (src_len > *dst_cap) {
         size_t nc = src_len < 256 ? 256 : src_len * 2;
         u8 *nb = (u8 *)realloc(*dst, nc);
@@ -1340,12 +1498,9 @@ static ssize_t bytelevel_utf8_to_raw(const u8 *src, size_t src_len, u8 **dst, si
     }
     return (ssize_t)out;
 }
+#endif /* HALO_PART_2A */
 
-typedef struct {
-    u64 key;
-    i32 merged_id;
-} RawMerge;
-
+#ifdef HALO_PART_2C
 /* Verify whether BPE_merge(raw[0..len)) produces the single token [expected_id]. */
 static int verify_canonical_bpe_token(const BpeModel *m, const u8 *tok, size_t len, i32 expected_id) {
     if (len == 1) return m->byte_to_id[tok[0]] == expected_id;
@@ -1408,22 +1563,258 @@ typedef struct {
     size_t end;
 } VerifyArg;
 
-static void *verify_vmap_worker(void *arg) {
+HALO_INTERNAL void *halo_verify_vmap_worker(void *arg) {
     VerifyArg *va = (VerifyArg *)arg;
     for (size_t i = va->start; i < va->end; ++i) {
         if (va->slots[i].hash == 0) continue;
-        if (!verify_canonical_bpe_token(va->m, va->arena + va->slots[i].off, va->slots[i].len, va->slots[i].id)) {
+        u32 slen = va->slots[i].len;
+        const u8 *tok = (slen <= VMAP_INLINE_MAX) ? va->slots[i].u.inl : (va->arena + va->slots[i].u.off);
+        if (!verify_canonical_bpe_token(va->m, tok, slen, va->slots[i].id)) {
             /* Mark as non-canonical (-1 id, keep hash non-zero so open-address probe chains stay intact!) */
             va->slots[i].id = -1;
         }
     }
     return NULL;
 }
+#else
+typedef struct {
+    const BpeModel *m;
+    VocabSlot *slots;
+    const u8 *arena;
+    size_t start;
+    size_t end;
+} VerifyArg;
+extern void *halo_verify_vmap_worker(void *arg);
+#endif /* HALO_PART_2C */
+
+#ifdef HALO_PART_2B
+#define build_added_trie halo_build_added_trie
+#define free_added_trie halo_free_added_trie
+#define read_json_string halo_read_json_string
+#define skip_json_value halo_skip_json_value
+#define read_json_i64 halo_read_json_i64
+#define bytelevel_utf8_to_raw halo_bytelevel_utf8_to_raw
+
+static inline void skip_ws_2b(JsonCur *c) {
+    while (c->p < c->end) {
+        u8 ch = (u8)*c->p;
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') c->p++;
+        else break;
+    }
+}
+#undef skip_ws
+#define skip_ws skip_ws_2b
+
+typedef struct {
+    u64 key;
+    i32 merged_id;
+} RawMerge;
+
+/* Parse a sequence of merge entries in [p..end) into thread-local RawMerge array. */
+typedef struct {
+    const char *start;
+    const char *end;
+    const VocabMap *vmap;
+    RawMerge *out;
+    size_t count;
+    int err;
+} MergeParseSlice;
+
+static void *parse_merges_worker(void *arg) {
+    MergeParseSlice *sl = (MergeParseSlice *)arg;
+    JsonCur mc = {sl->start, sl->end};
+    u8 *sbuf = NULL, *rbuf1 = NULL, *rbuf2 = NULL, *cbuf = NULL;
+    size_t scap = 0, rcap1 = 0, rcap2 = 0, ccap = 0, slen = 0;
+    size_t cap = 4096, cnt = 0;
+    RawMerge *arr = (RawMerge *)malloc(cap * sizeof(RawMerge));
+    if (!arr) { sl->err = 1; return NULL; }
+
+    skip_ws(&mc);
+    while (mc.p < mc.end && *mc.p != ']') {
+        ssize_t rl1 = -1, rl2 = -1;
+        if (*mc.p == '[') {
+            mc.p++;
+            if (read_json_string(&mc, &sbuf, &slen, &scap) != 0) goto bad;
+            rl1 = bytelevel_utf8_to_raw(sbuf, slen, &rbuf1, &rcap1);
+            skip_ws(&mc);
+            if (mc.p >= mc.end || *mc.p != ',') goto bad;
+            mc.p++;
+            if (read_json_string(&mc, &sbuf, &slen, &scap) != 0) goto bad;
+            rl2 = bytelevel_utf8_to_raw(sbuf, slen, &rbuf2, &rcap2);
+            skip_ws(&mc);
+            if (mc.p >= mc.end || *mc.p != ']') goto bad;
+            mc.p++;
+        } else if (*mc.p == '"') {
+            if (read_json_string(&mc, &sbuf, &slen, &scap) != 0) goto bad;
+            const u8 *sp = (const u8 *)memchr(sbuf, ' ', slen);
+            if (!sp) goto bad;
+            size_t l1 = (size_t)(sp - sbuf);
+            size_t l2 = slen - l1 - 1;
+            rl1 = bytelevel_utf8_to_raw(sbuf, l1, &rbuf1, &rcap1);
+            rl2 = bytelevel_utf8_to_raw(sp + 1, l2, &rbuf2, &rcap2);
+        } else {
+            goto bad;
+        }
+        if (rl1 <= 0 || rl2 <= 0) goto bad;
+        i32 id1 = vmap_find(sl->vmap, rbuf1, (size_t)rl1);
+        i32 id2 = vmap_find(sl->vmap, rbuf2, (size_t)rl2);
+        size_t clen = (size_t)rl1 + (size_t)rl2;
+        if (clen > ccap) {
+            size_t nc = clen < 256 ? 256 : clen * 2;
+            u8 *nb = (u8 *)realloc(cbuf, nc);
+            if (!nb) goto bad;
+            cbuf = nb; ccap = nc;
+        }
+        memcpy(cbuf, rbuf1, (size_t)rl1);
+        memcpy(cbuf + rl1, rbuf2, (size_t)rl2);
+        i32 idm = vmap_find(sl->vmap, cbuf, clen);
+        if (id1 < 0 || id2 < 0 || idm < 0) goto bad;
+
+        if (cnt == cap) {
+            size_t nc = cap * 2;
+            RawMerge *nm = (RawMerge *)realloc(arr, nc * sizeof(RawMerge));
+            if (!nm) goto bad;
+            arr = nm; cap = nc;
+        }
+        arr[cnt].key = ((u64)(u32)id1 << 32) | (u32)id2;
+        arr[cnt].merged_id = idm;
+        cnt++;
+
+        skip_ws(&mc);
+        if (mc.p < mc.end && *mc.p == ',') { mc.p++; skip_ws(&mc); }
+    }
+    sl->out = arr;
+    sl->count = cnt;
+    free(sbuf); free(rbuf1); free(rbuf2); free(cbuf);
+    return NULL;
+
+bad:
+    free(arr);
+    free(sbuf); free(rbuf1); free(rbuf2); free(cbuf);
+    sl->out = NULL;
+    sl->count = 0;
+    sl->err = 1;
+    return NULL;
+}
+
+/* Try to parse a large pretty-printed `"merges": [...]` array in parallel across 12 threads.
+ * Returns 0 on success (populating *out_rm / *out_len), -1 to fall back to sequential parser. */
+static int try_parse_merges_parallel(
+    const char *merges_lbracket,
+    const char *json_end,
+    const VocabMap *vmap,
+    RawMerge **out_rm,
+    size_t *out_len
+) {
+    if (merges_lbracket >= json_end || *merges_lbracket != '[') return -1;
+    const char *p = merges_lbracket + 1;
+    if ((size_t)(json_end - p) < (1u << 17)) return -1; /* small file: sequential is already <0.5ms */
+
+    /* Confirm standard HF pretty-printed format: "[\n" + indent spaces + ('[' or '"') */
+    if (*p == '\r') p++;
+    if (p >= json_end || *p != '\n') return -1;
+    p++;
+    size_t indent = 0;
+    while (p + indent < json_end && p[indent] == ' ') indent++;
+    if (indent == 0 || indent > 16 || p + indent >= json_end) return -1;
+    char entry_ch = p[indent];
+    if (entry_ch != '[' && entry_ch != '"') return -1;
+    const char *body_start = p + indent;
+
+    /* Locate closing ']' near EOF (true for standard HF tokenizer.json: "    ]\n  }\n}") */
+    const char *q = json_end;
+    while (q > body_start && (q[-1] == ' ' || q[-1] == '\t' || q[-1] == '\r' || q[-1] == '\n')) q--;
+    if (q <= body_start || q[-1] != '}') return -1;
+    q--;
+    while (q > body_start && (q[-1] == ' ' || q[-1] == '\t' || q[-1] == '\r' || q[-1] == '\n')) q--;
+    if (q <= body_start || q[-1] != '}') return -1;
+    q--;
+    while (q > body_start && (q[-1] == ' ' || q[-1] == '\t' || q[-1] == '\r' || q[-1] == '\n')) q--;
+    if (q <= body_start || q[-1] != ']') return -1;
+    const char *body_end = q - 1;
+    if (body_end <= body_start) return -1;
+
+    /* Build delimiter pattern: "\n" + indent spaces + entry_ch (cannot appear inside any JSON string!) */
+    char pat[20];
+    pat[0] = '\n';
+    memset(pat + 1, ' ', indent);
+    pat[1 + indent] = entry_ch;
+    size_t pat_len = 2 + indent;
+
+    const int MP = 12;
+    const char *bounds[13];
+    bounds[0] = body_start;
+    bounds[MP] = body_end;
+    size_t span = (size_t)(body_end - body_start);
+    for (int t = 1; t < MP; ++t) {
+        const char *approx = body_start + (span * (size_t)t) / (size_t)MP;
+        if (approx < bounds[t - 1]) approx = bounds[t - 1];
+        const char *found = (const char *)memmem(approx, (size_t)(body_end - approx), pat, pat_len);
+        if (!found) {
+            bounds[t] = body_end;
+        } else {
+            bounds[t] = found + 1 + indent;
+        }
+    }
+
+    MergeParseSlice slices[12];
+    pthread_t th[11];
+    u8 launched[12] = {0};
+    for (int t = 0; t < MP; ++t) {
+        slices[t].start = bounds[t];
+        slices[t].end = bounds[t + 1];
+        slices[t].vmap = vmap;
+        slices[t].out = NULL;
+        slices[t].count = 0;
+        slices[t].err = 0;
+    }
+    for (int t = 1; t < MP; ++t) {
+        if (slices[t].start < slices[t].end &&
+            pthread_create(&th[t - 1], NULL, parse_merges_worker, &slices[t]) == 0) {
+            launched[t] = 1;
+        }
+    }
+    if (slices[0].start < slices[0].end) parse_merges_worker(&slices[0]);
+    for (int t = 1; t < MP; ++t) {
+        if (!launched[t] && slices[t].start < slices[t].end) parse_merges_worker(&slices[t]);
+    }
+    for (int t = 1; t < MP; ++t) {
+        if (launched[t]) pthread_join(th[t - 1], NULL);
+    }
+
+    int any_err = 0;
+    size_t total = 0;
+    for (int t = 0; t < MP; ++t) {
+        if (slices[t].err) any_err = 1;
+        total += slices[t].count;
+    }
+    if (any_err || total == 0) {
+        for (int t = 0; t < MP; ++t) free(slices[t].out);
+        return -1;
+    }
+    RawMerge *merged = (RawMerge *)malloc(total * sizeof(RawMerge));
+    if (!merged) {
+        for (int t = 0; t < MP; ++t) free(slices[t].out);
+        return -1;
+    }
+    size_t off = 0;
+    for (int t = 0; t < MP; ++t) {
+        if (slices[t].count > 0) {
+            memcpy(merged + off, slices[t].out, slices[t].count * sizeof(RawMerge));
+            off += slices[t].count;
+        }
+        free(slices[t].out);
+    }
+    *out_rm = merged;
+    *out_len = total;
+    return 0;
+}
 
 static int parse_vocab_and_merges(
     const char *json_buf,
     size_t json_len,
     i32 byte_to_id[256],
+    u64 merge_bloom[MERGE_BLOOM_WORDS],
     MergeSlot **out_merges,
     size_t *out_mask,
     VocabMap *out_vmap,
@@ -1498,10 +1889,12 @@ static int parse_vocab_and_merges(
                     }
                     if (cur.p >= cur.end || *cur.p != '}') goto fail;
                     cur.p++;
+                    if (has_merges) break;
                 } else if (klen == 6 && memcmp(kbuf, "merges", 6) == 0) {
                     has_merges = 1;
                     skip_ws(&cur);
                     merges_start = cur.p;
+                    if (has_vocab) break; /* zero wasted skip_json_value on multi-MB merges! */
                     if (skip_json_value(&cur) != 0) goto fail;
                 } else {
                     if (skip_json_value(&cur) != 0) goto fail;
@@ -1511,68 +1904,70 @@ static int parse_vocab_and_merges(
             }
             if (!has_vocab || !has_merges || seen_bytes != 256) goto fail;
 
-            JsonCur mc = {merges_start, json_buf + json_len};
-            skip_ws(&mc);
-            if (mc.p >= mc.end || *mc.p != '[') goto fail;
-            mc.p++;
-            skip_ws(&mc);
-            rm_cap = 1 << 18;
-            raw_merges = (RawMerge *)malloc(rm_cap * sizeof(RawMerge));
-            if (!raw_merges) goto fail;
-
-            while (mc.p < mc.end && *mc.p != ']') {
-                ssize_t rl1 = -1, rl2 = -1;
-                if (*mc.p == '[') {
-                    mc.p++;
-                    if (read_json_string(&mc, &sbuf, &slen, &scap) != 0) goto fail;
-                    rl1 = bytelevel_utf8_to_raw(sbuf, slen, &rbuf1, &rcap1);
-                    skip_ws(&mc);
-                    if (mc.p >= mc.end || *mc.p != ',') goto fail;
-                    mc.p++;
-                    if (read_json_string(&mc, &sbuf, &slen, &scap) != 0) goto fail;
-                    rl2 = bytelevel_utf8_to_raw(sbuf, slen, &rbuf2, &rcap2);
-                    skip_ws(&mc);
-                    if (mc.p >= mc.end || *mc.p != ']') goto fail;
-                    mc.p++;
-                } else if (*mc.p == '"') {
-                    if (read_json_string(&mc, &sbuf, &slen, &scap) != 0) goto fail;
-                    const u8 *sp = (const u8 *)memchr(sbuf, ' ', slen);
-                    if (!sp) goto fail;
-                    size_t l1 = (size_t)(sp - sbuf);
-                    size_t l2 = slen - l1 - 1;
-                    rl1 = bytelevel_utf8_to_raw(sbuf, l1, &rbuf1, &rcap1);
-                    rl2 = bytelevel_utf8_to_raw(sp + 1, l2, &rbuf2, &rcap2);
-                } else {
-                    goto fail;
-                }
-                if (rl1 <= 0 || rl2 <= 0) goto fail;
-                i32 id1 = vmap_find(&vmap, rbuf1, (size_t)rl1);
-                i32 id2 = vmap_find(&vmap, rbuf2, (size_t)rl2);
-                size_t clen = (size_t)rl1 + (size_t)rl2;
-                if (clen > ccap) {
-                    size_t nc = clen < 256 ? 256 : clen * 2;
-                    u8 *nb = (u8 *)realloc(cbuf, nc);
-                    if (!nb) goto fail;
-                    cbuf = nb; ccap = nc;
-                }
-                memcpy(cbuf, rbuf1, (size_t)rl1);
-                memcpy(cbuf + rl1, rbuf2, (size_t)rl2);
-                i32 idm = vmap_find(&vmap, cbuf, clen);
-                if (id1 < 0 || id2 < 0 || idm < 0) goto fail;
-
-                if (rm_len == rm_cap) {
-                    size_t nc = rm_cap * 2;
-                    RawMerge *nm = (RawMerge *)realloc(raw_merges, nc * sizeof(RawMerge));
-                    if (!nm) goto fail;
-                    raw_merges = nm;
-                    rm_cap = nc;
-                }
-                raw_merges[rm_len].key = ((u64)(u32)id1 << 32) | (u32)id2;
-                raw_merges[rm_len].merged_id = idm;
-                rm_len++;
-
+            if (try_parse_merges_parallel(merges_start, json_buf + json_len, &vmap, &raw_merges, &rm_len) != 0) {
+                JsonCur mc = {merges_start, json_buf + json_len};
                 skip_ws(&mc);
-                if (mc.p < mc.end && *mc.p == ',') { mc.p++; skip_ws(&mc); }
+                if (mc.p >= mc.end || *mc.p != '[') goto fail;
+                mc.p++;
+                skip_ws(&mc);
+                rm_cap = 1 << 18;
+                raw_merges = (RawMerge *)malloc(rm_cap * sizeof(RawMerge));
+                if (!raw_merges) goto fail;
+
+                while (mc.p < mc.end && *mc.p != ']') {
+                    ssize_t rl1 = -1, rl2 = -1;
+                    if (*mc.p == '[') {
+                        mc.p++;
+                        if (read_json_string(&mc, &sbuf, &slen, &scap) != 0) goto fail;
+                        rl1 = bytelevel_utf8_to_raw(sbuf, slen, &rbuf1, &rcap1);
+                        skip_ws(&mc);
+                        if (mc.p >= mc.end || *mc.p != ',') goto fail;
+                        mc.p++;
+                        if (read_json_string(&mc, &sbuf, &slen, &scap) != 0) goto fail;
+                        rl2 = bytelevel_utf8_to_raw(sbuf, slen, &rbuf2, &rcap2);
+                        skip_ws(&mc);
+                        if (mc.p >= mc.end || *mc.p != ']') goto fail;
+                        mc.p++;
+                    } else if (*mc.p == '"') {
+                        if (read_json_string(&mc, &sbuf, &slen, &scap) != 0) goto fail;
+                        const u8 *sp = (const u8 *)memchr(sbuf, ' ', slen);
+                        if (!sp) goto fail;
+                        size_t l1 = (size_t)(sp - sbuf);
+                        size_t l2 = slen - l1 - 1;
+                        rl1 = bytelevel_utf8_to_raw(sbuf, l1, &rbuf1, &rcap1);
+                        rl2 = bytelevel_utf8_to_raw(sp + 1, l2, &rbuf2, &rcap2);
+                    } else {
+                        goto fail;
+                    }
+                    if (rl1 <= 0 || rl2 <= 0) goto fail;
+                    i32 id1 = vmap_find(&vmap, rbuf1, (size_t)rl1);
+                    i32 id2 = vmap_find(&vmap, rbuf2, (size_t)rl2);
+                    size_t clen = (size_t)rl1 + (size_t)rl2;
+                    if (clen > ccap) {
+                        size_t nc = clen < 256 ? 256 : clen * 2;
+                        u8 *nb = (u8 *)realloc(cbuf, nc);
+                        if (!nb) goto fail;
+                        cbuf = nb; ccap = nc;
+                    }
+                    memcpy(cbuf, rbuf1, (size_t)rl1);
+                    memcpy(cbuf + rl1, rbuf2, (size_t)rl2);
+                    i32 idm = vmap_find(&vmap, cbuf, clen);
+                    if (id1 < 0 || id2 < 0 || idm < 0) goto fail;
+
+                    if (rm_len == rm_cap) {
+                        size_t nc = rm_cap * 2;
+                        RawMerge *nm = (RawMerge *)realloc(raw_merges, nc * sizeof(RawMerge));
+                        if (!nm) goto fail;
+                        raw_merges = nm;
+                        rm_cap = nc;
+                    }
+                    raw_merges[rm_len].key = ((u64)(u32)id1 << 32) | (u32)id2;
+                    raw_merges[rm_len].merged_id = idm;
+                    rm_len++;
+
+                    skip_ws(&mc);
+                    if (mc.p < mc.end && *mc.p == ',') { mc.p++; skip_ws(&mc); }
+                }
             }
             break;
         } else {
@@ -1587,15 +1982,13 @@ static int parse_vocab_and_merges(
     while (mcap < rm_len * 3 + 16) mcap <<= 1;
     MergeSlot *mtab = (MergeSlot *)malloc(mcap * sizeof(MergeSlot));
     if (!mtab) goto fail;
-    for (size_t i = 0; i < mcap; ++i) {
-        mtab[i].key = UINT64_MAX;
-        mtab[i].rank = UINT32_MAX;
-        mtab[i].merged_id = -1;
-    }
+    memset(mtab, 0xFF, mcap * sizeof(MergeSlot));
     size_t mask = mcap - 1;
     for (size_t r = 0; r < rm_len; ++r) {
         u64 key = raw_merges[r].key;
-        size_t idx = (size_t)hash_pair(key) & mask;
+        u64 h = hash_pair(key);
+        merge_bloom[(h >> 16) & MERGE_BLOOM_MASK] |= (1ULL << (h & 63u)) | (1ULL << ((h >> 6) & 63u));
+        size_t idx = (size_t)h & mask;
         while (mtab[idx].key != UINT64_MAX) {
             if (mtab[idx].key == key) goto next_merge;
             idx = (idx + 1) & mask;
@@ -1687,12 +2080,37 @@ void *halo_bpe_create(
 
     i32 max_vocab_id = -1;
     if (parse_vocab_and_merges(
-            json_buf, json_len, m->byte_to_id,
+            json_buf, json_len, m->byte_to_id, m->merge_bloom,
             &m->merges, &m->merge_mask, &m->vmap, &m->has_non_monotonic, &m->vocab_count, &max_vocab_id
         ) != 0) {
         free(m);
         return NULL;
     }
+
+    /* Populate 64KB ASCII 2-byte direct LUT & initial byte-pair rank LUT (~0.15ms!) */
+    for (u32 a = 0; a < 128u; ++a) {
+        i32 ida = m->byte_to_id[a];
+        for (u32 b = 0; b < 128u; ++b) {
+            i32 idb = m->byte_to_id[b];
+            u32 idx = (a << 7) | b;
+            const MergeSlot *ms = merge_lookup(m, ida, idb);
+            if (ms) {
+                m->bp_rank[idx] = ms->rank;
+                m->bp_merged[idx] = ms->merged_id;
+            } else {
+                m->bp_rank[idx] = UINT32_MAX;
+                m->bp_merged[idx] = -1;
+            }
+            i32 res = -1;
+            if (m->ignore_merges) {
+                u8 pair[2] = {(u8)a, (u8)b};
+                res = vmap_find(&m->vmap, pair, 2);
+            }
+            if (res < 0 && ms) res = ms->merged_id;
+            m->ascii_pair[idx] = (res >= 0) ? (u32)res : 0x80000000u;
+        }
+    }
+
     i32 extra_added = 0;
     if (num_added > 0 && added_ids) {
         for (i32 i = 0; i < num_added; ++i) {
@@ -1701,12 +2119,12 @@ void *halo_bpe_create(
     }
     m->total_vocab_size = m->vocab_count + extra_added;
 
-    /* When ignore_merges == 0, prove every kept vmap entry is a canonical single-token BPE output (~2 ms parallel!) */
+    /* When ignore_merges == 0, prove every kept vmap entry is a canonical single-token BPE output (~1.5 ms parallel!) */
     if (!m->ignore_merges && m->vmap.cap > 0) {
-        const int VP = 8;
-        pthread_t th[7];
-        VerifyArg va[8];
-        u8 launched[8] = {0};
+        const int VP = 16;
+        pthread_t th[15];
+        VerifyArg va[16];
+        u8 launched[16] = {0};
         for (int t = 0; t < VP; ++t) {
             va[t].m = m;
             va[t].slots = m->vmap.slots;
@@ -1715,11 +2133,11 @@ void *halo_bpe_create(
             va[t].end = (m->vmap.cap * (size_t)(t + 1)) / (size_t)VP;
         }
         for (int t = 1; t < VP; ++t) {
-            if (pthread_create(&th[t - 1], NULL, verify_vmap_worker, &va[t]) == 0) launched[t] = 1;
+            if (pthread_create(&th[t - 1], NULL, halo_verify_vmap_worker, &va[t]) == 0) launched[t] = 1;
         }
-        verify_vmap_worker(&va[0]);
+        halo_verify_vmap_worker(&va[0]);
         for (int t = 1; t < VP; ++t) {
-            if (!launched[t]) verify_vmap_worker(&va[t]);
+            if (!launched[t]) halo_verify_vmap_worker(&va[t]);
         }
         for (int t = 1; t < VP; ++t) {
             if (launched[t]) pthread_join(th[t - 1], NULL);
@@ -1799,9 +2217,48 @@ void halo_bpe_free(void *ptr) {
     free(m->merges);
     free(m);
 }
-#endif /* HALO_PART_2 */
+#endif /* HALO_PART_2B */
 
-#ifdef HALO_PART_3
+HALO_INTERNAL int halo_tctx_init(ThreadCtx *tc);
+HALO_INTERNAL void halo_tctx_free(ThreadCtx *tc);
+HALO_INTERNAL int halo_encode_pretoken_long(const BpeModel *m, ThreadCtx *tc, const u8 *tok, size_t len);
+HALO_INTERNAL int halo_encode_pretoken_slow(const BpeModel *m, ThreadCtx *tc, const u8 *tok, size_t len, u64 h);
+HALO_INTERNAL int halo_scan_next_span(
+    const BpeModel *m,
+    const u8 *s,
+    size_t start,
+    size_t len,
+    int check_nfc,
+    size_t *span_end,
+    size_t *match_len,
+    i32 *match_id
+);
+HALO_INTERNAL size_t halo_tekken_next_utf8(const u8 *s, size_t len, size_t pos);
+HALO_INTERNAL size_t halo_qwen_next_utf8(const u8 *s, size_t len, size_t pos, i32 max_digits);
+HALO_INTERNAL int halo_encode_span_tekken_ascii(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len);
+HALO_INTERNAL int halo_encode_span_tekken(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len);
+HALO_INTERNAL i32 halo_encode_one_doc(
+    const BpeModel *m,
+    ThreadCtx *tc,
+    const u8 *s,
+    size_t len,
+    i32 eos_id,
+    i32 truncate_cap,
+    int check_nfc
+);
+
+static inline int tctx_reserve(ThreadCtx *tc, size_t extra) {
+    if (__builtin_expect(tc->out_len + extra <= tc->out_cap, 1)) return 0;
+    size_t nc = tc->out_cap ? tc->out_cap * 2 : (1u << 18);
+    while (nc < tc->out_len + extra) nc *= 2;
+    i32 *nb = (i32 *)realloc(tc->out_buf, nc * sizeof(i32));
+    if (!nb) return -1;
+    tc->out_buf = nb;
+    tc->out_cap = nc;
+    return 0;
+}
+
+#ifdef HALO_PART_3B
 static inline size_t trie_match_longest(const AddedTrie *t, const u8 *s, size_t rem, i32 *out_id) {
     u32 cur = 0;
     size_t best_len = 0;
@@ -1832,20 +2289,20 @@ static inline size_t trie_match_longest(const AddedTrie *t, const u8 *s, size_t 
 
 HALO_INTERNAL int halo_tctx_init(ThreadCtx *tc) {
     memset(tc, 0, sizeof(*tc));
-    if (posix_memalign((void **)&tc->wsets, 64, WSET_COUNT * sizeof(WordSet64)) != 0) {
-        tc->wsets = NULL;
+    if (posix_memalign((void **)&tc->w2, 64, W2_COUNT * sizeof(WordSet64)) != 0) {
+        tc->w2 = NULL;
         return -1;
     }
-    memset(tc->wsets, 0, WSET_COUNT * sizeof(WordSet64));
+    memset(tc->w2, 0, W2_COUNT * sizeof(WordSet64));
     if (posix_memalign((void **)&tc->wlong, 64, W64_COUNT * sizeof(WordSlot64)) != 0) {
-        free(tc->wsets); tc->wsets = NULL; tc->wlong = NULL;
+        free(tc->w2); tc->w2 = NULL; tc->wlong = NULL;
         return -1;
     }
     memset(tc->wlong, 0, W64_COUNT * sizeof(WordSlot64));
     tc->out_cap = 1 << 18;
     tc->out_buf = (i32 *)malloc(tc->out_cap * sizeof(i32));
     if (!tc->out_buf) {
-        free(tc->wsets); free(tc->wlong);
+        free(tc->w2); free(tc->wlong);
         memset(tc, 0, sizeof(*tc));
         return -1;
     }
@@ -1853,7 +2310,7 @@ HALO_INTERNAL int halo_tctx_init(ThreadCtx *tc) {
 }
 
 HALO_INTERNAL void halo_tctx_free(ThreadCtx *tc) {
-    free(tc->wsets);
+    free(tc->w2);
     free(tc->wlong);
     free(tc->out_buf);
     free(tc->ll_id);
@@ -1861,17 +2318,6 @@ HALO_INTERNAL void halo_tctx_free(ThreadCtx *tc) {
     free(tc->ll_next);
     free(tc->heap);
     memset(tc, 0, sizeof(*tc));
-}
-
-static inline int tctx_reserve(ThreadCtx *tc, size_t extra) {
-    if (__builtin_expect(tc->out_len + extra <= tc->out_cap, 1)) return 0;
-    size_t nc = tc->out_cap * 2;
-    while (nc < tc->out_len + extra) nc *= 2;
-    i32 *nb = (i32 *)realloc(tc->out_buf, nc * sizeof(i32));
-    if (!nb) return -1;
-    tc->out_buf = nb;
-    tc->out_cap = nc;
-    return 0;
 }
 
 static inline int heap_less(HeapNode a, HeapNode b) {
@@ -1918,7 +2364,7 @@ static inline HeapNode heap_pop(HeapNode *h, size_t *hsz) {
     return top;
 }
 
-static int encode_pretoken_long(const BpeModel *m, ThreadCtx *tc, const u8 *tok, size_t len) {
+HALO_INTERNAL int halo_encode_pretoken_long(const BpeModel *m, ThreadCtx *tc, const u8 *tok, size_t len) {
     if (len > tc->ll_cap) {
         size_t nc = len < 1024 ? 1024 : len * 2;
         i32 *ni = (i32 *)realloc(tc->ll_id, nc * sizeof(i32));
@@ -1986,128 +2432,145 @@ static int encode_pretoken_long(const BpeModel *m, ThreadCtx *tc, const u8 *tok,
     }
     return 0;
 }
+#endif /* HALO_PART_3B (part 1) */
 
-static inline int bytes_eq_short16(const u8 *a, const u8 *b, size_t len) {
-#if HALO_USE_AVX512
-    __mmask16 m = (len == 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << len) - 1u);
-    __m128i va = _mm_maskz_loadu_epi8(m, a);
-    __m128i vb = _mm_maskz_loadu_epi8(m, b);
-    return _mm_cmpneq_epi8_mask(va, vb) == 0;
-#else
-    return memcmp(a, b, len) == 0;
-#endif
-}
-
+#ifdef HALO_PART_3A
 static inline int bytes_eq_short32(const u8 *a, const u8 *b, size_t len) {
 #if HALO_USE_AVX512
+#if HALO_USE_GCC_BUILTINS
+    u32 m = (len == 32) ? 0xFFFFFFFFu : ((1u << len) - 1u);
+    halo_v32qi zero = {0};
+    halo_v32qi va = __builtin_ia32_loaddquqi256_mask((const char *)a, zero, m);
+    halo_v32qi vb = __builtin_ia32_loaddquqi256_mask((const char *)b, zero, m);
+    return __builtin_ia32_cmpb256_mask(va, vb, 4, 0xFFFFFFFFu) == 0;
+#else
     __mmask32 m = (len == 32) ? (__mmask32)0xFFFFFFFFu : (__mmask32)((1u << len) - 1u);
     __m256i va = _mm256_maskz_loadu_epi8(m, a);
     __m256i vb = _mm256_maskz_loadu_epi8(m, b);
     return _mm256_cmpneq_epi8_mask(va, vb) == 0;
+#endif
 #else
     return memcmp(a, b, len) == 0;
 #endif
 }
 
-/* Exact BPE merge into stack buffer ids[0..len) for len <= 48 (handles BOTH monotonic & non-monotonic cleanly!). */
+/* Incremental neighbor-only exact BPE merge into stack buffer ids[0..len) for len <= 48. */
 static size_t bpe_merge_stack(const BpeModel *m, const u8 *tok, size_t len, i32 *ids) {
     size_t n = len;
+    u32 pr[48];
+    i32 pm[48];
     for (size_t i = 0; i < n; ++i) ids[i] = m->byte_to_id[tok[i]];
-    if (m->has_non_monotonic) {
+    for (size_t i = 0; i + 1 < n; ++i) {
+        u8 b0 = tok[i], b1 = tok[i + 1];
+        if (__builtin_expect(((b0 | b1) < 0x80u), 1)) {
+            u32 idx = ((u32)b0 << 7) | (u32)b1;
+            pr[i] = m->bp_rank[idx];
+            pm[i] = m->bp_merged[idx];
+        } else {
+            const MergeSlot *ms = merge_lookup(m, ids[i], ids[i + 1]);
+            pr[i] = ms ? ms->rank : UINT32_MAX;
+            pm[i] = ms ? ms->merged_id : -1;
+        }
+    }
+    if (__builtin_expect(m->has_non_monotonic != 0, 0)) {
         while (n >= 2) {
             u32 best_rank = UINT32_MAX;
             size_t best_i = 0;
-            i32 best_m = 0;
             for (size_t i = 0; i + 1 < n; ++i) {
-                const MergeSlot *ms = merge_lookup(m, ids[i], ids[i + 1]);
-                if (ms && ms->rank < best_rank) {
-                    best_rank = ms->rank;
+                if (pr[i] < best_rank) {
+                    best_rank = pr[i];
                     best_i = i;
-                    best_m = ms->merged_id;
                 }
             }
             if (best_rank == UINT32_MAX) break;
-            ids[best_i] = best_m;
-            for (size_t j = best_i + 1; j + 1 < n; ++j) ids[j] = ids[j + 1];
+            ids[best_i] = pm[best_i];
+            for (size_t j = best_i + 1; j + 1 < n; ++j) {
+                ids[j] = ids[j + 1];
+                if (j + 2 < n) {
+                    pr[j] = pr[j + 1];
+                    pm[j] = pm[j + 1];
+                }
+            }
             n--;
+            if (best_i > 0) {
+                const MergeSlot *ms = merge_lookup(m, ids[best_i - 1], ids[best_i]);
+                pr[best_i - 1] = ms ? ms->rank : UINT32_MAX;
+                pm[best_i - 1] = ms ? ms->merged_id : -1;
+            }
+            if (best_i + 1 < n) {
+                const MergeSlot *ms = merge_lookup(m, ids[best_i], ids[best_i + 1]);
+                pr[best_i] = ms ? ms->rank : UINT32_MAX;
+                pm[best_i] = ms ? ms->merged_id : -1;
+            }
         }
     } else {
+        u8 dirty[48];
         while (n >= 2) {
             u32 best_rank = UINT32_MAX;
-            i32 best_a = 0, best_b = 0, best_m = 0;
+            size_t best_i = 0;
             for (size_t i = 0; i + 1 < n; ++i) {
-                const MergeSlot *ms = merge_lookup(m, ids[i], ids[i + 1]);
-                if (ms && ms->rank < best_rank) {
-                    best_rank = ms->rank;
-                    best_a = ids[i];
-                    best_b = ids[i + 1];
-                    best_m = ms->merged_id;
+                if (pr[i] < best_rank) {
+                    best_rank = pr[i];
+                    best_i = i;
                 }
             }
             if (best_rank == UINT32_MAX) break;
+            i32 best_a = ids[best_i];
+            i32 best_b = ids[best_i + 1];
+            i32 best_m = pm[best_i];
             size_t w = 0;
             for (size_t i = 0; i < n; ) {
                 if (i + 1 < n && ids[i] == best_a && ids[i + 1] == best_b) {
-                    ids[w++] = best_m;
+                    ids[w] = best_m;
+                    dirty[w] = 1;
+                    if (w > 0) dirty[w - 1] = 1;
+                    w++;
                     i += 2;
                 } else {
-                    ids[w++] = ids[i++];
+                    ids[w] = ids[i];
+                    if (i + 1 < n) {
+                        pr[w] = pr[i];
+                        pm[w] = pm[i];
+                    }
+                    dirty[w] = 0;
+                    w++;
+                    i++;
                 }
             }
             n = w;
+            for (size_t i = 0; i + 1 < n; ++i) {
+                if (dirty[i]) {
+                    const MergeSlot *ms = merge_lookup(m, ids[i], ids[i + 1]);
+                    pr[i] = ms ? ms->rank : UINT32_MAX;
+                    pm[i] = ms ? ms->merged_id : -1;
+                }
+            }
         }
     }
     return n;
 }
 
-static inline int encode_pretoken(const BpeModel *m, ThreadCtx *tc, const u8 *tok, size_t len) {
-    if (len == 1) {
-        if (tctx_reserve(tc, 1) != 0) return -1;
-        tc->out_buf[tc->out_len++] = m->byte_to_id[tok[0]];
-        return 0;
-    }
+static inline void wslot_store15(WordSlot32 *dst, const u8 *tok, size_t len, const i32 *ids, size_t n) {
+    memset(dst->bytes, 0, 16);
+    memcpy(dst->bytes, tok, len);
+    dst->len = (u8)len;
+    dst->ntoks = (u8)n;
+    memcpy(dst->toks, ids, n * sizeof(i32));
+}
+
+HALO_INTERNAL int halo_encode_pretoken_slow(const BpeModel *m, ThreadCtx *tc, const u8 *tok, size_t len, u64 h) {
     if (__builtin_expect(len <= W32_MAX_BYTES, 1)) {
-        u64 h = hash_bytes_fast(tok, len);
-        u32 tag = (u32)(h >> 32) | 1u;
-        WordSet64 *set = &tc->wsets[h & WSET_MASK];
-        WordSlot32 *s0 = &set->way[0];
-        if (__builtin_expect(s0->tag == tag && s0->len == (u8)len && bytes_eq_short16(s0->bytes, tok, len), 1)) {
-            size_t nt = s0->ntoks;
-            if (tctx_reserve(tc, nt) != 0) return -1;
-            if (__builtin_expect(nt == 1, 1)) {
-                tc->out_buf[tc->out_len++] = s0->toks[0];
-            } else {
-                memcpy(tc->out_buf + tc->out_len, s0->toks, nt * sizeof(i32));
-                tc->out_len += nt;
-            }
-            return 0;
-        }
-        WordSlot32 *s1 = &set->way[1];
-        if (__builtin_expect(s1->tag == tag && s1->len == (u8)len && bytes_eq_short16(s1->bytes, tok, len), 0)) {
-            /* Promote LRU hit to way[0] */
-            WordSlot32 tmp = *s1;
-            *s1 = *s0;
-            *s0 = tmp;
-            size_t nt = s0->ntoks;
-            if (tctx_reserve(tc, nt) != 0) return -1;
-            if (nt == 1) {
-                tc->out_buf[tc->out_len++] = s0->toks[0];
-            } else {
-                memcpy(tc->out_buf + tc->out_len, s0->toks, nt * sizeof(i32));
-                tc->out_len += nt;
-            }
-            return 0;
-        }
-        /* Direct single-token vocab lookup (100% exact for both ignore_merges=1 and proven-canonical BPE!) */
+        WordSet64 *s2 = &tc->w2[h & W2_MASK];
         if (m->direct_vmap) {
+#if HALO_USE_GCC_BUILTINS
+            halo_v16qi v0 = halo_load_key15(tok, len);
+            i32 vid = vmap_find_v16(&m->vmap, v0, len, h);
+#else
             i32 vid = vmap_find_hashed(&m->vmap, tok, len, h);
+#endif
             if (vid >= 0) {
-                *s1 = *s0;
-                s0->tag = tag;
-                s0->len = (u8)len;
-                s0->ntoks = 1;
-                memcpy(s0->bytes, tok, len);
-                s0->toks[0] = vid;
+                s2->way[1] = s2->way[0];
+                wslot_store15(&s2->way[0], tok, len, &vid, 1);
                 if (tctx_reserve(tc, 1) != 0) return -1;
                 tc->out_buf[tc->out_len++] = vid;
                 return 0;
@@ -2116,12 +2579,8 @@ static inline int encode_pretoken(const BpeModel *m, ThreadCtx *tc, const u8 *to
         i32 ids[W32_MAX_BYTES];
         size_t n = bpe_merge_stack(m, tok, len, ids);
         if (n <= W32_MAX_TOKS) {
-            *s1 = *s0;
-            s0->tag = tag;
-            s0->len = (u8)len;
-            s0->ntoks = (u8)n;
-            memcpy(s0->bytes, tok, len);
-            memcpy(s0->toks, ids, n * sizeof(i32));
+            s2->way[1] = s2->way[0];
+            wslot_store15(&s2->way[0], tok, len, ids, n);
         }
         if (tctx_reserve(tc, n) != 0) return -1;
         memcpy(tc->out_buf + tc->out_len, ids, n * sizeof(i32));
@@ -2129,9 +2588,9 @@ static inline int encode_pretoken(const BpeModel *m, ThreadCtx *tc, const u8 *to
         return 0;
     }
     if (len <= W64_MAX_BYTES) {
-        u64 h = hash_bytes_fast(tok, len);
-        WordSlot64 *slot = &tc->wlong[h & W64_MASK];
-        if (slot->hash == h && slot->len == (u8)len && bytes_eq_short32(slot->bytes, tok, len)) {
+        u64 hl = hash_bytes_fast(tok, len);
+        WordSlot64 *slot = &tc->wlong[hl & W64_MASK];
+        if (slot->hash == hl && slot->len == (u8)len && bytes_eq_short32(slot->bytes, tok, len)) {
             size_t nt = slot->ntoks;
             if (tctx_reserve(tc, nt) != 0) return -1;
             memcpy(tc->out_buf + tc->out_len, slot->toks, nt * sizeof(i32));
@@ -2139,9 +2598,9 @@ static inline int encode_pretoken(const BpeModel *m, ThreadCtx *tc, const u8 *to
             return 0;
         }
         if (m->direct_vmap) {
-            i32 vid = vmap_find_hashed(&m->vmap, tok, len, h);
+            i32 vid = vmap_find_hashed(&m->vmap, tok, len, hl);
             if (vid >= 0) {
-                slot->hash = h;
+                slot->hash = hl;
                 slot->len = (u8)len;
                 slot->ntoks = 1;
                 memcpy(slot->bytes, tok, len);
@@ -2154,7 +2613,7 @@ static inline int encode_pretoken(const BpeModel *m, ThreadCtx *tc, const u8 *to
         i32 ids[W64_MAX_BYTES];
         size_t n = bpe_merge_stack(m, tok, len, ids);
         if (n <= W64_MAX_TOKS) {
-            slot->hash = h;
+            slot->hash = hl;
             slot->len = (u8)len;
             slot->ntoks = (u8)n;
             memcpy(slot->bytes, tok, len);
@@ -2181,14 +2640,16 @@ static inline int encode_pretoken(const BpeModel *m, ThreadCtx *tc, const u8 *to
         tc->out_len += n;
         return 0;
     }
-    return encode_pretoken_long(m, tc, tok, len);
+    return halo_encode_pretoken_long(m, tc, tok, len);
 }
+#endif /* HALO_PART_3A */
 
+#ifdef HALO_PART_3B
 /* --- Fused single-pass AVX-512 span scan: finds next added token AND validates UTF-8/NFC simultaneously! ---
  * Scans s[start..len) until either an added token matches or end of string.
  * Sets *span_end (position of added token, or len), *match_len (0 if none), *match_id.
  * Returns: 1 = pure ASCII span, 2 = valid UTF-8 & NFC-safe span, 0 = needs HF fallback. */
-static int scan_next_span(
+HALO_INTERNAL int halo_scan_next_span(
     const BpeModel *m,
     const u8 *s,
     size_t start,
@@ -2213,6 +2674,19 @@ static int scan_next_span(
 
 #if HALO_USE_AVX512
     if (!has_added || nfb <= 2) {
+#if HALO_USE_GCC_BUILTINS
+        halo_v64qi v0 = (halo_v64qi){} + (char)fb0;
+        halo_v64qi v1 = (halo_v64qi){} + (char)(nfb == 2 ? fb1 : fb0);
+        while (pos + 64 <= len) {
+            halo_v64qi chunk;
+            memcpy(&chunk, s + pos, 64);
+            u64 m_hi = (u64)__builtin_ia32_cvtb2mask512(chunk);
+            u64 m_ad = 0;
+            if (has_added) {
+                m_ad = (u64)__builtin_ia32_cmpb512_mask(chunk, v0, 0, ~0ULL);
+                if (nfb == 2) m_ad |= (u64)__builtin_ia32_cmpb512_mask(chunk, v1, 0, ~0ULL);
+            }
+#else
         __m512i v0 = _mm512_set1_epi8((char)fb0);
         __m512i v1 = _mm512_set1_epi8((char)(nfb == 2 ? fb1 : fb0));
         while (pos + 64 <= len) {
@@ -2223,6 +2697,7 @@ static int scan_next_span(
                 m_ad = (u64)_mm512_cmpeq_epi8_mask(chunk, v0);
                 if (nfb == 2) m_ad |= (u64)_mm512_cmpeq_epi8_mask(chunk, v1);
             }
+#endif
             u64 events = m_hi | m_ad;
             if (__builtin_expect(events == 0, 1)) {
                 prev_ccc = 0;
@@ -2303,7 +2778,105 @@ static int scan_next_span(
     *span_end = len;
     return has_non_ascii ? 2 : 1;
 }
+#endif /* HALO_PART_3B */
 
+#if defined(HALO_PART_3C) || defined(HALO_PART_3D)
+/* Fast inlined 1MB L2 WordCache + 64KB 2-byte ASCII LUT + single-byte LUT (zero tctx_reserve when caller pre-reserved!) */
+static inline int encode_pretoken_prereserved(const BpeModel *m, ThreadCtx *tc, const u8 *tok, size_t len, i32 **pout) {
+    i32 *out = *pout;
+    if (len == 1) {
+        *out++ = m->byte_to_id[tok[0]];
+        *pout = out;
+        return 0;
+    }
+    if (len == 2 && ((tok[0] | tok[1]) < 0x80u)) {
+        u32 entry = m->ascii_pair[((u32)tok[0] << 7) | (u32)tok[1]];
+        if (__builtin_expect(!(entry & 0x80000000u), 1)) {
+            *out++ = (i32)entry;
+        } else {
+            out[0] = m->byte_to_id[tok[0]];
+            out[1] = m->byte_to_id[tok[1]];
+            out += 2;
+        }
+        *pout = out;
+        return 0;
+    }
+    if (__builtin_expect(len <= W32_MAX_BYTES, 1)) {
+#if HALO_USE_GCC_BUILTINS
+        halo_v16qi v0 = halo_load_key15(tok, len);
+        u64 h = halo_hash_v16(v0, len);
+        WordSet64 *set = &tc->w2[h & W2_MASK];
+        WordSlot32 *s0 = &set->way[0];
+        if (__builtin_expect(s0->len == (u8)len && halo_eq_v16_mem(v0, s0->bytes), 1)) {
+            size_t nt = s0->ntoks;
+            if (__builtin_expect(nt == 1, 1)) {
+                *out++ = s0->toks[0];
+            } else {
+                memcpy(out, s0->toks, nt * sizeof(i32));
+                out += nt;
+            }
+            *pout = out;
+            return 0;
+        }
+        WordSlot32 *s1 = &set->way[1];
+        if (s1->len == (u8)len && halo_eq_v16_mem(v0, s1->bytes)) {
+            WordSlot32 tmp = *s1;
+            *s1 = *s0;
+            *s0 = tmp;
+            size_t nt = s0->ntoks;
+            if (__builtin_expect(nt == 1, 1)) {
+                *out++ = s0->toks[0];
+            } else {
+                memcpy(out, s0->toks, nt * sizeof(i32));
+                out += nt;
+            }
+            *pout = out;
+            return 0;
+        }
+#else
+        u64 h = hash_bytes_fast(tok, len);
+        WordSet64 *set = &tc->w2[h & W2_MASK];
+        WordSlot32 *s0 = &set->way[0];
+        if (__builtin_expect(s0->len == (u8)len && memcmp(s0->bytes, tok, len) == 0, 1)) {
+            size_t nt = s0->ntoks;
+            if (__builtin_expect(nt == 1, 1)) {
+                *out++ = s0->toks[0];
+            } else {
+                memcpy(out, s0->toks, nt * sizeof(i32));
+                out += nt;
+            }
+            *pout = out;
+            return 0;
+        }
+        WordSlot32 *s1 = &set->way[1];
+        if (s1->len == (u8)len && memcmp(s1->bytes, tok, len) == 0) {
+            WordSlot32 tmp = *s1;
+            *s1 = *s0;
+            *s0 = tmp;
+            size_t nt = s0->ntoks;
+            if (__builtin_expect(nt == 1, 1)) {
+                *out++ = s0->toks[0];
+            } else {
+                memcpy(out, s0->toks, nt * sizeof(i32));
+                out += nt;
+            }
+            *pout = out;
+            return 0;
+        }
+#endif
+        tc->out_len = (size_t)(out - tc->out_buf);
+        if (halo_encode_pretoken_slow(m, tc, tok, len, h) != 0) return -1;
+        *pout = tc->out_buf + tc->out_len;
+        return 0;
+    }
+    tc->out_len = (size_t)(out - tc->out_buf);
+    if (halo_encode_pretoken_slow(m, tc, tok, len, 0) != 0) return -1;
+    *pout = tc->out_buf + tc->out_len;
+    return 0;
+}
+#endif
+
+#if defined(HALO_PART_3C) || defined(HALO_PART_3D) || defined(HALO_PART_3E)
 /* --- Pre-tokenizer helpers --- */
 static inline int is_letter_cls(u8 c) { return c >= CLS_LU_LT && c <= CLS_LM_LO; }
 static inline int is_tek_up(u8 c) { return c == CLS_LU_LT || c == CLS_LM_LO || c == CLS_MARK; }
@@ -2313,7 +2886,66 @@ static inline int is_other_or_mark(u8 c) { return c == CLS_OTHER || c == CLS_MAR
 static inline int is_ascii_alpha(u8 b) { return (u8)((b | 0x20u) - 'a') < 26u; }
 static inline int is_ascii_upper(u8 b) { return (u8)(b - 'A') < 26u; }
 static inline int is_ascii_lower(u8 b) { return (u8)(b - 'a') < 26u; }
+#endif
 
+#ifdef HALO_PART_3C
+static inline size_t scan_ascii_alpha_end(const u8 *s, size_t len, size_t q) {
+#if HALO_USE_GCC_BUILTINS
+    while (q + 16 <= len) {
+        halo_v16qi v;
+        memcpy(&v, s + q, 16);
+        halo_v16qi lo = v | (halo_v16qi){32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32};
+        halo_v16qi sub = lo - (halo_v16qi){'a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a'};
+        halo_v16qi lim = {26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26};
+        u32 m = (u32)(u16)__builtin_ia32_ucmpb128_mask(sub, lim, 1, (u16)0xFFFFu);
+        if (__builtin_expect(m != 0xFFFFu, 1)) {
+            return q + (size_t)__builtin_ctz((~m) & 0xFFFFu);
+        }
+        q += 16;
+    }
+#endif
+    while (q < len && is_ascii_alpha(s[q])) q++;
+    return q;
+}
+#endif
+
+#ifdef HALO_PART_3D
+static inline size_t scan_ascii_tekken_word_end(const u8 *s, size_t len, size_t q) {
+#if HALO_USE_GCC_BUILTINS
+    if (__builtin_expect(q + 16 <= len, 1)) {
+        halo_v16qi v;
+        memcpy(&v, s + q, 16);
+        halo_v16qi sub_u = v - (halo_v16qi){'A','A','A','A','A','A','A','A','A','A','A','A','A','A','A','A'};
+        halo_v16qi sub_l = v - (halo_v16qi){'a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a'};
+        halo_v16qi lim = {26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26};
+        u32 mu = (u32)(u16)__builtin_ia32_ucmpb128_mask(sub_u, lim, 1, (u16)0xFFFFu);
+        u32 ml = (u32)(u16)__builtin_ia32_ucmpb128_mask(sub_l, lim, 1, (u16)0xFFFFu);
+        if (__builtin_expect(mu != 0xFFFFu, 1)) {
+            unsigned ulen = (unsigned)__builtin_ctz((~mu) & 0xFFFFu);
+            u32 ml_shifted = ml >> ulen;
+            unsigned rem_bits = 16u - ulen;
+            u32 low_mask = (1u << rem_bits) - 1u;
+            if (__builtin_expect((ml_shifted & low_mask) != low_mask, 1)) {
+                unsigned llen = (unsigned)__builtin_ctz((~ml_shifted) & low_mask);
+                return q + (size_t)ulen + (size_t)llen;
+            }
+            q += 16;
+            while (q < len && is_ascii_lower(s[q])) q++;
+            return q;
+        }
+        q += 16;
+        while (q < len && is_ascii_upper(s[q])) q++;
+        while (q < len && is_ascii_lower(s[q])) q++;
+        return q;
+    }
+#endif
+    while (q < len && is_ascii_upper(s[q])) q++;
+    while (q < len && is_ascii_lower(s[q])) q++;
+    return q;
+}
+#endif
+
+#ifdef HALO_PART_3E
 /* Cold UTF-8 Tekken Branch 1 scan */
 static size_t tekken_scan_b1(const u8 *s, size_t len, size_t start) {
     size_t q = start;
@@ -2341,7 +2973,7 @@ static size_t tekken_scan_b1(const u8 *s, size_t len, size_t start) {
 }
 
 /* Cold single-token UTF-8 step for Tekken */
-static size_t tekken_next_utf8(const u8 *s, size_t len, size_t pos) {
+HALO_INTERNAL size_t halo_tekken_next_utf8(const u8 *s, size_t len, size_t pos) {
     u32 cp0 = 0; size_t cl0 = 1; u8 e0 = 0;
     decode_cp_raw(s, len, pos, &cp0, &cl0, &e0);
     u8 c0 = e0 & CLS_MASK;
@@ -2424,7 +3056,7 @@ static size_t tekken_next_utf8(const u8 *s, size_t len, size_t pos) {
 }
 
 /* Cold single-token UTF-8 step for Qwen/Llama */
-static size_t qwen_next_utf8(const u8 *s, size_t len, size_t pos, i32 max_digits) {
+HALO_INTERNAL size_t halo_qwen_next_utf8(const u8 *s, size_t len, size_t pos, i32 max_digits) {
     u32 cp0 = 0; size_t cl0 = 1; u8 e0 = 0;
     decode_cp_raw(s, len, pos, &cp0, &cl0, &e0);
     u8 c0 = e0 & CLS_MASK;
@@ -2520,25 +3152,74 @@ static size_t qwen_next_utf8(const u8 *s, size_t len, size_t pos, i32 max_digits
     }
     return tok_end;
 }
+#endif /* HALO_PART_3E (utf8 helpers) */
 
-/* Unified ultra-fast ASCII-first pre-tokenizer for Tekken (works identically for pure ASCII AND mixed-Unicode docs!) */
-static int encode_span_tekken(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len) {
+#ifdef HALO_PART_3D
+#define tekken_next_utf8 halo_tekken_next_utf8
+/* Pure-ASCII ultra-fast Tekken pre-tokenizer: zero non-ASCII checks, zero per-pretoken reserve, AVX-512VL word scan */
+HALO_INTERNAL int halo_encode_span_tekken_ascii(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len) {
+    if (tctx_reserve(tc, len) != 0) return -3;
+    i32 *out = tc->out_buf + tc->out_len;
+    size_t pos = 0;
+    while (pos < len) {
+        u8 b0 = s[pos];
+        size_t tok_end;
+        if (b0 == ' ' && pos + 1 < len && is_ascii_alpha(s[pos + 1])) {
+            tok_end = scan_ascii_tekken_word_end(s, len, pos + 1);
+        } else if (is_ascii_alpha(b0)) {
+            tok_end = scan_ascii_tekken_word_end(s, len, pos);
+        } else {
+            u8 c0 = g_ascii_cls[b0];
+            if (c0 == CLS_NUM) {
+                tok_end = pos + 1;
+            } else if (b0 != '\r' && b0 != '\n' && pos + 1 < len && is_ascii_alpha(s[pos + 1])) {
+                tok_end = scan_ascii_tekken_word_end(s, len, pos + 1);
+            } else if (c0 == CLS_OTHER) {
+                size_t q = pos + 1;
+                while (q < len && g_ascii_cls[s[q]] == CLS_OTHER) q++;
+                while (q < len && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
+                tok_end = q;
+            } else if (b0 == ' ' && pos + 1 < len && g_ascii_cls[s[pos + 1]] == CLS_OTHER) {
+                size_t q = pos + 2;
+                while (q < len && g_ascii_cls[s[q]] == CLS_OTHER) q++;
+                while (q < len && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
+                tok_end = q;
+            } else {
+                size_t q = pos + 1;
+                size_t last_rn = (b0 == '\r' || b0 == '\n') ? q : 0;
+                while (q < len && g_ascii_cls[s[q]] == CLS_SPACE) {
+                    if (s[q] == '\r' || s[q] == '\n') last_rn = q + 1;
+                    q++;
+                }
+                if (last_rn) tok_end = last_rn;
+                else if (q == len) tok_end = q;
+                else if (q - pos >= 2) tok_end = q - 1;
+                else tok_end = q;
+            }
+        }
+        if (encode_pretoken_prereserved(m, tc, s + pos, tok_end - pos, &out) != 0) return -3;
+        pos = tok_end;
+    }
+    tc->out_len = (size_t)(out - tc->out_buf);
+    return 0;
+}
+
+/* Unified ASCII-first pre-tokenizer for mixed-Unicode Tekken spans */
+HALO_INTERNAL int halo_encode_span_tekken(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len) {
+    if (tctx_reserve(tc, len) != 0) return -3;
+    i32 *out = tc->out_buf + tc->out_len;
     size_t pos = 0;
     while (pos < len) {
         u8 b0 = s[pos];
         size_t tok_end;
         if (__builtin_expect(b0 < 0x80, 1)) {
             if (b0 == ' ' && pos + 1 < len && is_ascii_alpha(s[pos + 1])) {
-                size_t q = pos + 1;
-                while (q < len && is_ascii_upper(s[q])) q++;
-                while (q < len && is_ascii_lower(s[q])) q++;
+                size_t q = scan_ascii_tekken_word_end(s, len, pos + 1);
                 if (__builtin_expect(q == len || s[q] < 0x80, 1)) { tok_end = q; goto emit; }
                 tok_end = tekken_next_utf8(s, len, pos); goto emit;
             }
             if (is_ascii_alpha(b0)) {
-                size_t q = pos;
-                while (q < len && is_ascii_upper(s[q])) q++;
-                while (q < len && is_ascii_lower(s[q])) q++;
+                size_t q = scan_ascii_tekken_word_end(s, len, pos);
                 if (__builtin_expect(q == len || s[q] < 0x80, 1)) { tok_end = q; goto emit; }
                 tok_end = tekken_next_utf8(s, len, pos); goto emit;
             }
@@ -2552,9 +3233,7 @@ static int encode_span_tekken(const BpeModel *m, ThreadCtx *tc, const u8 *s, siz
                 goto emit;
             }
             if (b0 != '\r' && b0 != '\n' && pos + 1 < len && is_ascii_alpha(s[pos + 1])) {
-                size_t q = pos + 1;
-                while (q < len && is_ascii_upper(s[q])) q++;
-                while (q < len && is_ascii_lower(s[q])) q++;
+                size_t q = scan_ascii_tekken_word_end(s, len, pos + 1);
                 if (__builtin_expect(q == len || s[q] < 0x80, 1)) { tok_end = q; goto emit; }
                 tok_end = tekken_next_utf8(s, len, pos); goto emit;
             }
@@ -2592,14 +3271,84 @@ static int encode_span_tekken(const BpeModel *m, ThreadCtx *tc, const u8 *s, siz
             tok_end = tekken_next_utf8(s, len, pos);
         }
     emit:
-        if (encode_pretoken(m, tc, s + pos, tok_end - pos) != 0) return -3;
+        if (encode_pretoken_prereserved(m, tc, s + pos, tok_end - pos, &out) != 0) return -3;
         pos = tok_end;
     }
+    tc->out_len = (size_t)(out - tc->out_buf);
+    return 0;
+}
+#undef tekken_next_utf8
+#endif /* HALO_PART_3D */
+
+#ifdef HALO_PART_3C
+#define qwen_next_utf8 halo_qwen_next_utf8
+/* Pure-ASCII ultra-fast Qwen/Llama pre-tokenizer: zero non-ASCII checks, zero per-pretoken reserve, AVX-512VL word scan */
+static int encode_span_qwen_ascii(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len) {
+    if (tctx_reserve(tc, len) != 0) return -3;
+    i32 *out = tc->out_buf + tc->out_len;
+    i32 max_digits = m->max_digits;
+    size_t pos = 0;
+    while (pos < len) {
+        u8 b0 = s[pos];
+        size_t tok_end;
+        if (b0 == ' ' && pos + 1 < len && is_ascii_alpha(s[pos + 1])) {
+            tok_end = scan_ascii_alpha_end(s, len, pos + 2);
+        } else if (is_ascii_alpha(b0)) {
+            tok_end = scan_ascii_alpha_end(s, len, pos + 1);
+        } else {
+            if (b0 == '\'' && pos + 1 < len) {
+                u8 l1 = (u8)(s[pos + 1] | 0x20u);
+                if (l1 == 's' || l1 == 't' || l1 == 'm' || l1 == 'd') { tok_end = pos + 2; goto emit_qa; }
+                if (pos + 2 < len) {
+                    u8 l2 = (u8)(s[pos + 2] | 0x20u);
+                    if ((l1 == 'r' && l2 == 'e') || (l1 == 'v' && l2 == 'e') || (l1 == 'l' && l2 == 'l')) {
+                        tok_end = pos + 3; goto emit_qa;
+                    }
+                }
+            }
+            u8 c0 = g_ascii_cls[b0];
+            if (c0 == CLS_NUM) {
+                size_t q = pos + 1;
+                i32 cnt = 1;
+                while (cnt < max_digits && q < len && g_ascii_cls[s[q]] == CLS_NUM) { q++; cnt++; }
+                tok_end = q;
+            } else if (b0 != '\r' && b0 != '\n' && pos + 1 < len && is_ascii_alpha(s[pos + 1])) {
+                tok_end = scan_ascii_alpha_end(s, len, pos + 2);
+            } else if (c0 == CLS_OTHER) {
+                size_t q = pos + 1;
+                while (q < len && g_ascii_cls[s[q]] == CLS_OTHER) q++;
+                while (q < len && (s[q] == '\r' || s[q] == '\n')) q++;
+                tok_end = q;
+            } else if (b0 == ' ' && pos + 1 < len && g_ascii_cls[s[pos + 1]] == CLS_OTHER) {
+                size_t q = pos + 2;
+                while (q < len && g_ascii_cls[s[q]] == CLS_OTHER) q++;
+                while (q < len && (s[q] == '\r' || s[q] == '\n')) q++;
+                tok_end = q;
+            } else {
+                size_t q = pos + 1;
+                size_t last_rn = (b0 == '\r' || b0 == '\n') ? q : 0;
+                while (q < len && g_ascii_cls[s[q]] == CLS_SPACE) {
+                    if (s[q] == '\r' || s[q] == '\n') last_rn = q + 1;
+                    q++;
+                }
+                if (last_rn) tok_end = last_rn;
+                else if (q == len) tok_end = q;
+                else if (q - pos >= 2) tok_end = q - 1;
+                else tok_end = q;
+            }
+        }
+    emit_qa:
+        if (encode_pretoken_prereserved(m, tc, s + pos, tok_end - pos, &out) != 0) return -3;
+        pos = tok_end;
+    }
+    tc->out_len = (size_t)(out - tc->out_buf);
     return 0;
 }
 
-/* Unified ultra-fast ASCII-first pre-tokenizer for Qwen/Llama */
+/* Unified ASCII-first pre-tokenizer for mixed-Unicode Qwen/Llama spans */
 static int encode_span_qwen(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len) {
+    if (tctx_reserve(tc, len) != 0) return -3;
+    i32 *out = tc->out_buf + tc->out_len;
     i32 max_digits = m->max_digits;
     size_t pos = 0;
     while (pos < len) {
@@ -2607,14 +3356,12 @@ static int encode_span_qwen(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_
         size_t tok_end;
         if (__builtin_expect(b0 < 0x80, 1)) {
             if (b0 == ' ' && pos + 1 < len && is_ascii_alpha(s[pos + 1])) {
-                size_t q = pos + 2;
-                while (q < len && is_ascii_alpha(s[q])) q++;
+                size_t q = scan_ascii_alpha_end(s, len, pos + 2);
                 if (__builtin_expect(q == len || s[q] < 0x80, 1)) { tok_end = q; goto emit; }
                 tok_end = qwen_next_utf8(s, len, pos, max_digits); goto emit;
             }
             if (is_ascii_alpha(b0)) {
-                size_t q = pos + 1;
-                while (q < len && is_ascii_alpha(s[q])) q++;
+                size_t q = scan_ascii_alpha_end(s, len, pos + 1);
                 if (__builtin_expect(q == len || s[q] < 0x80, 1)) { tok_end = q; goto emit; }
                 tok_end = qwen_next_utf8(s, len, pos, max_digits); goto emit;
             }
@@ -2645,8 +3392,7 @@ static int encode_span_qwen(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_
                 goto emit;
             }
             if (b0 != '\r' && b0 != '\n' && pos + 1 < len && is_ascii_alpha(s[pos + 1])) {
-                size_t q = pos + 2;
-                while (q < len && is_ascii_alpha(s[q])) q++;
+                size_t q = scan_ascii_alpha_end(s, len, pos + 2);
                 if (__builtin_expect(q == len || s[q] < 0x80, 1)) { tok_end = q; goto emit; }
                 tok_end = qwen_next_utf8(s, len, pos, max_digits); goto emit;
             }
@@ -2683,9 +3429,10 @@ static int encode_span_qwen(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_
             tok_end = qwen_next_utf8(s, len, pos, max_digits);
         }
     emit:
-        if (encode_pretoken(m, tc, s + pos, tok_end - pos) != 0) return -3;
+        if (encode_pretoken_prereserved(m, tc, s + pos, tok_end - pos, &out) != 0) return -3;
         pos = tok_end;
     }
+    tc->out_len = (size_t)(out - tc->out_buf);
     return 0;
 }
 
@@ -2705,13 +3452,20 @@ HALO_INTERNAL i32 halo_encode_one_doc(
     for (;;) {
         size_t span_end = len, mlen = 0;
         i32 mid = -1;
-        int v = scan_next_span(m, s, span_start, len, check_nfc, &span_end, &mlen, &mid);
+        int v = halo_scan_next_span(m, s, span_start, len, check_nfc, &span_end, &mlen, &mid);
         if (__builtin_expect(v == 0, 0)) { tc->out_len = mark; return -2; }
         if (mlen > 0 && (!m->native_added_ok || mid < 0)) { tc->out_len = mark; return -2; }
         if (span_end > span_start) {
-            int rc = (m->regex_mode == REGEX_TEKKEN)
-                ? encode_span_tekken(m, tc, s + span_start, span_end - span_start)
-                : encode_span_qwen(m, tc, s + span_start, span_end - span_start);
+            int rc;
+            if (__builtin_expect(v == 1, 1)) {
+                rc = (m->regex_mode == REGEX_TEKKEN)
+                    ? halo_encode_span_tekken_ascii(m, tc, s + span_start, span_end - span_start)
+                    : encode_span_qwen_ascii(m, tc, s + span_start, span_end - span_start);
+            } else {
+                rc = (m->regex_mode == REGEX_TEKKEN)
+                    ? halo_encode_span_tekken(m, tc, s + span_start, span_end - span_start)
+                    : encode_span_qwen(m, tc, s + span_start, span_end - span_start);
+            }
             if (rc != 0) { tc->out_len = mark; return rc; }
         }
         if (mlen == 0) break;
@@ -2741,6 +3495,10 @@ HALO_INTERNAL i32 halo_encode_one_doc(
     }
     return (i32)ntoks;
 }
+#undef qwen_next_utf8
+#endif /* HALO_PART_3C */
+
+#ifdef HALO_PART_3E
 
 /* ============================================================================
  * Multi-threaded Arrow encoding job (work-stealing chunks for zero stragglers)
@@ -2939,24 +3697,59 @@ i32 halo_bpe_encode_arrow(
     out_handle->status = 0;
     return 0;
 }
-#else
-extern int halo_tctx_init(ThreadCtx *tc);
-extern void halo_tctx_free(ThreadCtx *tc);
-extern i32 halo_encode_one_doc(
-    const BpeModel *m,
-    ThreadCtx *tc,
-    const u8 *s,
-    size_t len,
-    i32 eos_id,
-    i32 truncate_cap,
-    int check_nfc
-);
-#endif /* HALO_PART_3 */
+#endif /* HALO_PART_3E */
 
-#ifdef HALO_PART_4
-/* ============================================================================
- * Fused Parallel C99 Snappy Parquet Page Reader -> BPE Encoder
- * ============================================================================ */
+/* Shared Parquet structs between HALO_PART_4A (Snappy + worker) and HALO_PART_4B (Thrift + launch + finalize) */
+typedef struct {
+    u64 payload_off;
+    u32 comp_size;
+    u32 uncomp_size;
+    u32 num_values;
+    u32 page_idx;
+    u32 rg_idx;
+    u32 est_work;
+    i64 row_start;
+    u8 encoding;
+    u8 codec;
+} PqDataPage;
+
+typedef struct {
+    u8 *buf;
+    const u8 **ptrs;
+    u32 *lens;
+    u32 count;
+} PqDict;
+
+typedef struct {
+    u32 page_idx;     /* index into ctx->pages */
+    u32 task_idx;     /* index into job->tasks (exact row order) */
+    u8 is_sub;        /* 0 = whole page, 1 = pre-decompressed plain sub-page slice */
+    const u8 *sub_buf;
+    size_t sub_off;
+    size_t sub_end;
+    const u32 *sub_def; /* optional def_buf for sub-page (NULL if all non-null) */
+    u32 sub_def_off;
+    u32 sub_nvals;
+    i64 row_start;
+} PqWorkItem;
+
+typedef struct {
+    const u8 *mapped;
+    size_t file_size;
+    const BpeModel *model;
+    BpeEncodeJob *job;
+    const PqDataPage *pages;
+    const PqWorkItem *items;
+    const int *exec_order;
+    const PqDict *dicts;
+    int max_def_level;
+    int num_items;
+    int next_idx;
+} PqWorkerCtx;
+
+HALO_INTERNAL int halo_snappy_decompress_buf(const u8 *src, size_t src_len, u8 *dst, size_t dst_cap, size_t *out_len);
+HALO_INTERNAL int halo_decode_rle_hybrid(const u8 *src, size_t src_len, int bw, u32 count, u32 *out, size_t *consumed);
+HALO_INTERNAL void *halo_parquet_encode_worker(void *arg);
 
 static inline int read_varint_u64(const u8 *buf, size_t len, size_t *pos, u64 *out) {
     u64 v = 0;
@@ -2974,7 +3767,35 @@ static inline i64 unzigzag(u64 n) {
     return (i64)((n >> 1) ^ (u64)(-(i64)(n & 1ULL)));
 }
 
-static int snappy_decompress_buf(const u8 *src, size_t src_len, u8 *dst, size_t dst_cap, size_t *out_len) {
+#ifdef HALO_PART_4A
+/* ============================================================================
+ * Fast Branchless Snappy Decompressor + Parquet Sub-Page/Page Worker
+ * ============================================================================ */
+
+#if HALO_USE_PSHUFB_GCC
+static const halo_v16qi kSnappyShuf[16] = {
+    {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
+    {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
+    {0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1},
+    {0,1,2,0,1,2,0,1,2,0,1,2,0,1,2,0},
+    {0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3},
+    {0,1,2,3,4,0,1,2,3,4,0,1,2,3,4,0},
+    {0,1,2,3,4,5,0,1,2,3,4,5,0,1,2,3},
+    {0,1,2,3,4,5,6,0,1,2,3,4,5,6,0,1},
+    {0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7},
+    {0,1,2,3,4,5,6,7,8,0,1,2,3,4,5,6},
+    {0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5},
+    {0,1,2,3,4,5,6,7,8,9,10,0,1,2,3,4},
+    {0,1,2,3,4,5,6,7,8,9,10,11,0,1,2,3},
+    {0,1,2,3,4,5,6,7,8,9,10,11,12,0,1,2},
+    {0,1,2,3,4,5,6,7,8,9,10,11,12,13,0,1},
+    {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,0},
+};
+static const u8 kSnappyStep[16] = {0,16,16,15,16,15,12,14,16,9,10,11,12,13,14,15};
+#endif
+
+/* Caller must provide at least dst_cap + 96 bytes at dst when dst_cap > 0 for fast over-copy path. */
+HALO_INTERNAL int halo_snappy_decompress_buf(const u8 *src, size_t src_len, u8 *dst, size_t dst_cap, size_t *out_len) {
     size_t sp = 0;
     u64 ulen = 0;
     if (read_varint_u64(src, src_len, &sp, &ulen) != 0) return -1;
@@ -2982,6 +3803,100 @@ static int snappy_decompress_buf(const u8 *src, size_t src_len, u8 *dst, size_t 
     size_t dp = 0;
     size_t d_end = (size_t)ulen;
 
+    if (d_end > 64 && src_len > 16) {
+        size_t s_fast = src_len - 16;
+        size_t d_fast = d_end - 64;
+        while (sp < s_fast && dp < d_fast) {
+            u8 tag = src[sp++];
+            u8 kind = tag & 3u;
+            if (kind == 0) {
+                size_t len = (size_t)(tag >> 2) + 1u;
+                if (__builtin_expect(len <= 16u, 1)) {
+                    memcpy(dst + dp, src + sp, 16);
+                    sp += len;
+                    dp += len;
+                    continue;
+                }
+                if (len <= 32u && sp + 32u <= src_len) {
+                    memcpy(dst + dp, src + sp, 16);
+                    memcpy(dst + dp + 16, src + sp + 16, 16);
+                    sp += len;
+                    dp += len;
+                    continue;
+                }
+                if (len > 60u) {
+                    size_t nbytes = len - 60u;
+                    if (sp + nbytes > src_len) return -1;
+                    u32 raw = 0;
+                    memcpy(&raw, src + sp, 4);
+                    static const u32 kMask[5] = {0, 0xFFu, 0xFFFFu, 0xFFFFFFu, 0xFFFFFFFFu};
+                    len = (size_t)(raw & kMask[nbytes]) + 1u;
+                    sp += nbytes;
+                }
+                if (__builtin_expect(sp + len > src_len || dp + len > d_end, 0)) return -1;
+                memcpy(dst + dp, src + sp, len);
+                sp += len;
+                dp += len;
+            } else {
+                size_t len, off;
+                if (__builtin_expect(kind == 1, 1)) {
+                    len = (size_t)((tag >> 2) & 7u) + 4u;
+                    off = ((size_t)(tag & 0xE0u) << 3) | (size_t)src[sp++];
+                } else if (__builtin_expect(kind == 2, 1)) {
+                    u16 o16;
+                    memcpy(&o16, src + sp, 2);
+                    len = (size_t)(tag >> 2) + 1u;
+                    off = (size_t)o16;
+                    sp += 2;
+                } else {
+                    u32 o32;
+                    memcpy(&o32, src + sp, 4);
+                    len = (size_t)(tag >> 2) + 1u;
+                    off = (size_t)o32;
+                    sp += 4;
+                }
+                if (__builtin_expect(off == 0 || off > dp, 0)) return -1;
+                u8 *d = dst + dp;
+                const u8 *s = d - off;
+                if (__builtin_expect(off >= 16u, 1)) {
+                    memcpy(d, s, 16);
+                    if (__builtin_expect(len > 16u, 0)) {
+                        memcpy(d + 16, s + 16, 16);
+                        if (len > 32u) {
+                            memcpy(d + 32, s + 32, 16);
+                            memcpy(d + 48, s + 48, 16);
+                        }
+                    }
+                    dp += len;
+                } else {
+#if HALO_USE_PSHUFB_GCC
+                    halo_v16qi v;
+                    memcpy(&v, s, 16);
+                    v = __builtin_ia32_pshufb128(v, kSnappyShuf[off]);
+                    memcpy(d, &v, 16);
+                    if (__builtin_expect(len > 16u, 0)) {
+                        size_t st = kSnappyStep[off];
+                        size_t p2 = st;
+                        while (p2 < len) {
+                            memcpy(d + p2, &v, 16);
+                            p2 += st;
+                        }
+                    }
+                    dp += len;
+#else
+                    if (off == 1) {
+                        memset(d, d[-1], len);
+                    } else {
+                        for (size_t k = 0; k < len; ++k) d[k] = s[k];
+                    }
+                    dp += len;
+#endif
+                }
+            }
+        }
+    }
+
+    /* Exact bounds-checked tail for final <=64 output bytes or <=16 input bytes */
     while (sp < src_len) {
         u8 tag = src[sp++];
         u8 kind = tag & 3u;
@@ -3044,6 +3959,287 @@ static int snappy_decompress_buf(const u8 *src, size_t src_len, u8 *dst, size_t 
     return 0;
 }
 
+HALO_INTERNAL int halo_decode_rle_hybrid(const u8 *src, size_t src_len, int bw, u32 count, u32 *out, size_t *consumed) {
+    size_t p = 0;
+    u32 written = 0;
+    u32 mask = (bw == 32) ? 0xFFFFFFFFu : ((1u << bw) - 1u);
+    int byte_w = (bw + 7) >> 3;
+
+    while (written < count) {
+        u64 hdr = 0;
+        if (read_varint_u64(src, src_len, &p, &hdr) != 0) return -1;
+        if ((hdr & 1ULL) == 0) {
+            u64 run = hdr >> 1;
+            if (p + (size_t)byte_w > src_len) return -1;
+            u32 val = 0;
+            for (int k = 0; k < byte_w; ++k) val |= ((u32)src[p++] << (k * 8));
+            if (run > (u64)(count - written)) run = (u64)(count - written);
+            for (u64 i = 0; i < run; ++i) out[written++] = val;
+        } else {
+            u64 ngroups = hdr >> 1;
+            u64 nvals = ngroups * 8ULL;
+            size_t nbytes = (size_t)(ngroups * (u64)bw);
+            if (p + nbytes > src_len) return -1;
+            if (bw == 0) {
+                u64 take = nvals < (u64)(count - written) ? nvals : (u64)(count - written);
+                for (u64 i = 0; i < take; ++i) out[written++] = 0;
+            } else {
+                const u8 *bp = src + p;
+                size_t bit_pos = 0;
+                for (u64 i = 0; i < nvals && written < count; ++i) {
+                    size_t bi = bit_pos >> 3;
+                    unsigned sh = (unsigned)(bit_pos & 7u);
+                    u64 raw = 0;
+                    size_t avail = nbytes - bi;
+                    size_t rd = avail < 8 ? avail : 8;
+                    memcpy(&raw, bp + bi, rd);
+                    out[written++] = (u32)((raw >> sh) & mask);
+                    bit_pos += (size_t)bw;
+                }
+            }
+            p += nbytes;
+        }
+    }
+    if (consumed) *consumed = p;
+    return 0;
+}
+
+static int task_capture_fallback(TaskOut *to, const u8 *s, size_t len) {
+    if (to->fb_cnt == to->fb_cap) {
+        size_t nc = to->fb_cap ? to->fb_cap * 2 : 16;
+        i32 *nl = (i32 *)realloc(to->fb_lens, nc * sizeof(i32));
+        if (!nl) return -1;
+        to->fb_lens = nl;
+        to->fb_cap = nc;
+    }
+    if (to->fb_bytes_len + len > to->fb_bytes_cap) {
+        size_t nc = to->fb_bytes_cap ? to->fb_bytes_cap * 2 : 4096;
+        while (nc < to->fb_bytes_len + len) nc *= 2;
+        u8 *nb = (u8 *)realloc(to->fb_bytes, nc);
+        if (!nb) return -1;
+        to->fb_bytes = nb;
+        to->fb_bytes_cap = nc;
+    }
+    if (len > 0) memcpy(to->fb_bytes + to->fb_bytes_len, s, len);
+    to->fb_bytes_len += len;
+    to->fb_lens[to->fb_cnt++] = (i32)len;
+    return 0;
+}
+
+HALO_INTERNAL void *halo_parquet_encode_worker(void *arg) {
+    PqWorkerCtx *ctx = (PqWorkerCtx *)arg;
+    BpeEncodeJob *job = ctx->job;
+    ThreadCtx tc;
+    if (halo_tctx_init(&tc) != 0) {
+        __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED);
+        return NULL;
+    }
+    u8 *scratch = NULL;
+    size_t scratch_cap = 0;
+    u32 *def_buf = NULL;
+    size_t def_cap = 0;
+    u32 *idx_buf = NULL;
+    size_t idx_cap = 0;
+
+    for (;;) {
+        int k = __atomic_fetch_add(&ctx->next_idx, 1, __ATOMIC_RELAXED);
+        if (k >= ctx->num_items) break;
+        if (__atomic_load_n(&job->err, __ATOMIC_RELAXED) != 0) break;
+
+        const PqWorkItem *it = &ctx->items[ctx->exec_order[k]];
+        TaskOut *to = &job->tasks[it->task_idx];
+
+        /* Pre-size fresh out_buf for zero-copy handoff to to->toks! */
+        size_t want_cap = it->is_sub
+            ? (((it->sub_end - it->sub_off) / 3u) + 8192u)
+            : ((ctx->pages[it->page_idx].est_work / 3u) + 16384u);
+        if (want_cap < 16384u) want_cap = 16384u;
+        if (!tc.out_buf || tc.out_cap < want_cap) {
+            free(tc.out_buf);
+            tc.out_buf = (i32 *)malloc(want_cap * sizeof(i32));
+            if (!tc.out_buf) { __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED); break; }
+            tc.out_cap = want_cap;
+        }
+        tc.out_len = 0;
+
+        if (it->is_sub) {
+            const u8 *page_buf = it->sub_buf;
+            size_t p = it->sub_off;
+            size_t page_len = it->sub_end;
+            u32 nvals = it->sub_nvals;
+            const u32 *sdef = it->sub_def;
+            u32 sdef_off = it->sub_def_off;
+            i64 rbase = it->row_start;
+            for (u32 i = 0; i < nvals; ++i) {
+                if (sdef && sdef[sdef_off + i] == 0) {
+                    job->row_status[rbase + i] = -1;
+                    continue;
+                }
+                if (p + 4 > page_len) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); goto done_item; }
+                u32 slen = 0;
+                memcpy(&slen, page_buf + p, 4);
+                p += 4;
+                if (p + slen > page_len) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); goto done_item; }
+                const u8 *s = page_buf + p;
+                p += slen;
+                i32 st = halo_encode_one_doc(job->model, &tc, s, slen, job->eos_id, job->truncate_cap, job->model->has_nfc);
+                if (st == -3) { __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED); goto done_item; }
+                if (st == -2) {
+                    if (task_capture_fallback(to, s, slen) != 0) {
+                        __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED);
+                        goto done_item;
+                    }
+                }
+                job->row_status[rbase + i] = st;
+            }
+        } else {
+            const PqDataPage *pg = &ctx->pages[it->page_idx];
+            const u8 *src = ctx->mapped + pg->payload_off;
+            const u8 *page_buf = NULL;
+            size_t page_len = 0;
+
+            if (pg->codec == 0) {
+                page_buf = src;
+                page_len = pg->comp_size;
+            } else {
+                size_t need = (size_t)pg->uncomp_size + 128u;
+                if (need > scratch_cap) {
+                    size_t nc = need < (6u << 20) ? (6u << 20) : (need + 4096u);
+                    free(scratch);
+                    if (posix_memalign((void **)&scratch, 64, nc) != 0) {
+                        scratch = NULL;
+                        __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED);
+                        break;
+                    }
+                    scratch_cap = nc;
+                }
+                if (halo_snappy_decompress_buf(src, pg->comp_size, scratch, pg->uncomp_size, &page_len) != 0 ||
+                    page_len != pg->uncomp_size) {
+                    __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED);
+                    break;
+                }
+                page_buf = scratch;
+            }
+
+            size_t p = 0;
+            u32 nvals = pg->num_values;
+            int all_non_null = 1;
+            u32 non_null_cnt = nvals;
+
+            if (ctx->max_def_level == 1) {
+                if (p + 4 > page_len) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); break; }
+                u32 dlen = 0;
+                memcpy(&dlen, page_buf + p, 4);
+                p += 4;
+                if (p + dlen > page_len) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); break; }
+                size_t dp = 0;
+                u64 hdr = 0;
+                if (read_varint_u64(page_buf + p, dlen, &dp, &hdr) == 0 &&
+                    (hdr & 1ULL) == 0 && (hdr >> 1) == (u64)nvals &&
+                    dp + 1 == dlen && page_buf[p + dp] == 1) {
+                    all_non_null = 1;
+                    non_null_cnt = nvals;
+                } else {
+                    if (nvals > def_cap) {
+                        u32 *nd = (u32 *)realloc(def_buf, (size_t)nvals * sizeof(u32));
+                        if (!nd) { __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED); break; }
+                        def_buf = nd; def_cap = nvals;
+                    }
+                    if (halo_decode_rle_hybrid(page_buf + p, dlen, 1, nvals, def_buf, NULL) != 0) {
+                        __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED);
+                        break;
+                    }
+                    all_non_null = 0;
+                    non_null_cnt = 0;
+                    for (u32 i = 0; i < nvals; ++i) non_null_cnt += (def_buf[i] != 0);
+                }
+                p += dlen;
+            }
+
+            i64 rbase = pg->row_start;
+            if (pg->encoding == 0) {
+                for (u32 i = 0; i < nvals; ++i) {
+                    if (!all_non_null && def_buf[i] == 0) {
+                        job->row_status[rbase + i] = -1;
+                        continue;
+                    }
+                    if (p + 4 > page_len) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); goto done_item; }
+                    u32 slen = 0;
+                    memcpy(&slen, page_buf + p, 4);
+                    p += 4;
+                    if (p + slen > page_len) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); goto done_item; }
+                    const u8 *s = page_buf + p;
+                    p += slen;
+                    i32 st = halo_encode_one_doc(job->model, &tc, s, slen, job->eos_id, job->truncate_cap, job->model->has_nfc);
+                    if (st == -3) { __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED); goto done_item; }
+                    if (st == -2) {
+                        if (task_capture_fallback(to, s, slen) != 0) {
+                            __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED);
+                            goto done_item;
+                        }
+                    }
+                    job->row_status[rbase + i] = st;
+                }
+            } else {
+                const PqDict *dict = &ctx->dicts[pg->rg_idx];
+                if (!dict->ptrs) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); goto done_item; }
+                if (non_null_cnt > 0) {
+                    if (p >= page_len) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); goto done_item; }
+                    int bw = (int)page_buf[p++];
+                    if (bw > 32) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); goto done_item; }
+                    if (non_null_cnt > idx_cap) {
+                        u32 *ni = (u32 *)realloc(idx_buf, (size_t)non_null_cnt * sizeof(u32));
+                        if (!ni) { __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED); goto done_item; }
+                        idx_buf = ni; idx_cap = non_null_cnt;
+                    }
+                    if (halo_decode_rle_hybrid(page_buf + p, page_len - p, bw, non_null_cnt, idx_buf, NULL) != 0) {
+                        __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED);
+                        goto done_item;
+                    }
+                }
+                u32 di = 0;
+                for (u32 i = 0; i < nvals; ++i) {
+                    if (!all_non_null && def_buf[i] == 0) {
+                        job->row_status[rbase + i] = -1;
+                        continue;
+                    }
+                    u32 idx = idx_buf[di++];
+                    if (idx >= dict->count) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); goto done_item; }
+                    const u8 *s = dict->ptrs[idx];
+                    u32 slen = dict->lens[idx];
+                    i32 st = halo_encode_one_doc(job->model, &tc, s, slen, job->eos_id, job->truncate_cap, job->model->has_nfc);
+                    if (st == -3) { __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED); goto done_item; }
+                    if (st == -2) {
+                        if (task_capture_fallback(to, s, slen) != 0) {
+                            __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED);
+                            goto done_item;
+                        }
+                    }
+                    job->row_status[rbase + i] = st;
+                }
+            }
+        }
+
+        if (tc.out_len > 0) {
+            /* Zero-copy handoff of tc.out_buf directly to to->toks! */
+            to->toks = tc.out_buf;
+            to->toks_len = tc.out_len;
+            tc.out_buf = NULL;
+            tc.out_cap = 0;
+        }
+    done_item:
+        if (__atomic_load_n(&job->err, __ATOMIC_RELAXED) != 0) break;
+    }
+
+    free(scratch);
+    free(def_buf);
+    free(idx_buf);
+    halo_tctx_free(&tc);
+    return NULL;
+}
+#endif /* HALO_PART_4A */
+
+#ifdef HALO_PART_4B
 static int thrift_skip(const u8 *buf, size_t len, size_t *pos, u8 ftype) {
     if (ftype == 1 || ftype == 2) return 0;
     if (ftype == 3) { if (*pos + 1 > len) return -1; *pos += 1; return 0; }
@@ -3126,267 +4322,74 @@ typedef struct {
 } RgColMeta;
 
 typedef struct {
-    u64 payload_off;
-    u32 comp_size;
-    u32 uncomp_size;
-    u32 num_values;
-    u32 page_idx;
-    u32 rg_idx;
-    i64 row_start;
-    u8 encoding;
-    u8 codec;
-} PqDataPage;
-
-typedef struct {
-    u8 *buf;
-    const u8 **ptrs;
-    u32 *lens;
-    u32 count;
-} PqDict;
-
-typedef struct {
     const u8 *mapped;
-    size_t file_size;
-    const BpeModel *model;
-    BpeEncodeJob *job;
     const PqDataPage *pages;
-    const int *order;
-    const PqDict *dicts;
     int max_def_level;
-    int num_pages;
-    int next_idx;
-} PqWorkerCtx;
+    int pi;
+    u32 nsub;
+    u8 *buf;
+    u32 *def;
+    size_t *offs;
+    u32 *rows;
+    int ok;
+} TailPrepArg;
 
-static int decode_rle_hybrid(const u8 *src, size_t src_len, int bw, u32 count, u32 *out, size_t *consumed) {
+static void *tail_prep_worker(void *arg) {
+    TailPrepArg *ta = (TailPrepArg *)arg;
+    const PqDataPage *pg = &ta->pages[ta->pi];
+    if ((pg->codec != 0 && !ta->buf) || !ta->offs || !ta->rows) return NULL;
+    const u8 *pbuf = NULL;
+    size_t plen = 0;
+    if (pg->codec == 0) {
+        pbuf = ta->mapped + pg->payload_off;
+        plen = pg->comp_size;
+    } else {
+        if (halo_snappy_decompress_buf(ta->mapped + pg->payload_off, pg->comp_size, ta->buf, pg->uncomp_size, &plen) != 0 ||
+            plen != pg->uncomp_size) {
+            return NULL;
+        }
+        pbuf = ta->buf;
+    }
     size_t p = 0;
-    u32 written = 0;
-    u32 mask = (bw == 32) ? 0xFFFFFFFFu : ((1u << bw) - 1u);
-    int byte_w = (bw + 7) >> 3;
-
-    while (written < count) {
+    u32 nvals = pg->num_values;
+    int all_nn = 1;
+    if (ta->max_def_level == 1) {
+        if (p + 4 > plen) return NULL;
+        u32 dlen = 0;
+        memcpy(&dlen, pbuf + p, 4);
+        p += 4;
+        if (p + dlen > plen) return NULL;
+        size_t dp = 0;
         u64 hdr = 0;
-        if (read_varint_u64(src, src_len, &p, &hdr) != 0) return -1;
-        if ((hdr & 1ULL) == 0) {
-            u64 run = hdr >> 1;
-            if (p + (size_t)byte_w > src_len) return -1;
-            u32 val = 0;
-            for (int k = 0; k < byte_w; ++k) val |= ((u32)src[p++] << (k * 8));
-            if (run > (u64)(count - written)) run = (u64)(count - written);
-            for (u64 i = 0; i < run; ++i) out[written++] = val;
+        if (read_varint_u64(pbuf + p, dlen, &dp, &hdr) == 0 &&
+            (hdr & 1ULL) == 0 && (hdr >> 1) == (u64)nvals &&
+            dp + 1 == dlen && pbuf[p + dp] == 1) {
+            all_nn = 1;
         } else {
-            u64 ngroups = hdr >> 1;
-            u64 nvals = ngroups * 8ULL;
-            size_t nbytes = (size_t)(ngroups * (u64)bw);
-            if (p + nbytes > src_len) return -1;
-            if (bw == 0) {
-                u64 take = nvals < (u64)(count - written) ? nvals : (u64)(count - written);
-                for (u64 i = 0; i < take; ++i) out[written++] = 0;
-            } else {
-                const u8 *bp = src + p;
-                size_t bit_pos = 0;
-                for (u64 i = 0; i < nvals && written < count; ++i) {
-                    size_t bi = bit_pos >> 3;
-                    unsigned sh = (unsigned)(bit_pos & 7u);
-                    u64 raw = 0;
-                    size_t avail = nbytes - bi;
-                    size_t rd = avail < 8 ? avail : 8;
-                    memcpy(&raw, bp + bi, rd);
-                    out[written++] = (u32)((raw >> sh) & mask);
-                    bit_pos += (size_t)bw;
-                }
-            }
-            p += nbytes;
+            ta->def = (u32 *)malloc((size_t)nvals * sizeof(u32));
+            if (!ta->def) return NULL;
+            if (halo_decode_rle_hybrid(pbuf + p, dlen, 1, nvals, ta->def, NULL) != 0) return NULL;
+            all_nn = 0;
         }
+        p += dlen;
     }
-    if (consumed) *consumed = p;
-    return 0;
-}
-
-static int task_capture_fallback(TaskOut *to, const u8 *s, size_t len) {
-    if (to->fb_cnt == to->fb_cap) {
-        size_t nc = to->fb_cap ? to->fb_cap * 2 : 16;
-        i32 *nl = (i32 *)realloc(to->fb_lens, nc * sizeof(i32));
-        if (!nl) return -1;
-        to->fb_lens = nl;
-        to->fb_cap = nc;
+    u32 nsub = ta->nsub;
+    u32 sidx = 0;
+    for (u32 si = 0; si <= nsub; ++si) {
+        ta->rows[si] = (u32)(((u64)nvals * si) / nsub);
     }
-    if (to->fb_bytes_len + len > to->fb_bytes_cap) {
-        size_t nc = to->fb_bytes_cap ? to->fb_bytes_cap * 2 : 4096;
-        while (nc < to->fb_bytes_len + len) nc *= 2;
-        u8 *nb = (u8 *)realloc(to->fb_bytes, nc);
-        if (!nb) return -1;
-        to->fb_bytes = nb;
-        to->fb_bytes_cap = nc;
+    for (u32 i = 0; i < nvals; ++i) {
+        while (sidx < nsub && i == ta->rows[sidx]) ta->offs[sidx++] = p;
+        if (!all_nn && ta->def[i] == 0) continue;
+        if (p + 4 > plen) return NULL;
+        u32 slen = 0;
+        memcpy(&slen, pbuf + p, 4);
+        p += 4;
+        if (p + slen > plen) return NULL;
+        p += slen;
     }
-    if (len > 0) memcpy(to->fb_bytes + to->fb_bytes_len, s, len);
-    to->fb_bytes_len += len;
-    to->fb_lens[to->fb_cnt++] = (i32)len;
-    return 0;
-}
-
-static void *parquet_encode_worker(void *arg) {
-    PqWorkerCtx *ctx = (PqWorkerCtx *)arg;
-    BpeEncodeJob *job = ctx->job;
-    ThreadCtx tc;
-    if (halo_tctx_init(&tc) != 0) {
-        __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED);
-        return NULL;
-    }
-    u8 *scratch = NULL;
-    size_t scratch_cap = 0;
-    u32 *def_buf = NULL;
-    size_t def_cap = 0;
-    u32 *idx_buf = NULL;
-    size_t idx_cap = 0;
-
-    for (;;) {
-        int k = __atomic_fetch_add(&ctx->next_idx, 1, __ATOMIC_RELAXED);
-        if (k >= ctx->num_pages) break;
-        if (__atomic_load_n(&job->err, __ATOMIC_RELAXED) != 0) break;
-
-        const PqDataPage *pg = &ctx->pages[ctx->order[k]];
-        TaskOut *to = &job->tasks[pg->page_idx];
-        const u8 *src = ctx->mapped + pg->payload_off;
-        const u8 *page_buf = NULL;
-        size_t page_len = 0;
-
-        if (pg->codec == 0) {
-            page_buf = src;
-            page_len = pg->comp_size;
-        } else {
-            if (pg->uncomp_size > scratch_cap) {
-                size_t nc = (size_t)pg->uncomp_size < (6u << 20) ? (6u << 20) : ((size_t)pg->uncomp_size + 4096u);
-                free(scratch);
-                if (posix_memalign((void **)&scratch, 64, nc) != 0) {
-                    scratch = NULL;
-                    __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED);
-                    break;
-                }
-                scratch_cap = nc;
-            }
-            if (snappy_decompress_buf(src, pg->comp_size, scratch, pg->uncomp_size, &page_len) != 0 ||
-                page_len != pg->uncomp_size) {
-                __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED);
-                break;
-            }
-            page_buf = scratch;
-        }
-
-        size_t p = 0;
-        u32 nvals = pg->num_values;
-        int all_non_null = 1;
-        u32 non_null_cnt = nvals;
-
-        if (ctx->max_def_level == 1) {
-            if (p + 4 > page_len) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); break; }
-            u32 dlen = 0;
-            memcpy(&dlen, page_buf + p, 4);
-            p += 4;
-            if (p + dlen > page_len) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); break; }
-            size_t dp = 0;
-            u64 hdr = 0;
-            if (read_varint_u64(page_buf + p, dlen, &dp, &hdr) == 0 &&
-                (hdr & 1ULL) == 0 && (hdr >> 1) == (u64)nvals &&
-                dp + 1 == dlen && page_buf[p + dp] == 1) {
-                all_non_null = 1;
-                non_null_cnt = nvals;
-            } else {
-                if (nvals > def_cap) {
-                    u32 *nd = (u32 *)realloc(def_buf, (size_t)nvals * sizeof(u32));
-                    if (!nd) { __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED); break; }
-                    def_buf = nd; def_cap = nvals;
-                }
-                if (decode_rle_hybrid(page_buf + p, dlen, 1, nvals, def_buf, NULL) != 0) {
-                    __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED);
-                    break;
-                }
-                all_non_null = 0;
-                non_null_cnt = 0;
-                for (u32 i = 0; i < nvals; ++i) non_null_cnt += (def_buf[i] != 0);
-            }
-            p += dlen;
-        }
-
-        tc.out_len = 0;
-        i64 rbase = pg->row_start;
-
-        if (pg->encoding == 0) {
-            for (u32 i = 0; i < nvals; ++i) {
-                if (!all_non_null && def_buf[i] == 0) {
-                    job->row_status[rbase + i] = -1;
-                    continue;
-                }
-                if (p + 4 > page_len) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); goto done_page; }
-                u32 slen = 0;
-                memcpy(&slen, page_buf + p, 4);
-                p += 4;
-                if (p + slen > page_len) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); goto done_page; }
-                const u8 *s = page_buf + p;
-                p += slen;
-                i32 st = halo_encode_one_doc(job->model, &tc, s, slen, job->eos_id, job->truncate_cap, job->model->has_nfc);
-                if (st == -3) { __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED); goto done_page; }
-                if (st == -2) {
-                    if (task_capture_fallback(to, s, slen) != 0) {
-                        __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED);
-                        goto done_page;
-                    }
-                }
-                job->row_status[rbase + i] = st;
-            }
-        } else {
-            const PqDict *dict = &ctx->dicts[pg->rg_idx];
-            if (!dict->ptrs) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); goto done_page; }
-            if (non_null_cnt > 0) {
-                if (p >= page_len) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); goto done_page; }
-                int bw = (int)page_buf[p++];
-                if (bw > 32) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); goto done_page; }
-                if (non_null_cnt > idx_cap) {
-                    u32 *ni = (u32 *)realloc(idx_buf, (size_t)non_null_cnt * sizeof(u32));
-                    if (!ni) { __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED); goto done_page; }
-                    idx_buf = ni; idx_cap = non_null_cnt;
-                }
-                if (decode_rle_hybrid(page_buf + p, page_len - p, bw, non_null_cnt, idx_buf, NULL) != 0) {
-                    __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED);
-                    goto done_page;
-                }
-            }
-            u32 di = 0;
-            for (u32 i = 0; i < nvals; ++i) {
-                if (!all_non_null && def_buf[i] == 0) {
-                    job->row_status[rbase + i] = -1;
-                    continue;
-                }
-                u32 idx = idx_buf[di++];
-                if (idx >= dict->count) { __atomic_store_n(&job->err, -5, __ATOMIC_RELAXED); goto done_page; }
-                const u8 *s = dict->ptrs[idx];
-                u32 slen = dict->lens[idx];
-                i32 st = halo_encode_one_doc(job->model, &tc, s, slen, job->eos_id, job->truncate_cap, job->model->has_nfc);
-                if (st == -3) { __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED); goto done_page; }
-                if (st == -2) {
-                    if (task_capture_fallback(to, s, slen) != 0) {
-                        __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED);
-                        goto done_page;
-                    }
-                }
-                job->row_status[rbase + i] = st;
-            }
-        }
-
-        if (tc.out_len > 0) {
-            i32 *copy = (i32 *)malloc(tc.out_len * sizeof(i32));
-            if (!copy) { __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED); goto done_page; }
-            memcpy(copy, tc.out_buf, tc.out_len * sizeof(i32));
-            to->toks = copy;
-            to->toks_len = tc.out_len;
-        }
-    done_page:
-        if (__atomic_load_n(&job->err, __ATOMIC_RELAXED) != 0) break;
-    }
-
-    free(scratch);
-    free(def_buf);
-    free(idx_buf);
-    halo_tctx_free(&tc);
+    while (sidx <= nsub) ta->offs[sidx++] = p;
+    ta->ok = 1;
     return NULL;
 }
 
@@ -3394,8 +4397,8 @@ static const PqDataPage *g_sort_pages = NULL;
 static int cmp_page_lpt(const void *a, const void *b) {
     int ia = *(const int *)a;
     int ib = *(const int *)b;
-    u32 ua = g_sort_pages[ia].uncomp_size;
-    u32 ub = g_sort_pages[ib].uncomp_size;
+    u32 ua = g_sort_pages[ia].est_work;
+    u32 ub = g_sort_pages[ib].est_work;
     if (ua != ub) return (ub > ua) ? 1 : -1;
     return ia - ib;
 }
@@ -3604,14 +4607,14 @@ i32 halo_bpe_encode_parquet(
 
             if (pg_type == 2) {
                 if (dict_nvals < 0 || (dict_enc != 0 && dict_enc != 2) || dicts[r].buf != NULL) goto fail_pages;
-                u8 *dbuf = (u8 *)malloc((size_t)(uncomp_sz > 0 ? uncomp_sz : 1));
+                u8 *dbuf = (u8 *)malloc((size_t)(uncomp_sz > 0 ? uncomp_sz : 1) + 128u);
                 if (!dbuf) goto fail_pages;
                 size_t dlen = 0;
                 if (rgs[r].codec == 0) {
                     memcpy(dbuf, mapped + pos, (size_t)comp_sz);
                     dlen = (size_t)comp_sz;
                 } else {
-                    if (snappy_decompress_buf(mapped + pos, (size_t)comp_sz, dbuf, (size_t)uncomp_sz, &dlen) != 0) {
+                    if (halo_snappy_decompress_buf(mapped + pos, (size_t)comp_sz, dbuf, (size_t)uncomp_sz, &dlen) != 0) {
                         free(dbuf);
                         goto fail_pages;
                     }
@@ -3651,6 +4654,7 @@ i32 halo_bpe_encode_parquet(
                 pg->num_values = (u32)dp_nvals;
                 pg->page_idx = num_pages;
                 pg->rg_idx = r;
+                pg->est_work = (dp_enc == 0) ? (u32)uncomp_sz : ((u32)dp_nvals * 4800u);
                 pg->row_start = row_cursor;
                 pg->encoding = (u8)dp_enc;
                 pg->codec = (u8)rgs[r].codec;
@@ -3668,11 +4672,101 @@ i32 halo_bpe_encode_parquet(
     if (row_cursor != total_rows_meta || num_pages == 0) goto fail_pages;
 
     int P = num_threads > 0 ? num_threads : 1;
-    if ((u32)P > num_pages) P = (int)num_pages;
+    if ((u32)P > num_pages && num_pages > 0) P = (int)num_pages;
+
+    int *page_order = (int *)malloc((size_t)num_pages * sizeof(int));
+    u8 *is_tail_page = (u8 *)calloc((size_t)num_pages, sizeof(u8));
+    u8 **tail_bufs = (u8 **)calloc((size_t)num_pages, sizeof(u8 *));
+    u32 **tail_defs = (u32 **)calloc((size_t)num_pages, sizeof(u32 *));
+    u32 *tail_sub_cnt = (u32 *)calloc((size_t)num_pages, sizeof(u32));
+    size_t **tail_sub_offs = (size_t **)calloc((size_t)num_pages, sizeof(size_t *));
+    u32 **tail_sub_rows = (u32 **)calloc((size_t)num_pages, sizeof(u32 *));
+    if (!page_order || !is_tail_page || !tail_bufs || !tail_defs || !tail_sub_cnt || !tail_sub_offs || !tail_sub_rows) {
+        free(page_order); free(is_tail_page); free(tail_bufs); free(tail_defs);
+        free(tail_sub_cnt); free(tail_sub_offs); free(tail_sub_rows);
+        goto fail_pages;
+    }
+    for (u32 i = 0; i < num_pages; ++i) page_order[i] = (int)i;
+    g_sort_pages = pages;
+    qsort(page_order, (size_t)num_pages, sizeof(int), cmp_page_lpt);
+
+    /* Split the smallest tail plain pages into 8 fine-grained ~128-row sub-tasks to eliminate tail straggler skew! */
+    const u32 kSubSplits = 8u;
+    u32 tail_start = (P > 1 && num_pages > (u32)P) ? (num_pages - (u32)P) : num_pages;
+    int tail_list[64];
+    int tail_list_n = 0;
+    for (u32 idx = tail_start; idx < num_pages && tail_list_n < 64; ++idx) {
+        int pi = page_order[idx];
+        const PqDataPage *pg = &pages[pi];
+        if (pg->encoding == 0 && pg->num_values >= 256u && pg->uncomp_size >= (1u << 19)) {
+            is_tail_page[pi] = 1;
+            tail_list[tail_list_n++] = pi;
+        }
+    }
+
+    if (tail_list_n > 0) {
+        /* Decompress & scan offsets for the <=16 tail pages in parallel (~1.5ms!). */
+        TailPrepArg targs[64];
+        pthread_t tth[64];
+        u8 tlaunch[64] = {0};
+        for (int ti = 0; ti < tail_list_n; ++ti) {
+            int pi = tail_list[ti];
+            const PqDataPage *pg = &pages[pi];
+            targs[ti].mapped = mapped;
+            targs[ti].pages = pages;
+            targs[ti].max_def_level = max_def_level;
+            targs[ti].pi = pi;
+            targs[ti].nsub = kSubSplits;
+            targs[ti].buf = (pg->codec != 0) ? (u8 *)malloc((size_t)pg->uncomp_size + 128u) : NULL;
+            targs[ti].def = NULL;
+            targs[ti].offs = (size_t *)malloc((size_t)(kSubSplits + 1u) * sizeof(size_t));
+            targs[ti].rows = (u32 *)malloc((size_t)(kSubSplits + 1u) * sizeof(u32));
+            targs[ti].ok = 0;
+        }
+        for (int ti = 1; ti < tail_list_n; ++ti) {
+            if (pthread_create(&tth[ti], NULL, tail_prep_worker, &targs[ti]) == 0) tlaunch[ti] = 1;
+        }
+        tail_prep_worker(&targs[0]);
+        for (int ti = 1; ti < tail_list_n; ++ti) {
+            if (!tlaunch[ti]) tail_prep_worker(&targs[ti]);
+        }
+        for (int ti = 1; ti < tail_list_n; ++ti) {
+            if (tlaunch[ti]) pthread_join(tth[ti], NULL);
+        }
+        for (int ti = 0; ti < tail_list_n; ++ti) {
+            int pi = targs[ti].pi;
+            if (targs[ti].ok) {
+                tail_bufs[pi] = targs[ti].buf;
+                tail_defs[pi] = targs[ti].def;
+                tail_sub_offs[pi] = targs[ti].offs;
+                tail_sub_rows[pi] = targs[ti].rows;
+                tail_sub_cnt[pi] = kSubSplits;
+            } else {
+                is_tail_page[pi] = 0;
+                free(targs[ti].buf);
+                free(targs[ti].def);
+                free(targs[ti].offs);
+                free(targs[ti].rows);
+            }
+        }
+    }
+
+    int total_items = 0;
+    for (u32 i = 0; i < num_pages; ++i) {
+        total_items += is_tail_page[i] ? (int)tail_sub_cnt[i] : 1;
+    }
 
     BpeEncodeJob *job = (BpeEncodeJob *)calloc(1, sizeof(BpeEncodeJob));
-    int *order = (int *)malloc((size_t)num_pages * sizeof(int));
-    if (!job || !order) { free(order); halo_bpe_job_free(job); goto fail_pages; }
+    PqWorkItem *items = (PqWorkItem *)calloc((size_t)total_items, sizeof(PqWorkItem));
+    int *exec_order = (int *)malloc((size_t)total_items * sizeof(int));
+    int *page_first_task = (int *)malloc((size_t)num_pages * sizeof(int));
+    if (!job || !items || !exec_order || !page_first_task) {
+        free(page_order); free(is_tail_page); free(items); free(exec_order); free(page_first_task);
+        for (u32 i = 0; i < num_pages; ++i) { free(tail_bufs[i]); free(tail_defs[i]); free(tail_sub_offs[i]); free(tail_sub_rows[i]); }
+        free(tail_bufs); free(tail_defs); free(tail_sub_cnt); free(tail_sub_offs); free(tail_sub_rows);
+        halo_bpe_job_free(job);
+        goto fail_pages;
+    }
 
     job->model = (const BpeModel *)model_ptr;
     job->row_count = row_cursor;
@@ -3680,45 +4774,100 @@ i32 halo_bpe_encode_parquet(
     job->truncate_cap = truncate_cap;
     job->check_nfc = job->model->has_nfc;
     job->num_threads = P;
-    job->num_tasks = (int)num_pages;
-    job->tasks = (TaskOut *)calloc((size_t)num_pages, sizeof(TaskOut));
+    job->num_tasks = total_items;
+    job->tasks = (TaskOut *)calloc((size_t)total_items, sizeof(TaskOut));
     job->row_status = (i32 *)malloc((size_t)row_cursor * sizeof(i32));
-    if (!job->tasks || !job->row_status) { free(order); halo_bpe_job_free(job); goto fail_pages; }
-
-    for (u32 i = 0; i < num_pages; ++i) {
-        job->tasks[i].row_start = pages[i].row_start;
-        job->tasks[i].row_end = pages[i].row_start + pages[i].num_values;
-        order[i] = (int)i;
+    if (!job->tasks || !job->row_status) {
+        free(page_order); free(is_tail_page); free(items); free(exec_order); free(page_first_task);
+        for (u32 i = 0; i < num_pages; ++i) { free(tail_bufs[i]); free(tail_defs[i]); free(tail_sub_offs[i]); free(tail_sub_rows[i]); }
+        free(tail_bufs); free(tail_defs); free(tail_sub_cnt); free(tail_sub_offs); free(tail_sub_rows);
+        halo_bpe_job_free(job);
+        goto fail_pages;
     }
-    g_sort_pages = pages;
-    qsort(order, (size_t)num_pages, sizeof(int), cmp_page_lpt);
+
+    /* Populate job->tasks and items in exact ascending row order */
+    int tidx = 0;
+    for (u32 i = 0; i < num_pages; ++i) {
+        page_first_task[i] = tidx;
+        const PqDataPage *pg = &pages[i];
+        if (!is_tail_page[i]) {
+            job->tasks[tidx].row_start = pg->row_start;
+            job->tasks[tidx].row_end = pg->row_start + pg->num_values;
+            items[tidx].page_idx = i;
+            items[tidx].task_idx = (u32)tidx;
+            items[tidx].is_sub = 0;
+            items[tidx].row_start = pg->row_start;
+            tidx++;
+        } else {
+            const u8 *pbuf = (pg->codec == 0) ? (mapped + pg->payload_off) : tail_bufs[i];
+            u32 nsub = tail_sub_cnt[i];
+            for (u32 si = 0; si < nsub; ++si) {
+                u32 r0 = tail_sub_rows[i][si];
+                u32 r1 = tail_sub_rows[i][si + 1];
+                job->tasks[tidx].row_start = pg->row_start + r0;
+                job->tasks[tidx].row_end = pg->row_start + r1;
+                items[tidx].page_idx = i;
+                items[tidx].task_idx = (u32)tidx;
+                items[tidx].is_sub = 1;
+                items[tidx].sub_buf = pbuf;
+                items[tidx].sub_off = tail_sub_offs[i][si];
+                items[tidx].sub_end = tail_sub_offs[i][si + 1];
+                items[tidx].sub_def = tail_defs[i];
+                items[tidx].sub_def_off = r0;
+                items[tidx].sub_nvals = r1 - r0;
+                items[tidx].row_start = pg->row_start + r0;
+                tidx++;
+            }
+        }
+    }
+
+    /* Schedule big whole pages first (descending LPT), followed by fine-grained tail sub-tasks! */
+    int epos = 0;
+    for (u32 idx = 0; idx < num_pages; ++idx) {
+        int pi = page_order[idx];
+        if (!is_tail_page[pi]) exec_order[epos++] = page_first_task[pi];
+    }
+    for (u32 idx = 0; idx < num_pages; ++idx) {
+        int pi = page_order[idx];
+        if (is_tail_page[pi]) {
+            int base_t = page_first_task[pi];
+            for (u32 si = 0; si < tail_sub_cnt[pi]; ++si) {
+                exec_order[epos++] = base_t + (int)si;
+            }
+        }
+    }
 
     PqWorkerCtx wctx = {
         mapped, fsz, (const BpeModel *)model_ptr, job,
-        pages, order, dicts, max_def_level, (int)num_pages, 0
+        pages, items, exec_order, dicts, max_def_level, total_items, 0
     };
 
     if (P <= 1) {
-        parquet_encode_worker(&wctx);
+        halo_parquet_encode_worker(&wctx);
     } else {
         pthread_t *threads = (pthread_t *)malloc((size_t)(P - 1) * sizeof(pthread_t));
         u8 *launched = (u8 *)calloc((size_t)P, sizeof(u8));
         if (!threads || !launched) {
-            free(threads); free(launched); free(order);
+            free(threads); free(launched);
+            free(page_order); free(is_tail_page); free(items); free(exec_order); free(page_first_task);
+            for (u32 i = 0; i < num_pages; ++i) { free(tail_bufs[i]); free(tail_defs[i]); free(tail_sub_offs[i]); free(tail_sub_rows[i]); }
+            free(tail_bufs); free(tail_defs); free(tail_sub_cnt); free(tail_sub_offs); free(tail_sub_rows);
             halo_bpe_job_free(job);
             goto fail_pages;
         }
         for (int t = 1; t < P; ++t) {
-            if (pthread_create(&threads[t - 1], NULL, parquet_encode_worker, &wctx) == 0) launched[t] = 1;
+            if (pthread_create(&threads[t - 1], NULL, halo_parquet_encode_worker, &wctx) == 0) launched[t] = 1;
         }
-        parquet_encode_worker(&wctx);
+        halo_parquet_encode_worker(&wctx);
         for (int t = 1; t < P; ++t) {
             if (launched[t]) pthread_join(threads[t - 1], NULL);
         }
         free(threads); free(launched);
     }
 
-    free(order);
+    free(page_order); free(is_tail_page); free(items); free(exec_order); free(page_first_task);
+    for (u32 i = 0; i < num_pages; ++i) { free(tail_bufs[i]); free(tail_defs[i]); free(tail_sub_offs[i]); free(tail_sub_rows[i]); }
+    free(tail_bufs); free(tail_defs); free(tail_sub_cnt); free(tail_sub_offs); free(tail_sub_rows);
     for (u32 r = 0; r < num_rgs; ++r) { free(dicts[r].buf); free(dicts[r].ptrs); free(dicts[r].lens); }
     free(dicts);
     free(pages);
@@ -3784,9 +4933,11 @@ fallback:
     munmap((void *)mapped, fsz);
     return -1;
 }
+#endif /* HALO_PART_4B */
 
+#ifdef HALO_PART_4C
 /* ============================================================================
- * Parallel Finalization into PyArrow ListArray buffers
+ * Parallel Finalization into PyArrow ListArray buffers (with Zero-Copy Per-Task Mode!)
  * ============================================================================ */
 typedef struct {
     i32 num_chunks;
@@ -3809,6 +4960,7 @@ typedef struct {
     i32 **chunk_vals;
     const i64 *row_out_idx;
     const i64 *task_fb_start;
+    const u8 *task_skip;
     int next_task;
 } CopyWorkerCtx;
 
@@ -3818,6 +4970,7 @@ static void *copy_worker(void *arg) {
     for (;;) {
         int t = __atomic_fetch_add(&ctx->next_task, 1, __ATOMIC_RELAXED);
         if (t >= job->num_tasks) break;
+        if (ctx->task_skip && ctx->task_skip[t]) continue;
         const TaskOut *to = &job->tasks[t];
         const i32 *tbuf = to->toks;
         size_t tpos = 0;
@@ -3857,12 +5010,13 @@ i32 halo_bpe_finalize_arrow(
 ) {
     memset(out_res, 0, sizeof(*out_res));
     BpeEncodeJob *job = (BpeEncodeJob *)job_ptr;
-    if (!job || max_chunk_tokens < 1) return -2;
+    if (!job || max_chunk_tokens < 0) return -2;
 
     i64 N = job->row_count;
     int P = job->num_threads;
     int T = job->num_tasks;
     i64 nfb = job->num_fallback;
+    int zero_copy_mode = (max_chunk_tokens == 0);
 
     i64 *fb_val_offs = NULL;
     if (nfb > 0) {
@@ -3876,6 +5030,180 @@ i32 halo_bpe_finalize_arrow(
         fb_val_offs[nfb] = acc;
     }
 
+    if (zero_copy_mode) {
+        /* Zero-copy per-task chunks: steals job->tasks[t].toks directly whenever a task has 0 fallbacks! */
+        i64 *c_rows = (i64 *)calloc((size_t)(T > 0 ? T : 1), sizeof(i64));
+        i64 *c_toks = (i64 *)calloc((size_t)(T > 0 ? T : 1), sizeof(i64));
+        i64 *task_fb_start = (i64 *)calloc((size_t)(T + 1), sizeof(i64));
+        i32 *task_to_chunk = (i32 *)malloc((size_t)(T > 0 ? T : 1) * sizeof(i32));
+        u8 *task_skip = (u8 *)calloc((size_t)(T > 0 ? T : 1), sizeof(u8));
+        if (!c_rows || !c_toks || !task_fb_start || !task_to_chunk || !task_skip) {
+            free(fb_val_offs); free(c_rows); free(c_toks); free(task_fb_start); free(task_to_chunk); free(task_skip);
+            halo_bpe_job_free(job);
+            return -4;
+        }
+        i32 num_chunks = 0;
+        i64 total_rows = 0, fbi = 0;
+        int need_copy = 0;
+        for (int t = 0; t < T; ++t) {
+            task_fb_start[t] = fbi;
+            i64 tr = 0, tt = 0;
+            i64 fb_before = fbi;
+            for (i64 r = job->tasks[t].row_start; r < job->tasks[t].row_end; ++r) {
+                i32 st = job->row_status[r];
+                if (st == -1) continue;
+                if (st == -2) {
+                    i32 fl = fb_lens[fbi++];
+                    if (fl <= 0) continue;
+                    tr++; tt += fl;
+                } else {
+                    tr++; tt += st;
+                }
+            }
+            if (tr > 0 && tt <= (1LL << 30)) {
+                c_rows[num_chunks] = tr;
+                c_toks[num_chunks] = tt;
+                task_to_chunk[t] = num_chunks;
+                if (fbi == fb_before && (size_t)tt == job->tasks[t].toks_len) {
+                    task_skip[t] = 1; /* pure zero-copy steal! */
+                } else {
+                    need_copy = 1;
+                }
+                num_chunks++;
+                total_rows += tr;
+            } else {
+                task_to_chunk[t] = -1;
+                task_skip[t] = 1;
+                if (tr > 0) {
+                    /* Fallback to standard chunking if a single task ever exceeds 1G tokens */
+                    free(c_rows); free(c_toks); free(task_fb_start); free(task_to_chunk); free(task_skip);
+                    max_chunk_tokens = 1LL << 30;
+                    zero_copy_mode = 0;
+                    goto standard_finalize;
+                }
+            }
+        }
+        task_fb_start[T] = fbi;
+        out_res->num_chunks = num_chunks;
+        out_res->total_rows = total_rows;
+        if (num_chunks == 0) {
+            free(fb_val_offs); free(c_rows); free(c_toks); free(task_fb_start); free(task_to_chunk); free(task_skip);
+            halo_bpe_job_free(job);
+            return 0;
+        }
+        out_res->chunk_rows = c_rows;
+        out_res->chunk_tokens = c_toks;
+        out_res->chunk_offsets = (void **)calloc((size_t)num_chunks, sizeof(void *));
+        out_res->chunk_values = (void **)calloc((size_t)num_chunks, sizeof(void *));
+        i32 **co_typed = (i32 **)malloc((size_t)num_chunks * sizeof(i32 *));
+        i32 **cv_typed = (i32 **)malloc((size_t)num_chunks * sizeof(i32 *));
+        if (!out_res->chunk_offsets || !out_res->chunk_values || !co_typed || !cv_typed) {
+            free(fb_val_offs); free(task_fb_start); free(task_to_chunk); free(task_skip);
+            if (out_res->chunk_offsets) free(out_res->chunk_offsets);
+            if (out_res->chunk_values) free(out_res->chunk_values);
+            free(c_rows); free(c_toks); free(co_typed); free(cv_typed);
+            halo_bpe_job_free(job);
+            memset(out_res, 0, sizeof(*out_res));
+            return -4;
+        }
+        for (int t = 0; t < T; ++t) {
+            i32 ch = task_to_chunk[t];
+            if (ch < 0) continue;
+            i64 cr = c_rows[ch], ct = c_toks[ch];
+            co_typed[ch] = (i32 *)malloc((size_t)(cr + 1) * sizeof(i32));
+            if (!co_typed[ch]) goto zc_oom;
+            co_typed[ch][cr] = (i32)ct;
+            out_res->chunk_offsets[ch] = co_typed[ch];
+            if (task_skip[t]) {
+                /* Zero-copy steal of job->tasks[t].toks + build tiny offset array! */
+                if (ct > 0 && job->tasks[t].toks) {
+                    cv_typed[ch] = job->tasks[t].toks;
+                    job->tasks[t].toks = NULL;
+                } else {
+                    cv_typed[ch] = (i32 *)malloc(sizeof(i32));
+                    if (!cv_typed[ch]) goto zc_oom;
+                }
+                out_res->chunk_values[ch] = cv_typed[ch];
+                i32 off = 0;
+                i64 oi = 0;
+                for (i64 r = job->tasks[t].row_start; r < job->tasks[t].row_end; ++r) {
+                    i32 st = job->row_status[r];
+                    if (st < 0) continue;
+                    co_typed[ch][oi++] = off;
+                    off += st;
+                }
+            } else {
+                cv_typed[ch] = (i32 *)malloc((size_t)(ct > 0 ? ct : 1) * sizeof(i32));
+                if (!cv_typed[ch]) goto zc_oom;
+                out_res->chunk_values[ch] = cv_typed[ch];
+            }
+        }
+        if (need_copy) {
+            i64 *row_chunk = (i64 *)malloc((size_t)(N > 0 ? N : 1) * sizeof(i64));
+            i64 *row_dst_off = (i64 *)malloc((size_t)(N > 0 ? N : 1) * sizeof(i64));
+            i64 *row_out_idx = (i64 *)malloc((size_t)(N > 0 ? N : 1) * sizeof(i64));
+            if (!row_chunk || !row_dst_off || !row_out_idx) {
+                free(row_chunk); free(row_dst_off); free(row_out_idx);
+                goto zc_oom;
+            }
+            for (int t = 0; t < T; ++t) {
+                if (task_skip[t]) continue;
+                i32 ch = task_to_chunk[t];
+                i64 oi = 0, dt = 0, lfbi = task_fb_start[t];
+                for (i64 r = job->tasks[t].row_start; r < job->tasks[t].row_end; ++r) {
+                    i32 st = job->row_status[r];
+                    if (st == -1) continue;
+                    i32 rl = (st == -2) ? fb_lens[lfbi++] : st;
+                    if (rl <= 0) continue;
+                    row_chunk[r] = ch;
+                    row_out_idx[r] = oi++;
+                    row_dst_off[r] = dt;
+                    dt += rl;
+                }
+            }
+            CopyWorkerCtx cctx = {
+                job, fb_vals, fb_lens, fb_val_offs, row_chunk, row_dst_off,
+                co_typed, cv_typed, row_out_idx, task_fb_start, task_skip, 0
+            };
+            if (P <= 1) {
+                copy_worker(&cctx);
+            } else {
+                pthread_t *threads = (pthread_t *)malloc((size_t)(P - 1) * sizeof(pthread_t));
+                u8 *launched = (u8 *)calloc((size_t)P, sizeof(u8));
+                if (threads && launched) {
+                    for (int t = 1; t < P; ++t) {
+                        if (pthread_create(&threads[t - 1], NULL, copy_worker, &cctx) == 0) launched[t] = 1;
+                    }
+                    copy_worker(&cctx);
+                    for (int t = 1; t < P; ++t) {
+                        if (launched[t]) pthread_join(threads[t - 1], NULL);
+                    }
+                } else {
+                    copy_worker(&cctx);
+                }
+                free(threads); free(launched);
+            }
+            free(row_chunk); free(row_dst_off); free(row_out_idx);
+        }
+        free(co_typed); free(cv_typed);
+        free(fb_val_offs); free(task_fb_start); free(task_to_chunk); free(task_skip);
+        halo_bpe_job_free(job);
+        return 0;
+
+    zc_oom:
+        for (i32 c = 0; c < num_chunks; ++c) {
+            free(out_res->chunk_offsets[c]);
+            free(out_res->chunk_values[c]);
+        }
+        free(out_res->chunk_offsets); free(out_res->chunk_values);
+        free(c_rows); free(c_toks); free(co_typed); free(cv_typed);
+        free(fb_val_offs); free(task_fb_start); free(task_to_chunk); free(task_skip);
+        halo_bpe_job_free(job);
+        memset(out_res, 0, sizeof(*out_res));
+        return -4;
+    }
+
+standard_finalize:;
     i64 *row_chunk = (i64 *)malloc((size_t)(N > 0 ? N : 1) * sizeof(i64));
     i64 *row_dst_off = (i64 *)malloc((size_t)(N > 0 ? N : 1) * sizeof(i64));
     i64 *row_out_idx = (i64 *)malloc((size_t)(N > 0 ? N : 1) * sizeof(i64));
@@ -3975,7 +5303,7 @@ i32 halo_bpe_finalize_arrow(
 
     CopyWorkerCtx cctx = {
         job, fb_vals, fb_lens, fb_val_offs, row_chunk, row_dst_off,
-        co_typed, cv_typed, row_out_idx, task_fb_start, 0
+        co_typed, cv_typed, row_out_idx, task_fb_start, NULL, 0
     };
     if (P <= 1) {
         copy_worker(&cctx);
@@ -4014,4 +5342,4 @@ oom:
     memset(out_res, 0, sizeof(*out_res));
     return -4;
 }
-#endif /* HALO_PART_4 */
+#endif /* HALO_PART_4C */
