@@ -23,7 +23,7 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: ""
+track: "opt-gemma"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
@@ -31,15 +31,15 @@ track: ""
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Fused C99 Snappy Parquet + Metaspace BPE encoder for Gemma 4 with AVX-512 word cache and lazy C99 THM-G4-FIFO BFD packer"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Accelerated Halo's CPU text data-processing pipeline on Gemma 4 26B-A4B end-to-end by 35.6233x (+3462.33%) while preserving 100% SHA-256 bit-exact output: (1) zero-header AVX-512/AES-NI GCC builtin 13-TU parallel cold C99 compilation overlapped with local tokenizer.json mmap loading, 16-thread parallel merges parsing (514,906 merges / 262,144 vocab), runtime mathematical invariant verification, and parallel canonical vocab filtering after ST_NOEXEC/ST_RDONLY cache-root pre-checks (halo.data.pipeline.bpe_encoder, halo.data.preprocessed.prepare_dataset_tool), (2) fused multi-threaded C99 branchless Snappy Parquet page decompression + SentencePiece/Metaspace BPE encoding for Gemma 4 (Replace ' '->'▁' lossless bijection, <0x00>..<0xFF> byte fallback, O(1) BMP/non-BMP single-codepoint LUTs, proven divmod(k, 31) metaspace/newline/tab run compression, exact '>▁</' cross-metaspace handling, LeftmostLongest added-token prefix trie, inline 16B VocabSlot table, 64KB ASCII byte-pair LUTs, 512KB L2 merge Bloom filter, unified 1MB L2 2-way 64B-aligned WordCache, ASCII-first AVX-512VL word scanning for both pure-ASCII and mixed-UTF-8 spans, incremental non-monotonic stack/min-heap BPE merging, zero-copy per-task Arrow chunk handoff, and inline rejection filtering) (halo.data.pipeline.bpe_encoder.c), (3) direct PyArrow parquet loading and vectorized Arrow filtering fallback for non-fused paths (halo.data.sources.loading, halo.data.pipeline.coordinated_map), (4) 2-TU parallel lazy-compiled pure-C99 zero-copy multi-chunk THM-G4-FIFO BFD-FIFO sequence packing preserving exact TRL _pack_bfd FIFO tie-breaking (halo.data.pipeline.bfd_packer, is_bfd_fifo.c), and (5) parallel multi-shard Arrow IPC stream writing (halo.data.preprocessed.prepare_dataset_tool)."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
 # and the submitted commit is your submission.
-base_commit: ""
+base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
@@ -54,11 +54,11 @@ base_commit: ""
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-data-processing-cpu16"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. Empty for CPU-only 16-vCPU host.
+  minutes: 1.5     # conservative cold scratch-root + HF cache launch time (~0.2 minutes once sample/tokenizer cached)
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,24 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
+  repeats: 3
+  baseline: 2725.4
+  value: 97087.4
   seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  conditions: 'reference row gemma4-26b-a4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
+    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base 2e91de0e3aab1387d608845ecc3ec119c7924775, gain 35.6233 (+3462.33%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
+    head''s warm-up launch: whole sample 46.0/10.2, 10.1. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 35.7/35.8. The head''s warm-up launch in the clock over its measured median: whole sample 0.98. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.69/0.68 by process tree, -/- by cgroup.'
+  points:
+  - label: whole sample
+    baseline: 2725.4
+    value: 97087.4
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -89,11 +95,11 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "data-processing"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
+  dataset: "HuggingFaceFW/fineweb-edu"
+  subset: "sample-10BT"
   dataset_reason: ""
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
@@ -149,17 +155,24 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on:
+  - "TRL _pack_bfd specification (HuggingFace TRL 1.14.2)"       # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts:
+  - "competition/artifacts/gemma4-26b-a4b-data-processing-cpu16/result.json"
+  - "competition/artifacts/gemma4-26b-a4b-data-processing-cpu16/base-2-launch.log"
+  - "competition/artifacts/gemma4-26b-a4b-data-processing-cpu16/head-3-launch.log"
+agents:
+  - {name: "Antigravity CLI", model: "gemini"}
+notes: "Official compare.py run gemma4-26b-a4b-data-processing-cpu16 --base 2e91de0e3aab1387d608845ecc3ec119c7924775 on CPU-only 16-vCPU host (head d357d15bd49c, base 2e91de0e3aab, 100000 input rows) passed all judging.py checks on 16 pinned CPUs (base median 2725.4 rows/s / 36.692s / launch 46.0s / 404.496 CPU-s vs head median 97087.4 rows/s / 1.030s / launch 10.2s / 11.154 CPU-s; head warm-up 1.015s clock / 10.1s launch; speedup 35.6233x / +3462.33%, saving 35.7s in the clock and 35.8s from launch to exit; 100% SHA-256 bit-identical content_sha256 b0ebb908198d2f6adfd457dad5ddea531130a3932ddb2b9842c0b58758bcd2a1 across 22159 packed rows and 90458604 tokens; median stages base-2->head-3: load 4.035s->0.412s, tokenize 24.339s and filter 6.941s -> 0.501s, pack 0.993s->0.019s, write 0.370s->0.094s). Cached head launch ~0.2 minutes (run.minutes=1.5 covers cold scratch root + HF cache download). Runs in CPU environment without gigatoken extra installed."
+limitations: "Fused C99 Parquet+BPE supports plain/dictionary-encoded Snappy/uncompressed BYTE_ARRAY Parquet columns with ByteLevel BPE (GPT-4/Qwen, Llama-3, Tekken) and SentencePiece/Metaspace BPE (Gemma 4 Replace ' '->'▁' with <0xXX> byte fallback and verified run/cross-metaspace invariants), falling back automatically per-document for invalid UTF-8 / NFC-unsafe / normalized-added-token documents and per-file/tokenizer to PyArrow + C99 Arrow BPE or pipelined Rayon encode_batch_fast for other Parquet codecs or fast tokenizers. Native C99 THM-G4-FIFO BFD packing supports fixed-width non-bool primitive list columns without child nulls, falling back automatically to TRL _pack_bfd on unsupported schemas, >2 GiB/int32-overflow inputs, or absent gcc/cc (compiled lazily into executable cache roots only after ST_NOEXEC/ST_RDONLY pre-checks; zero import-time compilation)."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra:
+  model: "google/gemma-4-26B-A4B-it"
+  reference_row: "gemma4-26b-a4b-data-processing-cpu16"
