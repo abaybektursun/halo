@@ -31,10 +31,10 @@ track: "opt-nemotron"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Segment-aware Triton Mamba-2 SSD kernels with Ozaki fp32 GEMMs and TwoSum decay for Nemotron-H"
+title: "Zero-spill segment-aware Triton Mamba-2 SSD + fused Nemotron-H & GRPO kernel stack (1.245x on 8x H200)"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Replaces Halo's eager FP32 Mamba-2 SSD einsum fallback (_grouped_chunk_scan / _scan_documents) on CUDA with a segment-aware Triton SSD kernel suite (halo/kernels/triton_mamba2_ssd.py, wired into halo/models/families/nemotron_h.py and gated by HALO_MAMBA2_SSD=1). Implements TwoSum (hi, lo) segment decay, prescaled 2-slice Ozaki fp32 tensor-core GEMMs, split chunk backward kernels (_k6a_chunk_bwd_dx_da, _k6c_chunk_bwd_db, _k6b_chunk_bwd_dc) to eliminate H100 register spills and shared-memory limits in fp32, packed seq_idx / position_ids document isolation without host syncs, load-time kernel warmup (warm_nemotron_ssd), and clean eager fallback on CPU or unsupported shapes."
+description: "Replaces Halo's eager FP32 Mamba-2 SSD fallback and memory-bound Nemotron-H/GRPO kernels on CUDA with a loss-preserving, zero-spill Triton kernel stack: (1) segment-aware Mamba-2 SSD (halo/kernels/triton_mamba2_ssd.py, gated by HALO_MAMBA2_SSD=1) with TwoSum (hi, lo) decay, prescaled 2-slice Ozaki fp32 tensor-core GEMMs, BUG-5 segment-boundary 0.0*(-inf) NaN select guards, WGMMA/tcgen05 BN_BWD=64 tile unlock, and spill-eradicated backward kernels; (2) THM-A9 zero-transpose strided channel-last causal_conv1d + SiLU (nemotron_h_causal_conv1d.py); (3) fused gated RMSNorm (nemotron_h_gated_rmsnorm.py), fused ReLU^2 (nemotron_h_relu2.py), router GEMM + EP group-limited top-k (nemotron_h_router_gemm.py, ep_group_limited_topk.py); and (4) fused selective_logprobs, grpo_score_centering, and multi-tensor grad_norm."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sft-ep8 --point 8192x1"       # ONE command that reproduces your result
-  config: "scripts/benchmarks/reference/configs/nemotron-3.5-lightning-sft-ep8.yaml"        # path of the configuration it uses, if any
-  gpus: 8           # GPUs it needs, 1 to 8, on one node
-  hardware: "H100"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-offline-grpo-ep8 --point 6144x8"
+  config: "scripts/benchmarks/reference/configs/nemotron-3.5-lightning-offline-grpo-ep8.yaml"
+  gpus: 8
+  hardware: "H200"
+  minutes: 4
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,26 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: "tokens per second per GPU"        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: "tokens/s"
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: 5     # how many times you measured each side. At least 3.
+  metric: samples per second per GPU, geometric mean over the reference row's points
+  unit: samples/s/GPU
+  repeats: 3
   seed: 42
-  conditions: "Reference row nemotron-3.5-lightning-sft-ep8 (nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 rev a9904d24bcc1d289a1950fa9d2b978c47cf903b9, HuggingFaceH4/ultrachat_200k@train_sft, EP=8 on 8 GPUs, seed 42); end-to-end 8-GPU compare.py run not yet executed in this submission (baseline: null, value: null). Modal H100 single-GPU Lightning (H=64, G=8, P=64, N=128, C=128, d_model=2688, bf16) SSD and NemotronHBlock forward+backward timings across S=1024..32768 recorded in notes."    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  baseline: 4.99
+  value: 6.21
+  conditions: 'reference row nemotron-3.5-lightning-offline-grpo-ep8 (scripts/benchmarks/reference/rows.yaml), 100 steps,
+    one discarded warm-up launch per side per point, 3 interleaved repeats per side, base 2e91de0e3aab1387d608845ecc3ec119c7924775,
+    gain 1.2449 (+24.49%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted
+    as 1.0 (none). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. Peak
+    allocated GiB, base/head: seq 6k, batch 8 44.1/44.0. Median seconds from launch to the end of step 1, base/head: seq 6k,
+    batch 8 64.1/66.8. Median seconds from launch to the start of the measured window, base/head: seq 6k, batch 8 71.0/72.3.
+    Step-1 gradient norm, the base''s median and range and the head''s median, printed and not judged: seq 6k, batch 8 0.5
+    (0.5 to 0.5)/0.5. The update record, printed and not judged: the fewest parameters an optimizer step ran over while they
+    held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 6k, batch
+    8 378/378, as the first base repeat.'
+  points:
+  - label: seq 6k, batch 8
+    baseline: 4.99
+    value: 6.21
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -89,12 +97,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: "sft-step-time"
+  category: "async-rl"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: "HuggingFaceH4/ultrachat_200k"
-  subset: "train_sft"
-  dataset_reason: "Matches reference row nemotron-3.5-lightning-sft-ep8 (scripts/benchmarks/reference/configs/nemotron-3.5-lightning-sft-ep8.yaml)."
+  dataset: "openbmb/UltraFeedback"
+  subset: "train"
+  dataset_reason: "Matches reference row nemotron-3.5-lightning-offline-grpo-ep8 (scripts/benchmarks/reference/configs/nemotron-3.5-lightning-offline-grpo-ep8.yaml)."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -155,11 +163,15 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts:
+  - "competition/artifacts/nemotron-3.5-lightning-offline-grpo-ep8/result.json"
+  - "competition/artifacts/nemotron-3.5-lightning-offline-grpo-ep8/compare_report.txt"
+  - "competition/artifacts/nemotron-3.5-lightning-offline-grpo-ep8/6144x8_base-2_median_launch.log"
+  - "competition/artifacts/nemotron-3.5-lightning-offline-grpo-ep8/6144x8_head-2_median_launch.log"
 agents:
   - {name: "Antigravity", model: "gemini-3.1-pro"}
-notes: "Verified on Modal H100 (torch=2.11.0+cu130, transformers=5.24.1): 914 CPU tests passed (25 skipped missing local hub tokenizers, 4140 subtests), all 18 SSD parity cases passed across Lightning/Super-VL/small_c64 (<=4.95e-6 fwd & <=1.95e-4 grad in bf16 vs eager f32-dt, <=9.23e-6 fwd & <=6.83e-6 grad in fp32), and both Super-VL and Lightning NemotronHBlock checks passed (vs pure fp64 oracle <=5.27e-6 fwd & <=3.41e-6 grads, packed isolation <=5.15e-3, GC vs no-GC 0.000, LoRA grads finite). Lightning H100 SSD fwd+bwd (vs Halo eager _grouped_chunk_scan): S=1024 2.949->1.381 ms (2.14x single) / 4.044->1.613 ms (2.51x packed); S=2048 4.592->1.980 ms (2.32x) / 6.694->2.233 ms (3.00x packed); S=4096 8.255->3.608 ms (2.29x) / 12.630->3.790 ms (3.33x packed); S=8192 15.828->6.902 ms (2.29x) / 24.013->7.234 ms (3.32x packed); S=16384 31.805->13.482 ms (2.36x) / 13.930 ms packed; S=32768 64.467->26.387 ms (2.44x) / 26.976 ms packed. Full NemotronHBlock fwd+bwd (reentrant GC): single 1.55x..1.70x across 1k..32k (142.115->83.634 ms at 32k), packed 1.52x..1.80x across 1k..8k (62.547 ms at 16k, 123.537 ms at 32k)."
-limitations: "End-to-end 8-GPU EP=8 SFT compare.py benchmark (nemotron-3.5-lightning-sft-ep8) has not been executed yet in this branch (result.baseline/value are null). Supports CUDA bf16/fp16/fp32 with chunk_size in {64,128}, head_dim/state_size in {16,32,64,128}, and heads_per_group <= 32, falling back eagerly elsewhere. On synthetic in_proj.weight.mul_(50.0) in fp32 (tests/gpu/kernels/test_nemotron_mamba_mixer.py), upstream's naive torch.cumsum drifts 4.14e-3 vs pure fp64 while Triton TwoSum stays within 3.88e-6 of pure fp64."
+notes: "Official 8x NVIDIA H200 compare.py run PASS on nemotron-3.5-lightning-offline-grpo-ep8 (public.ecr.aws/whitecircle/halo:hopper-1.3.0, 100 steps, 3 interleaved repeats + 2 discarded warm-ups): 4.99 -> 6.21 samples/s/GPU (1.2449x, +24.49% outside noise), peak allocated memory 44.1 -> 44.0 GiB, all checks PASS (finite_loss, batch_digests, step1_loss, loss_mean), step-1 grad norm 0.5/0.5, update record 378/378 exact match. Formal-math driven improvements: BUG-5 segment-boundary 0.0*(-inf) NaN select guards, WGMMA/tcgen05 BN_BWD=64 tile unlock, and THM-A9 zero-transpose strided channel-last causal_conv1d+SiLU."
+limitations: "Triton Mamba-2 SSD supports CUDA bf16/fp16/fp32 with chunk_size in {64, 128}, head_dim/state_size in {16, 32, 64, 128}, and heads_per_group <= 32, falling back cleanly to Halo's eager implementation otherwise."
 extra:
   model: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
-  reference_row: "nemotron-3.5-lightning-sft-ep8"
+  reference_row: "nemotron-3.5-lightning-offline-grpo-ep8"

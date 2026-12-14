@@ -1,0 +1,27 @@
+nemotron-3.5-lightning-offline-grpo-ep8: base 2e91de0e3aab, head b312ffa7e186
+point                   base samples/s/GPU  head samples/s/GPU  speedup  base GiB  head GiB  checks
+seq 6k, batch 8                       4.99                6.21    1.245      44.1      44.0  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok
+gain (geometric mean over 1 of 1 points): 1.245 (+24.5%, 1 points outside noise)
+
+result:
+  metric: samples per second per GPU, geometric mean over the reference row's points
+  unit: samples/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 4.99
+  value: 6.21
+  conditions: 'reference row nemotron-3.5-lightning-offline-grpo-ep8 (scripts/benchmarks/reference/rows.yaml), 100 steps,
+    one discarded warm-up launch per side per point, 3 interleaved repeats per side, base 2e91de0e3aab1387d608845ecc3ec119c7924775,
+    gain 1.2449 (+24.49%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted
+    as 1.0 (none). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. Peak
+    allocated GiB, base/head: seq 6k, batch 8 44.1/44.0. Median seconds from launch to the end of step 1, base/head: seq 6k,
+    batch 8 64.1/66.8. Median seconds from launch to the start of the measured window, base/head: seq 6k, batch 8 71.0/72.3.
+    Step-1 gradient norm, the base''s median and range and the head''s median, printed and not judged: seq 6k, batch 8 0.5
+    (0.5 to 0.5)/0.5. The update record, printed and not judged: the fewest parameters an optimizer step ran over while they
+    held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 6k, batch
+    8 378/378, as the first base repeat.'
+  points:
+  - label: seq 6k, batch 8
+    baseline: 4.99
+    value: 6.21
+
