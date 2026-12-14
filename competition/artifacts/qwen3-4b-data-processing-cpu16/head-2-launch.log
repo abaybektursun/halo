@@ -1,7 +1,7 @@
 /home/ubuntu/halo-cpu-venv/lib/python3.12/site-packages/fla/utils/hardware.py:62: UserWarning: Triton is not supported on current platform, roll back to CPU.
   _cpu_device_warning()
-[INFO|configuration_utils.py:1035] 2026-12-14 01:21:05,871 >> loading configuration file /home/ubuntu/.cache/huggingface/hub/models--Qwen--Qwen3-4B-Instruct-2507/snapshots/cdbee75f17c01a7cc42f958dc650907174af0554/config.json
-[INFO|configuration_utils.py:1109] 2026-12-14 01:21:05,874 >> Model config Qwen3Config {
+[INFO|configuration_utils.py:1035] 2026-12-14 05:27:05,841 >> loading configuration file /home/ubuntu/.cache/huggingface/hub/models--Qwen--Qwen3-4B-Instruct-2507/snapshots/cdbee75f17c01a7cc42f958dc650907174af0554/config.json
+[INFO|configuration_utils.py:1109] 2026-12-14 05:27:05,845 >> Model config Qwen3Config {
   "architectures": [
     "Qwen3ForCausalLM"
   ],
@@ -73,36 +73,36 @@
   "vocab_size": 151936
 }
 
-2026-12-14 01:21:05,878 INFO ============================================================
-2026-12-14 01:21:05,878 INFO Dataset Preprocessing (Text SFT)
-2026-12-14 01:21:05,878 INFO ============================================================
-2026-12-14 01:21:05,878 INFO Input: /tmp/halo_compare_opt_hf_w2/sample/head-1/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
-2026-12-14 01:21:05,878 INFO Output: /tmp/halo_compare_opt_hf_w2/sample/head-1/output/prepared (type: local)
-2026-12-14 01:21:05,878 INFO Model: /home/ubuntu/.cache/huggingface/hub/models--Qwen--Qwen3-4B-Instruct-2507/snapshots/cdbee75f17c01a7cc42f958dc650907174af0554
-2026-12-14 01:21:05,878 INFO Max length: 4096
-2026-12-14 01:21:05,878 INFO Pack sequences: True
-2026-12-14 01:21:05,878 INFO Num shards: 1
-2026-12-14 01:21:05,878 INFO ============================================================
-2026-12-14 01:21:06,170 INFO Processing dataset into /tmp/halo_compare_opt_hf_w2/sample/head-1/output/prepared.halo-staging
-2026-12-14 01:21:06,170 INFO [map operation (tokenizing train)] Main (rank 0)...
-2026-12-14 01:21:06,624 INFO [map operation (tokenizing train)] Main (rank 0) completed
-2026-12-14 01:21:06,625 INFO Filtered out 0/100000 examples (0.0%) rejected during tokenization of 'train' (rows over max_length=4096)
-2026-12-14 01:21:06,628 INFO [packing the train split] Main (rank 0)...
-2026-12-14 01:21:06,647 INFO [packing the train split] Main (rank 0) completed
-2026-12-14 01:21:06,674 INFO Saved metadata to /tmp/halo_compare_opt_hf_w2/sample/head-1/output/prepared.halo-staging/metadata.json
-2026-12-14 01:21:06,674 INFO ============================================================
-2026-12-14 01:21:06,674 INFO Preprocessing Complete
-2026-12-14 01:21:06,674 INFO ============================================================
-2026-12-14 01:21:06,674 INFO Train examples: 22199
-2026-12-14 01:21:06,674 INFO Test examples: 0
-2026-12-14 01:21:06,674 INFO Num shards: 1
-2026-12-14 01:21:06,674 INFO Packed: True
-2026-12-14 01:21:06,674 INFO ============================================================
-2026-12-14 01:21:06,711 INFO Saved to /tmp/halo_compare_opt_hf_w2/sample/head-1/output/prepared
-2026-12-14 01:21:06,712 INFO Done!
-2026-12-14 01:21:07,792 INFO Loading tokenizer from /home/ubuntu/.cache/huggingface/hub/models--Qwen--Qwen3-4B-Instruct-2507/snapshots/cdbee75f17c01a7cc42f958dc650907174af0554
-[INFO|configuration_utils.py:1035] 2026-12-14 01:21:07,792 >> loading configuration file /home/ubuntu/.cache/huggingface/hub/models--Qwen--Qwen3-4B-Instruct-2507/snapshots/cdbee75f17c01a7cc42f958dc650907174af0554/config.json
-[INFO|configuration_utils.py:1109] 2026-12-14 01:21:07,793 >> Model config Qwen3Config {
+2026-12-14 05:27:05,863 INFO ============================================================
+2026-12-14 05:27:05,863 INFO Dataset Preprocessing (Text SFT)
+2026-12-14 05:27:05,863 INFO ============================================================
+2026-12-14 05:27:05,863 INFO Input: /tmp/cmp_opt_hf_w3/sample/head-2/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
+2026-12-14 05:27:05,863 INFO Output: /tmp/cmp_opt_hf_w3/sample/head-2/output/prepared (type: local)
+2026-12-14 05:27:05,863 INFO Model: /home/ubuntu/.cache/huggingface/hub/models--Qwen--Qwen3-4B-Instruct-2507/snapshots/cdbee75f17c01a7cc42f958dc650907174af0554
+2026-12-14 05:27:05,863 INFO Max length: 4096
+2026-12-14 05:27:05,863 INFO Pack sequences: True
+2026-12-14 05:27:05,863 INFO Num shards: 1
+2026-12-14 05:27:05,863 INFO ============================================================
+2026-12-14 05:27:06,034 INFO Processing dataset into /tmp/cmp_opt_hf_w3/sample/head-2/output/prepared.halo-staging
+2026-12-14 05:27:06,034 INFO [map operation (tokenizing train)] Main (rank 0)...
+2026-12-14 05:27:06,321 INFO [map operation (tokenizing train)] Main (rank 0) completed
+2026-12-14 05:27:06,321 INFO Filtered out 0/100000 examples (0.0%) rejected during tokenization of 'train' (rows over max_length=4096)
+2026-12-14 05:27:06,321 INFO [packing the train split] Main (rank 0)...
+2026-12-14 05:27:06,345 INFO [packing the train split] Main (rank 0) completed
+2026-12-14 05:27:06,346 INFO Saved metadata to /tmp/cmp_opt_hf_w3/sample/head-2/output/prepared.halo-staging/metadata.json
+2026-12-14 05:27:06,346 INFO ============================================================
+2026-12-14 05:27:06,346 INFO Preprocessing Complete
+2026-12-14 05:27:06,346 INFO ============================================================
+2026-12-14 05:27:06,346 INFO Train examples: 22199
+2026-12-14 05:27:06,346 INFO Test examples: 0
+2026-12-14 05:27:06,346 INFO Num shards: 1
+2026-12-14 05:27:06,346 INFO Packed: True
+2026-12-14 05:27:06,346 INFO ============================================================
+2026-12-14 05:27:06,353 INFO Saved to /tmp/cmp_opt_hf_w3/sample/head-2/output/prepared
+2026-12-14 05:27:06,353 INFO Done!
+2026-12-14 05:27:07,392 INFO Loading tokenizer from /home/ubuntu/.cache/huggingface/hub/models--Qwen--Qwen3-4B-Instruct-2507/snapshots/cdbee75f17c01a7cc42f958dc650907174af0554
+[INFO|configuration_utils.py:1035] 2026-12-14 05:27:07,392 >> loading configuration file /home/ubuntu/.cache/huggingface/hub/models--Qwen--Qwen3-4B-Instruct-2507/snapshots/cdbee75f17c01a7cc42f958dc650907174af0554/config.json
+[INFO|configuration_utils.py:1109] 2026-12-14 05:27:07,393 >> Model config Qwen3Config {
   "architectures": [
     "Qwen3ForCausalLM"
   ],
@@ -174,7 +174,7 @@
   "vocab_size": 151936
 }
 
-2026-12-14 01:21:08,265 INFO Tokenizer vocab size: 151669
-2026-12-14 01:21:08,265 INFO Pad token: <|endoftext|>
-2026-12-14 01:21:08,265 INFO EOS token: <|im_end|>
-[preparation] RESULT {"input_rows_per_second": 117508.81316098708, "content_sha256": "f96a80787a9fa0b95ae2d88fb1ee81558235df3e703c5043fb928f9cd61f4211", "workers": 16}
+2026-12-14 05:27:07,841 INFO Tokenizer vocab size: 151669
+2026-12-14 05:27:07,841 INFO Pad token: <|endoftext|>
+2026-12-14 05:27:07,841 INFO EOS token: <|im_end|>
+[preparation] RESULT {"input_rows_per_second": 190839.69465648854, "content_sha256": "f96a80787a9fa0b95ae2d88fb1ee81558235df3e703c5043fb928f9cd61f4211", "workers": 16}
