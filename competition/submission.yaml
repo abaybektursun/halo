@@ -54,7 +54,7 @@ base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "torchrun --nproc_per_node=2 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --output_dir=/tmp/halo-gpt-oss-weight-sync"
+  command: "torchrun --nproc_per_node=2 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --output_dir=./out/gpt-oss-weight-sync"
   config: "scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml"
   gpus: 3
   hardware: "B200"
@@ -95,7 +95,7 @@ optimization:
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
   dataset: "openai/gsm8k"
-  subset: "train"
+  subset: "main"
   dataset_reason: "Matches reference row gpt-oss-20b-weight-sync-ep2 (scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml, dataset openai/gsm8k:main@train)."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.

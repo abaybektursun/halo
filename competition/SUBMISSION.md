@@ -35,7 +35,7 @@ Official 3× NVIDIA B200 `compare.py rl gpt-oss-20b-weight-sync-ep2` (`public.ec
 ## How to reproduce
 
 ```bash
-torchrun --nproc_per_node=2 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --output_dir=/tmp/halo-gpt-oss-weight-sync
+torchrun --nproc_per_node=2 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --output_dir=./out/gpt-oss-weight-sync
 ```
 
 Requires 3 `B200` GPUs (fresh `vllm-0.32.0` server on GPU 0 + EP=2 trainer on GPUs 1–2, scored with base `scripts/benchmarks/reference/rl_metrics.py --sync`; on H100/H200 pass `--attn_implementation=flex_attention` on both sides).
