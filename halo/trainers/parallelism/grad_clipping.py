@@ -13,6 +13,7 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.kernels.grad_norm import fused_grad_clip, fused_grad_norm_sq, supports_fused_grad_norm
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -50,6 +51,8 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
+    if supports_fused_grad_norm(shards):
+        return fused_grad_norm_sq(shards).to(device)
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 
@@ -133,11 +136,16 @@ class GradientClippingMixin:
             if not params:
                 return torch.tensor(0.0, device=current_device())
             sync(params)
+            clip_enabled = is_clipping_enabled(max_norm)
+            deferred = self._grad_scale_deferring_optimizer(params) if (clip_enabled and defer_to_optimizer) else None
+            if self._is_local_single_rank_clip() and deferred is None:
+                shards = local_grad_shards(params)
+                if supports_fused_grad_norm(shards):
+                    return fused_grad_clip(shards, max_norm=float(max_norm) if clip_enabled else None)
             global_norm = self._compute_global_grad_norm(params)
             # Device-resident: reading the norm back stalls the launch queue.
-            if not is_clipping_enabled(max_norm):
+            if not clip_enabled:
                 return global_norm
-            deferred = self._grad_scale_deferring_optimizer(params) if defer_to_optimizer else None
             if deferred is not None:
                 deferred.defer_grad_scale(clip_coefficient(float(max_norm), global_norm))
             else:
@@ -145,6 +153,16 @@ class GradientClippingMixin:
             return global_norm
 
         return clip_grad_norm_
+
+    def _is_local_single_rank_clip(self) -> bool:
+        """True when all gradients live locally on one device with no cross-rank norm all-reduce."""
+        ep_cfg = self._ep_config
+        has_ep_reduce = ep_cfg is not None and (
+            (ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None) or ep_cfg.dispatch_ep_group is not None
+        )
+        return (
+            self._device_mesh is None and not self._fsdp_wrapped and not has_ep_reduce and self._pp_chain_group is None
+        )
 
     def _grad_scale_deferring_optimizer(self, params: list):
         """Only an optimizer exposing ``defer_grad_scale`` (AdamWBF16) whose parameters with gradients are exactly the

@@ -15,7 +15,7 @@ from halo.hardware import is_consumer_blackwell_gpu
 try:
     import triton
     import triton.language as tl
-except ImportError:  # CPU-only hosts without Triton still import this module and fall back to eager PyTorch.
+except ImportError:  # Triton unavailable on CPU-only hosts without CUDA.
     triton = None
     tl = None
 
@@ -229,22 +229,40 @@ if triton is not None:
         hi, lo = tl.associative_scan((a, tl.zeros_like(a)), axis=0, combine_fn=_ds_add)
         return Delta, hi, lo, seg, seg_prev, seg_end, is_reset, valid_t
 
-    def _prune_fwd_configs(configs, named_args, **kwargs):
+    def _prune_k1_k4_configs(configs, named_args, **kwargs):
+        p_val = kwargs.get("P", named_args.get("P", 64))
+        n_val = kwargs.get("N", named_args.get("N", 128))
+        narrowed = list(configs)
+        if p_val >= 64 and n_val >= 128:
+            narrowed = [cfg for cfg in narrowed if cfg.num_warps == 8] or narrowed
+        else:
+            narrowed = [cfg for cfg in narrowed if cfg.num_warps <= 4] or narrowed
         if is_consumer_blackwell_gpu():
-            sub = [cfg for cfg in configs if cfg.num_stages == 1]
-            if sub:
-                return sub
-        return configs
+            narrowed = [cfg for cfg in narrowed if cfg.num_stages == 1] or narrowed
+        return narrowed
+
+    def _prune_fwd_configs(configs, named_args, **kwargs):
+        p_val = kwargs.get("P", named_args.get("P", 64))
+        c_val = kwargs.get("C", named_args.get("C", 128))
+        xbc_2s = kwargs.get("XBC_2SLICE", named_args.get("XBC_2SLICE", False))
+        narrowed = list(configs)
+        if p_val >= 64 and c_val >= 128:
+            narrowed = [cfg for cfg in narrowed if cfg.num_warps == 8] or narrowed
+        else:
+            narrowed = [cfg for cfg in narrowed if cfg.num_warps <= 4] or narrowed
+        if xbc_2s or is_consumer_blackwell_gpu():
+            narrowed = [cfg for cfg in narrowed if cfg.num_stages == 1] or narrowed
+        return narrowed
 
     @triton.autotune(
         configs=[
-            triton.Config({"BK": 64}, num_warps=4, num_stages=2),
-            triton.Config({"BK": 32}, num_warps=4, num_stages=2),
+            triton.Config({"BK": 64}, num_warps=8, num_stages=2),
+            triton.Config({"BK": 64}, num_warps=8, num_stages=1),
             triton.Config({"BK": 64}, num_warps=4, num_stages=1),
             triton.Config({"BK": 32}, num_warps=4, num_stages=1),
         ],
         key=["C", "P", "N", "SLICE_MODE", "XBC_2SLICE"],
-        prune_configs_by={"early_config_prune": _prune_fwd_configs},
+        prune_configs_by={"early_config_prune": _prune_k1_k4_configs},
     )
     @triton.jit(do_not_specialize=["S", "Q", "stride_dtb", "stride_sb", "stride_db"])
     def _k1_chunk_state(
@@ -388,6 +406,8 @@ if triton is not None:
 
     @triton.autotune(
         configs=[
+            triton.Config({}, num_warps=8, num_stages=2),
+            triton.Config({}, num_warps=8, num_stages=1),
             triton.Config({}, num_warps=4, num_stages=2),
             triton.Config({}, num_warps=4, num_stages=1),
         ],
@@ -416,8 +436,12 @@ if triton is not None:
         P: tl.constexpr,
         N: tl.constexpr,
     ):
+        BN_N: tl.constexpr = 32 if N >= 32 else N
+        BJ: tl.constexpr = 32 if HALF_C >= 32 else HALF_C
+
         pid_0 = tl.program_id(0)
-        g = tl.program_id(1).to(tl.int64)
+        h = tl.program_id(1).to(tl.int64)
+        g = h // Hg
         i_half = pid_0 % 2
         pid_bq = (pid_0 // 2).to(tl.int64)
         b = pid_bq // Q
@@ -430,8 +454,10 @@ if triton is not None:
         offs_i = i0 + tl.arange(0, HALF_C)
         offs_ti = s + offs_i
         valid_i = offs_ti < S
-        offs_n = tl.arange(0, N)
         offs_p = tl.arange(0, P)
+        ws_base = b * stride_wb + q * stride_wq + h * stride_wh
+        hi_i = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_i * stride_wc)
+        lo_i = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_i * stride_wc)
 
         if HAS_SEQ_IDX:
             seg_last = tl.load(seq_idx_ptr + b * stride_sb + (S - 1) * stride_st).to(tl.int32)
@@ -451,123 +477,89 @@ if triton is not None:
             md_i = offs_i >= 0
             has_carry = (q > 0) if H0_IS_NONE else True
 
-        C_i = tl.load(
-            C_ptr + b * stride_cb + offs_ti[:, None] * stride_ct + g * stride_cg + offs_n[None, :] * stride_cn,
-            mask=valid_i[:, None], other=0.0,
-        )
-
-        offs_0 = tl.arange(0, HALF_C)
-        offs_t0 = s + offs_0
-        m0 = offs_t0 < S
-        offs_1 = HALF_C + tl.arange(0, HALF_C)
-        offs_t1 = s + offs_1
-        m1 = offs_t1 < S
-
-        if i_half == 0:
-            B_0 = tl.load(
-                B_ptr + b * stride_bb + offs_t0[:, None] * stride_bt + g * stride_bg + offs_n[None, :] * stride_bn,
-                mask=m0[:, None], other=0.0,
-            )
-            G_0 = _mm(C_i, tl.trans(B_0), XBC_2SLICE, XBC_2SLICE, SLICE_MODE)
-            G_1 = G_0
-            live_0 = True
-            live_1 = False
-            seg_0 = tl.load(seq_idx_ptr + b * stride_sb + offs_t0 * stride_st, mask=m0, other=seg_last).to(tl.int32) if HAS_SEQ_IDX else seg_i
-            seg_1 = seg_0
-        else:
-            B_1 = tl.load(
-                B_ptr + b * stride_bb + offs_t1[:, None] * stride_bt + g * stride_bg + offs_n[None, :] * stride_bn,
-                mask=m1[:, None], other=0.0,
-            )
-            G_1 = _mm(C_i, tl.trans(B_1), XBC_2SLICE, XBC_2SLICE, SLICE_MODE)
-            live_1 = True
-            seg_1 = tl.load(seq_idx_ptr + b * stride_sb + offs_t1 * stride_st, mask=m1, other=seg_last).to(tl.int32) if HAS_SEQ_IDX else seg_i
-
-            if HAS_SEQ_IDX and SEG_GUARD:
-                seg_max_0 = tl.load(seq_idx_ptr + b * stride_sb + (s + HALF_C - 1) * stride_st).to(tl.int32)
-                live_0 = seg_max_0 >= seg_min_i
-            else:
-                live_0 = True
-
-            if live_0:
-                B_0 = tl.load(
-                    B_ptr + b * stride_bb + offs_t0[:, None] * stride_bt + g * stride_bg + offs_n[None, :] * stride_bn,
-                    mask=m0[:, None], other=0.0,
+        Y_acc = tl.zeros((HALF_C, P), dtype=tl.float32)
+        if has_carry:
+            d = tl.where(md_i, tl.exp(tl.where(md_i, hi_i + lo_i, 0.0)), 0.0)
+            CH = tl.zeros((HALF_C, P), dtype=tl.float32)
+            for n0 in range(0, N, BN_N):
+                offs_n = n0 + tl.arange(0, BN_N)
+                C_hn = tl.load(
+                    C_ptr + b * stride_cb + offs_ti[:, None] * stride_ct + g * stride_cg + offs_n[None, :] * stride_cn,
+                    mask=valid_i[:, None], other=0.0,
                 )
-                G_0 = _mm(C_i, tl.trans(B_0), XBC_2SLICE, XBC_2SLICE, SLICE_MODE)
-                seg_0 = tl.load(seq_idx_ptr + b * stride_sb + offs_t0 * stride_st, mask=m0, other=seg_last).to(tl.int32) if HAS_SEQ_IDX else seg_i
-            else:
-                G_0 = tl.zeros((HALF_C, HALF_C), dtype=tl.float32)
-                seg_0 = seg_1
-
-        rows = offs_i[:, None]
-        for h_loc in range(0, Hg):
-            h = g * Hg + h_loc
-            ws_base = b * stride_wb + q * stride_wq + h * stride_wh
-            hi_i = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_i * stride_wc)
-            lo_i = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_i * stride_wc)
-
-            if has_carry:
-                d = tl.where(md_i, tl.exp(tl.where(md_i, hi_i + lo_i, 0.0)), 0.0)
-                Hb_h = tl.load(
+                Hb_n = tl.load(
                     hb_ptr + b * stride_hb + q * stride_hq + h * stride_hh + offs_p[:, None] * stride_hp + offs_n[None, :] * stride_hn
                 ).to(tl.float32)
-                CH = _mm(C_i, tl.trans(Hb_h), XBC_2SLICE, True, SLICE_MODE)
-                Y_acc = tl.where(md_i[:, None], d[:, None] * CH, 0.0)
-            else:
-                Y_acc = tl.zeros((HALF_C, P), dtype=tl.float32)
+                CH = _mm_acc(C_hn, tl.trans(Hb_n), CH, XBC_2SLICE, True, SLICE_MODE)
+            Y_acc = tl.where(md_i[:, None], d[:, None] * CH, 0.0)
 
-            if live_0:
-                Delta_0 = tl.load(ws_ptr + 0 * stride_w0 + ws_base + offs_0 * stride_wc)
-                hi_0 = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_0 * stride_wc)
-                lo_0 = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_0 * stride_wc)
-                if i_half == 0:
-                    tri_0 = (rows >= offs_0[None, :]) & (seg_i[:, None] == seg_0[None, :]) if HAS_SEQ_IDX else (rows >= offs_0[None, :])
+        rows = offs_i[:, None]
+        j_end = i0 + HALF_C
+        for j0 in range(0, j_end, BJ):
+            live_j = (s + j0) < S
+            if HAS_SEQ_IDX and SEG_GUARD and live_j and (j0 < i0):
+                seg_max_j = tl.load(
+                    seq_idx_ptr + b * stride_sb + tl.minimum(s + j0 + BJ - 1, S - 1) * stride_st
+                ).to(tl.int32)
+                live_j = seg_max_j >= seg_min_i
+            if live_j:
+                offs_j = j0 + tl.arange(0, BJ)
+                offs_tj = s + offs_j
+                m_j = offs_tj < S
+                G_j = tl.zeros((HALF_C, BJ), dtype=tl.float32)
+                for n0 in range(0, N, BN_N):
+                    offs_n = n0 + tl.arange(0, BN_N)
+                    C_jn = tl.load(
+                        C_ptr + b * stride_cb + offs_ti[:, None] * stride_ct + g * stride_cg + offs_n[None, :] * stride_cn,
+                        mask=valid_i[:, None], other=0.0,
+                    )
+                    B_jn = tl.load(
+                        B_ptr + b * stride_bb + offs_tj[:, None] * stride_bt + g * stride_bg + offs_n[None, :] * stride_bn,
+                        mask=m_j[:, None], other=0.0,
+                    )
+                    G_j = _mm_acc(C_jn, tl.trans(B_jn), G_j, XBC_2SLICE, XBC_2SLICE, SLICE_MODE)
+                Delta_j = tl.load(ws_ptr + 0 * stride_w0 + ws_base + offs_j * stride_wc)
+                hi_j = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_j * stride_wc)
+                lo_j = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_j * stride_wc)
+                if HAS_SEQ_IDX:
+                    seg_j = tl.load(seq_idx_ptr + b * stride_sb + offs_tj * stride_st, mask=m_j, other=seg_last).to(tl.int32)
+                    tri = (rows >= offs_j[None, :]) & (seg_i[:, None] == seg_j[None, :])
                 else:
-                    tri_0 = (seg_i[:, None] == seg_0[None, :]) if HAS_SEQ_IDX else (rows >= offs_0[None, :])
-                L_0 = tl.where(tri_0, tl.exp(tl.where(tri_0, (hi_i[:, None] - hi_0[None, :]) + (lo_i[:, None] - lo_0[None, :]), 0.0)), 0.0)
-                M_0 = tl.where(tri_0, L_0 * G_0 * Delta_0[None, :], 0.0)
-                X_0 = tl.load(
-                    x_ptr + b * stride_xb + offs_t0[:, None] * stride_xt + h * stride_xh + offs_p[None, :] * stride_xp,
-                    mask=m0[:, None], other=0.0,
+                    tri = rows >= offs_j[None, :]
+                M_j = tl.where(
+                    tri,
+                    tl.exp(tl.where(tri, (hi_i[:, None] - hi_j[None, :]) + (lo_i[:, None] - lo_j[None, :]), 0.0))
+                    * (G_j * Delta_j[None, :]),
+                    0.0,
                 )
-                Y_acc = _mm_acc(M_0, X_0, Y_acc, True, XBC_2SLICE, SLICE_MODE)
-
-            if live_1:
-                Delta_1 = tl.load(ws_ptr + 0 * stride_w0 + ws_base + offs_1 * stride_wc)
-                hi_1 = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_1 * stride_wc)
-                lo_1 = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_1 * stride_wc)
-                tri_1 = (rows >= offs_1[None, :]) & (seg_i[:, None] == seg_1[None, :]) if HAS_SEQ_IDX else (rows >= offs_1[None, :])
-                L_1 = tl.where(tri_1, tl.exp(tl.where(tri_1, (hi_i[:, None] - hi_1[None, :]) + (lo_i[:, None] - lo_1[None, :]), 0.0)), 0.0)
-                M_1 = tl.where(tri_1, L_1 * G_1 * Delta_1[None, :], 0.0)
-                X_1 = tl.load(
-                    x_ptr + b * stride_xb + offs_t1[:, None] * stride_xt + h * stride_xh + offs_p[None, :] * stride_xp,
-                    mask=m1[:, None], other=0.0,
+                X_j = tl.load(
+                    x_ptr + b * stride_xb + offs_tj[:, None] * stride_xt + h * stride_xh + offs_p[None, :] * stride_xp,
+                    mask=m_j[:, None], other=0.0,
                 )
-                Y_acc = _mm_acc(M_1, X_1, Y_acc, True, XBC_2SLICE, SLICE_MODE)
+                Y_acc = _mm_acc(M_j, X_j, Y_acc, True, XBC_2SLICE, SLICE_MODE)
 
-            if HAS_D:
-                D_val = tl.load(D_ptr + h).to(tl.float32)
-                X_i = tl.load(
-                    x_ptr + b * stride_xb + offs_ti[:, None] * stride_xt + h * stride_xh + offs_p[None, :] * stride_xp,
-                    mask=valid_i[:, None], other=0.0,
-                ).to(tl.float32)
-                Y_acc += D_val * X_i
+        if HAS_D:
+            D_val = tl.load(D_ptr + h).to(tl.float32)
+            X_i = tl.load(
+                x_ptr + b * stride_xb + offs_ti[:, None] * stride_xt + h * stride_xh + offs_p[None, :] * stride_xp,
+                mask=valid_i[:, None], other=0.0,
+            ).to(tl.float32)
+            Y_acc += D_val * X_i
 
-            tl.store(
-                y_ptr + b * stride_yb + offs_ti[:, None] * stride_yt + h * stride_yh + offs_p[None, :] * stride_yp,
-                Y_acc, mask=valid_i[:, None],
-            )
+        tl.store(
+            y_ptr + b * stride_yb + offs_ti[:, None] * stride_yt + h * stride_yh + offs_p[None, :] * stride_yp,
+            Y_acc, mask=valid_i[:, None],
+        )
 
     @triton.autotune(
         configs=[
-            triton.Config({"BK": 64}, num_warps=4, num_stages=2),
-            triton.Config({"BK": 32}, num_warps=4, num_stages=2),
+            triton.Config({"BK": 64}, num_warps=8, num_stages=2),
+            triton.Config({"BK": 64}, num_warps=8, num_stages=1),
             triton.Config({"BK": 64}, num_warps=4, num_stages=1),
             triton.Config({"BK": 32}, num_warps=4, num_stages=1),
         ],
         key=["C", "P", "N", "SLICE_MODE", "XBC_2SLICE"],
-        prune_configs_by={"early_config_prune": _prune_fwd_configs},
+        prune_configs_by={"early_config_prune": _prune_k1_k4_configs},
     )
     @triton.jit(do_not_specialize=["S", "Q", "stride_dtb", "stride_sb", "stride_db"])
     def _k4_bwd_local(
@@ -706,46 +698,213 @@ if triton is not None:
         ybar_2s = kwargs.get("YBAR_2SLICE", named_args.get("YBAR_2SLICE", False))
         xbc_2s = kwargs.get("XBC_2SLICE", named_args.get("XBC_2SLICE", False))
         narrowed = [cfg for cfg in configs if cfg.kwargs.get("BN_BWD", 32) <= c_val] or list(configs)
-        if p_val < 64 or n_val < 128 or c_val < 128:
-            sub = [cfg for cfg in narrowed if cfg.num_warps <= 4]
-            if sub:
-                narrowed = sub
+        want_warps = 8 if (p_val >= 64 and n_val >= 128 and c_val >= 128) else 4
+        narrowed = [cfg for cfg in narrowed if cfg.num_warps == want_warps] or narrowed
         if ybar_2s or xbc_2s or is_consumer_blackwell_gpu():
-            # 2-slice fp32 operands and SM120's 99 KiB SMEM budget require single-stage pipelining.
-            sub = [cfg for cfg in narrowed if cfg.num_stages == 1]
-            if sub:
-                narrowed = sub
-        if is_consumer_blackwell_gpu():
-            # Keep SM120 backward tiles compact within 99 KiB SMEM.
-            sub = [cfg for cfg in narrowed if cfg.kwargs.get("BN_BWD", 32) <= 32]
-            if sub:
-                narrowed = sub
-        elif c_val >= 64 and p_val >= 64:
-            # Hopper WGMMA and datacenter Blackwell tcgen05 require M >= 64 across the 9 backward GEMMs.
-            sub = [cfg for cfg in narrowed if cfg.kwargs.get("BN_BWD", 64) >= 64]
-            if sub:
-                narrowed = sub
+            narrowed = [cfg for cfg in narrowed if cfg.num_stages == 1] or narrowed
+        if is_consumer_blackwell_gpu() or c_val < 64 or p_val < 64:
+            narrowed = [cfg for cfg in narrowed if cfg.kwargs.get("BN_BWD", 32) <= 32] or narrowed
+        else:
+            narrowed = [cfg for cfg in narrowed if cfg.kwargs.get("BN_BWD", 32) >= 64] or narrowed
+        return narrowed
+
+    def _prune_k6c_configs(configs, named_args, **kwargs):
+        p_val = kwargs.get("P", named_args.get("P", 64))
+        n_val = kwargs.get("N", named_args.get("N", 128))
+        c_val = kwargs.get("C", named_args.get("C", 128))
+        narrowed = [cfg for cfg in configs if cfg.kwargs.get("BN_BWD", 32) <= c_val] or list(configs)
+        want_warps = 8 if (p_val >= 64 and n_val >= 128 and c_val >= 128) else 4
+        narrowed = [cfg for cfg in narrowed if cfg.num_warps == want_warps] or narrowed
+        narrowed = [cfg for cfg in narrowed if cfg.num_stages == 1] or narrowed
+        if c_val >= 64 and p_val >= 64:
+            narrowed = [cfg for cfg in narrowed if cfg.kwargs.get("BN_BWD", 64) >= 64] or narrowed
         return narrowed
 
     @triton.autotune(
         configs=[
             triton.Config({"BN_BWD": 64}, num_warps=8, num_stages=1),
-            triton.Config({"BN_BWD": 64}, num_warps=4, num_stages=1),
             triton.Config({"BN_BWD": 32}, num_warps=8, num_stages=1),
-            triton.Config({"BN_BWD": 32}, num_warps=4, num_stages=2),
+            triton.Config({"BN_BWD": 32}, num_warps=4, num_stages=1),
+            triton.Config({"BN_BWD": 64}, num_warps=4, num_stages=1),
         ],
         key=["C", "P", "N", "SLICE_MODE", "YBAR_2SLICE", "XBC_2SLICE"],
         prune_configs_by={"early_config_prune": _prune_bwd_configs},
     )
-    @triton.jit(do_not_specialize=["S", "Q", "stride_dtb", "stride_sb", "stride_delb", "stride_ddtb", "stride_pb"])
+    @triton.jit(
+        do_not_specialize=[
+            "S", "Q", "stride_sb", "stride_gb", "stride_asj", "stride_asb", "stride_dj", "stride_db",
+        ]
+    )
     def _k6a_chunk_bwd_dx_da(
-        x_ptr, dt_ptr, dt_bias_ptr, A_ptr, B_ptr, C_ptr, D_ptr, seq_idx_ptr,
-        ybar_ptr, hb_ptr, lin_ptr, ws_ptr, deltas_ptr,
-        dx_ptr, ddt_ptr, dA_part_ptr, dD_part_ptr, ddt_bias_part_ptr,
+        x_ptr, B_ptr, C_ptr, D_ptr, seq_idx_ptr, ybar_ptr, lin_ptr, ws_ptr,
+        dx_ptr, gxx_ptr, ab_slice_ptr, dD_slice_ptr,
         S, Q, Hg: tl.constexpr,
         stride_xb, stride_xt, stride_xh, stride_xp,
-        stride_dtb, stride_dtt, stride_dth,
         stride_bb, stride_bt, stride_bg, stride_bn,
+        stride_cb, stride_ct, stride_cg, stride_cn,
+        stride_sb, stride_st,
+        stride_ybb, stride_ybt, stride_ybh, stride_ybp,
+        stride_lb, stride_lq, stride_lh, stride_lp, stride_ln,
+        stride_w0, stride_wb, stride_wq, stride_wh, stride_wc,
+        stride_dxb, stride_dxt, stride_dxh, stride_dxp,
+        stride_gb, stride_gq, stride_gh, stride_gc,
+        stride_asj, stride_asb, stride_asq, stride_ash, stride_asc,
+        stride_dj, stride_db, stride_dq, stride_dh,
+        HAS_D: tl.constexpr,
+        HAS_SEQ_IDX: tl.constexpr,
+        SLICE_MODE: tl.constexpr,
+        YBAR_2SLICE: tl.constexpr,
+        XBC_2SLICE: tl.constexpr,
+        C: tl.constexpr,
+        P: tl.constexpr,
+        N: tl.constexpr,
+        BN_BWD: tl.constexpr,
+    ):
+        """Per-(chunk-slice, head) backward kernel for ``dx``, ``gxx``, and reverse-tiled ``ab_slice``."""
+        BN_N: tl.constexpr = 32 if N >= 32 else N
+        BI: tl.constexpr = 32 if C >= 32 else C
+        n_slices: tl.constexpr = C // BN_BWD
+
+        pid_0 = tl.program_id(0)
+        h = tl.program_id(1).to(tl.int64)
+        j_idx = pid_0 % n_slices
+        pid_bq = (pid_0 // n_slices).to(tl.int64)
+        b = pid_bq // Q
+        q = pid_bq % Q
+        g = h // Hg
+        s = q * C
+        j0 = j_idx * BN_BWD
+
+        offs_j = j0 + tl.arange(0, BN_BWD)
+        offs_tj = s + offs_j
+        mask_j = offs_tj < S
+        cols = offs_j[None, :]
+        offs_p = tl.arange(0, P)
+
+        ws_base = b * stride_wb + q * stride_wq + h * stride_wh
+        hi_end = tl.load(ws_ptr + 1 * stride_w0 + ws_base + (C - 1) * stride_wc)
+        lo_end = tl.load(ws_ptr + 2 * stride_w0 + ws_base + (C - 1) * stride_wc)
+        Delta_J = tl.load(ws_ptr + 0 * stride_w0 + ws_base + offs_j * stride_wc)
+        hi_J = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_j * stride_wc)
+        lo_J = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_j * stride_wc)
+
+        if HAS_SEQ_IDX:
+            seg_last = tl.load(seq_idx_ptr + b * stride_sb + (S - 1) * stride_st).to(tl.int32)
+            seg_end = tl.load(seq_idx_ptr + b * stride_sb + tl.minimum(s + C - 1, S - 1) * stride_st).to(tl.int32)
+            seg_J = tl.load(seq_idx_ptr + b * stride_sb + offs_tj * stride_st, mask=mask_j, other=seg_last).to(tl.int32)
+            ml_J = (seg_J == seg_end) & mask_j
+        else:
+            seg_last = 0
+            seg_J = tl.zeros((BN_BWD,), dtype=tl.int32)
+            ml_J = mask_j
+
+        le_J = tl.where(ml_J, tl.exp(tl.where(ml_J, (hi_end - hi_J) + (lo_end - lo_J), 0.0)), 0.0)
+        X_J = tl.load(
+            x_ptr + b * stride_xb + offs_tj[:, None] * stride_xt + h * stride_xh + offs_p[None, :] * stride_xp,
+            mask=mask_j[:, None], other=0.0,
+        )
+
+        # Inter-chunk costate contribution via runtime BN_N loop (kills Lin before intra loop).
+        BL_J = tl.zeros((BN_BWD, P), dtype=tl.float32)
+        wL_sum = tl.zeros((BN_BWD,), dtype=tl.float32)
+        for n0 in range(0, N, BN_N):
+            offs_n = n0 + tl.arange(0, BN_N)
+            B_Jn = tl.load(
+                B_ptr + b * stride_bb + offs_tj[:, None] * stride_bt + g * stride_bg + offs_n[None, :] * stride_bn,
+                mask=mask_j[:, None], other=0.0,
+            )
+            Lin_n = tl.load(
+                lin_ptr + b * stride_lb + q * stride_lq + h * stride_lh + offs_p[:, None] * stride_lp + offs_n[None, :] * stride_ln
+            ).to(tl.float32)
+            BL_J = _mm_acc(B_Jn, tl.trans(Lin_n), BL_J, XBC_2SLICE, True, SLICE_MODE)
+            XL_n = Delta_J[:, None] * _mm(X_J, Lin_n, XBC_2SLICE, True, SLICE_MODE)
+            wL_sum += tl.sum(B_Jn.to(tl.float32) * XL_n, axis=1)
+
+        gX_tilde_J = tl.where(ml_J[:, None], le_J[:, None] * BL_J, 0.0)
+        carry_col = tl.where(ml_J, le_J * wL_sum, 0.0)
+
+        # Reverse BI=32 i-tiling skips strict upper triangle (i0 + BI <= j0) with exact 1-D carry_col.
+        as_base = j_idx.to(tl.int64) * stride_asj + b * stride_asb + q * stride_asq + h * stride_ash
+        n_i_tiles: tl.constexpr = C // BI
+        for i_step in range(0, n_i_tiles):
+            i0 = C - BI - i_step * BI
+            offs_i = i0 + tl.arange(0, BI)
+            if i0 + BI > j0:
+                offs_ti = s + offs_i
+                valid_i = offs_ti < S
+                rows_i = offs_i[:, None]
+                G_ij = tl.zeros((BI, BN_BWD), dtype=tl.float32)
+                for n0 in range(0, N, BN_N):
+                    offs_n = n0 + tl.arange(0, BN_N)
+                    B_Jn = tl.load(
+                        B_ptr + b * stride_bb + offs_tj[:, None] * stride_bt + g * stride_bg + offs_n[None, :] * stride_bn,
+                        mask=mask_j[:, None], other=0.0,
+                    )
+                    C_in = tl.load(
+                        C_ptr + b * stride_cb + offs_ti[:, None] * stride_ct + g * stride_cg + offs_n[None, :] * stride_cn,
+                        mask=valid_i[:, None], other=0.0,
+                    )
+                    G_ij = _mm_acc(C_in, tl.trans(B_Jn), G_ij, XBC_2SLICE, XBC_2SLICE, SLICE_MODE)
+                if HAS_SEQ_IDX:
+                    seg_i = tl.load(seq_idx_ptr + b * stride_sb + offs_ti * stride_st, mask=valid_i, other=seg_last).to(tl.int32)
+                    tri_ij = (rows_i >= cols) & (seg_i[:, None] == seg_J[None, :])
+                else:
+                    tri_ij = rows_i >= cols
+                hi_i = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_i * stride_wc)
+                lo_i = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_i * stride_wc)
+                M_ij = tl.where(
+                    tri_ij,
+                    tl.exp(tl.where(tri_ij, (hi_i[:, None] - hi_J[None, :]) + (lo_i[:, None] - lo_J[None, :]), 0.0)) * G_ij,
+                    0.0,
+                )
+                Yb_i = tl.load(
+                    ybar_ptr + b * stride_ybb + offs_ti[:, None] * stride_ybt + h * stride_ybh + offs_p[None, :] * stride_ybp,
+                    mask=valid_i[:, None], other=0.0,
+                )
+                Z_ij = _mm(Yb_i, tl.trans(X_J), YBAR_2SLICE, XBC_2SLICE, SLICE_MODE) * Delta_J[None, :]
+                W_ij = tl.where(tri_ij, M_ij * Z_ij, 0.0)
+                V_ij = tl.cumsum(W_ij, axis=0, reverse=True) + carry_col[None, :]
+                carry_col += tl.sum(W_ij, axis=0)
+                ab_i = tl.sum(tl.where(rows_i > cols, V_ij, 0.0), axis=1)
+                tl.store(ab_slice_ptr + as_base + offs_i * stride_asc, ab_i)
+                gX_tilde_J = _mm_acc(tl.trans(M_ij), Yb_i, gX_tilde_J, True, YBAR_2SLICE, SLICE_MODE)
+            else:
+                tl.store(ab_slice_ptr + as_base + offs_i * stride_asc, tl.zeros((BI,), dtype=tl.float32))
+
+        gxx_J = tl.sum(gX_tilde_J * X_J.to(tl.float32), axis=1)
+        xbar_J = Delta_J[:, None] * gX_tilde_J
+        if HAS_D:
+            D_val = tl.load(D_ptr + h).to(tl.float32)
+            Yb_J = tl.load(
+                ybar_ptr + b * stride_ybb + offs_tj[:, None] * stride_ybt + h * stride_ybh + offs_p[None, :] * stride_ybp,
+                mask=mask_j[:, None], other=0.0,
+            ).to(tl.float32)
+            xbar_J += D_val * Yb_J
+            tl.store(
+                dD_slice_ptr + j_idx.to(tl.int64) * stride_dj + b * stride_db + q * stride_dq + h * stride_dh,
+                tl.sum(Yb_J * X_J.to(tl.float32)),
+            )
+
+        tl.store(
+            dx_ptr + b * stride_dxb + offs_tj[:, None] * stride_dxt + h * stride_dxh + offs_p[None, :] * stride_dxp,
+            xbar_J.to(dx_ptr.dtype.element_ty), mask=mask_j[:, None],
+        )
+        tl.store(gxx_ptr + b * stride_gb + q * stride_gq + h * stride_gh + offs_j * stride_gc, gxx_J)
+
+    @triton.jit(
+        do_not_specialize=[
+            "S", "Q", "stride_dtb", "stride_sb", "stride_delb",
+            "stride_gb", "stride_asj", "stride_asb", "stride_dj", "stride_db",
+            "stride_ddtb", "stride_pb",
+        ]
+    )
+    def _k6a_chunk_bwd_da_ddt(
+        dt_ptr, dt_bias_ptr, A_ptr, C_ptr, seq_idx_ptr,
+        ybar_ptr, hb_ptr, lin_ptr, ws_ptr, deltas_ptr,
+        gxx_ptr, ab_slice_ptr, dD_slice_ptr,
+        ddt_ptr, dA_part_ptr, dD_part_ptr, ddt_bias_part_ptr,
+        S, Q, Hg: tl.constexpr,
+        stride_dtb, stride_dtt, stride_dth,
         stride_cb, stride_ct, stride_cg, stride_cn,
         stride_sb, stride_st,
         stride_ybb, stride_ybt, stride_ybh, stride_ybp,
@@ -753,7 +912,9 @@ if triton is not None:
         stride_lb, stride_lq, stride_lh, stride_lp, stride_ln,
         stride_w0, stride_wb, stride_wq, stride_wh, stride_wc,
         stride_delb, stride_delq, stride_delh,
-        stride_dxb, stride_dxt, stride_dxh, stride_dxp,
+        stride_gb, stride_gq, stride_gh, stride_gc,
+        stride_asj, stride_asb, stride_asq, stride_ash, stride_asc,
+        stride_dj, stride_db, stride_dq, stride_dh,
         stride_ddtb, stride_ddtt, stride_ddth,
         stride_pb, stride_pq, stride_ph,
         dt_min, dt_max,
@@ -764,15 +925,16 @@ if triton is not None:
         H0_IS_NONE: tl.constexpr,
         SLICE_MODE: tl.constexpr,
         YBAR_2SLICE: tl.constexpr,
-        XBC_2SLICE: tl.constexpr,
         C: tl.constexpr,
         P: tl.constexpr,
         N: tl.constexpr,
-        NH: tl.constexpr,
-        TWO_HALVES: tl.constexpr,
-        BN_BWD: tl.constexpr,
+        N_SLICES: tl.constexpr,
     ):
-        """Per-head backward kernel for ``dx``, ``ddt``, ``dA``, ``dD``, and ``ddt_bias`` with 1-D per-head accumulators."""
+        """Per-head backward epilogue combining inter-chunk ``wH`` and ``ab_slice`` into ``ddt``, ``dA``, ``dD``, ``ddt_bias``."""
+        BN_N: tl.constexpr = 32 if N >= 32 else N
+        BI: tl.constexpr = 32 if C >= 32 else C
+        BP: tl.constexpr = 32 if P >= 32 else P
+
         pid_bq = tl.program_id(0).to(tl.int64)
         h = tl.program_id(1).to(tl.int64)
         b = pid_bq // Q
@@ -780,199 +942,118 @@ if triton is not None:
         g = h // Hg
         s = q * C
 
-        offs_c = tl.arange(0, C)
-        offs_t = s + offs_c
-        valid_t = offs_t < S
-        offs_p = tl.arange(0, P)
-        offs_n0 = tl.arange(0, NH)
-        offs_n1 = NH + tl.arange(0, NH)
+        ws_base = b * stride_wb + q * stride_wq + h * stride_wh
+        delta_h = tl.load(deltas_ptr + b * stride_delb + q * stride_delq + h * stride_delh)
 
         if HAS_SEQ_IDX:
             seg_last = tl.load(seq_idx_ptr + b * stride_sb + (S - 1) * stride_st).to(tl.int32)
-            seg = tl.load(seq_idx_ptr + b * stride_sb + offs_t * stride_st, mask=valid_t, other=seg_last).to(tl.int32)
-            offs_tm1 = tl.maximum(offs_t - 1, 0)
-            seg_m1 = tl.load(
-                seq_idx_ptr + b * stride_sb + offs_tm1 * stride_st, mask=valid_t, other=seg_last
-            ).to(tl.int32)
             if s > 0:
                 seg_prev = tl.load(seq_idx_ptr + b * stride_sb + (s - 1) * stride_st).to(tl.int32)
             else:
                 seg_prev = tl.load(seq_idx_ptr + b * stride_sb).to(tl.int32)
-            seg_end = tl.sum(tl.where(offs_c == C - 1, seg, 0), axis=0)
-            is_reset_all = tl.where(offs_t == 0, H0_IS_NONE, tl.where(valid_t, seg != seg_m1, False))
-            md_all = seg == seg_prev
         else:
-            seg = tl.zeros((C,), dtype=tl.int32)
             seg_last = 0
             seg_prev = 0
-            seg_end = 0
-            is_reset_all = tl.where(offs_t == 0, H0_IS_NONE, False)
-            md_all = offs_c >= 0
 
-        ws_base = b * stride_wb + q * stride_wq + h * stride_wh
-        hi = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_c * stride_wc)
-        lo = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_c * stride_wc)
-        hi_end = tl.sum(tl.where(offs_c == C - 1, hi, 0.0), axis=0)
-        lo_end = tl.sum(tl.where(offs_c == C - 1, lo, 0.0), axis=0)
-        d = tl.where(md_all, tl.exp(tl.where(md_all, hi + lo, 0.0)), 0.0)
-        delta_h = tl.load(deltas_ptr + b * stride_delb + q * stride_delq + h * stride_delh)
-
-        Yb_h = tl.load(
-            ybar_ptr + b * stride_ybb + offs_t[:, None] * stride_ybt + h * stride_ybh + offs_p[None, :] * stride_ybp,
-            mask=valid_t[:, None], other=0.0,
-        )
-        Hb_0 = tl.load(
-            hb_ptr + b * stride_hb + q * stride_hq + h * stride_hh + offs_p[:, None] * stride_hp + offs_n0[None, :] * stride_hn
-        ).to(tl.float32)
-        Lin_0_init = tl.load(
-            lin_ptr + b * stride_lb + q * stride_lq + h * stride_lh + offs_p[:, None] * stride_lp + offs_n0[None, :] * stride_ln
-        ).to(tl.float32)
-        dot_lh = tl.sum(Lin_0_init * Hb_0)
-        YH_0 = _mm(Yb_h, Hb_0, YBAR_2SLICE, True, SLICE_MODE)
-        C_0_init = tl.load(
-            C_ptr + b * stride_cb + offs_t[:, None] * stride_ct + g * stride_cg + offs_n0[None, :] * stride_cn,
-            mask=valid_t[:, None], other=0.0,
-        )
-        wH_sum = tl.sum(C_0_init.to(tl.float32) * YH_0, axis=1)
-
-        if TWO_HALVES:
-            Hb_1 = tl.load(
-                hb_ptr + b * stride_hb + q * stride_hq + h * stride_hh + offs_p[:, None] * stride_hp + offs_n1[None, :] * stride_hn
-            ).to(tl.float32)
-            Lin_1_init = tl.load(
-                lin_ptr + b * stride_lb + q * stride_lq + h * stride_lh + offs_p[:, None] * stride_lp + offs_n1[None, :] * stride_ln
-            ).to(tl.float32)
-            dot_lh += tl.sum(Lin_1_init * Hb_1)
-            YH_1 = _mm(Yb_h, Hb_1, YBAR_2SLICE, True, SLICE_MODE)
-            C_1_init = tl.load(
-                C_ptr + b * stride_cb + offs_t[:, None] * stride_ct + g * stride_cg + offs_n1[None, :] * stride_cn,
-                mask=valid_t[:, None], other=0.0,
-            )
-            wH_sum += tl.sum(C_1_init.to(tl.float32) * YH_1, axis=1)
-
-        wH = tl.where(md_all, d * wH_sum, 0.0)
-        ab = tl.cumsum(wH, axis=0, reverse=True) + tl.where(delta_h != 0.0, delta_h * dot_lh, 0.0)
-        gxx = tl.zeros((C,), dtype=tl.float32)
-        dD_acc = 0.0
-
-        rows = offs_c[:, None]
-        cols_bn = tl.arange(0, BN_BWD)[None, :]
-        D_val = tl.load(D_ptr + h).to(tl.float32) if HAS_D else 0.0
-
-        for j0 in range(0, C, BN_BWD):
-            offs_j = j0 + tl.arange(0, BN_BWD)
-            offs_tj = s + offs_j
-            mask_j = offs_tj < S
-            cols = j0 + cols_bn
-            mask_rect = rows > cols
-
-            B_J0 = tl.load(
-                B_ptr + b * stride_bb + offs_tj[:, None] * stride_bt + g * stride_bg + offs_n0[None, :] * stride_bn,
-                mask=mask_j[:, None], other=0.0,
-            )
-            C_0_j = tl.load(
-                C_ptr + b * stride_cb + offs_t[:, None] * stride_ct + g * stride_cg + offs_n0[None, :] * stride_cn,
-                mask=valid_t[:, None], other=0.0,
-            )
-            G_J = _mm(C_0_j, tl.trans(B_J0), XBC_2SLICE, XBC_2SLICE, SLICE_MODE)
-            if TWO_HALVES:
-                B_J1_g = tl.load(
-                    B_ptr + b * stride_bb + offs_tj[:, None] * stride_bt + g * stride_bg + offs_n1[None, :] * stride_bn,
-                    mask=mask_j[:, None], other=0.0,
-                )
-                C_1_j = tl.load(
-                    C_ptr + b * stride_cb + offs_t[:, None] * stride_ct + g * stride_cg + offs_n1[None, :] * stride_cn,
-                    mask=valid_t[:, None], other=0.0,
-                )
-                G_J = _mm_acc(C_1_j, tl.trans(B_J1_g), G_J, XBC_2SLICE, XBC_2SLICE, SLICE_MODE)
-
-            if HAS_SEQ_IDX:
-                seg_J = tl.load(seq_idx_ptr + b * stride_sb + offs_tj * stride_st, mask=mask_j, other=seg_last).to(tl.int32)
-                tri_J = (rows >= cols) & (seg[:, None] == seg_J[None, :])
-                ml_J = seg_J == seg_end
-            else:
-                tri_J = rows >= cols
-                ml_J = offs_j >= 0
-
-            Delta_J = tl.load(ws_ptr + 0 * stride_w0 + ws_base + offs_j * stride_wc)
-            hi_J = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_j * stride_wc)
-            lo_J = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_j * stride_wc)
-
-            D_J = (hi[:, None] - hi_J[None, :]) + (lo[:, None] - lo_J[None, :])
-            L_J = tl.where(tri_J, tl.exp(tl.where(tri_J, D_J, 0.0)), 0.0)
-            le_J = tl.where(ml_J, tl.exp(tl.where(ml_J, (hi_end - hi_J) + (lo_end - lo_J), 0.0)), 0.0)
-
-            X_J = tl.load(
-                x_ptr + b * stride_xb + offs_tj[:, None] * stride_xt + h * stride_xh + offs_p[None, :] * stride_xp,
-                mask=mask_j[:, None], other=0.0,
-            )
-            Z_J = _mm(Yb_h, tl.trans(X_J), YBAR_2SLICE, XBC_2SLICE, SLICE_MODE) * Delta_J[None, :]
-
-            V_J = tl.cumsum(tl.where(tri_J, L_J * (G_J * Z_J), 0.0), axis=0, reverse=True)
-            ab += tl.sum(tl.where(mask_rect, V_J, 0.0), axis=1)
-
-            M_J = tl.where(tri_J, L_J * G_J, 0.0)
-            gX_tilde_J = _mm(tl.trans(M_J), Yb_h, True, YBAR_2SLICE, SLICE_MODE)
-
-            Lin_0_j = tl.load(
-                lin_ptr + b * stride_lb + q * stride_lq + h * stride_lh + offs_p[:, None] * stride_lp + offs_n0[None, :] * stride_ln
-            ).to(tl.float32)
-            BL_J = _mm(B_J0, tl.trans(Lin_0_j), XBC_2SLICE, True, SLICE_MODE)
-            XL_0 = Delta_J[:, None] * _mm(X_J, Lin_0_j, XBC_2SLICE, True, SLICE_MODE)
-            wL_sum = tl.sum(B_J0.to(tl.float32) * XL_0, axis=1)
-            if TWO_HALVES:
-                B_J1_l = tl.load(
-                    B_ptr + b * stride_bb + offs_tj[:, None] * stride_bt + g * stride_bg + offs_n1[None, :] * stride_bn,
-                    mask=mask_j[:, None], other=0.0,
-                )
-                Lin_1_j = tl.load(
-                    lin_ptr + b * stride_lb + q * stride_lq + h * stride_lh + offs_p[:, None] * stride_lp + offs_n1[None, :] * stride_ln
+        dot_lh = 0.0
+        for p0 in range(0, P, BP):
+            offs_p = p0 + tl.arange(0, BP)
+            for n0 in range(0, N, BN_N):
+                offs_n = n0 + tl.arange(0, BN_N)
+                Hb_pn = tl.load(
+                    hb_ptr + b * stride_hb + q * stride_hq + h * stride_hh + offs_p[:, None] * stride_hp + offs_n[None, :] * stride_hn
                 ).to(tl.float32)
-                BL_J += _mm(B_J1_l, tl.trans(Lin_1_j), XBC_2SLICE, True, SLICE_MODE)
-                XL_1 = Delta_J[:, None] * _mm(X_J, Lin_1_j, XBC_2SLICE, True, SLICE_MODE)
-                wL_sum += tl.sum(B_J1_l.to(tl.float32) * XL_1, axis=1)
-            gX_tilde_J += tl.where(ml_J[:, None], le_J[:, None] * BL_J, 0.0)
-            gxx_J = tl.sum(gX_tilde_J * X_J.to(tl.float32), axis=1)
-            xbar_J = Delta_J[:, None] * gX_tilde_J
-
-            if HAS_D:
-                Yb_J = tl.load(
-                    ybar_ptr + b * stride_ybb + offs_tj[:, None] * stride_ybt + h * stride_ybh + offs_p[None, :] * stride_ybp,
-                    mask=mask_j[:, None], other=0.0,
+                Lin_pn = tl.load(
+                    lin_ptr + b * stride_lb + q * stride_lq + h * stride_lh + offs_p[:, None] * stride_lp + offs_n[None, :] * stride_ln
                 ).to(tl.float32)
-                xbar_J += D_val * Yb_J
-                dD_acc += tl.sum(Yb_J * X_J.to(tl.float32))
+                dot_lh += tl.sum(Lin_pn * Hb_pn)
 
-            tl.store(
-                dx_ptr + b * stride_dxb + offs_tj[:, None] * stride_dxt + h * stride_dxh + offs_p[None, :] * stride_dxp,
-                xbar_J.to(dx_ptr.dtype.element_ty), mask=mask_j[:, None],
-            )
-            gxx += tl.sum(tl.where(offs_c[:, None] == offs_j[None, :], gxx_J[None, :], 0.0), axis=1)
-
-            wL_J = tl.where(ml_J, le_J * wL_sum, 0.0)
-            ab += tl.sum(tl.where(mask_rect, wL_J[None, :], 0.0), axis=1)
-
-        ab_h_fin = tl.where(is_reset_all | (~valid_t), 0.0, ab)
+        wH_carry = tl.where(delta_h != 0.0, delta_h * dot_lh, 0.0)
         A_val = tl.load(A_ptr + h).to(tl.float32)
-        Delta_h = tl.load(ws_ptr + 0 * stride_w0 + ws_base + offs_c * stride_wc)
-        gDelta = gxx + A_val * ab_h_fin
-        dt_vals = tl.load(
-            dt_ptr + b * stride_dtb + offs_t * stride_dtt + h * stride_dth, mask=valid_t, other=0.0,
-        ).to(tl.float32)
-        u = (dt_vals + tl.load(dt_bias_ptr + h).to(tl.float32)) if HAS_DT_BIAS else dt_vals
-        sp, sig = _softplus_and_sig(u) if DT_SOFTPLUS else (u, tl.full((C,), 1.0, dtype=tl.float32))
-        gdt = tl.where((sp >= dt_min) & (sp <= dt_max) & valid_t, gDelta * sig, 0.0)
-        tl.store(
-            ddt_ptr + b * stride_ddtb + offs_t * stride_ddtt + h * stride_ddth,
-            gdt.to(ddt_ptr.dtype.element_ty), mask=valid_t,
-        )
-        tl.store(
-            dA_part_ptr + b * stride_pb + q * stride_pq + h * stride_ph,
-            tl.sum(tl.where(valid_t & (~is_reset_all), ab_h_fin * Delta_h, 0.0), axis=0),
-        )
+        dt_bias_val = tl.load(dt_bias_ptr + h).to(tl.float32) if HAS_DT_BIAS else 0.0
+        dA_acc = 0.0
+        ddt_bias_acc = 0.0
+
+        n_i_tiles: tl.constexpr = C // BI
+        for i_step in range(0, n_i_tiles):
+            i0 = C - BI - i_step * BI
+            offs_i = i0 + tl.arange(0, BI)
+            offs_ti = s + offs_i
+            valid_i = offs_ti < S
+            hi_i = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_i * stride_wc)
+            lo_i = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_i * stride_wc)
+            if HAS_SEQ_IDX:
+                seg_i = tl.load(seq_idx_ptr + b * stride_sb + offs_ti * stride_st, mask=valid_i, other=seg_last).to(tl.int32)
+                offs_tim1 = tl.maximum(offs_ti - 1, 0)
+                seg_im1 = tl.load(seq_idx_ptr + b * stride_sb + offs_tim1 * stride_st, mask=valid_i, other=seg_last).to(tl.int32)
+                md_i = seg_i == seg_prev
+                is_reset_i = tl.where(offs_ti == 0, H0_IS_NONE, tl.where(valid_i, seg_i != seg_im1, False))
+            else:
+                md_i = offs_i >= 0
+                is_reset_i = tl.where(offs_ti == 0, H0_IS_NONE, False)
+            d_i = tl.where(md_i, tl.exp(tl.where(md_i, hi_i + lo_i, 0.0)), 0.0)
+
+            wH_sum = tl.zeros((BI,), dtype=tl.float32)
+            for n0 in range(0, N, BN_N):
+                offs_n = n0 + tl.arange(0, BN_N)
+                YH_n = tl.zeros((BI, BN_N), dtype=tl.float32)
+                for p0 in range(0, P, BP):
+                    offs_p = p0 + tl.arange(0, BP)
+                    Yb_ip = tl.load(
+                        ybar_ptr + b * stride_ybb + offs_ti[:, None] * stride_ybt + h * stride_ybh + offs_p[None, :] * stride_ybp,
+                        mask=valid_i[:, None], other=0.0,
+                    )
+                    Hb_pn = tl.load(
+                        hb_ptr + b * stride_hb + q * stride_hq + h * stride_hh + offs_p[:, None] * stride_hp + offs_n[None, :] * stride_hn
+                    ).to(tl.float32)
+                    YH_n = _mm_acc(Yb_ip, Hb_pn, YH_n, YBAR_2SLICE, True, SLICE_MODE)
+                C_in = tl.load(
+                    C_ptr + b * stride_cb + offs_ti[:, None] * stride_ct + g * stride_cg + offs_n[None, :] * stride_cn,
+                    mask=valid_i[:, None], other=0.0,
+                )
+                wH_sum += tl.sum(C_in.to(tl.float32) * YH_n, axis=1)
+
+            wH_i = tl.where(md_i, d_i * wH_sum, 0.0)
+            ab_i = tl.cumsum(wH_i, axis=0, reverse=True) + wH_carry
+            wH_carry += tl.sum(wH_i, axis=0)
+
+            for j_idx in range(0, N_SLICES):
+                ab_i += tl.load(
+                    ab_slice_ptr
+                    + j_idx * stride_asj.to(tl.int64)
+                    + b * stride_asb
+                    + q * stride_asq
+                    + h * stride_ash
+                    + offs_i * stride_asc
+                )
+
+            ab_fin_i = tl.where(is_reset_i | (~valid_i), 0.0, ab_i)
+            gxx_i = tl.load(gxx_ptr + b * stride_gb + q * stride_gq + h * stride_gh + offs_i * stride_gc)
+            Delta_i = tl.load(ws_ptr + 0 * stride_w0 + ws_base + offs_i * stride_wc)
+            gDelta_i = gxx_i + A_val * ab_fin_i
+            dt_vals = tl.load(
+                dt_ptr + b * stride_dtb + offs_ti * stride_dtt + h * stride_dth, mask=valid_i, other=0.0,
+            ).to(tl.float32)
+            u_i = (dt_vals + dt_bias_val) if HAS_DT_BIAS else dt_vals
+            sp_i, sig_i = _softplus_and_sig(u_i) if DT_SOFTPLUS else (u_i, tl.full((BI,), 1.0, dtype=tl.float32))
+            gdt_i = tl.where((sp_i >= dt_min) & (sp_i <= dt_max) & valid_i, gDelta_i * sig_i, 0.0)
+            tl.store(
+                ddt_ptr + b * stride_ddtb + offs_ti * stride_ddtt + h * stride_ddth,
+                gdt_i.to(ddt_ptr.dtype.element_ty), mask=valid_i,
+            )
+            dA_acc += tl.sum(tl.where(valid_i & (~is_reset_i), ab_fin_i * Delta_i, 0.0), axis=0)
+            if HAS_DT_BIAS:
+                ddt_bias_acc += tl.sum(gdt_i, axis=0)
+
+        tl.store(dA_part_ptr + b * stride_pb + q * stride_pq + h * stride_ph, dA_acc)
         if HAS_DT_BIAS:
-            tl.store(ddt_bias_part_ptr + b * stride_pb + q * stride_pq + h * stride_ph, tl.sum(gdt, axis=0))
+            tl.store(ddt_bias_part_ptr + b * stride_pb + q * stride_pq + h * stride_ph, ddt_bias_acc)
         if HAS_D:
+            dD_acc = 0.0
+            for j_idx in range(0, N_SLICES):
+                dD_acc += tl.load(
+                    dD_slice_ptr + j_idx * stride_dj.to(tl.int64) + b * stride_db + q * stride_dq + h * stride_dh
+                )
             tl.store(dD_part_ptr + b * stride_pb + q * stride_pq + h * stride_ph, dD_acc)
 
     @triton.autotune(
@@ -983,7 +1064,7 @@ if triton is not None:
             triton.Config({"BN_BWD": 32}, num_warps=4, num_stages=2),
         ],
         key=["C", "P", "N", "Hg", "SLICE_MODE", "YBAR_2SLICE", "XBC_2SLICE"],
-        prune_configs_by={"early_config_prune": _prune_bwd_configs},
+        prune_configs_by={"early_config_prune": _prune_k6c_configs},
     )
     @triton.jit(do_not_specialize=["S", "Q", "stride_sb"])
     def _k6c_chunk_bwd_db(
@@ -1003,14 +1084,15 @@ if triton is not None:
         C: tl.constexpr,
         P: tl.constexpr,
         N: tl.constexpr,
-        NH: tl.constexpr,
-        TWO_HALVES: tl.constexpr,
+        BN_N: tl.constexpr,
         BN_BWD: tl.constexpr,
     ):
-        """Per-(chunk-slice, group) backward kernel for ``dB`` summed across each group's heads."""
+        """Per-(chunk-slice, group, state-tile) backward kernel for ``dB`` with split-N and BI=32 i-tiling."""
+        BI: tl.constexpr = 32 if C >= 32 else C
         n_slices: tl.constexpr = C // BN_BWD
         pid_0 = tl.program_id(0)
         g = tl.program_id(1).to(tl.int64)
+        n_blk = tl.program_id(2)
         j_idx = pid_0 % n_slices
         pid_bq = (pid_0 // n_slices).to(tl.int64)
         b = pid_bq // Q
@@ -1020,97 +1102,95 @@ if triton is not None:
         if s + j0 >= S:
             return
 
-        offs_c = tl.arange(0, C)
-        offs_t = s + offs_c
-        valid_t = offs_t < S
         offs_j = j0 + tl.arange(0, BN_BWD)
         offs_tj = s + offs_j
         mask_j = offs_tj < S
-        rows = offs_c[:, None]
         cols = offs_j[None, :]
         offs_p = tl.arange(0, P)
-        offs_n0 = tl.arange(0, NH)
-        offs_n1 = NH + tl.arange(0, NH)
+        offs_n = n_blk * BN_N + tl.arange(0, BN_N)
 
         if HAS_SEQ_IDX:
             seg_last = tl.load(seq_idx_ptr + b * stride_sb + (S - 1) * stride_st).to(tl.int32)
-            seg = tl.load(seq_idx_ptr + b * stride_sb + offs_t * stride_st, mask=valid_t, other=seg_last).to(tl.int32)
-            seg_end = tl.sum(tl.where(offs_c == C - 1, seg, 0), axis=0)
+            seg_end = tl.load(seq_idx_ptr + b * stride_sb + tl.minimum(s + C - 1, S - 1) * stride_st).to(tl.int32)
             seg_J = tl.load(seq_idx_ptr + b * stride_sb + offs_tj * stride_st, mask=mask_j, other=seg_last).to(tl.int32)
-            tri_J = (rows >= cols) & (seg[:, None] == seg_J[None, :])
-            ml_J = seg_J == seg_end
+            ml_J = (seg_J == seg_end) & mask_j
         else:
-            tri_J = rows >= cols
-            ml_J = offs_j >= 0
+            seg_last = 0
+            seg_J = tl.zeros((BN_BWD,), dtype=tl.int32)
+            ml_J = mask_j
 
-        B_bar_J0 = tl.zeros((BN_BWD, NH), dtype=tl.float32)
-        B_bar_J1 = tl.zeros((BN_BWD, NH), dtype=tl.float32)
+        B_bar = tl.zeros((BN_BWD, BN_N), dtype=tl.float32)
 
+        # Loop 1: inter-chunk costate contribution (isolated live range).
         for h_loc in range(0, Hg):
             h = g * Hg + h_loc
             ws_base = b * stride_wb + q * stride_wq + h * stride_wh
-            hi = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_c * stride_wc)
-            lo = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_c * stride_wc)
-            hi_end = tl.sum(tl.where(offs_c == C - 1, hi, 0.0), axis=0)
-            lo_end = tl.sum(tl.where(offs_c == C - 1, lo, 0.0), axis=0)
-
+            hi_end = tl.load(ws_ptr + 1 * stride_w0 + ws_base + (C - 1) * stride_wc)
+            lo_end = tl.load(ws_ptr + 2 * stride_w0 + ws_base + (C - 1) * stride_wc)
             Delta_J = tl.load(ws_ptr + 0 * stride_w0 + ws_base + offs_j * stride_wc)
             hi_J = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_j * stride_wc)
             lo_J = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_j * stride_wc)
-
-            D_J = (hi[:, None] - hi_J[None, :]) + (lo[:, None] - lo_J[None, :])
-            L_J = tl.where(tri_J, tl.exp(tl.where(tri_J, D_J, 0.0)), 0.0)
             le_J = tl.where(ml_J, tl.exp(tl.where(ml_J, (hi_end - hi_J) + (lo_end - lo_J), 0.0)), 0.0)
-
-            Yb_h = tl.load(
-                ybar_ptr + b * stride_ybb + offs_t[:, None] * stride_ybt + h * stride_ybh + offs_p[None, :] * stride_ybp,
-                mask=valid_t[:, None], other=0.0,
-            )
             X_J = tl.load(
                 x_ptr + b * stride_xb + offs_tj[:, None] * stride_xt + h * stride_xh + offs_p[None, :] * stride_xp,
                 mask=mask_j[:, None], other=0.0,
             )
-            Z_J = _mm(Yb_h, tl.trans(X_J), YBAR_2SLICE, XBC_2SLICE, SLICE_MODE) * Delta_J[None, :]
-            N_J = tl.where(tri_J, L_J * Z_J, 0.0)
-
-            Lin_0 = tl.load(
-                lin_ptr + b * stride_lb + q * stride_lq + h * stride_lh + offs_p[:, None] * stride_lp + offs_n0[None, :] * stride_ln
+            Lin = tl.load(
+                lin_ptr + b * stride_lb + q * stride_lq + h * stride_lh + offs_p[:, None] * stride_lp + offs_n[None, :] * stride_ln
             ).to(tl.float32)
-            XL_0 = Delta_J[:, None] * _mm(X_J, Lin_0, XBC_2SLICE, True, SLICE_MODE)
-            B_bar_J0 += tl.where(ml_J[:, None], le_J[:, None] * XL_0, 0.0)
-            C_0_d = tl.load(
-                C_ptr + b * stride_cb + offs_t[:, None] * stride_ct + g * stride_cg + offs_n0[None, :] * stride_cn,
-                mask=valid_t[:, None], other=0.0,
+            XL = Delta_J[:, None] * _mm(X_J, Lin, XBC_2SLICE, True, SLICE_MODE)
+            B_bar += tl.where(ml_J[:, None], le_J[:, None] * XL, 0.0)
+
+        # Loop 2: intra-chunk contribution (i0 outer reuses C_i across all Hg heads, skips strict upper triangle).
+        i_start = (j0 // BI) * BI
+        for i0 in range(i_start, C, BI):
+            offs_i = i0 + tl.arange(0, BI)
+            offs_ti = s + offs_i
+            valid_i = offs_ti < S
+            if HAS_SEQ_IDX:
+                seg_i = tl.load(seq_idx_ptr + b * stride_sb + offs_ti * stride_st, mask=valid_i, other=seg_last).to(tl.int32)
+                tri_ij = (offs_i[:, None] >= cols) & (seg_i[:, None] == seg_J[None, :])
+            else:
+                tri_ij = offs_i[:, None] >= cols
+            C_i = tl.load(
+                C_ptr + b * stride_cb + offs_ti[:, None] * stride_ct + g * stride_cg + offs_n[None, :] * stride_cn,
+                mask=valid_i[:, None], other=0.0,
             )
-            B_bar_J0 = _mm_acc(tl.trans(N_J), C_0_d, B_bar_J0, True, XBC_2SLICE, SLICE_MODE)
-            if TWO_HALVES:
-                Lin_1 = tl.load(
-                    lin_ptr + b * stride_lb + q * stride_lq + h * stride_lh + offs_p[:, None] * stride_lp + offs_n1[None, :] * stride_ln
-                ).to(tl.float32)
-                XL_1 = Delta_J[:, None] * _mm(X_J, Lin_1, XBC_2SLICE, True, SLICE_MODE)
-                B_bar_J1 += tl.where(ml_J[:, None], le_J[:, None] * XL_1, 0.0)
-                C_1_d = tl.load(
-                    C_ptr + b * stride_cb + offs_t[:, None] * stride_ct + g * stride_cg + offs_n1[None, :] * stride_cn,
-                    mask=valid_t[:, None], other=0.0,
+            for h_loc in range(0, Hg):
+                h = g * Hg + h_loc
+                ws_base = b * stride_wb + q * stride_wq + h * stride_wh
+                Delta_J = tl.load(ws_ptr + 0 * stride_w0 + ws_base + offs_j * stride_wc)
+                X_J = tl.load(
+                    x_ptr + b * stride_xb + offs_tj[:, None] * stride_xt + h * stride_xh + offs_p[None, :] * stride_xp,
+                    mask=mask_j[:, None], other=0.0,
                 )
-                B_bar_J1 = _mm_acc(tl.trans(N_J), C_1_d, B_bar_J1, True, XBC_2SLICE, SLICE_MODE)
+                Yb_i = tl.load(
+                    ybar_ptr + b * stride_ybb + offs_ti[:, None] * stride_ybt + h * stride_ybh + offs_p[None, :] * stride_ybp,
+                    mask=valid_i[:, None], other=0.0,
+                )
+                Z_ij = _mm(Yb_i, tl.trans(X_J), YBAR_2SLICE, XBC_2SLICE, SLICE_MODE) * Delta_J[None, :]
+                hi_i = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_i * stride_wc)
+                lo_i = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_i * stride_wc)
+                hi_J = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_j * stride_wc)
+                lo_J = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_j * stride_wc)
+                N_ij = tl.where(
+                    tri_ij,
+                    tl.exp(tl.where(tri_ij, (hi_i[:, None] - hi_J[None, :]) + (lo_i[:, None] - lo_J[None, :]), 0.0)) * Z_ij,
+                    0.0,
+                )
+                B_bar = _mm_acc(tl.trans(N_ij), C_i, B_bar, True, XBC_2SLICE, SLICE_MODE)
 
         tl.store(
-            dB_ptr + b * stride_dbb + offs_tj[:, None] * stride_dbt + g * stride_dbg + offs_n0[None, :] * stride_dbn,
-            B_bar_J0.to(dB_ptr.dtype.element_ty), mask=mask_j[:, None],
+            dB_ptr + b * stride_dbb + offs_tj[:, None] * stride_dbt + g * stride_dbg + offs_n[None, :] * stride_dbn,
+            B_bar.to(dB_ptr.dtype.element_ty), mask=mask_j[:, None],
         )
-        if TWO_HALVES:
-            tl.store(
-                dB_ptr + b * stride_dbb + offs_tj[:, None] * stride_dbt + g * stride_dbg + offs_n1[None, :] * stride_dbn,
-                B_bar_J1.to(dB_ptr.dtype.element_ty), mask=mask_j[:, None],
-            )
 
     @triton.autotune(
         configs=[
-            triton.Config({}, num_warps=4, num_stages=1),
             triton.Config({}, num_warps=8, num_stages=1),
-            triton.Config({}, num_warps=4, num_stages=2),
+            triton.Config({}, num_warps=4, num_stages=1),
             triton.Config({}, num_warps=8, num_stages=2),
+            triton.Config({}, num_warps=4, num_stages=2),
         ],
         key=["C", "P", "N", "Hg", "SLICE_MODE", "HAS_SEQ_IDX", "YBAR_2SLICE", "XBC_2SLICE"],
         prune_configs_by={"early_config_prune": _prune_bwd_configs},
@@ -1136,11 +1216,15 @@ if triton is not None:
         HALF_C: tl.constexpr,
         P: tl.constexpr,
         N: tl.constexpr,
-        NH: tl.constexpr,
-        TWO_HALVES: tl.constexpr,
+        BN_N: tl.constexpr,
     ):
+        """Per-(chunk-half, group, state-tile) backward kernel for ``dC`` with BP=32 / BJ=32 zero-spill loops."""
+        BJ: tl.constexpr = 32 if HALF_C >= 32 else HALF_C
+        BP: tl.constexpr = 32 if P >= 32 else P
+
         pid_0 = tl.program_id(0)
         g = tl.program_id(1).to(tl.int64)
+        n_blk = tl.program_id(2)
         i_half = pid_0 % 2
         pid_bq = (pid_0 // 2).to(tl.int64)
         b = pid_bq // Q
@@ -1153,9 +1237,7 @@ if triton is not None:
         offs_i = i0 + tl.arange(0, HALF_C)
         offs_ti = s + offs_i
         valid_i = offs_ti < S
-        offs_p = tl.arange(0, P)
-        offs_n0 = tl.arange(0, NH)
-        offs_n1 = NH + tl.arange(0, NH)
+        offs_n = n_blk * BN_N + tl.arange(0, BN_N)
 
         if HAS_SEQ_IDX:
             seg_last = tl.load(seq_idx_ptr + b * stride_sb + (S - 1) * stride_st).to(tl.int32)
@@ -1168,90 +1250,90 @@ if triton is not None:
             md_i = seg_i == seg_prev
             has_q_carry = (q > 0) if H0_IS_NONE else True
             has_carry = has_q_carry & ((seg_min_i == seg_prev) if SEG_GUARD else True)
-            if (i_half == 1) and SEG_GUARD:
-                seg_max_0 = tl.load(seq_idx_ptr + b * stride_sb + tl.minimum(s + HALF_C - 1, S - 1) * stride_st).to(tl.int32)
-                live_j0 = seg_max_0 >= seg_min_i
-            else:
-                live_j0 = True
         else:
             seg_last = 0
             seg_i = tl.zeros((HALF_C,), dtype=tl.int32)
+            seg_min_i = 0
             md_i = offs_i >= 0
             has_carry = (q > 0) if H0_IS_NONE else True
-            live_j0 = True
 
-        C_bar_0 = tl.zeros((HALF_C, NH), dtype=tl.float32)
-        C_bar_1 = tl.zeros((HALF_C, NH), dtype=tl.float32)
+        C_bar = tl.zeros((HALF_C, BN_N), dtype=tl.float32)
 
-        for h_loc in range(0, Hg):
-            h = g * Hg + h_loc
-            ws_base = b * stride_wb + q * stride_wq + h * stride_wh
-            hi_i = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_i * stride_wc)
-            lo_i = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_i * stride_wc)
-
-            Yb_i = tl.load(
-                ybar_ptr + b * stride_ybb + offs_ti[:, None] * stride_ybt + h * stride_ybh + offs_p[None, :] * stride_ybp,
-                mask=valid_i[:, None], other=0.0,
-            )
-
-            if has_carry:
+        # Loop 1: inter-chunk contribution (isolated live range, P tiled by BP).
+        if has_carry:
+            for h_loc in range(0, Hg):
+                h = g * Hg + h_loc
+                ws_base = b * stride_wb + q * stride_wq + h * stride_wh
+                hi_i = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_i * stride_wc)
+                lo_i = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_i * stride_wc)
                 d_i = tl.where(md_i, tl.exp(tl.where(md_i, hi_i + lo_i, 0.0)), 0.0)
-                Hb_0 = tl.load(
-                    hb_ptr + b * stride_hb + q * stride_hq + h * stride_hh + offs_p[:, None] * stride_hp + offs_n0[None, :] * stride_hn
-                ).to(tl.float32)
-                C_bar_0 += tl.where(md_i[:, None], d_i[:, None] * _mm(Yb_i, Hb_0, YBAR_2SLICE, True, SLICE_MODE), 0.0)
-                if TWO_HALVES:
-                    Hb_1 = tl.load(
-                        hb_ptr + b * stride_hb + q * stride_hq + h * stride_hh + offs_p[:, None] * stride_hp + offs_n1[None, :] * stride_hn
+                yh = tl.zeros((HALF_C, BN_N), dtype=tl.float32)
+                for p0 in range(0, P, BP):
+                    offs_p = p0 + tl.arange(0, BP)
+                    Yb_ip = tl.load(
+                        ybar_ptr + b * stride_ybb + offs_ti[:, None] * stride_ybt + h * stride_ybh + offs_p[None, :] * stride_ybp,
+                        mask=valid_i[:, None], other=0.0,
+                    )
+                    Hb_p = tl.load(
+                        hb_ptr + b * stride_hb + q * stride_hq + h * stride_hh + offs_p[:, None] * stride_hp + offs_n[None, :] * stride_hn
                     ).to(tl.float32)
-                    C_bar_1 += tl.where(md_i[:, None], d_i[:, None] * _mm(Yb_i, Hb_1, YBAR_2SLICE, True, SLICE_MODE), 0.0)
+                    yh = _mm_acc(Yb_ip, Hb_p, yh, YBAR_2SLICE, True, SLICE_MODE)
+                C_bar += tl.where(md_i[:, None], d_i[:, None] * yh, 0.0)
 
-            for j_blk in range(0, i_half + 1):
-                if (j_blk == 1) or live_j0:
-                    offs_j = j_blk * HALF_C + tl.arange(0, HALF_C)
-                    offs_tj = s + offs_j
-                    mask_j = offs_tj < S
-
+        # Loop 2: intra-chunk contribution (j0 outer reuses B_j across all Hg heads).
+        j_end = i0 + HALF_C
+        for j0 in range(0, j_end, BJ):
+            live_j = (s + j0) < S
+            if HAS_SEQ_IDX and SEG_GUARD and live_j and (j0 < i0):
+                seg_max_j = tl.load(
+                    seq_idx_ptr + b * stride_sb + tl.minimum(s + j0 + BJ - 1, S - 1) * stride_st
+                ).to(tl.int32)
+                live_j = seg_max_j >= seg_min_i
+            if live_j:
+                offs_j = j0 + tl.arange(0, BJ)
+                offs_tj = s + offs_j
+                mask_j = offs_tj < S
+                if HAS_SEQ_IDX:
+                    seg_j = tl.load(seq_idx_ptr + b * stride_sb + offs_tj * stride_st, mask=mask_j, other=seg_last).to(tl.int32)
+                    tri = (offs_i[:, None] >= offs_j[None, :]) & (seg_i[:, None] == seg_j[None, :])
+                else:
+                    tri = offs_i[:, None] >= offs_j[None, :]
+                B_j = tl.load(
+                    B_ptr + b * stride_bb + offs_tj[:, None] * stride_bt + g * stride_bg + offs_n[None, :] * stride_bn,
+                    mask=mask_j[:, None], other=0.0,
+                )
+                for h_loc in range(0, Hg):
+                    h = g * Hg + h_loc
+                    ws_base = b * stride_wb + q * stride_wq + h * stride_wh
                     Delta_j = tl.load(ws_ptr + 0 * stride_w0 + ws_base + offs_j * stride_wc)
-                    hi_j = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_j * stride_wc)
-                    lo_j = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_j * stride_wc)
-
-                    if HAS_SEQ_IDX:
-                        seg_j = tl.load(seq_idx_ptr + b * stride_sb + offs_tj * stride_st, mask=mask_j, other=seg_last).to(tl.int32)
-                        tri = (offs_i[:, None] >= offs_j[None, :]) & (seg_i[:, None] == seg_j[None, :])
-                    else:
-                        tri = offs_i[:, None] >= offs_j[None, :]
-
-                    L_ij = tl.where(tri, tl.exp(tl.where(tri, (hi_i[:, None] - hi_j[None, :]) + (lo_i[:, None] - lo_j[None, :]), 0.0)), 0.0)
-                    X_j = tl.load(
-                        x_ptr + b * stride_xb + offs_tj[:, None] * stride_xt + h * stride_xh + offs_p[None, :] * stride_xp,
-                        mask=mask_j[:, None], other=0.0,
-                    )
-                    Z_ij = _mm(Yb_i, tl.trans(X_j), YBAR_2SLICE, XBC_2SLICE, SLICE_MODE) * Delta_j[None, :]
-                    N_ij = tl.where(tri, L_ij * Z_ij, 0.0)
-
-                    B_j0 = tl.load(
-                        B_ptr + b * stride_bb + offs_tj[:, None] * stride_bt + g * stride_bg + offs_n0[None, :] * stride_bn,
-                        mask=mask_j[:, None], other=0.0,
-                    )
-                    C_bar_0 = _mm_acc(N_ij, B_j0, C_bar_0, True, XBC_2SLICE, SLICE_MODE)
-
-                    if TWO_HALVES:
-                        B_j1 = tl.load(
-                            B_ptr + b * stride_bb + offs_tj[:, None] * stride_bt + g * stride_bg + offs_n1[None, :] * stride_bn,
+                    Z_ij = tl.zeros((HALF_C, BJ), dtype=tl.float32)
+                    for p0 in range(0, P, BP):
+                        offs_p = p0 + tl.arange(0, BP)
+                        Yb_ip = tl.load(
+                            ybar_ptr + b * stride_ybb + offs_ti[:, None] * stride_ybt + h * stride_ybh + offs_p[None, :] * stride_ybp,
+                            mask=valid_i[:, None], other=0.0,
+                        )
+                        X_jp = tl.load(
+                            x_ptr + b * stride_xb + offs_tj[:, None] * stride_xt + h * stride_xh + offs_p[None, :] * stride_xp,
                             mask=mask_j[:, None], other=0.0,
                         )
-                        C_bar_1 = _mm_acc(N_ij, B_j1, C_bar_1, True, XBC_2SLICE, SLICE_MODE)
+                        Z_ij = _mm_acc(Yb_ip, tl.trans(X_jp), Z_ij, YBAR_2SLICE, XBC_2SLICE, SLICE_MODE)
+                    Z_ij = Z_ij * Delta_j[None, :]
+                    hi_i = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_i * stride_wc)
+                    lo_i = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_i * stride_wc)
+                    hi_j = tl.load(ws_ptr + 1 * stride_w0 + ws_base + offs_j * stride_wc)
+                    lo_j = tl.load(ws_ptr + 2 * stride_w0 + ws_base + offs_j * stride_wc)
+                    N_ij = tl.where(
+                        tri,
+                        tl.exp(tl.where(tri, (hi_i[:, None] - hi_j[None, :]) + (lo_i[:, None] - lo_j[None, :]), 0.0)) * Z_ij,
+                        0.0,
+                    )
+                    C_bar = _mm_acc(N_ij, B_j, C_bar, True, XBC_2SLICE, SLICE_MODE)
 
         tl.store(
-            dC_ptr + b * stride_dcb + offs_ti[:, None] * stride_dct + g * stride_dcg + offs_n0[None, :] * stride_dcn,
-            C_bar_0.to(dC_ptr.dtype.element_ty), mask=valid_i[:, None],
+            dC_ptr + b * stride_dcb + offs_ti[:, None] * stride_dct + g * stride_dcg + offs_n[None, :] * stride_dcn,
+            C_bar.to(dC_ptr.dtype.element_ty), mask=valid_i[:, None],
         )
-        if TWO_HALVES:
-            tl.store(
-                dC_ptr + b * stride_dcb + offs_ti[:, None] * stride_dct + g * stride_dcg + offs_n1[None, :] * stride_dcn,
-                C_bar_1.to(dC_ptr.dtype.element_ty), mask=valid_i[:, None],
-            )
 
 
 def _contiguous_1d(tensor: torch.Tensor | None) -> torch.Tensor | None:
@@ -1306,27 +1388,17 @@ def _run_ssd_forward(
     seq_st = dummy_2d.stride(1) if seq_idx is not None else 0
 
     _k1_chunk_state[(batch * chunks, heads)](
-        x, dt, dt_bias if dt_bias is not None else dummy_1d, A, B, dummy_2d,
-        hb, ws, deltas,
-        seq_len, chunks, hg,
+        x, dt, dt_bias if dt_bias is not None else dummy_1d, A, B, dummy_2d, hb, ws, deltas, seq_len, chunks, hg,
         x.stride(0), x.stride(1), x.stride(2), x.stride(3),
         dt.stride(0), dt.stride(1), dt.stride(2),
         B.stride(0), B.stride(1), B.stride(2), B.stride(3),
         seq_sb, seq_st,
         hb.stride(0), hb.stride(1), hb.stride(2), hb.stride(3), hb.stride(4),
         ws.stride(0), ws.stride(1), ws.stride(2), ws.stride(3), ws.stride(4),
-        deltas.stride(0), deltas.stride(1), deltas.stride(2),
-        dt_min, dt_max,
-        HAS_DT_BIAS=dt_bias is not None,
-        DT_SOFTPLUS=dt_softplus,
-        HAS_SEQ_IDX=seq_idx is not None,
-        H0_IS_NONE=h0_is_none,
-        SLICE_MODE=slice_mode_int,
-        XBC_2SLICE=xbc_2slice,
-        SEG_GUARD=segment_guard,
-        C=chunk_size,
-        P=head_dim,
-        N=state_size,
+        deltas.stride(0), deltas.stride(1), deltas.stride(2), dt_min, dt_max,
+        HAS_DT_BIAS=dt_bias is not None, DT_SOFTPLUS=dt_softplus, HAS_SEQ_IDX=seq_idx is not None,
+        H0_IS_NONE=h0_is_none, SLICE_MODE=slice_mode_int, XBC_2SLICE=xbc_2slice, SEG_GUARD=segment_guard,
+        C=chunk_size, P=head_dim, N=state_size,
     )
 
     pn = head_dim * state_size
@@ -1341,24 +1413,18 @@ def _run_ssd_forward(
         h0_buf = dummy_h0
 
     _k2_state_passing[(batch * heads, grid_pn)](
-        hb, deltas, h0_buf, hfin,
-        chunks, heads, pn,
+        hb, deltas, h0_buf, hfin, chunks, heads, pn,
         hb.stride(0), hb.stride(1), hb.stride(2), 1,
         deltas.stride(0), deltas.stride(1), deltas.stride(2),
         h0_buf.stride(0) if initial_states is not None else 0,
-        h0_buf.stride(1) if initial_states is not None else 0,
-        1,
+        h0_buf.stride(1) if initial_states is not None else 0, 1,
         hfin.stride(0), hfin.stride(1), 1,
-        HAS_H0=initial_states is not None,
-        WRITE_HFIN=return_final_states,
-        BLOCK_PN=_BLOCK_PN,
-        num_warps=4,
+        HAS_H0=initial_states is not None, WRITE_HFIN=return_final_states, BLOCK_PN=_BLOCK_PN, num_warps=4,
     )
 
     y = torch.empty((batch, seq_len, heads, head_dim), device=x.device, dtype=torch.float32)
-    _k3_chunk_scan[(batch * chunks * 2, groups)](
-        x, B, C, D if D is not None else dummy_1d, dummy_2d, hb, ws, y,
-        seq_len, chunks, hg,
+    _k3_chunk_scan[(batch * chunks * 2, heads)](
+        x, B, C, D if D is not None else dummy_1d, dummy_2d, hb, ws, y, seq_len, chunks, hg,
         x.stride(0), x.stride(1), x.stride(2), x.stride(3),
         B.stride(0), B.stride(1), B.stride(2), B.stride(3),
         C.stride(0), C.stride(1), C.stride(2), C.stride(3),
@@ -1366,40 +1432,20 @@ def _run_ssd_forward(
         hb.stride(0), hb.stride(1), hb.stride(2), hb.stride(3), hb.stride(4),
         ws.stride(0), ws.stride(1), ws.stride(2), ws.stride(3), ws.stride(4),
         y.stride(0), y.stride(1), y.stride(2), y.stride(3),
-        HAS_D=D is not None,
-        HAS_SEQ_IDX=seq_idx is not None,
-        H0_IS_NONE=h0_is_none,
-        SLICE_MODE=slice_mode_int,
-        XBC_2SLICE=xbc_2slice,
-        SEG_GUARD=segment_guard,
-        C=chunk_size,
-        HALF_C=chunk_size // 2,
-        P=head_dim,
-        N=state_size,
+        HAS_D=D is not None, HAS_SEQ_IDX=seq_idx is not None, H0_IS_NONE=h0_is_none,
+        SLICE_MODE=slice_mode_int, XBC_2SLICE=xbc_2slice, SEG_GUARD=segment_guard,
+        C=chunk_size, HALF_C=chunk_size // 2, P=head_dim, N=state_size,
     )
 
     return y, (hfin if return_final_states else None), hb
 
 
 def _run_ssd_backward(
-    ybar: torch.Tensor,
-    hfin_bar: torch.Tensor | None,
-    x: torch.Tensor,
-    dt: torch.Tensor,
-    A: torch.Tensor,
-    B: torch.Tensor,
-    C: torch.Tensor,
-    D: torch.Tensor | None,
-    dt_bias: torch.Tensor | None,
-    initial_states: torch.Tensor | None,
-    seq_idx: torch.Tensor | None,
-    hb: torch.Tensor | None,
-    chunk_size: int,
-    dt_softplus: bool,
-    dt_limit: tuple[float, float],
-    slice_mode_int: int,
-    segment_guard: bool,
-    needs_dh0: bool,
+    ybar: torch.Tensor, hfin_bar: torch.Tensor | None, x: torch.Tensor, dt: torch.Tensor, A: torch.Tensor,
+    B: torch.Tensor, C: torch.Tensor, D: torch.Tensor | None, dt_bias: torch.Tensor | None,
+    initial_states: torch.Tensor | None, seq_idx: torch.Tensor | None, hb: torch.Tensor | None,
+    chunk_size: int, dt_softplus: bool, dt_limit: tuple[float, float], slice_mode_int: int,
+    segment_guard: bool, needs_dh0: bool,
 ):
     batch, seq_len, heads, head_dim = x.shape
     groups, state_size = B.shape[2], B.shape[3]
@@ -1488,17 +1534,55 @@ def _run_ssd_backward(
         torch.empty((batch, chunks, heads), device=x.device, dtype=torch.float32) if dt_bias is not None else dummy_1d
     )
 
-    two_halves = state_size >= 128
-    nh = state_size // 2 if two_halves else state_size
+    bn_n = min(state_size, 32)
+    n_tiles_n = state_size // bn_n
+    k6a_cfgs = getattr(_k6a_chunk_bwd_dx_da, "configs", None)
+    k6a_prune = getattr(_k6a_chunk_bwd_dx_da, "early_config_prune", None)
+    if k6a_cfgs:
+        active_k6a = (
+            k6a_prune(
+                k6a_cfgs, {}, C=chunk_size, P=head_dim, N=state_size,
+                YBAR_2SLICE=ybar_2slice, XBC_2SLICE=xbc_2slice,
+            )
+            if k6a_prune is not None
+            else list(k6a_cfgs)
+        )
+        bn_bwd_k6a = active_k6a[0].kwargs.get("BN_BWD", 32)
+    else:
+        bn_bwd_k6a = 32 if (is_consumer_blackwell_gpu() or chunk_size < 64 or head_dim < 64) else 64
+    n_slices_k6a = chunk_size // bn_bwd_k6a
 
-    _k6a_chunk_bwd_dx_da[(batch * chunks, heads)](
-        x, dt, dt_bias if dt_bias is not None else dummy_1d, A, B, C,
-        D if D is not None else dummy_1d, dummy_2d, ybar, hb, lin, ws, deltas,
-        dx, ddt, dA_part, dD_part, ddt_bias_part,
-        seq_len, chunks, hg,
+    gxx = torch.empty((batch, chunks, heads, chunk_size), device=x.device, dtype=torch.float32)
+    ab_slice = torch.empty((n_slices_k6a, batch, chunks, heads, chunk_size), device=x.device, dtype=torch.float32)
+    dD_slice = (
+        torch.empty((n_slices_k6a, batch, chunks, heads), device=x.device, dtype=torch.float32)
+        if D is not None
+        else dummy_4d
+    )
+
+    _k6a_chunk_bwd_dx_da[lambda meta: (batch * chunks * (chunk_size // meta["BN_BWD"]), heads)](
+        x, B, C, D if D is not None else dummy_1d, dummy_2d, ybar, lin, ws,
+        dx, gxx, ab_slice, dD_slice, seq_len, chunks, hg,
         x.stride(0), x.stride(1), x.stride(2), x.stride(3),
-        dt.stride(0), dt.stride(1), dt.stride(2),
         B.stride(0), B.stride(1), B.stride(2), B.stride(3),
+        C.stride(0), C.stride(1), C.stride(2), C.stride(3),
+        seq_sb, seq_st,
+        ybar.stride(0), ybar.stride(1), ybar.stride(2), ybar.stride(3),
+        lin.stride(0), lin.stride(1), lin.stride(2), lin.stride(3), lin.stride(4),
+        ws.stride(0), ws.stride(1), ws.stride(2), ws.stride(3), ws.stride(4),
+        dx.stride(0), dx.stride(1), dx.stride(2), dx.stride(3),
+        gxx.stride(0), gxx.stride(1), gxx.stride(2), gxx.stride(3),
+        ab_slice.stride(0), ab_slice.stride(1), ab_slice.stride(2), ab_slice.stride(3), ab_slice.stride(4),
+        dD_slice.stride(0), dD_slice.stride(1), dD_slice.stride(2), dD_slice.stride(3),
+        HAS_D=D is not None, HAS_SEQ_IDX=seq_idx is not None, SLICE_MODE=slice_mode_int,
+        YBAR_2SLICE=ybar_2slice, XBC_2SLICE=xbc_2slice, C=chunk_size, P=head_dim, N=state_size,
+    )
+
+    _k6a_chunk_bwd_da_ddt[(batch * chunks, heads)](
+        dt, dt_bias if dt_bias is not None else dummy_1d, A, C, dummy_2d,
+        ybar, hb, lin, ws, deltas, gxx, ab_slice, dD_slice, ddt, dA_part, dD_part, ddt_bias_part,
+        seq_len, chunks, hg,
+        dt.stride(0), dt.stride(1), dt.stride(2),
         C.stride(0), C.stride(1), C.stride(2), C.stride(3),
         seq_sb, seq_st,
         ybar.stride(0), ybar.stride(1), ybar.stride(2), ybar.stride(3),
@@ -1506,28 +1590,20 @@ def _run_ssd_backward(
         lin.stride(0), lin.stride(1), lin.stride(2), lin.stride(3), lin.stride(4),
         ws.stride(0), ws.stride(1), ws.stride(2), ws.stride(3), ws.stride(4),
         deltas.stride(0), deltas.stride(1), deltas.stride(2),
-        dx.stride(0), dx.stride(1), dx.stride(2), dx.stride(3),
+        gxx.stride(0), gxx.stride(1), gxx.stride(2), gxx.stride(3),
+        ab_slice.stride(0), ab_slice.stride(1), ab_slice.stride(2), ab_slice.stride(3), ab_slice.stride(4),
+        dD_slice.stride(0), dD_slice.stride(1), dD_slice.stride(2), dD_slice.stride(3),
         ddt.stride(0), ddt.stride(1), ddt.stride(2),
         dA_part.stride(0), dA_part.stride(1), dA_part.stride(2),
         dt_min, dt_max,
-        HAS_D=D is not None,
-        HAS_DT_BIAS=dt_bias is not None,
-        DT_SOFTPLUS=dt_softplus,
-        HAS_SEQ_IDX=seq_idx is not None,
-        H0_IS_NONE=h0_is_none,
-        SLICE_MODE=slice_mode_int,
-        YBAR_2SLICE=ybar_2slice,
-        XBC_2SLICE=xbc_2slice,
-        C=chunk_size,
-        P=head_dim,
-        N=state_size,
-        NH=nh,
-        TWO_HALVES=two_halves,
+        HAS_D=D is not None, HAS_DT_BIAS=dt_bias is not None, DT_SOFTPLUS=dt_softplus,
+        HAS_SEQ_IDX=seq_idx is not None, H0_IS_NONE=h0_is_none, SLICE_MODE=slice_mode_int,
+        YBAR_2SLICE=ybar_2slice, C=chunk_size, P=head_dim, N=state_size, N_SLICES=n_slices_k6a,
+        num_warps=4, num_stages=1,
     )
 
-    _k6c_chunk_bwd_db[lambda meta: (batch * chunks * (chunk_size // meta["BN_BWD"]), groups)](
-        x, C, dummy_2d, ybar, lin, ws, dB,
-        seq_len, chunks, hg,
+    _k6c_chunk_bwd_db[lambda meta: (batch * chunks * (chunk_size // meta["BN_BWD"]), groups, n_tiles_n)](
+        x, C, dummy_2d, ybar, lin, ws, dB, seq_len, chunks, hg,
         x.stride(0), x.stride(1), x.stride(2), x.stride(3),
         C.stride(0), C.stride(1), C.stride(2), C.stride(3),
         seq_sb, seq_st,
@@ -1535,20 +1611,13 @@ def _run_ssd_backward(
         lin.stride(0), lin.stride(1), lin.stride(2), lin.stride(3), lin.stride(4),
         ws.stride(0), ws.stride(1), ws.stride(2), ws.stride(3), ws.stride(4),
         dB.stride(0), dB.stride(1), dB.stride(2), dB.stride(3),
-        HAS_SEQ_IDX=seq_idx is not None,
-        SLICE_MODE=slice_mode_int,
-        YBAR_2SLICE=ybar_2slice,
-        XBC_2SLICE=xbc_2slice,
-        C=chunk_size,
-        P=head_dim,
-        N=state_size,
-        NH=nh,
-        TWO_HALVES=two_halves,
+        HAS_SEQ_IDX=seq_idx is not None, SLICE_MODE=slice_mode_int,
+        YBAR_2SLICE=ybar_2slice, XBC_2SLICE=xbc_2slice,
+        C=chunk_size, P=head_dim, N=state_size, BN_N=bn_n,
     )
 
-    _k6b_chunk_bwd_dc[(batch * chunks * 2, groups)](
-        x, B, dummy_2d, ybar, hb, ws, dC,
-        seq_len, chunks, hg,
+    _k6b_chunk_bwd_dc[(batch * chunks * 2, groups, n_tiles_n)](
+        x, B, dummy_2d, ybar, hb, ws, dC, seq_len, chunks, hg,
         x.stride(0), x.stride(1), x.stride(2), x.stride(3),
         B.stride(0), B.stride(1), B.stride(2), B.stride(3),
         seq_sb, seq_st,
@@ -1556,18 +1625,9 @@ def _run_ssd_backward(
         hb.stride(0), hb.stride(1), hb.stride(2), hb.stride(3), hb.stride(4),
         ws.stride(0), ws.stride(1), ws.stride(2), ws.stride(3), ws.stride(4),
         dC.stride(0), dC.stride(1), dC.stride(2), dC.stride(3),
-        HAS_SEQ_IDX=seq_idx is not None,
-        H0_IS_NONE=h0_is_none,
-        SLICE_MODE=slice_mode_int,
-        YBAR_2SLICE=ybar_2slice,
-        XBC_2SLICE=xbc_2slice,
-        SEG_GUARD=segment_guard,
-        C=chunk_size,
-        HALF_C=chunk_size // 2,
-        P=head_dim,
-        N=state_size,
-        NH=nh,
-        TWO_HALVES=two_halves,
+        HAS_SEQ_IDX=seq_idx is not None, H0_IS_NONE=h0_is_none, SLICE_MODE=slice_mode_int,
+        YBAR_2SLICE=ybar_2slice, XBC_2SLICE=xbc_2slice, SEG_GUARD=segment_guard,
+        C=chunk_size, HALF_C=chunk_size // 2, P=head_dim, N=state_size, BN_N=bn_n,
     )
 
     dA = dA_part.sum(dim=(0, 1)).to(A.dtype)
@@ -1580,41 +1640,21 @@ def _run_ssd_backward(
 class _TritonSegSSDFn(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx,
-        hidden_states: torch.Tensor,
-        dt: torch.Tensor,
-        A: torch.Tensor,
-        B: torch.Tensor,
-        C: torch.Tensor,
-        D: torch.Tensor | None,
-        dt_bias: torch.Tensor | None,
-        initial_states: torch.Tensor | None,
-        seq_idx: torch.Tensor | None,
-        chunk_size: int,
-        dt_softplus: bool,
-        dt_limit: tuple[float, float],
-        slice_mode_int: int,
-        segment_guard: bool,
-        retain_states: bool,
-        return_final_states: bool,
+        ctx, hidden_states, dt, A, B, C, D, dt_bias, initial_states, seq_idx,
+        chunk_size, dt_softplus, dt_limit, slice_mode_int, segment_guard, retain_states, return_final_states,
     ):
-        A_c = _contiguous_1d(A)
-        D_c = _contiguous_1d(D)
-        dt_bias_c = _contiguous_1d(dt_bias)
+        A_c, D_c, dt_bias_c = _contiguous_1d(A), _contiguous_1d(D), _contiguous_1d(dt_bias)
         y, final_state, hb = _run_ssd_forward(
             hidden_states, dt, A_c, B, C, chunk_size, D_c, dt_bias_c, initial_states,
             dt_softplus, dt_limit, seq_idx, slice_mode_int, segment_guard, return_final_states,
         )
         ctx.save_for_backward(
-            hidden_states, dt, A_c, B, C, D_c, dt_bias_c, initial_states, seq_idx,
-            hb if retain_states else None,
+            hidden_states, dt, A_c, B, C, D_c, dt_bias_c, initial_states, seq_idx, hb if retain_states else None
         )
-        ctx.chunk_size = chunk_size
-        ctx.dt_softplus = dt_softplus
-        ctx.dt_limit = dt_limit
-        ctx.slice_mode_int = slice_mode_int
-        ctx.segment_guard = segment_guard
-        ctx.return_final_states = return_final_states
+        ctx.chunk_size, ctx.dt_softplus, ctx.dt_limit = chunk_size, dt_softplus, dt_limit
+        ctx.slice_mode_int, ctx.segment_guard, ctx.return_final_states = (
+            slice_mode_int, segment_guard, return_final_states,
+        )
         return (y, final_state) if return_final_states else y
 
     @staticmethod
@@ -1633,23 +1673,12 @@ class _TritonSegSSDFn(torch.autograd.Function):
 
 
 def triton_mamba2_ssd(
-    hidden_states: torch.Tensor,
-    dt: torch.Tensor,
-    A: torch.Tensor,
-    B: torch.Tensor,
-    C: torch.Tensor,
-    chunk_size: int = 128,
-    D: torch.Tensor | None = None,
-    dt_bias: torch.Tensor | None = None,
-    initial_states: torch.Tensor | None = None,
-    dt_softplus: bool = True,
-    dt_limit: tuple[float, float] = (0.0, float("inf")),
-    return_final_states: bool = False,
-    seq_idx: torch.Tensor | None = None,
-    position_ids: torch.Tensor | None = None,
-    slice_mode: str = "2slice",
-    segment_guard: bool = True,
-    retain_states: bool = True,
+    hidden_states: torch.Tensor, dt: torch.Tensor, A: torch.Tensor, B: torch.Tensor, C: torch.Tensor,
+    chunk_size: int = 128, D: torch.Tensor | None = None, dt_bias: torch.Tensor | None = None,
+    initial_states: torch.Tensor | None = None, dt_softplus: bool = True,
+    dt_limit: tuple[float, float] = (0.0, float("inf")), return_final_states: bool = False,
+    seq_idx: torch.Tensor | None = None, position_ids: torch.Tensor | None = None,
+    slice_mode: str = "2slice", segment_guard: bool = True, retain_states: bool = True,
 ):
     """Segment-skipping Triton Mamba-2 SSD scan with two-slice Ozaki fp32 GEMMs."""
     if triton is None:
@@ -1660,40 +1689,28 @@ def triton_mamba2_ssd(
         seq_idx = position_ids_to_seq_idx(position_ids)
     if seq_idx is not None:
         seq_idx = _normalize_seq_idx(seq_idx)
-    slice_mode_int = 1 if slice_mode == "1slice" else 2
     return _TritonSegSSDFn.apply(
         hidden_states, dt, A, B, C, D, dt_bias, initial_states, seq_idx,
-        chunk_size, dt_softplus, dt_limit, slice_mode_int, segment_guard,
-        retain_states, return_final_states,
+        chunk_size, dt_softplus, dt_limit, 1 if slice_mode == "1slice" else 2,
+        segment_guard, retain_states, return_final_states,
     )
 
 
 def warm_mamba2_ssd_kernels(
-    device: torch.device,
-    dtype: torch.dtype,
-    heads: int,
-    groups: int,
-    head_dim: int,
-    state_size: int,
-    chunk_size: int,
-    *,
-    has_d: bool = True,
-    has_dt_bias: bool = True,
-    d_dtype: torch.dtype | None = None,
-    dt_bias_dtype: torch.dtype | None = None,
+    device: torch.device, dtype: torch.dtype, heads: int, groups: int, head_dim: int, state_size: int, chunk_size: int,
+    *, has_d: bool = True, has_dt_bias: bool = True,
+    d_dtype: torch.dtype | None = None, dt_bias_dtype: torch.dtype | None = None,
 ) -> None:
     """Compile forward and backward SSD kernels (dense and segmented) for one Mamba-2 geometry. Rank-local."""
     if triton is None or device.type != "cuda" or not mamba2_ssd_enabled():
         return
-    # Two chunks exercise inter-chunk state/costate passing and keep autotuning off a single-chunk degenerate grid;
-    # runtime ``S`` / ``Q`` are unspecialized (``do_not_specialize``), so one compiled binary serves every length.
     seq_len = 2 * chunk_size
-    options = {"device": device, "dtype": dtype, "requires_grad": True}
-    x = torch.zeros(1, seq_len, heads, head_dim, **options)
-    dt = torch.zeros(1, seq_len, heads, **options)
+    opts = {"device": device, "dtype": dtype, "requires_grad": True}
+    x = torch.zeros(1, seq_len, heads, head_dim, **opts)
+    dt = torch.zeros(1, seq_len, heads, **opts)
     A = -torch.ones(heads, device=device, dtype=torch.float32, requires_grad=True)
-    B = torch.zeros(1, seq_len, groups, state_size, **options)
-    C = torch.zeros(1, seq_len, groups, state_size, **options)
+    B = torch.zeros(1, seq_len, groups, state_size, **opts)
+    C = torch.zeros(1, seq_len, groups, state_size, **opts)
     D = torch.ones(heads, device=device, dtype=(d_dtype or dtype), requires_grad=True) if has_d else None
     dt_bias = (
         torch.zeros(heads, device=device, dtype=(dt_bias_dtype or dtype), requires_grad=True) if has_dt_bias else None
@@ -1709,8 +1726,6 @@ def warm_mamba2_ssd_kernels(
         dim=1,
     )
     for seq_idx in (None, seg_split):
-        out = triton_mamba2_ssd(
-            x, dt, A, B, C, chunk_size=chunk_size, D=D, dt_bias=dt_bias, seq_idx=seq_idx
-        )
+        out = triton_mamba2_ssd(x, dt, A, B, C, chunk_size=chunk_size, D=D, dt_bias=dt_bias, seq_idx=seq_idx)
         torch.autograd.grad(out, grads_for, torch.ones_like(out))
     torch.cuda.synchronize(device)

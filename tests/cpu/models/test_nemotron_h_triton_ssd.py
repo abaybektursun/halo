@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import pytest
 import torch
 from transformers import NemotronHConfig
@@ -31,10 +32,12 @@ from halo.models.families.nemotron_h import (
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 
 try:
+    import triton.runtime.interpreter as triton_interp
     from triton.backends.compiler import GPUTarget
     from triton.compiler import make_backend
     from triton.runtime.jit import create_function_from_signature
 except ImportError:
+    triton_interp = None
     GPUTarget = None
     make_backend = None
     create_function_from_signature = None
@@ -209,6 +212,8 @@ def test_warm_nemotron_ssd_uses_conv1d_dtype_not_d_dtype_and_propagates_param_dt
 def test_triton_ssd_kernels_keep_identical_specialization_across_seq_lens():
     if ssd_mod.triton is None or GPUTarget is None:
         pytest.skip("Triton is not installed in this environment")
+    if not hasattr(ssd_mod._k2_state_passing, "params"):
+        pytest.skip("Triton specialization test requires non-interpret JITFunction")
 
     backend = make_backend(GPUTarget("cuda", 90, 32))
 
@@ -239,6 +244,7 @@ def test_triton_ssd_kernels_keep_identical_specialization_across_seq_lens():
         "_k4_bwd_local",
         "_k5_costate_passing",
         "_k6a_chunk_bwd_dx_da",
+        "_k6a_chunk_bwd_da_ddt",
         "_k6c_chunk_bwd_db",
         "_k6b_chunk_bwd_dc",
     ):
@@ -250,7 +256,7 @@ def test_triton_ssd_kernels_keep_identical_specialization_across_seq_lens():
             assert "S" in dns, f"{name} must not specialize S"
 
     H, G, P, N, C, conv_dim, proj_dim = 64, 8, 64, 128, 128, 6144, 10304
-    Hg, NH, two_halves, PN = H // G, N // 2, True, P * N
+    Hg, BN_N, BN_BWD, N_SLICES, PN = H // G, min(N, 32), 64, C // 64, P * N
 
     def _bind_all(batch: int, S: int, use_mixer_strides: bool, has_seq: bool):
         Q = math.ceil(S / C)
@@ -275,6 +281,9 @@ def test_triton_ssd_kernels_keep_identical_specialization_across_seq_lens():
         dB = _FakeCudaBuf((batch, S, G, N), torch.bfloat16)
         dC = _FakeCudaBuf((batch, S, G, N), torch.bfloat16)
         dA_p = _FakeCudaBuf((batch, Q, H), torch.float32)
+        gxx = _FakeCudaBuf((batch, Q, H, C), torch.float32)
+        ab_slice = _FakeCudaBuf((N_SLICES, batch, Q, H, C), torch.float32)
+        dD_slice = _FakeCudaBuf((N_SLICES, batch, Q, H), torch.float32)
         seq = _FakeCudaBuf((batch, S), torch.int32) if has_seq else deltas
         sb, st = (seq.stride(0), seq.stride(1)) if has_seq else (0, 0)
         dummy4 = _FakeCudaBuf((1, 1, 1, 1), torch.float32)
@@ -346,11 +355,26 @@ def test_triton_ssd_kernels_keep_identical_specialization_across_seq_lens():
             ),
             "_k6a": _spec(
                 "_k6a_chunk_bwd_dx_da",
-                x, dt, dt_bias, A, B, Ct, D, seq, ybar, hb, lin, ws, deltas,
-                dx, ddt, dA_p, dA_p, dA_p, S, Q, Hg,
+                x, B, Ct, D, seq, ybar, lin, ws, dx, gxx, ab_slice, dD_slice, S, Q, Hg,
                 x.stride(0), x.stride(1), x.stride(2), x.stride(3),
-                dt.stride(0), dt.stride(1), dt.stride(2),
                 B.stride(0), B.stride(1), B.stride(2), B.stride(3),
+                Ct.stride(0), Ct.stride(1), Ct.stride(2), Ct.stride(3),
+                sb, st,
+                ybar.stride(0), ybar.stride(1), ybar.stride(2), ybar.stride(3),
+                lin.stride(0), lin.stride(1), lin.stride(2), lin.stride(3), lin.stride(4),
+                ws.stride(0), ws.stride(1), ws.stride(2), ws.stride(3), ws.stride(4),
+                dx.stride(0), dx.stride(1), dx.stride(2), dx.stride(3),
+                gxx.stride(0), gxx.stride(1), gxx.stride(2), gxx.stride(3),
+                ab_slice.stride(0), ab_slice.stride(1), ab_slice.stride(2), ab_slice.stride(3), ab_slice.stride(4),
+                dD_slice.stride(0), dD_slice.stride(1), dD_slice.stride(2), dD_slice.stride(3),
+                HAS_D=True, HAS_SEQ_IDX=has_seq, SLICE_MODE=2, YBAR_2SLICE=True, XBC_2SLICE=False,
+                C=C, P=P, N=N, BN_BWD=BN_BWD,
+            ),
+            "_k6a_da_ddt": _spec(
+                "_k6a_chunk_bwd_da_ddt",
+                dt, dt_bias, A, Ct, seq, ybar, hb, lin, ws, deltas,
+                gxx, ab_slice, dD_slice, ddt, dA_p, dA_p, dA_p, S, Q, Hg,
+                dt.stride(0), dt.stride(1), dt.stride(2),
                 Ct.stride(0), Ct.stride(1), Ct.stride(2), Ct.stride(3),
                 sb, st,
                 ybar.stride(0), ybar.stride(1), ybar.stride(2), ybar.stride(3),
@@ -358,13 +382,14 @@ def test_triton_ssd_kernels_keep_identical_specialization_across_seq_lens():
                 lin.stride(0), lin.stride(1), lin.stride(2), lin.stride(3), lin.stride(4),
                 ws.stride(0), ws.stride(1), ws.stride(2), ws.stride(3), ws.stride(4),
                 deltas.stride(0), deltas.stride(1), deltas.stride(2),
-                dx.stride(0), dx.stride(1), dx.stride(2), dx.stride(3),
+                gxx.stride(0), gxx.stride(1), gxx.stride(2), gxx.stride(3),
+                ab_slice.stride(0), ab_slice.stride(1), ab_slice.stride(2), ab_slice.stride(3), ab_slice.stride(4),
+                dD_slice.stride(0), dD_slice.stride(1), dD_slice.stride(2), dD_slice.stride(3),
                 ddt.stride(0), ddt.stride(1), ddt.stride(2),
                 dA_p.stride(0), dA_p.stride(1), dA_p.stride(2),
                 0.0, float("inf"),
                 HAS_D=True, HAS_DT_BIAS=True, DT_SOFTPLUS=True, HAS_SEQ_IDX=has_seq, H0_IS_NONE=True,
-                SLICE_MODE=2, YBAR_2SLICE=True, XBC_2SLICE=False, C=C, P=P, N=N, NH=NH, TWO_HALVES=two_halves,
-                BN_BWD=32,
+                SLICE_MODE=2, YBAR_2SLICE=True, C=C, P=P, N=N, N_SLICES=N_SLICES,
             ),
             "_k6c": _spec(
                 "_k6c_chunk_bwd_db",
@@ -377,7 +402,7 @@ def test_triton_ssd_kernels_keep_identical_specialization_across_seq_lens():
                 ws.stride(0), ws.stride(1), ws.stride(2), ws.stride(3), ws.stride(4),
                 dB.stride(0), dB.stride(1), dB.stride(2), dB.stride(3),
                 HAS_SEQ_IDX=has_seq, SLICE_MODE=2, YBAR_2SLICE=True, XBC_2SLICE=False,
-                C=C, P=P, N=N, NH=NH, TWO_HALVES=two_halves, BN_BWD=32,
+                C=C, P=P, N=N, BN_N=BN_N, BN_BWD=BN_BWD,
             ),
             "_k6b": _spec(
                 "_k6b_chunk_bwd_dc",
@@ -390,7 +415,7 @@ def test_triton_ssd_kernels_keep_identical_specialization_across_seq_lens():
                 ws.stride(0), ws.stride(1), ws.stride(2), ws.stride(3), ws.stride(4),
                 dC.stride(0), dC.stride(1), dC.stride(2), dC.stride(3),
                 HAS_SEQ_IDX=has_seq, H0_IS_NONE=True, SLICE_MODE=2, YBAR_2SLICE=True, XBC_2SLICE=False,
-                SEG_GUARD=True, C=C, HALF_C=C // 2, P=P, N=N, NH=NH, TWO_HALVES=two_halves,
+                SEG_GUARD=True, C=C, HALF_C=C // 2, P=P, N=N, BN_N=BN_N,
             ),
         }
 
@@ -482,6 +507,158 @@ def test_triton_ssd_backward_materializes_none_ybar_for_final_state_only(monkeyp
     assert seen["ybar"].shape == x.shape and seen["ybar"].dtype == torch.float32
     assert torch.equal(seen["ybar"], torch.zeros_like(x))
     assert seen["hfin_bar"] is not None
+
+
+def _enable_single_config_autotune_for_interpret(monkeypatch):
+    """Under CPU TRITON_INTERPRET=1 (no GPU driver), keep one pruned config and decode bf16 in interpreter create_dot."""
+    assert triton_interp is not None
+    orig_create_dot = triton_interp.interpreter_builder.create_dot
+
+    def _bf16_safe_create_dot(a, b, d, input_precision, max_num_imprecise_acc):
+        if a.dtype.scalar == ssd_mod.tl.bfloat16 or b.dtype.scalar == ssd_mod.tl.bfloat16:
+            a_data = (
+                triton_interp._convert_float(a.data, a.dtype, ssd_mod.tl.float32, None).view(np.float32)
+                if a.dtype.scalar == ssd_mod.tl.bfloat16
+                else a.data.astype(np.float32)
+            )
+            b_data = (
+                triton_interp._convert_float(b.data, b.dtype, ssd_mod.tl.float32, None).view(np.float32)
+                if b.dtype.scalar == ssd_mod.tl.bfloat16
+                else b.data.astype(np.float32)
+            )
+            return triton_interp.TensorHandle(
+                np.matmul(a_data, b_data, dtype=d.data.dtype) + d.data, d.dtype.scalar
+            )
+        return orig_create_dot(a, b, d, input_precision, max_num_imprecise_acc)
+
+    monkeypatch.setattr(triton_interp.interpreter_builder, "create_dot", _bf16_safe_create_dot)
+
+    for name in (
+        "_k1_chunk_state",
+        "_k3_chunk_scan",
+        "_k4_bwd_local",
+        "_k6a_chunk_bwd_dx_da",
+        "_k6c_chunk_bwd_db",
+        "_k6b_chunk_bwd_dc",
+    ):
+        obj = getattr(ssd_mod, name)
+        if isinstance(obj, ssd_mod.triton.runtime.Autotuner):
+            orig_prune = obj.early_config_prune
+
+            def _single_prune(configs, named_args, _orig=orig_prune, **kwargs):
+                pruned = _orig(configs, named_args, **kwargs) if _orig is not None else list(configs)
+                return pruned[:1]
+
+            monkeypatch.setattr(obj, "early_config_prune", _single_prune)
+
+
+@pytest.mark.parametrize("consumer_bw", [False, True])
+def test_triton_ssd_interpret_fwd_bwd_dense_and_initial_state_parity(monkeypatch, consumer_bw):
+    if ssd_mod.triton is None or hasattr(ssd_mod._k2_state_passing, "params"):
+        pytest.skip("Requires TRITON_INTERPRET=1")
+    monkeypatch.setattr(ssd_mod, "is_consumer_blackwell_gpu", lambda: consumer_bw)
+    _enable_single_config_autotune_for_interpret(monkeypatch)
+
+    torch.manual_seed(17)
+    batch, seq_len, heads, groups, head_dim, state_size, chunk_size = 1, 150, 4, 2, 16, 64, 64
+    x = torch.randn(batch, seq_len, heads, head_dim, dtype=torch.bfloat16)
+    dt = (torch.randn(batch, seq_len, heads, dtype=torch.bfloat16) * 0.5) - 1.0
+    A = -torch.rand(heads, dtype=torch.float32) * 0.5 - 0.1
+    B = torch.randn(batch, seq_len, groups, state_size, dtype=torch.bfloat16) * 0.5
+    C = torch.randn(batch, seq_len, groups, state_size, dtype=torch.bfloat16) * 0.5
+    D = torch.randn(heads, dtype=torch.float32) * 0.5
+    dt_bias = torch.randn(heads, dtype=torch.float32) * 0.2
+    h0 = torch.randn(batch, heads, head_dim, state_size, dtype=torch.float32) * 0.2
+    dy = torch.randn(batch, seq_len, heads, head_dim, dtype=torch.float32) * 0.3
+    dhfin = torch.randn(batch, heads, head_dim, state_size, dtype=torch.float32) * 0.2
+
+    t_inputs = [t.clone().detach().requires_grad_(True) for t in (x, dt, A, B, C, D, dt_bias, h0)]
+    r_inputs = [t.clone().detach().requires_grad_(True) for t in (x, dt, A, B, C, D, dt_bias, h0)]
+
+    y_tri, hfin_tri = ssd_mod.triton_mamba2_ssd(
+        t_inputs[0], t_inputs[1], t_inputs[2], t_inputs[3], t_inputs[4],
+        chunk_size=chunk_size, D=t_inputs[5], dt_bias=t_inputs[6], initial_states=t_inputs[7],
+        return_final_states=True,
+    )
+    (y_tri * dy).sum().add((hfin_tri * dhfin).sum()).backward()
+
+    y_ref, hfin_ref = _grouped_chunk_scan(
+        r_inputs[0], r_inputs[1], r_inputs[2], r_inputs[3], r_inputs[4],
+        chunk_size, r_inputs[5], r_inputs[6], r_inputs[7], True, (0.0, float("inf")),
+    )
+    (y_ref * dy).sum().add((hfin_ref * dhfin).sum()).backward()
+
+    torch.testing.assert_close(y_tri, y_ref, rtol=1e-2, atol=2e-2)
+    torch.testing.assert_close(hfin_tri, hfin_ref, rtol=1e-2, atol=2e-2)
+    for name, ti, ri in zip(("x", "dt", "A", "B", "C", "D", "dt_bias", "h0"), t_inputs, r_inputs, strict=True):
+        assert ti.grad is not None and torch.isfinite(ti.grad).all(), f"{name} grad non-finite"
+        torch.testing.assert_close(
+            ti.grad.float(), ri.grad.float(), rtol=2e-2, atol=5e-2, msg=f"grad mismatch for {name}"
+        )
+
+
+@pytest.mark.parametrize("consumer_bw", [False, True])
+def test_triton_ssd_interpret_fwd_bwd_packed_seq_idx_and_bug5_stress(monkeypatch, consumer_bw):
+    if ssd_mod.triton is None or hasattr(ssd_mod._k2_state_passing, "params"):
+        pytest.skip("Requires TRITON_INTERPRET=1")
+    monkeypatch.setattr(ssd_mod, "is_consumer_blackwell_gpu", lambda: consumer_bw)
+    _enable_single_config_autotune_for_interpret(monkeypatch)
+
+    torch.manual_seed(29)
+    batch, seq_len, heads, groups, head_dim, state_size, chunk_size = 1, 165, 4, 2, 16, 64, 64
+    x = torch.randn(batch, seq_len, heads, head_dim, dtype=torch.bfloat16)
+    dt = (torch.randn(batch, seq_len, heads, dtype=torch.bfloat16) * 0.5) - 1.0
+    A = -torch.rand(heads, dtype=torch.float32) * 0.5 - 0.1
+    B = torch.randn(batch, seq_len, groups, state_size, dtype=torch.bfloat16) * 0.5
+    C = torch.randn(batch, seq_len, groups, state_size, dtype=torch.bfloat16) * 0.5
+    D = torch.randn(heads, dtype=torch.float32) * 0.5
+    dt_bias = torch.randn(heads, dtype=torch.float32) * 0.2
+    # Multiple packed documents crossing chunk boundaries + partial tail chunk.
+    seq_idx = torch.tensor([[0] * 37 + [1] * 51 + [2] * 45 + [3] * 32], dtype=torch.int32)
+    dy = torch.randn(batch, seq_len, heads, head_dim, dtype=torch.float32) * 0.3
+
+    t_inputs = [t.clone().detach().requires_grad_(True) for t in (x, dt, A, B, C, D, dt_bias)]
+    r_inputs = [t.clone().detach().requires_grad_(True) for t in (x, dt, A, B, C, D, dt_bias)]
+
+    y_tri = ssd_mod.triton_mamba2_ssd(
+        t_inputs[0], t_inputs[1], t_inputs[2], t_inputs[3], t_inputs[4],
+        chunk_size=chunk_size, D=t_inputs[5], dt_bias=t_inputs[6], seq_idx=seq_idx,
+    )
+    (y_tri * dy).sum().backward()
+
+    layout = nemotron_h._resolve_row_layout(seq_idx)
+    y_ref = nemotron_h._scan_documents(
+        layout, r_inputs[0], r_inputs[1], r_inputs[2], r_inputs[3], r_inputs[4],
+        chunk_size=chunk_size, D=r_inputs[5], dt_bias=r_inputs[6], initial_states=None,
+        dt_softplus=True, dt_limit=(0.0, float("inf")),
+    )
+    (y_ref * dy).sum().backward()
+
+    torch.testing.assert_close(y_tri, y_ref, rtol=1e-2, atol=2e-2)
+    for name, ti, ri in zip(("x", "dt", "A", "B", "C", "D", "dt_bias"), t_inputs, r_inputs, strict=True):
+        assert ti.grad is not None and torch.isfinite(ti.grad).all(), f"{name} grad non-finite"
+        torch.testing.assert_close(
+            ti.grad.float(), ri.grad.float(), rtol=2e-2, atol=5e-2, msg=f"packed seq_idx grad mismatch for {name}"
+        )
+
+    # BUG-5 extreme-decay stress test: huge negative A*Delta across packed document boundaries must produce 0 NaNs/Infs.
+    s_inputs = [
+        x.clone().detach().requires_grad_(True),
+        torch.full_like(dt, 25.0).requires_grad_(True),
+        torch.full_like(A, -500.0).requires_grad_(True),
+        B.clone().detach().requires_grad_(True),
+        C.clone().detach().requires_grad_(True),
+        D.clone().detach().requires_grad_(True),
+        dt_bias.clone().detach().requires_grad_(True),
+    ]
+    y_stress = ssd_mod.triton_mamba2_ssd(
+        s_inputs[0], s_inputs[1], s_inputs[2], s_inputs[3], s_inputs[4],
+        chunk_size=chunk_size, D=s_inputs[5], dt_bias=s_inputs[6], seq_idx=seq_idx,
+    )
+    assert torch.isfinite(y_stress).all(), "BUG-5 forward produced NaN/Inf under extreme decay"
+    (y_stress * dy).sum().backward()
+    for name, si in zip(("x", "dt", "A", "B", "C", "D", "dt_bias"), s_inputs, strict=True):
+        assert si.grad is not None and torch.isfinite(si.grad).all(), f"BUG-5 {name}.grad produced NaN/Inf"
 
 
 if __name__ == "__main__":
