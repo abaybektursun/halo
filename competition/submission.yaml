@@ -54,11 +54,11 @@ base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "torchrun --nproc_per_node=2 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --attn_implementation=flex_attention --output_dir=/tmp/halo-gpt-oss-weight-sync"       # ONE command that reproduces your result
-  config: "scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml"        # path of the configuration it uses, if any
-  gpus: 3           # GPUs it needs, 1 to 8, on one node
-  hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "torchrun --nproc_per_node=2 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --output_dir=/tmp/halo-gpt-oss-weight-sync"
+  config: "scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml"
+  gpus: 3
+  hardware: "B200"
+  minutes: 4
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,20 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: "seconds per weight sync"        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: "seconds"
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: 3     # how many times you measured each side. At least 3.
+  metric: weight pushes per second, 1 / the median seconds per push, over steps 3 to 20, by each run's event file
+  unit: syncs/s
+  repeats: 3
   seed: 42
-  conditions: "Reference row gpt-oss-20b-weight-sync-ep2 (EP=2 FSDP2 trainers + 1 vLLM rollout server on 3x H100, unsloth/gpt-oss-20b-BF16 rev cc89b3e7fd423253264883a80a4fa5abc619649f, openai/gsm8k main@train, seed 42); end-to-end 3-GPU server compare.py / rl_metrics.py --sync run not yet executed on this branch (baseline: null, value: null)."    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  baseline: 1.7
+  value: 2.93
+  conditions: 'reference row gpt-oss-20b-weight-sync-ep2 (scripts/benchmarks/reference/rows.yaml), 20 steps on 3 GPUs, each
+    launch scored by rl_metrics.py, 3 interleaved repeats per side, base 2e91de0e3aab1387d608845ecc3ec119c7924775, gain 1.7245
+    (+72.45%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0 (none).
+    Not measured: none. Checks passed on every repeat: workload, reward, logprob_gap, generation_length.'
+  points:
+  - label: steps 3 to 20
+    baseline: 1.7
+    value: 2.93
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -155,11 +157,22 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts:
+  - "competition/artifacts/gpt-oss-20b-weight-sync-ep2/result.json"
+  - "competition/artifacts/gpt-oss-20b-weight-sync-ep2/compare_report.txt"
+  - "competition/artifacts/gpt-oss-20b-weight-sync-ep2/test_weight_push_exact.log"
+  - "competition/artifacts/gpt-oss-20b-weight-sync-ep2/base-1_median_launch.log"
+  - "competition/artifacts/gpt-oss-20b-weight-sync-ep2/head-1_median_launch.log"
+  - "competition/artifacts/gpt-oss-20b-weight-sync-ep2/per_run/base-1_result.json"
+  - "competition/artifacts/gpt-oss-20b-weight-sync-ep2/per_run/base-2_result.json"
+  - "competition/artifacts/gpt-oss-20b-weight-sync-ep2/per_run/base-3_result.json"
+  - "competition/artifacts/gpt-oss-20b-weight-sync-ep2/per_run/head-1_result.json"
+  - "competition/artifacts/gpt-oss-20b-weight-sync-ep2/per_run/head-2_result.json"
+  - "competition/artifacts/gpt-oss-20b-weight-sync-ep2/per_run/head-3_result.json"
 agents:
   - {name: "Antigravity", model: "gemini-3.1-pro"}
-notes: "Wave-1 weight-sync + GRPO/MoE optimization branch (HALO_FAST_WEIGHT_SYNC=1): pre-gather Triton tl.interleave, zero-alloc CUDA EP=2 peer broadcast, VRAM-aware multi-buffer vLLM chunking, THM-G3 variable k-slot circular staging ring + fused torch.cat packing, depth-1 async chunk pipelining (chunks 1..N), adaptive sub-ms spin-backoff, coalesced FSDP2 prefetch + owned=True zero-copy snapshots, fused GPT-OSS GLU expert bias, K21 selective_logprobs, and K10 grpo_score_centering. Passed all 4 CPU preflight gates (AST purity, ruff, single-threaded pytest, offline ptxas-blackwell -arch=sm_90a 0B spill, and Live 8-Policy White Circle 100% CLEAN) with empty tests/common and scripts/benchmarks/reference diffs. End-to-end 3-GPU H200 compare.py rl run pending GPU phase."
-limitations: "End-to-end 3-GPU online GRPO rollout server benchmark (gpt-oss-20b-weight-sync-ep2 scored with rl_metrics.py --sync) has not been executed yet on this branch (result.baseline/value are null)."
+notes: "Official 3x NVIDIA B200 compare.py rl PASS on gpt-oss-20b-weight-sync-ep2 (public.ecr.aws/whitecircle/halo:blackwell-1.3.0 + public.ecr.aws/whitecircle/halo:vllm-0.32.0, fresh vLLM server on GPU 0 per launch, EP=2 trainer on GPUs 1-2, 3 interleaved repeats per side scored by base rl_metrics.py --sync): 1.70 -> 2.93 syncs/s (1.7245x, +72.45% outside noise), all checks PASS (workload, reward, logprob_gap, generation_length). Required exact-push pre-check (HALO_TEST_PUSH_EXACT_FRESH=1 test_weight_push_exact.py --family gpt_oss --backend vllm --ep-size 2) PASSED bit-identically (unchanged/max=0.0, restored_after_scaling/max=0.0, restored_after_the_real_step/max=0.0, differ=0 across 411 forwarded tensors). Formal-math attribution: THM-G3 (Claims 3/5/7) formalized the variable-size k=3 circular arena ring and FIFO pipeline barrier schedule (halo/weight_sync/g3_schedule.py, staging.py, update_stream.py)."
+limitations: "Measured on 3x NVIDIA B200 with native FA4 per scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml; on H100/H200 pass --attn_implementation=flex_attention on both base and head per rows.yaml. Requires unmodified vLLM 0.32.0 NCCL weight-transfer server (--moe-backend triton)."
 extra:
   model: "unsloth/gpt-oss-20b-BF16"
   reference_row: "gpt-oss-20b-weight-sync-ep2"

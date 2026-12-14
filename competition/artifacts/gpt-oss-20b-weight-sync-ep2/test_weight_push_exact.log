@@ -1,0 +1,728 @@
+
+=============
+== PyTorch ==
+=============
+
+NVIDIA Release 26.03 (build 286725635)
+PyTorch Version 2.11.0a0+a6c236b
+Container image Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2014-2024 Facebook Inc.
+Copyright (c) 2011-2014 Idiap Research Institute (Ronan Collobert)
+Copyright (c) 2012-2014 Deepmind Technologies    (Koray Kavukcuoglu)
+Copyright (c) 2011-2012 NEC Laboratories America (Koray Kavukcuoglu)
+Copyright (c) 2011-2013 NYU                      (Clement Farabet)
+Copyright (c) 2006-2010 NEC Laboratories America (Ronan Collobert, Leon Bottou, Iain Melvin, Jason Weston)
+Copyright (c) 2006      Idiap Research Institute (Samy Bengio)
+Copyright (c) 2001-2004 Idiap Research Institute (Ronan Collobert, Samy Bengio, Johnny Mariethoz)
+Copyright (c) 2015      Google Inc.
+Copyright (c) 2015      Yangqing Jia
+Copyright (c) 2013-2016 The Caffe contributors
+All rights reserved.
+
+Various files include modifications (c) NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+
+GOVERNING TERMS: The software and materials are governed by the NVIDIA Software License Agreement
+(found at https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/)
+and the Product-Specific Terms for NVIDIA AI Products
+(found at https://www.nvidia.com/en-us/agreements/enterprise-software/product-specific-terms-for-ai-products/).
+
+NOTE: CUDA Forward Compatibility mode ENABLED.
+  Using CUDA 13.2 driver version 595.45.04 with kernel driver version 580.196.07.
+  See https://docs.nvidia.com/deploy/cuda-compatibility/ for details.
+
+NOTE: Mellanox network driver detected, but NVIDIA peer memory driver not
+      detected.  Multi-node communication performance may be reduced.
+
+W1214 03:25:00.604000 1 torch/distributed/run.py:851] 
+W1214 03:25:00.604000 1 torch/distributed/run.py:851] *****************************************
+W1214 03:25:00.604000 1 torch/distributed/run.py:851] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1214 03:25:00.604000 1 torch/distributed/run.py:851] *****************************************
+NCCL version 2.31.2+cuda13.3
+
+[2026-12-14 03:25:16] computeinstance-u00hbwrsfdhy3nqat3:716:716 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
+
+[2026-12-14 03:25:16] computeinstance-u00hbwrsfdhy3nqat3:716:716 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
+
+[2026-12-14 03:25:16] computeinstance-u00hbwrsfdhy3nqat3:716:716 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
+
+[2026-12-14 03:25:16] computeinstance-u00hbwrsfdhy3nqat3:717:717 [1] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
+
+[2026-12-14 03:25:16] computeinstance-u00hbwrsfdhy3nqat3:717:717 [1] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
+
+[2026-12-14 03:25:16] computeinstance-u00hbwrsfdhy3nqat3:717:717 [1] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
+12/14/2026 03:25:17 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
+12/14/2026 03:25:17 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
+12/14/2026 03:25:17 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=2
+12/14/2026 03:25:17 - INFO - halo.distributed.parallelism_config - ============================================================
+PARALLELISM: EP=2 (node)
+  World: 2 (1 nodes × 2 GPUs)
+  Data parallel: 2 distinct batches
+  Gradient sync: 2 ranks
+  EP groups: 1
+============================================================
+[INFO|hub.py:454] 2026-12-14 03:25:18,238 >> Offline mode: forcing local_files_only=True
+[INFO|hub.py:454] 2026-12-14 03:25:18,238 >> Offline mode: forcing local_files_only=True
+[INFO|configuration_utils.py:1037] 2026-12-14 03:25:18,250 >> loading configuration file config.json from cache at /mnt/shared/hf_cache/hub/models--unsloth--gpt-oss-20b-BF16/snapshots/5a6fe4c0c1a86147cb9dc1bb99486e61d12a3c9e/config.json
+[INFO|configuration_utils.py:1109] 2026-12-14 03:25:18,251 >> Model config GptOssConfig {
+  "architectures": [
+    "GptOssForCausalLM"
+  ],
+  "attention_bias": true,
+  "attention_dropout": 0.0,
+  "bos_token_id": null,
+  "dtype": "bfloat16",
+  "eos_token_id": 200002,
+  "experts_per_token": 4,
+  "head_dim": 64,
+  "hidden_act": "silu",
+  "hidden_size": 2880,
+  "initial_context_length": 4096,
+  "initializer_range": 0.02,
+  "intermediate_size": 2880,
+  "layer_types": [
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention"
+  ],
+  "max_position_embeddings": 131072,
+  "model_type": "gpt_oss",
+  "num_attention_heads": 64,
+  "num_experts_per_tok": 4,
+  "num_hidden_layers": 24,
+  "num_key_value_heads": 8,
+  "num_local_experts": 32,
+  "output_router_logits": false,
+  "pad_token_id": 199999,
+  "rms_norm_eps": 1e-05,
+  "rope_parameters": {
+    "beta_fast": 32.0,
+    "beta_slow": 1.0,
+    "factor": 32.0,
+    "original_max_position_embeddings": 4096,
+    "rope_theta": 150000,
+    "rope_type": "yarn",
+    "truncate": false
+  },
+  "router_aux_loss_coef": 0.9,
+  "sliding_window": 128,
+  "swiglu_alpha": 1.702,
+  "swiglu_limit": 7.0,
+  "tie_word_embeddings": false,
+  "transformers_version": "5.24.1",
+  "use_cache": true,
+  "vocab_size": 201088
+}
+
+[INFO|configuration_utils.py:1037] 2026-12-14 03:25:18,253 >> loading configuration file config.json from cache at /mnt/shared/hf_cache/hub/models--unsloth--gpt-oss-20b-BF16/snapshots/5a6fe4c0c1a86147cb9dc1bb99486e61d12a3c9e/config.json
+[INFO|configuration_utils.py:1109] 2026-12-14 03:25:18,254 >> Model config GptOssConfig {
+  "architectures": [
+    "GptOssForCausalLM"
+  ],
+  "attention_bias": true,
+  "attention_dropout": 0.0,
+  "bos_token_id": null,
+  "dtype": "bfloat16",
+  "eos_token_id": 200002,
+  "experts_per_token": 4,
+  "head_dim": 64,
+  "hidden_act": "silu",
+  "hidden_size": 2880,
+  "initial_context_length": 4096,
+  "initializer_range": 0.02,
+  "intermediate_size": 2880,
+  "layer_types": [
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention"
+  ],
+  "max_position_embeddings": 131072,
+  "model_type": "gpt_oss",
+  "num_attention_heads": 64,
+  "num_experts_per_tok": 4,
+  "num_hidden_layers": 24,
+  "num_key_value_heads": 8,
+  "num_local_experts": 32,
+  "output_router_logits": false,
+  "pad_token_id": 199999,
+  "rms_norm_eps": 1e-05,
+  "rope_parameters": {
+    "beta_fast": 32.0,
+    "beta_slow": 1.0,
+    "factor": 32.0,
+    "original_max_position_embeddings": 4096,
+    "rope_theta": 150000,
+    "rope_type": "yarn",
+    "truncate": false
+  },
+  "router_aux_loss_coef": 0.9,
+  "sliding_window": 128,
+  "swiglu_alpha": 1.702,
+  "swiglu_limit": 7.0,
+  "tie_word_embeddings": false,
+  "transformers_version": "5.24.1",
+  "use_cache": true,
+  "vocab_size": 201088
+}
+
+[INFO|hub.py:454] 2026-12-14 03:25:21,622 >> Offline mode: forcing local_files_only=True
+12/14/2026 03:25:21 - INFO - halo.models.attention.selection - flash_attention_4 is this GPU's flash backend (flash_attn.cute installed); model-level checks may move a model off it.
+[INFO|hub.py:454] 2026-12-14 03:25:21,623 >> Offline mode: forcing local_files_only=True
+[INFO|configuration_utils.py:1037] 2026-12-14 03:25:21,630 >> loading configuration file config.json from cache at /mnt/shared/hf_cache/hub/models--unsloth--gpt-oss-20b-BF16/snapshots/5a6fe4c0c1a86147cb9dc1bb99486e61d12a3c9e/config.json
+[INFO|configuration_utils.py:1037] 2026-12-14 03:25:21,630 >> loading configuration file config.json from cache at /mnt/shared/hf_cache/hub/models--unsloth--gpt-oss-20b-BF16/snapshots/5a6fe4c0c1a86147cb9dc1bb99486e61d12a3c9e/config.json
+[INFO|configuration_utils.py:1109] 2026-12-14 03:25:21,631 >> Model config GptOssConfig {
+  "architectures": [
+    "GptOssForCausalLM"
+  ],
+  "attention_bias": true,
+  "attention_dropout": 0.0,
+  "bos_token_id": null,
+  "dtype": "bfloat16",
+  "eos_token_id": 200002,
+  "experts_per_token": 4,
+  "head_dim": 64,
+  "hidden_act": "silu",
+  "hidden_size": 2880,
+  "initial_context_length": 4096,
+  "initializer_range": 0.02,
+  "intermediate_size": 2880,
+  "layer_types": [
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention"
+  ],
+  "max_position_embeddings": 131072,
+  "model_type": "gpt_oss",
+  "num_attention_heads": 64,
+  "num_experts_per_tok": 4,
+  "num_hidden_layers": 24,
+  "num_key_value_heads": 8,
+  "num_local_experts": 32,
+  "output_router_logits": false,
+  "pad_token_id": 199999,
+  "rms_norm_eps": 1e-05,
+  "rope_parameters": {
+    "beta_fast": 32.0,
+    "beta_slow": 1.0,
+    "factor": 32.0,
+    "original_max_position_embeddings": 4096,
+    "rope_theta": 150000,
+    "rope_type": "yarn",
+    "truncate": false
+  },
+  "router_aux_loss_coef": 0.9,
+  "sliding_window": 128,
+  "swiglu_alpha": 1.702,
+  "swiglu_limit": 7.0,
+  "tie_word_embeddings": false,
+  "transformers_version": "5.24.1",
+  "use_cache": true,
+  "vocab_size": 201088
+}
+
+[INFO|configuration_utils.py:1109] 2026-12-14 03:25:21,631 >> Model config GptOssConfig {
+  "architectures": [
+    "GptOssForCausalLM"
+  ],
+  "attention_bias": true,
+  "attention_dropout": 0.0,
+  "bos_token_id": null,
+  "dtype": "bfloat16",
+  "eos_token_id": 200002,
+  "experts_per_token": 4,
+  "head_dim": 64,
+  "hidden_act": "silu",
+  "hidden_size": 2880,
+  "initial_context_length": 4096,
+  "initializer_range": 0.02,
+  "intermediate_size": 2880,
+  "layer_types": [
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention"
+  ],
+  "max_position_embeddings": 131072,
+  "model_type": "gpt_oss",
+  "num_attention_heads": 64,
+  "num_experts_per_tok": 4,
+  "num_hidden_layers": 24,
+  "num_key_value_heads": 8,
+  "num_local_experts": 32,
+  "output_router_logits": false,
+  "pad_token_id": 199999,
+  "rms_norm_eps": 1e-05,
+  "rope_parameters": {
+    "beta_fast": 32.0,
+    "beta_slow": 1.0,
+    "factor": 32.0,
+    "original_max_position_embeddings": 4096,
+    "rope_theta": 150000,
+    "rope_type": "yarn",
+    "truncate": false
+  },
+  "router_aux_loss_coef": 0.9,
+  "sliding_window": 128,
+  "swiglu_alpha": 1.702,
+  "swiglu_limit": 7.0,
+  "tie_word_embeddings": false,
+  "transformers_version": "5.24.1",
+  "use_cache": true,
+  "vocab_size": 201088
+}
+
+[INFO|hub.py:454] 2026-12-14 03:25:21,631 >> Offline mode: forcing local_files_only=True
+[INFO|hub.py:454] 2026-12-14 03:25:21,631 >> Offline mode: forcing local_files_only=True
+[INFO|tokenization_utils_base.py:1624] 2026-12-14 03:25:21,643 >> Offline mode: forcing local_files_only=True
+[INFO|tokenization_utils_base.py:1624] 2026-12-14 03:25:21,643 >> Offline mode: forcing local_files_only=True
+12/14/2026 03:25:22 - INFO - halo.distributed.expert_parallel.config - EP Process Groups created (node-local):
+12/14/2026 03:25:22 - INFO - halo.distributed.expert_parallel.config -   - Number of EP groups: 1
+12/14/2026 03:25:22 - INFO - halo.distributed.expert_parallel.config -   - EP group ranks (rank 0): [0, 1]
+12/14/2026 03:25:22 - INFO - halo.distributed.expert_parallel.config -   - Expert replica ranks (rank 0): [0]
+12/14/2026 03:25:22 - INFO - halo.distributed.expert_parallel.config -   - Needs expert grad sync: False
+12/14/2026 03:25:22 - INFO - halo.distributed.expert_parallel.config - EP Config (node-local): ep_size=2, ep_group_size=2, world_size=2
+12/14/2026 03:25:22 - INFO - halo.distributed.expert_parallel.config -   NVLink domains=1, GPUs/domain=2
+12/14/2026 03:25:22 - INFO - halo.distributed.expert_parallel.config -   Gradient sync: 2 ranks
+12/14/2026 03:25:22 - INFO - halo.distributed.expert_parallel.config - EP and DP work orthogonally - experts can receive tokens from any batch
+12/14/2026 03:25:22 - INFO - halo.model_loading.parallel.ep - [Rank 0] Using lazy safetensors loader from /mnt/shared/hf_cache/hub/models--unsloth--gpt-oss-20b-BF16/snapshots/5a6fe4c0c1a86147cb9dc1bb99486e61d12a3c9e
+12/14/2026 03:25:22 - INFO - halo.model_loading.parallel.ep - [Rank 0] EP lazy loader: /mnt/shared/hf_cache/hub/models--unsloth--gpt-oss-20b-BF16/snapshots/5a6fe4c0c1a86147cb9dc1bb99486e61d12a3c9e
+12/14/2026 03:25:22 - INFO - halo.distributed.expert_parallel.config - EP Config finalized: ep_size=2 distribution, ep_group_size=2, 32 experts
+12/14/2026 03:25:22 - INFO - halo.distributed.expert_parallel.config -   - Global rank 0, EP rank 0: 16 experts (indices 0-15)
+12/14/2026 03:25:22 - INFO - halo.distributed.expert_parallel.config - Expert and Data Parallelism work orthogonally:
+12/14/2026 03:25:22 - INFO - halo.distributed.expert_parallel.config -   - 2 ranks total, 1 EP groups
+12/14/2026 03:25:22 - INFO - halo.distributed.expert_parallel.config -   - Each EP group has 2 ranks, 2-way expert distribution
+12/14/2026 03:25:22 - INFO - halo.distributed.expert_parallel.config -   - All 2 ranks participate in gradient sync (DP)
+12/14/2026 03:25:22 - INFO - halo.model_loading.parallel.ep - [Rank 1] EP lazy loader: /mnt/shared/hf_cache/hub/models--unsloth--gpt-oss-20b-BF16/snapshots/5a6fe4c0c1a86147cb9dc1bb99486e61d12a3c9e
+12/14/2026 03:25:22 - INFO - halo.model_loading.parallel.lazy_plan - [Rank 1] 411 keys, 9 shards, format=FUSED
+12/14/2026 03:25:22 - INFO - halo.model_loading.parallel.lazy_plan - [Rank 1] Instantiating model on meta device...
+12/14/2026 03:25:22 - INFO - halo.model_loading.parallel.lazy_plan - [Rank 0] 411 keys, 9 shards, format=FUSED
+12/14/2026 03:25:22 - INFO - halo.model_loading.parallel.lazy_plan - [Rank 0] Instantiating model on meta device...
+[INFO|modeling_utils.py:761] 2026-12-14 03:25:22,800 >> loading weights file /mnt/shared/hf_cache/hub/models--unsloth--gpt-oss-20b-BF16/snapshots/5a6fe4c0c1a86147cb9dc1bb99486e61d12a3c9e/model.safetensors.index.json
+[INFO|configuration_utils.py:1154] 2026-12-14 03:25:22,807 >> Generate config GenerationConfig {
+  "eos_token_id": 200002,
+  "output_attentions": false,
+  "output_hidden_states": false,
+  "pad_token_id": 199999,
+  "use_cache": true
+}
+
+Loading weights:   0%|          | 0/411 [00:00<?, ?it/s]Loading weights: 100%|██████████| 411/411 [00:00<00:00, 9493.19it/s]
+[INFO|configuration_utils.py:1108] 2026-12-14 03:25:23,073 >> loading configuration file /mnt/shared/hf_cache/hub/models--unsloth--gpt-oss-20b-BF16/snapshots/5a6fe4c0c1a86147cb9dc1bb99486e61d12a3c9e/generation_config.json
+[INFO|configuration_utils.py:1154] 2026-12-14 03:25:23,073 >> Generate config GenerationConfig {
+  "bos_token_id": 199998,
+  "do_sample": true,
+  "eos_token_id": [
+    200002,
+    199999,
+    200012
+  ],
+  "pad_token_id": 199999
+}
+
+12/14/2026 03:25:23 - INFO - halo.model_loading.lazy_safetensors.meta_shell - Config-only meta shell for AutoModelForCausalLM ignores load-only kwargs: ['revision']
+[INFO|configuration_utils.py:1154] 2026-12-14 03:25:23,075 >> Generate config GenerationConfig {
+  "eos_token_id": 200002,
+  "output_attentions": false,
+  "output_hidden_states": false,
+  "pad_token_id": 199999,
+  "use_cache": true
+}
+
+12/14/2026 03:25:23 - INFO - halo.model_loading.lazy_safetensors.meta_shell - Materialized 2/2 non-persistent buffer(s) the meta dispatch stranded, from a config-only twin of GptOssForCausalLM
+12/14/2026 03:25:23 - INFO - halo.model_loading.parallel.ep - [Rank 0] Loading: 96 expert-sharded, 315 replicated, 0 ignored, 0 fused
+[INFO|modeling_utils.py:761] 2026-12-14 03:25:23,144 >> loading weights file /mnt/shared/hf_cache/hub/models--unsloth--gpt-oss-20b-BF16/snapshots/5a6fe4c0c1a86147cb9dc1bb99486e61d12a3c9e/model.safetensors.index.json
+[INFO|configuration_utils.py:1154] 2026-12-14 03:25:23,152 >> Generate config GenerationConfig {
+  "eos_token_id": 200002,
+  "output_attentions": false,
+  "output_hidden_states": false,
+  "pad_token_id": 199999,
+  "use_cache": true
+}
+
+Loading weights:   0%|          | 0/411 [00:00<?, ?it/s]Loading weights: 100%|██████████| 411/411 [00:00<00:00, 9712.87it/s]
+[INFO|configuration_utils.py:1108] 2026-12-14 03:25:23,379 >> loading configuration file /mnt/shared/hf_cache/hub/models--unsloth--gpt-oss-20b-BF16/snapshots/5a6fe4c0c1a86147cb9dc1bb99486e61d12a3c9e/generation_config.json
+[INFO|configuration_utils.py:1154] 2026-12-14 03:25:23,379 >> Generate config GenerationConfig {
+  "bos_token_id": 199998,
+  "do_sample": true,
+  "eos_token_id": [
+    200002,
+    199999,
+    200012
+  ],
+  "pad_token_id": 199999
+}
+
+12/14/2026 03:25:23 - INFO - halo.model_loading.lazy_safetensors.meta_shell - Config-only meta shell for AutoModelForCausalLM ignores load-only kwargs: ['revision']
+[INFO|configuration_utils.py:1154] 2026-12-14 03:25:23,381 >> Generate config GenerationConfig {
+  "eos_token_id": 200002,
+  "output_attentions": false,
+  "output_hidden_states": false,
+  "pad_token_id": 199999,
+  "use_cache": true
+}
+
+12/14/2026 03:25:23 - INFO - halo.model_loading.lazy_safetensors.meta_shell - Materialized 2/2 non-persistent buffer(s) the meta dispatch stranded, from a config-only twin of GptOssForCausalLM
+12/14/2026 03:25:23 - INFO - halo.model_loading.parallel.ep - [Rank 1] Loading: 96 expert-sharded, 315 replicated, 0 ignored, 0 fused
+12/14/2026 03:25:26 - INFO - halo.model_loading.lazy_safetensors.materialization - Loaded 411 parameters (96 expert-sharded) to device=cuda:0
+12/14/2026 03:25:27 - INFO - halo.model_loading.lazy_safetensors.materialization - Loaded 411 parameters (96 expert-sharded) to device=cuda:1
+12/14/2026 03:25:27 - INFO - halo.model_loading.parallel.ep - [Rank 1] Applying EP patching...
+12/14/2026 03:25:27 - INFO - halo.model_loading.parallel.ep - [Rank 0] Applying EP patching...
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patching model for EP with DeepEP (ep_size=2)
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patching model for EP with DeepEP (ep_size=2)
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.0.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.1.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.2.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.3.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.4.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.5.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.6.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.7.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.8.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.9.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.10.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.11.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.12.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.13.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.14.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.15.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched 24 MoE layers for EP with DeepEP
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.16.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.17.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.18.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.19.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.model_loading.buffer_repair - Fixed 1 rotary embedding inv_freq buffer(s) to float32
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.20.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.model_loading.parallel.ep - [Rank 1] EP lazy loading complete
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.21.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.22.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.23.mlp (GptOssMLP) -> EPGptOssMoELayer
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPGptOssMoELayer: 16/32 experts per EP rank, wire_width=2880, top_k=4, grouped_mm=True, glu_combine=gptoss, fp32_router=False, fp32_experts=False
+12/14/2026 03:25:27 - INFO - halo.distributed.expert_parallel.parallelize - Patched 24 MoE layers for EP with DeepEP
+12/14/2026 03:25:27 - INFO - halo.model_loading.buffer_repair - Fixed 1 rotary embedding inv_freq buffer(s) to float32
+12/14/2026 03:25:27 - INFO - halo.model_loading.parallel.ep - [Rank 0] EP lazy loading complete
+12/14/2026 03:25:27 - INFO - halo.runtime.load_coordination - [EP] model load timing: method=lazy_safetensors global_load_duration_sec=5.229 (world_size=2 wall span min_start→max_end across ranks)
+12/14/2026 03:25:27 - INFO - halo.model_loading.parallel.loader - Model loaded with EP (ep_size=2, node-local)
+12/14/2026 03:25:27 - INFO - halo.models.attention.gpt_oss_sinks - Kept pretrained attention sinks live and frozen in 24 GptOss layers
+12/14/2026 03:25:27 - INFO - halo.models.attention.fa4_entry_points - Installed the trainable-sink rescale (sink-less kernel + sigmoid(lse - sink) gate) on FA4's entry points
+/usr/local/lib/python3.12/dist-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py:2309: UserWarning: Argument aux_data (position 18) cannot be converted to a JitArgument for function 'cutlass___call___flash_attncuteflash_fwd_sm100FlashAttentionForwardSm100_object_at__Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_None_012'. Its type `<class 'flash_attn.cute.utils.AuxData'>` is not supported. If the value is known at compile time, annotate it: `aux_data: Constexpr`. Otherwise, implement the `JitArgument` or `DynamicExpression` protocol for type `<class 'flash_attn.cute.utils.AuxData'>`, or register a custom argument adapter.
+  exe_args, func_types, adapted_args = self.generate_mlir_function_types(
+/usr/local/lib/python3.12/dist-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py:2309: UserWarning: Argument aux_data (position 18) cannot be converted to a JitArgument for function 'cutlass___call___flash_attncuteflash_fwd_sm100FlashAttentionForwardSm100_object_at__Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_None_012'. Its type `<class 'flash_attn.cute.utils.AuxData'>` is not supported. If the value is known at compile time, annotate it: `aux_data: Constexpr`. Otherwise, implement the `JitArgument` or `DynamicExpression` protocol for type `<class 'flash_attn.cute.utils.AuxData'>`, or register a custom argument adapter.
+  exe_args, func_types, adapted_args = self.generate_mlir_function_types(
+/usr/local/lib/python3.12/dist-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py:2309: UserWarning: Argument aux_data (position 18) cannot be converted to a JitArgument for function 'cutlass___call___flash_attncuteflash_fwd_sm100FlashAttentionForwardSm100_object_at__Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgm'. Its type `<class 'flash_attn.cute.utils.AuxData'>` is not supported. If the value is known at compile time, annotate it: `aux_data: Constexpr`. Otherwise, implement the `JitArgument` or `DynamicExpression` protocol for type `<class 'flash_attn.cute.utils.AuxData'>`, or register a custom argument adapter.
+  exe_args, func_types, adapted_args = self.generate_mlir_function_types(
+/usr/local/lib/python3.12/dist-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py:2309: UserWarning: Argument aux_data (position 18) cannot be converted to a JitArgument for function 'cutlass___call___flash_attncuteflash_fwd_sm100FlashAttentionForwardSm100_object_at__Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgm'. Its type `<class 'flash_attn.cute.utils.AuxData'>` is not supported. If the value is known at compile time, annotate it: `aux_data: Constexpr`. Otherwise, implement the `JitArgument` or `DynamicExpression` protocol for type `<class 'flash_attn.cute.utils.AuxData'>`, or register a custom argument adapter.
+  exe_args, func_types, adapted_args = self.generate_mlir_function_types(
+/usr/local/lib/python3.12/dist-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py:2309: UserWarning: Argument aux_data (position 21) cannot be converted to a JitArgument for function 'cutlass___call___flash_attncuteflash_bwd_sm100FlashAttentionBackwardSm100_object_at__Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorg'. Its type `<class 'flash_attn.cute.utils.AuxData'>` is not supported. If the value is known at compile time, annotate it: `aux_data: Constexpr`. Otherwise, implement the `JitArgument` or `DynamicExpression` protocol for type `<class 'flash_attn.cute.utils.AuxData'>`, or register a custom argument adapter.
+  exe_args, func_types, adapted_args = self.generate_mlir_function_types(
+/usr/local/lib/python3.12/dist-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py:2309: UserWarning: Argument aux_data (position 21) cannot be converted to a JitArgument for function 'cutlass___call___flash_attncuteflash_bwd_sm100FlashAttentionBackwardSm100_object_at__Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorg'. Its type `<class 'flash_attn.cute.utils.AuxData'>` is not supported. If the value is known at compile time, annotate it: `aux_data: Constexpr`. Otherwise, implement the `JitArgument` or `DynamicExpression` protocol for type `<class 'flash_attn.cute.utils.AuxData'>`, or register a custom argument adapter.
+  exe_args, func_types, adapted_args = self.generate_mlir_function_types(
+/usr/local/lib/python3.12/dist-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py:2309: UserWarning: Argument aux_data (position 18) cannot be converted to a JitArgument for function 'cutlass___call___flash_attncuteflash_fwd_sm100FlashAttentionForwardSm100_object_at__Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmemoi64i641_None_0125_Tensorgmem'. Its type `<class 'flash_attn.cute.utils.AuxData'>` is not supported. If the value is known at compile time, annotate it: `aux_data: Constexpr`. Otherwise, implement the `JitArgument` or `DynamicExpression` protocol for type `<class 'flash_attn.cute.utils.AuxData'>`, or register a custom argument adapter.
+  exe_args, func_types, adapted_args = self.generate_mlir_function_types(
+/usr/local/lib/python3.12/dist-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py:2309: UserWarning: Argument aux_data (position 18) cannot be converted to a JitArgument for function 'cutlass___call___flash_attncuteflash_fwd_sm100FlashAttentionForwardSm100_object_at__Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmemoi64i641_None_0125_Tensorgmem'. Its type `<class 'flash_attn.cute.utils.AuxData'>` is not supported. If the value is known at compile time, annotate it: `aux_data: Constexpr`. Otherwise, implement the `JitArgument` or `DynamicExpression` protocol for type `<class 'flash_attn.cute.utils.AuxData'>`, or register a custom argument adapter.
+  exe_args, func_types, adapted_args = self.generate_mlir_function_types(
+/usr/local/lib/python3.12/dist-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py:2309: UserWarning: Argument aux_data (position 18) cannot be converted to a JitArgument for function 'cutlass___call___flash_attncuteflash_fwd_sm100FlashAttentionForwardSm100_object_at__Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmem_o_i641_01'. Its type `<class 'flash_attn.cute.utils.AuxData'>` is not supported. If the value is known at compile time, annotate it: `aux_data: Constexpr`. Otherwise, implement the `JitArgument` or `DynamicExpression` protocol for type `<class 'flash_attn.cute.utils.AuxData'>`, or register a custom argument adapter.
+  exe_args, func_types, adapted_args = self.generate_mlir_function_types(
+/usr/local/lib/python3.12/dist-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py:2309: UserWarning: Argument aux_data (position 18) cannot be converted to a JitArgument for function 'cutlass___call___flash_attncuteflash_fwd_sm100FlashAttentionForwardSm100_object_at__Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmem_o_i641_01'. Its type `<class 'flash_attn.cute.utils.AuxData'>` is not supported. If the value is known at compile time, annotate it: `aux_data: Constexpr`. Otherwise, implement the `JitArgument` or `DynamicExpression` protocol for type `<class 'flash_attn.cute.utils.AuxData'>`, or register a custom argument adapter.
+  exe_args, func_types, adapted_args = self.generate_mlir_function_types(
+/usr/local/lib/python3.12/dist-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py:2309: UserWarning: Argument aux_data (position 21) cannot be converted to a JitArgument for function 'cutlass___call___flash_attncuteflash_bwd_sm100FlashAttentionBackwardSm100_object_at__Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmemoi641_Ten'. Its type `<class 'flash_attn.cute.utils.AuxData'>` is not supported. If the value is known at compile time, annotate it: `aux_data: Constexpr`. Otherwise, implement the `JitArgument` or `DynamicExpression` protocol for type `<class 'flash_attn.cute.utils.AuxData'>`, or register a custom argument adapter.
+  exe_args, func_types, adapted_args = self.generate_mlir_function_types(
+/usr/local/lib/python3.12/dist-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py:2309: UserWarning: Argument aux_data (position 21) cannot be converted to a JitArgument for function 'cutlass___call___flash_attncuteflash_bwd_sm100FlashAttentionBackwardSm100_object_at__Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmemoi641_Ten'. Its type `<class 'flash_attn.cute.utils.AuxData'>` is not supported. If the value is known at compile time, annotate it: `aux_data: Constexpr`. Otherwise, implement the `JitArgument` or `DynamicExpression` protocol for type `<class 'flash_attn.cute.utils.AuxData'>`, or register a custom argument adapter.
+  exe_args, func_types, adapted_args = self.generate_mlir_function_types(
+12/14/2026 03:26:35 - INFO - halo.models.attention.backend_setup - FA4 kernel warmup done ((heads, kv_heads, head_dim, softcap)=[(64, 8, 64, None)], dtype=torch.bfloat16, sliding_window=128, sinks=True, deterministic=False, bwd_pack_gqa=('0', '1'), variants=24)
+12/14/2026 03:26:35 - INFO - halo.weight_sync.clients.base - vLLM server is up
+12/14/2026 03:26:38 - INFO - halo.weight_sync.clients.base - NCCL init: inference_ws=1, master=127.0.0.1:26094, listening on 127.0.0.1
+12/14/2026 03:26:38 - INFO - halo.weight_sync.transport.pynccl - NCCL version: 2.31.2
+12/14/2026 03:26:40 - INFO - halo.weight_sync.clients.base - NCCL weight transfer initialized
+[INFO|hub.py:454] 2026-12-14 03:26:40,384 >> Offline mode: forcing local_files_only=True
+[INFO|hub.py:454] 2026-12-14 03:26:40,384 >> Offline mode: forcing local_files_only=True
+[INFO|configuration_utils.py:1037] 2026-12-14 03:26:40,399 >> loading configuration file config.json from cache at /mnt/shared/hf_cache/hub/models--unsloth--gpt-oss-20b-BF16/snapshots/5a6fe4c0c1a86147cb9dc1bb99486e61d12a3c9e/config.json
+[INFO|configuration_utils.py:1037] 2026-12-14 03:26:40,399 >> loading configuration file config.json from cache at /mnt/shared/hf_cache/hub/models--unsloth--gpt-oss-20b-BF16/snapshots/5a6fe4c0c1a86147cb9dc1bb99486e61d12a3c9e/config.json
+[INFO|configuration_utils.py:1109] 2026-12-14 03:26:40,401 >> Model config GptOssConfig {
+  "architectures": [
+    "GptOssForCausalLM"
+  ],
+  "attention_bias": true,
+  "attention_dropout": 0.0,
+  "bos_token_id": null,
+  "dtype": "bfloat16",
+  "eos_token_id": 200002,
+  "experts_per_token": 4,
+  "head_dim": 64,
+  "hidden_act": "silu",
+  "hidden_size": 2880,
+  "initial_context_length": 4096,
+  "initializer_range": 0.02,
+  "intermediate_size": 2880,
+  "layer_types": [
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention"
+  ],
+  "max_position_embeddings": 131072,
+  "model_type": "gpt_oss",
+  "num_attention_heads": 64,
+  "num_experts_per_tok": 4,
+  "num_hidden_layers": 24,
+  "num_key_value_heads": 8,
+  "num_local_experts": 32,
+  "output_router_logits": false,
+  "pad_token_id": 199999,
+  "rms_norm_eps": 1e-05,
+  "rope_parameters": {
+    "beta_fast": 32.0,
+    "beta_slow": 1.0,
+    "factor": 32.0,
+    "original_max_position_embeddings": 4096,
+    "rope_theta": 150000,
+    "rope_type": "yarn",
+    "truncate": false
+  },
+  "router_aux_loss_coef": 0.9,
+  "sliding_window": 128,
+  "swiglu_alpha": 1.702,
+  "swiglu_limit": 7.0,
+  "tie_word_embeddings": false,
+  "transformers_version": "5.24.1",
+  "use_cache": true,
+  "vocab_size": 201088
+}
+
+[INFO|configuration_utils.py:1109] 2026-12-14 03:26:40,401 >> Model config GptOssConfig {
+  "architectures": [
+    "GptOssForCausalLM"
+  ],
+  "attention_bias": true,
+  "attention_dropout": 0.0,
+  "bos_token_id": null,
+  "dtype": "bfloat16",
+  "eos_token_id": 200002,
+  "experts_per_token": 4,
+  "head_dim": 64,
+  "hidden_act": "silu",
+  "hidden_size": 2880,
+  "initial_context_length": 4096,
+  "initializer_range": 0.02,
+  "intermediate_size": 2880,
+  "layer_types": [
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "full_attention"
+  ],
+  "max_position_embeddings": 131072,
+  "model_type": "gpt_oss",
+  "num_attention_heads": 64,
+  "num_experts_per_tok": 4,
+  "num_hidden_layers": 24,
+  "num_key_value_heads": 8,
+  "num_local_experts": 32,
+  "output_router_logits": false,
+  "pad_token_id": 199999,
+  "rms_norm_eps": 1e-05,
+  "rope_parameters": {
+    "beta_fast": 32.0,
+    "beta_slow": 1.0,
+    "factor": 32.0,
+    "original_max_position_embeddings": 4096,
+    "rope_theta": 150000,
+    "rope_type": "yarn",
+    "truncate": false
+  },
+  "router_aux_loss_coef": 0.9,
+  "sliding_window": 128,
+  "swiglu_alpha": 1.702,
+  "swiglu_limit": 7.0,
+  "tie_word_embeddings": false,
+  "transformers_version": "5.24.1",
+  "use_cache": true,
+  "vocab_size": 201088
+}
+
+[INFO|hub.py:454] 2026-12-14 03:26:40,401 >> Offline mode: forcing local_files_only=True
+[INFO|hub.py:454] 2026-12-14 03:26:40,401 >> Offline mode: forcing local_files_only=True
+[INFO|tokenization_utils_base.py:1624] 2026-12-14 03:26:40,415 >> Offline mode: forcing local_files_only=True
+[INFO|tokenization_utils_base.py:1624] 2026-12-14 03:26:40,415 >> Offline mode: forcing local_files_only=True
+[Rank 0]   unsloth/gpt-oss-20b-BF16 on vllm: 2025 positions, noise 0.000e+00, bar 1.000e-05
+[Rank 0]   unchanged: {'max': 0.0, 'mean': 0.0, 'differ': 0, 'short_max': 0.0} over 411 forwarded tensors, scaled None
+[Rank 0]   scaled: {'max': 9.005022048950195, 'mean': 0.361692803863344, 'differ': 2025, 'short_max': 0.0971841812133789} over 411 forwarded tensors, scaled model.layers.1.self_attn.q_proj.weight
+[Rank 0]   restored_after_scaling: {'max': 0.0, 'mean': 0.0, 'differ': 0, 'short_max': 0.0} over 411 forwarded tensors, scaled None
+12/14/2026 03:26:51 - INFO - halo.distributed.expert_parallel.deepep.backends - DeepEP ElasticBuffer backend: NVLink intranode (Gin disabled) (EP_DISABLE_GIN=1)
+12/14/2026 03:26:52 - INFO - halo.distributed.expert_parallel.deepep.backends - DeepEP ElasticBuffer (intra-node (NVLink), shared by every MoE layer): ep_size=2, hidden=2880, hidden_padded=3072, num_max_tokens_per_rank=512, num_sms=44
+12/14/2026 03:26:52 - INFO - halo.distributed.expert_parallel.deepep.backends - DeepEP ElasticBuffer (intra-node (NVLink), shared by every MoE layer): ep_size=2, hidden=2880, hidden_padded=3072, num_max_tokens_per_rank=512, num_sms=44
+/usr/local/lib/python3.12/dist-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py:2309: UserWarning: Argument aux_data (position 18) cannot be converted to a JitArgument for function 'cutlass___call___flash_attncuteflash_fwd_sm100FlashAttentionForwardSm100_object_at__Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_None_012'. Its type `<class 'flash_attn.cute.utils.AuxData'>` is not supported. If the value is known at compile time, annotate it: `aux_data: Constexpr`. Otherwise, implement the `JitArgument` or `DynamicExpression` protocol for type `<class 'flash_attn.cute.utils.AuxData'>`, or register a custom argument adapter.
+  exe_args, func_types, adapted_args = self.generate_mlir_function_types(
+/usr/local/lib/python3.12/dist-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py:2309: UserWarning: Argument aux_data (position 18) cannot be converted to a JitArgument for function 'cutlass___call___flash_attncuteflash_fwd_sm100FlashAttentionForwardSm100_object_at__Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_Tensorgmemoi64i64i641_None_012'. Its type `<class 'flash_attn.cute.utils.AuxData'>` is not supported. If the value is known at compile time, annotate it: `aux_data: Constexpr`. Otherwise, implement the `JitArgument` or `DynamicExpression` protocol for type `<class 'flash_attn.cute.utils.AuxData'>`, or register a custom argument adapter.
+  exe_args, func_types, adapted_args = self.generate_mlir_function_types(
+12/14/2026 03:27:01 - INFO - halo.distributed.expert_parallel.deepep.backends - DeepEP arena grew 512 -> 1536 tokens/rank; the previous arena is retired rather than freed (handles from in-flight microbatches may still name it) and is released once this optimizer step's backwards are done.
+12/14/2026 03:27:01 - INFO - halo.distributed.expert_parallel.deepep.backends - DeepEP ElasticBuffer (intra-node (NVLink), shared by every MoE layer): ep_size=2, hidden=2880, hidden_padded=3072, num_max_tokens_per_rank=1536, num_sms=44
+12/14/2026 03:27:01 - INFO - halo.distributed.expert_parallel.deepep.backends - DeepEP ElasticBuffer (intra-node (NVLink), shared by every MoE layer): ep_size=2, hidden=2880, hidden_padded=3072, num_max_tokens_per_rank=1536, num_sms=44
+[Rank 0]   after_a_real_step: {'max': 30.688373455646797, 'mean': 6.749569804590673, 'differ': 2025, 'short_max': 0.9189777374267578} over 411 forwarded tensors, scaled None
+[Rank 0]   trainer against served: floor {'max': 11.4100980758667, 'mean': 0.3971223738612492, 'differ': 2025}, stale {'max': 30.688427809196583, 'mean': 6.750471728108915, 'differ': 2025}, after the push {'max': 0.29650354385375977, 'mean': 0.011816636020078892, 'differ': 2019}
+[Rank 0]   restored_after_the_real_step: {'max': 0.0, 'mean': 0.0, 'differ': 0, 'short_max': 0.0} over 411 forwarded tensors, scaled None
+[Rank 0] 
+--- metrics ---
+  tokens/s/GPU      : None
+  cluster tokens/s  : None
+  peak mem (GiB)    : None
+  avg step time (s) : None
+[Rank 0] 
+--- checks ---
+[Rank 0]   baseline_is_finite: PASS
+[Rank 0]   unchanged_push_leaves_the_served_log_probs: PASS
+[Rank 0]   control_scaled_a_text_tensor: PASS
+[Rank 0]   control_moved_past_the_bar: PASS
+[Rank 0]   unchanged_push_restores_the_control: PASS
+[Rank 0]   a_real_step_moved_the_trainer_past_the_floor: PASS
+[Rank 0]   a_push_after_a_real_step_moved_the_server: PASS
+[Rank 0]   a_push_after_a_real_step_serves_the_trainer: PASS
+[Rank 0]   unchanged_push_restores_the_real_step: PASS
+[Rank 0]   server_answers_after_the_close: PASS
+[Rank 0] 
+RESULT: PASS
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"baseline_is_finite": true, "unchanged_push_leaves_the_served_log_probs": true, "control_scaled_a_text_tensor": true, "control_moved_past_the_bar": true, "unchanged_push_restores_the_control": true, "a_real_step_moved_the_trainer_past_the_floor": true, "a_push_after_a_real_step_moved_the_server": true, "a_push_after_a_real_step_serves_the_trainer": true, "unchanged_push_restores_the_real_step": true, "server_answers_after_the_close": true}, "metrics": {"noise": 0.0, "bar": 1e-05, "positions": 2025, "unchanged/max": 0.0, "unchanged/mean": 0.0, "unchanged/differ": 0, "unchanged/short_max": 0.0, "unchanged/forwarded": 411, "scaled/max": 9.005022048950195, "scaled/mean": 0.361692803863344, "scaled/differ": 2025, "scaled/short_max": 0.0971841812133789, "scaled/forwarded": 411, "restored_after_scaling/max": 0.0, "restored_after_scaling/mean": 0.0, "restored_after_scaling/differ": 0, "restored_after_scaling/short_max": 0.0, "restored_after_scaling/forwarded": 411, "after_a_real_step/max": 30.688373455646797, "after_a_real_step/mean": 6.749569804590673, "after_a_real_step/differ": 2025, "after_a_real_step/short_max": 0.9189777374267578, "after_a_real_step/forwarded": 411, "trainer_gap/floor": 0.3971223738612492, "trainer_gap/stale": 6.750471728108915, "trainer_gap/after_push": 0.011816636020078892, "trainer_gap/after_push_confident": 0.006301340599008656, "restored_after_the_real_step/max": 0.0, "restored_after_the_real_step/mean": 0.0, "restored_after_the_real_step/differ": 0, "restored_after_the_real_step/short_max": 0.0, "restored_after_the_real_step/forwarded": 411}}

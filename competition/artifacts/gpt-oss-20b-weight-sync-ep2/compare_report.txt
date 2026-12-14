@@ -1,0 +1,21 @@
+gpt-oss-20b-weight-sync-ep2: base 2e91de0e3aab, head 8af11474f87b
+point                         base syncs/s        head syncs/s  speedup  checks
+steps 3 to 20                         1.70                2.93    1.725  workload ok, reward ok, logprob_gap ok, generation_length ok
+gain (geometric mean over 1 of 1 points): 1.725 (+72.5%, 1 points outside noise)
+
+result:
+  metric: weight pushes per second, 1 / the median seconds per push, over steps 3 to 20, by each run's event file
+  unit: syncs/s
+  repeats: 3
+  seed: 42
+  baseline: 1.7
+  value: 2.93
+  conditions: 'reference row gpt-oss-20b-weight-sync-ep2 (scripts/benchmarks/reference/rows.yaml), 20 steps on 3 GPUs, each
+    launch scored by rl_metrics.py, 3 interleaved repeats per side, base 2e91de0e3aab1387d608845ecc3ec119c7924775, gain 1.7245
+    (+72.45%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0 (none).
+    Not measured: none. Checks passed on every repeat: workload, reward, logprob_gap, generation_length.'
+  points:
+  - label: steps 3 to 20
+    baseline: 1.7
+    value: 2.93
+
