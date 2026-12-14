@@ -125,6 +125,23 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
         i32,
         ctypes.POINTER(_ArrowPackedResult),
     ]
+    lib.halo_pack_bfd_to_arrow_files.restype = i32
+    lib.halo_pack_bfd_to_arrow_files.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(i64),
+        i32,
+        i64,
+        i32,
+        i64,
+        i32,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        i32,
+        i32,
+        ctypes.POINTER(i64),
+        ctypes.POINTER(i64),
+    ]
     return lib
 
 
@@ -235,7 +252,11 @@ def _compile_and_load(cxx: str | None = None) -> ctypes.CDLL | None:
                 try:
                     built = False
                     if available_cpu_count() >= 2:
-                        parts = [("HALO_BFD_1", "-O2"), ("HALO_BFD_2", "-O1")]
+                        parts: list[tuple[tuple[str, ...], str]] = [
+                            (("HALO_BFD_1A", "HALO_BFD_2A"), "-O0"),
+                            (("HALO_BFD_1B",), "-O1"),
+                            (("HALO_BFD_2B",), "-O1"),
+                        ]
                         objs: list[str] = []
                         try:
                             for idx in range(len(parts)):
@@ -244,17 +265,18 @@ def _compile_and_load(cxx: str | None = None) -> ctypes.CDLL | None:
                                 objs.append(opath)
 
                             def _build_part(
-                                item: tuple[str, str, str],
+                                item: tuple[tuple[str, ...], str, str],
                                 _ff: tuple[str, ...] = fast_flags,
                                 _cl: tuple[str, ...] = cxx_lang,
                             ) -> bool:
-                                macro, opt, opath = item
+                                macros, opt, opath = item
+                                defs = [f"-D{m}=1" for m in macros]
                                 cmd_p = [
                                     compiler,
                                     opt,
                                     *_ff,
                                     *_cl,
-                                    f"-D{macro}=1",
+                                    *defs,
                                     "-c",
                                     "-fPIC",
                                     "-pthread",
@@ -268,7 +290,7 @@ def _compile_and_load(cxx: str | None = None) -> ctypes.CDLL | None:
                                         compiler,
                                         opt,
                                         *_cl,
-                                        f"-D{macro}=1",
+                                        *defs,
                                         "-c",
                                         "-fPIC",
                                         "-pthread",
@@ -738,3 +760,81 @@ def pack_bfd_batches(
             return _trl_pack_batches(examples, seq_length, overflow_name, batch_size)
         raise ValueError(_ERR_MESSAGES.get(rc, f"Native batched BFD pack failed with status {rc}"))
     return _build_arrow_outputs(lib, res, columns, off_is_i64, elem_bytes, col_names)
+
+
+def pack_bfd_chunks_to_arrow_files(
+    id_chunks: list[pa.Array],
+    seq_length: int,
+    strategy: Literal["bfd", "bfd_split"],
+    split_dir: str,
+    schema_ipc_bytes: bytes,
+    *,
+    num_shards: int = 16,
+    batch_size: int = 1000,
+    num_threads: int = 0,
+) -> tuple[int, list[str]] | None:
+    """Pack int32 ``input_ids`` ListArray chunks directly into Arrow IPC stream shards with zero intermediate copy.
+
+    Returns ``(total_packed_rows, filenames)`` or ``None`` if inputs are ineligible (caller falls back transparently).
+    """
+    spec = _STRATEGY_OVERFLOW.get(strategy)
+    if spec is None or seq_length < 1 or seq_length > (1 << 26) or batch_size < 1:
+        return None
+    _overflow_name, overflow_mode = spec
+    lib = _native_lib()
+    if lib is None:
+        return None
+    chunks = [c for c in id_chunks if len(c) > 0]
+    if not chunks:
+        return None
+    total_in_rows = 0
+    for c in chunks:
+        if (
+            not pa.types.is_list(c.type)
+            or not pa.types.is_int32(c.type.value_type)
+            or c.null_count > 0
+            or c.values.null_count > 0
+        ):
+            return None
+        total_in_rows += len(c)
+
+    nchunks = len(chunks)
+    off_ptrs = (ctypes.c_void_p * nchunks)()
+    val_ptrs = (ctypes.c_void_p * nchunks)()
+    row_cnts = (ctypes.c_int64 * nchunks)()
+    for i, c in enumerate(chunks):
+        off_arr = c.offsets
+        obuf = off_arr.buffers()[1]
+        vals = c.values
+        vbuf = vals.buffers()[1]
+        if obuf is None or (len(vals) > 0 and vbuf is None):
+            return None
+        off_ptrs[i] = obuf.address + off_arr.offset * 4
+        val_ptrs[i] = (vbuf.address + vals.offset * 4) if (vbuf is not None and len(vals) > 0) else 0
+        row_cnts[i] = len(c)
+
+    threads = _resolve_num_threads(num_threads)
+    n_batches = (total_in_rows + batch_size - 1) // batch_size
+    actual_shards = max(1, min(num_shards, n_batches, threads))
+    out_bins = ctypes.c_int64(0)
+    out_toks = ctypes.c_int64(0)
+    rc = lib.halo_pack_bfd_to_arrow_files(
+        off_ptrs,
+        val_ptrs,
+        row_cnts,
+        nchunks,
+        int(seq_length),
+        overflow_mode,
+        int(batch_size),
+        threads,
+        split_dir.encode("utf-8"),
+        schema_ipc_bytes,
+        len(schema_ipc_bytes),
+        actual_shards,
+        ctypes.byref(out_bins),
+        ctypes.byref(out_toks),
+    )
+    if rc != 0:
+        return None
+    filenames = [f"data-{idx:05d}-of-{actual_shards:05d}.arrow" for idx in range(actual_shards)]
+    return int(out_bins.value), filenames
