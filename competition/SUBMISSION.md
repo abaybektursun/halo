@@ -15,30 +15,30 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Adds a modular Triton and MoE optimization stack for `thinkingmachines/Inkling-2-Mini` SFT:
-(1) `halo/kernels/softcap_linear_ce.py` — zero-sync chunked Triton `SoftcapLinearCE` with compacted active-row predicated forward/backward GEMMs skipping masked `ignore_index` rows;
-(2) `halo/kernels/block_attn_residual.py` — register-resident softmax + fused backward for `BlockAttnRes` / `MessageAttnRes`;
-(3) `halo/kernels/message_gate.py` — fused dual unweighted RMSNorm + concat, cached gate weight GEMM, and fp32 tanh gate mix;
-(4) `halo/kernels/fused_glu.py`, `halo/models/attention/inkling2_relative_flex.py`, and `halo/kernels/short_conv.py` / `halo/models/families/inkling2.py` — packed `SoftcappedSwiGLUCombine`, batched + SM89-compact `FlexAttention`, and zero-sync Triton `ShortConvolution` / `DynamicShortConvolution` forward+backward with cached frozen `w_lag` and 1-pass frozen-weight backward;
-(5) `halo/kernels/grouped_mm.py`, `halo/distributed/expert_parallel/moe_layer/compute.py`, and `halo/kernels/grad_norm.py` / `halo/trainers/parallelism/grad_clipping.py` — conditional backward tensor saving (`mat_a if ctx.needs_input_grad[1] else None`) avoiding expert activation saves under frozen LoRA, SM89 Triton grouped GEMM, and single-pass multi-tensor Triton L2 grad clip;
-(6) `halo/models/families/inkling2_selective_gc.py` — Step-1-probed per-call selective activation checkpointing (`THM-G1`) skipping suffix recompute within a safe HBM headroom budget on single-rank `Inkling2Loop` runs.
+Adds a modular zero-sync Triton and MoE stack for `thinkingmachines/Inkling-2-Mini` SFT:
+(1) `halo/kernels/softcap_linear_ce.py` — `192E` Champion `op_softcap_ce` zero-sync chunked Triton `SoftcapLinearCE` with compacted active-row predicated GEMMs, `exp2` softmax, and `THM-B9` FP32 CUDA-core promotion;
+(2) `halo/kernels/block_attn_residual.py` — BAR v2 register-resident softmax, 128-bit vectorized loads, and fused single-pass backward (`THM-D3/D7` spill-free tiling);
+(3) `halo/kernels/message_gate.py` — K11-v3 fused dual RMSNorm + concat, cached frozen gate GEMM, and fp32 tanh gate mix;
+(4) `halo/models/attention/inkling2_relative_flex.py`, `halo/kernels/inkling2_sink_transpose.py`, and `halo/kernels/inkling2_l2clip_norms.py` — SM90 batched `FlexAttention` with contiguous relbias, fused sink-transpose, and K20 BHSD L2-clip norms;
+(5) `halo/kernels/inkling2_moe_fused_swiglu.py`, `inkling2_topk_router.py`, `ep_group_limited_topk.py`, `inkling2_gated_out_proj.py`, `short_conv.py`, `grouped_mm.py`, `grad_norm.py`, and `halo/models/families/peft_lora_addmm.py` — fused MoE SwiGLU/router/out-proj, PEFT LoRA `addmm` fusion, cached `w_lag` + 1-pass ShortConv bwd, conditional grouped GEMM saves, and single-pass L2 grad clip;
+(6) `halo/models/families/inkling2_selective_gc.py` — calibrated Step-1-probed selective checkpointing (`THM-G1`) skipping suffix recompute within a safe HBM headroom budget.
 
 ## Result
 
-Measured on 1x NVIDIA `H200` (`141 GiB`, image `public.ecr.aws/whitecircle/halo:hopper-1.3.0`) using the official reference benchmark `compare.py run inkling2-mini-sft-lora-1gpu` (`scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml`, `HuggingFaceH4/ultrachat_200k` `train_sft`, 25 steps, 3 interleaved repeats per side, seed 42, base `2e91de0e3aab1387d608845ecc3ec119c7924775` vs head `caaac702769a90a36fa258f8cd55419eddef3995`, 87 launches):
+Measured on 1x NVIDIA `H200` (`141 GiB`, image `public.ecr.aws/whitecircle/halo:hopper-1.3.0`) using the official reference benchmark `compare.py run inkling2-mini-sft-lora-1gpu` (`scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml`, `HuggingFaceH4/ultrachat_200k` `train_sft`, 25 steps, 3 interleaved repeats per side, seed 42, base `2e91de0e3aab1387d608845ecc3ec119c7924775` vs head `b53e4cf691ad30a6c1834cd2c50bc90967deac00`, 87 launches):
 
-- **Headline geometric mean (9 matched points, all outside noise):** **2,432.5 -> 4,344.1 tokens/s/GPU (`1.7858x`, `+78.58%`)**
+- **Headline geometric mean (9 matched points, all outside noise):** **2,451.4 -> 5,363.5 tokens/s/GPU (`2.1879x`, `+118.79%`)**
 - **Per-point throughput & peak allocated HBM (`base -> head`):**
-  - `seq 1k, batch 1`: `1,152.8 -> 1,871.0` tokens/s/GPU, `53.6 -> 64.0 GiB`
-  - `seq 1k, largest batch that fits (16)`: `2,697.6 -> 6,019.5` tokens/s/GPU, `119.2 -> 106.4 GiB`
-  - `seq 2k, batch 1`: `2,155.0 -> 3,565.2` tokens/s/GPU, `58.0 -> 78.7 GiB`
-  - `seq 2k, largest batch that fits (8)`: `2,865.2 -> 5,536.8` tokens/s/GPU, `119.2 -> 106.4 GiB`
-  - `seq 4k, batch 1`: `2,668.3 -> 5,204.7` tokens/s/GPU, `66.7 -> 107.2 GiB`
-  - `seq 4k, largest batch that fits (5)`: `2,897.0 -> 5,162.5` tokens/s/GPU, `136.6 -> 108.3 GiB`
-  - `seq 8k, batch 1`: `2,739.1 -> 4,801.2` tokens/s/GPU, `84.2 -> 112.9 GiB`
-  - `seq 8k, largest batch that fits (2)`: `2,811.3 -> 4,718.8` tokens/s/GPU, `119.2 -> 106.4 GiB`
-  - `seq 16k, batch 1` (and `largest batch that fits (1)`): `2,609.3 -> 4,070.9` tokens/s/GPU, `119.2 -> 106.3 GiB`
-  - `seq 32k, batch 1` (and `largest batch that fits (1)`): Base OOM vs head **`3,213.5` tokens/s/GPU (`103.4 GiB`)**
+  - `seq 1k, batch 1`: `1,179.3 -> 1,969.1` tokens/s/GPU (`1.670x`), `53.6 -> 62.0 GiB`
+  - `seq 1k, largest batch that fits (16)`: `2,706.3 -> 8,039.9` tokens/s/GPU (`2.971x`), `119.2 -> 117.5 GiB`
+  - `seq 2k, batch 1`: `2,211.9 -> 3,977.4` tokens/s/GPU (`1.798x`), `58.0 -> 74.7 GiB`
+  - `seq 2k, largest batch that fits (8)`: `2,872.5 -> 7,274.3` tokens/s/GPU (`2.532x`), `119.2 -> 117.5 GiB`
+  - `seq 4k, batch 1`: `2,681.6 -> 6,296.7` tokens/s/GPU (`2.348x`), `66.7 -> 99.2 GiB`
+  - `seq 4k, largest batch that fits (5)`: `2,901.4 -> 6,625.8` tokens/s/GPU (`2.284x`), `136.6 -> 119.4 GiB`
+  - `seq 8k, batch 1`: `2,748.9 -> 6,288.1` tokens/s/GPU (`2.287x`), `84.2 -> 121.6 GiB`
+  - `seq 8k, largest batch that fits (2)`: `2,816.6 -> 6,049.5` tokens/s/GPU (`2.148x`), `119.2 -> 117.5 GiB`
+  - `seq 16k, batch 1` (and `largest batch that fits (1)`): `2,617.2 -> 5,052.6` tokens/s/GPU (`1.931x`), `119.2 -> 118.7 GiB`
+  - `seq 32k, batch 1` (and `largest batch that fits (1)`): Base OOM vs head **`3,731.9` tokens/s/GPU (`111.4 GiB`)**
 - **Judging checks (`judging.py` PASS):** `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, and `loss_mean` passed on every repeat; `stepped_parameters` `240/240` matched base repeat 1 on every matched point (`competition/artifacts/inkling2-mini-sft-lora-1gpu/result.json`).
 
 ## How to reproduce
@@ -47,7 +47,7 @@ Measured on 1x NVIDIA `H200` (`141 GiB`, image `public.ecr.aws/whitecircle/halo:
 python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1
 ```
 
-Single H200 GPU run on `scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml` (~2 minutes per launch; `compare.py run` artifacts stored in `competition/artifacts/inkling2-mini-sft-lora-1gpu/`).
+Single H200 GPU run on `scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml` (~1-2 minutes per launch; `compare.py run` artifacts stored in `competition/artifacts/inkling2-mini-sft-lora-1gpu/`).
 
 ## What it builds on
 
@@ -55,7 +55,7 @@ Nothing.
 
 ## Limits
 
-`seq 32k, batch 1` fits on head (`103.4 GiB`, `3,213.5` tokens/s/GPU) while OOMing on base, so `32k` sits outside the 9-point geometric mean (`points_fit_on_head_only`). Multi-GPU `inkling2-small-sft-lora-ep4` was not measured with `compare.py`. `run.minutes` (`2`) is derived from the measured `4096x1` launch wall time inside `compare.py run` (`78.6 s` head / `97.9 s` base).
+`seq 32k, batch 1` fits on head (`111.4 GiB`, `3,731.9` tokens/s/GPU) while OOMing on base, so `32k` sits outside the 9-point geometric mean (`points_fit_on_head_only`). Multi-GPU `inkling2-small-sft-lora-ep4` was not measured with `compare.py`. `run.minutes` (`2`) is derived from the measured `4096x1` launch wall time inside `compare.py run` (`59.3 s` head / `81.0 s` base).
 
 ## Acknowledgment
 

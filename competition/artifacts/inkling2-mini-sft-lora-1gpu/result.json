@@ -10,9 +10,9 @@
  "cpus_pinned": null,
  "warm_up": "run",
  "base_commit": "2e91de0e3aab1387d608845ecc3ec119c7924775",
- "head_commit": "caaac702769a90a36fa258f8cd55419eddef3995",
+ "head_commit": "b53e4cf691ad30a6c1834cd2c50bc90967deac00",
  "head": {
-  "commit": "caaac702769a90a36fa258f8cd55419eddef3995",
+  "commit": "b53e4cf691ad30a6c1834cd2c50bc90967deac00",
   "modified": false,
   "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
  },
@@ -410,32 +410,32 @@
     {
      "batch": 1,
      "outcome": "fits",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/1024x1"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/1024x1"
     },
     {
      "batch": 2,
      "outcome": "fits",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/1024x2"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/1024x2"
     },
     {
      "batch": 4,
      "outcome": "fits",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/1024x4"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/1024x4"
     },
     {
      "batch": 8,
      "outcome": "fits",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/1024x8"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/1024x8"
     },
     {
      "batch": 16,
      "outcome": "fits",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/1024x16"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/1024x16"
     },
     {
      "batch": 32,
      "outcome": "does not fit",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/1024x32"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/1024x32"
     }
    ]
   },
@@ -447,32 +447,32 @@
     {
      "batch": 1,
      "outcome": "fits",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/2048x1"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/2048x1"
     },
     {
      "batch": 2,
      "outcome": "fits",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/2048x2"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/2048x2"
     },
     {
      "batch": 4,
      "outcome": "fits",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/2048x4"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/2048x4"
     },
     {
      "batch": 8,
      "outcome": "fits",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/2048x8"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/2048x8"
     },
     {
      "batch": 16,
      "outcome": "does not fit",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/2048x16"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/2048x16"
     },
     {
      "batch": 12,
      "outcome": "does not fit",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/2048x12"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/2048x12"
     }
    ]
   },
@@ -484,32 +484,32 @@
     {
      "batch": 1,
      "outcome": "fits",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/4096x1"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/4096x1"
     },
     {
      "batch": 2,
      "outcome": "fits",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/4096x2"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/4096x2"
     },
     {
      "batch": 4,
      "outcome": "fits",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/4096x4"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/4096x4"
     },
     {
      "batch": 8,
      "outcome": "does not fit",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/4096x8"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/4096x8"
     },
     {
      "batch": 6,
      "outcome": "does not fit",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/4096x6"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/4096x6"
     },
     {
      "batch": 5,
      "outcome": "fits",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/4096x5"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/4096x5"
     }
    ]
   },
@@ -521,22 +521,22 @@
     {
      "batch": 1,
      "outcome": "fits",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/8192x1"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/8192x1"
     },
     {
      "batch": 2,
      "outcome": "fits",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/8192x2"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/8192x2"
     },
     {
      "batch": 4,
      "outcome": "does not fit",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/8192x4"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/8192x4"
     },
     {
      "batch": 3,
      "outcome": "does not fit",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/8192x3"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/8192x3"
     }
    ]
   },
@@ -548,12 +548,12 @@
     {
      "batch": 1,
      "outcome": "fits",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/16384x1"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/16384x1"
     },
     {
      "batch": 2,
      "outcome": "does not fit",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/16384x2"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/16384x2"
     }
    ]
   },
@@ -565,7 +565,7 @@
     {
      "batch": 1,
      "outcome": "does not fit",
-     "dir": "/vol/opt_inkling_full_caaac702/out/max-batch/32768x1"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/max-batch/32768x1"
     }
    ]
   }
@@ -578,15 +578,15 @@
    "base_fits": true,
    "base_peak_allocated_gib": 53.628260135650635,
    "head_fits": true,
-   "head_peak_allocated_gib": 64.00705289840698,
-   "base_rate": 1152.8379549229064,
+   "head_peak_allocated_gib": 62.03083372116089,
+   "base_rate": 1179.2916264180026,
    "base_repeats": [
-    1155.2215141143572,
-    1152.8379549229064,
-    1152.0033149688238
+    1179.2916264180026,
+    1162.3878932584048,
+    1187.2817894009165
    ],
-   "base_time_to_first_step_s": 56.10702848434448,
-   "base_time_to_window_s": 59.71143627166748,
+   "base_time_to_first_step_s": 44.939536571502686,
+   "base_time_to_window_s": 48.379523515701294,
    "base_step1_grad_norm": 0.5118434429168701,
    "base_step1_grad_norm_range": [
     0.5118434429168701,
@@ -594,96 +594,96 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 1155.2215141143572,
-     "peak_mem_allocated_gib": 53.628260135650635,
-     "peak_mem_reserved_gib": 54.138671875,
-     "time_to_first_step_s": 55.241469621658325,
-     "time_to_window_s": 58.76838231086731,
-     "step1_loss": 1.2743607759475708,
-     "loss_mean": 0.7965713503460089,
-     "step1_grad_norm": 0.5118434429168701,
-     "grad_norm_median": 0.4375433325767517,
-     "dir": "/vol/opt_inkling_full_caaac702/out/1024x1/base-1"
-    },
-    {
-     "tokens_per_second_per_gpu": 1152.8379549229064,
-     "peak_mem_allocated_gib": 53.628260135650635,
-     "peak_mem_reserved_gib": 54.158203125,
-     "time_to_first_step_s": 56.10702848434448,
-     "time_to_window_s": 59.71143627166748,
-     "step1_loss": 1.2743607759475708,
-     "loss_mean": 0.7965713503460089,
-     "step1_grad_norm": 0.5118434429168701,
-     "grad_norm_median": 0.4375433325767517,
-     "dir": "/vol/opt_inkling_full_caaac702/out/1024x1/base-2"
-    },
-    {
-     "tokens_per_second_per_gpu": 1152.0033149688238,
+     "tokens_per_second_per_gpu": 1179.2916264180026,
      "peak_mem_allocated_gib": 53.628260135650635,
      "peak_mem_reserved_gib": 54.431640625,
-     "time_to_first_step_s": 56.384674072265625,
-     "time_to_window_s": 59.937132835388184,
+     "time_to_first_step_s": 44.706953287124634,
+     "time_to_window_s": 48.13675856590271,
      "step1_loss": 1.2743607759475708,
      "loss_mean": 0.7965713503460089,
      "step1_grad_norm": 0.5118434429168701,
      "grad_norm_median": 0.4375433325767517,
-     "dir": "/vol/opt_inkling_full_caaac702/out/1024x1/base-3"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/1024x1/base-1"
+    },
+    {
+     "tokens_per_second_per_gpu": 1162.3878932584048,
+     "peak_mem_allocated_gib": 53.628260135650635,
+     "peak_mem_reserved_gib": 54.294921875,
+     "time_to_first_step_s": 45.35952830314636,
+     "time_to_window_s": 48.92226004600525,
+     "step1_loss": 1.2743607759475708,
+     "loss_mean": 0.7965713503460089,
+     "step1_grad_norm": 0.5118434429168701,
+     "grad_norm_median": 0.4375433325767517,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/1024x1/base-2"
+    },
+    {
+     "tokens_per_second_per_gpu": 1187.2817894009165,
+     "peak_mem_allocated_gib": 53.628260135650635,
+     "peak_mem_reserved_gib": 54.314453125,
+     "time_to_first_step_s": 44.939536571502686,
+     "time_to_window_s": 48.379523515701294,
+     "step1_loss": 1.2743607759475708,
+     "loss_mean": 0.7965713503460089,
+     "step1_grad_norm": 0.5118434429168701,
+     "grad_norm_median": 0.4375433325767517,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/1024x1/base-3"
     }
    ],
-   "head_rate": 1870.9937253784867,
+   "head_rate": 1969.0506955689655,
    "head_repeats": [
-    1870.9937253784867,
-    1877.5552470328694,
-    1807.775561664569
+    2008.9166633232344,
+    1966.8415960600084,
+    1969.0506955689655
    ],
-   "head_time_to_first_step_s": 54.692060708999634,
-   "head_time_to_window_s": 57.325881481170654,
-   "head_step1_grad_norm": 0.5346822738647461,
+   "head_time_to_first_step_s": 44.250805139541626,
+   "head_time_to_window_s": 46.36536908149719,
+   "head_step1_grad_norm": 0.6748765110969543,
    "head_step1_grad_norm_range": [
-    0.5346822738647461,
-    0.5346822738647461
+    0.6748765110969543,
+    0.6748765110969543
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 1870.9937253784867,
-     "peak_mem_allocated_gib": 64.00705289840698,
-     "peak_mem_reserved_gib": 64.115234375,
-     "time_to_first_step_s": 54.692060708999634,
-     "time_to_window_s": 57.325881481170654,
-     "step1_loss": 1.2757151126861572,
-     "loss_mean": 0.7962946482002735,
-     "step1_grad_norm": 0.5346822738647461,
-     "grad_norm_median": 0.4277356415987015,
-     "dir": "/vol/opt_inkling_full_caaac702/out/1024x1/head-1"
+     "tokens_per_second_per_gpu": 2008.9166633232344,
+     "peak_mem_allocated_gib": 62.03083372116089,
+     "peak_mem_reserved_gib": 62.099609375,
+     "time_to_first_step_s": 44.431665658950806,
+     "time_to_window_s": 46.5008819103241,
+     "step1_loss": 1.284881830215454,
+     "loss_mean": 0.796705840776364,
+     "step1_grad_norm": 0.6748765110969543,
+     "grad_norm_median": 0.42580999433994293,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/1024x1/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 1877.5552470328694,
-     "peak_mem_allocated_gib": 64.00705289840698,
-     "peak_mem_reserved_gib": 64.115234375,
-     "time_to_first_step_s": 54.91550898551941,
-     "time_to_window_s": 57.357335329055786,
-     "step1_loss": 1.2757151126861572,
-     "loss_mean": 0.7962946482002735,
-     "step1_grad_norm": 0.5346822738647461,
-     "grad_norm_median": 0.4277356415987015,
-     "dir": "/vol/opt_inkling_full_caaac702/out/1024x1/head-2"
+     "tokens_per_second_per_gpu": 1966.8415960600084,
+     "peak_mem_allocated_gib": 62.03083372116089,
+     "peak_mem_reserved_gib": 62.119140625,
+     "time_to_first_step_s": 44.250805139541626,
+     "time_to_window_s": 46.36536908149719,
+     "step1_loss": 1.284881830215454,
+     "loss_mean": 0.796705840776364,
+     "step1_grad_norm": 0.6748765110969543,
+     "grad_norm_median": 0.42580999433994293,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/1024x1/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 1807.775561664569,
-     "peak_mem_allocated_gib": 64.00705289840698,
-     "peak_mem_reserved_gib": 64.115234375,
-     "time_to_first_step_s": 54.67955946922302,
-     "time_to_window_s": 57.31464338302612,
-     "step1_loss": 1.2757151126861572,
-     "loss_mean": 0.7962946482002735,
-     "step1_grad_norm": 0.5346822738647461,
-     "grad_norm_median": 0.4277356415987015,
-     "dir": "/vol/opt_inkling_full_caaac702/out/1024x1/head-3"
+     "tokens_per_second_per_gpu": 1969.0506955689655,
+     "peak_mem_allocated_gib": 62.03083372116089,
+     "peak_mem_reserved_gib": 62.119140625,
+     "time_to_first_step_s": 44.06148600578308,
+     "time_to_window_s": 46.1675591468811,
+     "step1_loss": 1.284881830215454,
+     "loss_mean": 0.796705840776364,
+     "step1_grad_norm": 0.6748765110969543,
+     "grad_norm_median": 0.42580999433994293,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/1024x1/head-3"
     }
    ],
-   "noise_margin": 0.011149058730142805,
+   "noise_margin": 0.04221838870869422,
    "within_noise": false,
-   "speedup": 1.622945980732917,
+   "speedup": 1.6696893723817818,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -703,9 +703,9 @@
     },
     "step1_loss": {
      "head": [
-      1.2757151126861572,
-      1.2757151126861572,
-      1.2757151126861572
+      1.284881830215454,
+      1.284881830215454,
+      1.284881830215454
      ],
      "band": [
       1.261617168188095,
@@ -721,7 +721,7 @@
     "loss_mean": {
      "pass": true,
      "base_mean": 0.7965713503460089,
-     "head_mean": 0.7962946482002735,
+     "head_mean": 0.796705840776364,
      "allowed": 0.003982856751730044,
      "outside": []
     }
@@ -744,15 +744,15 @@
    "base_fits": true,
    "base_peak_allocated_gib": 119.1647400856018,
    "head_fits": true,
-   "head_peak_allocated_gib": 106.40077304840088,
-   "base_rate": 2697.6125331595244,
+   "head_peak_allocated_gib": 117.53038167953491,
+   "base_rate": 2706.311171735773,
    "base_repeats": [
-    2701.7053169468613,
-    2697.6125331595244,
-    2697.313838355868
+    2706.0525170195842,
+    2706.311171735773,
+    2708.4753030557413
    ],
-   "base_time_to_first_step_s": 62.801562547683716,
-   "base_time_to_window_s": 87.10284042358398,
+   "base_time_to_first_step_s": 50.00424647331238,
+   "base_time_to_window_s": 74.26727223396301,
    "base_step1_grad_norm": 0.26555147767066956,
    "base_step1_grad_norm_range": [
     0.26555147767066956,
@@ -760,96 +760,96 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 2701.7053169468613,
+     "tokens_per_second_per_gpu": 2706.0525170195842,
      "peak_mem_allocated_gib": 119.1647400856018,
      "peak_mem_reserved_gib": 125.955078125,
-     "time_to_first_step_s": 63.34793710708618,
-     "time_to_window_s": 87.60909485816956,
+     "time_to_first_step_s": 49.65333008766174,
+     "time_to_window_s": 73.88312578201294,
      "step1_loss": 0.9254578351974487,
      "loss_mean": 0.9198771665493647,
      "step1_grad_norm": 0.26555147767066956,
      "grad_norm_median": 0.14660637825727463,
-     "dir": "/vol/opt_inkling_full_caaac702/out/1024x16/base-1"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/1024x16/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 2697.6125331595244,
+     "tokens_per_second_per_gpu": 2706.311171735773,
      "peak_mem_allocated_gib": 119.1647400856018,
-     "peak_mem_reserved_gib": 125.994140625,
-     "time_to_first_step_s": 62.801562547683716,
-     "time_to_window_s": 87.10284042358398,
+     "peak_mem_reserved_gib": 125.974609375,
+     "time_to_first_step_s": 50.00424647331238,
+     "time_to_window_s": 74.26727223396301,
      "step1_loss": 0.9254578351974487,
      "loss_mean": 0.9198771665493647,
      "step1_grad_norm": 0.26555147767066956,
      "grad_norm_median": 0.14660637825727463,
-     "dir": "/vol/opt_inkling_full_caaac702/out/1024x16/base-2"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/1024x16/base-2"
     },
     {
-     "tokens_per_second_per_gpu": 2697.313838355868,
+     "tokens_per_second_per_gpu": 2708.4753030557413,
      "peak_mem_allocated_gib": 119.1647400856018,
-     "peak_mem_reserved_gib": 125.994140625,
-     "time_to_first_step_s": 62.21582508087158,
-     "time_to_window_s": 86.52575874328613,
+     "peak_mem_reserved_gib": 126.150390625,
+     "time_to_first_step_s": 50.22843551635742,
+     "time_to_window_s": 74.43212628364563,
      "step1_loss": 0.9254578351974487,
      "loss_mean": 0.9198771665493647,
      "step1_grad_norm": 0.26555147767066956,
      "grad_norm_median": 0.14660637825727463,
-     "dir": "/vol/opt_inkling_full_caaac702/out/1024x16/base-3"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/1024x16/base-3"
     }
    ],
-   "head_rate": 6019.489256829769,
+   "head_rate": 8039.8797264584955,
    "head_repeats": [
-    6008.714353599435,
-    6019.489256829769,
-    6020.366540378872
+    8038.488131827357,
+    8040.110996271543,
+    8039.8797264584955
    ],
-   "head_time_to_first_step_s": 57.49806237220764,
-   "head_time_to_window_s": 68.55538201332092,
-   "head_step1_grad_norm": 0.2722262144088745,
+   "head_time_to_first_step_s": 45.76497459411621,
+   "head_time_to_window_s": 53.96487236022949,
+   "head_step1_grad_norm": 0.2665660083293915,
    "head_step1_grad_norm_range": [
-    0.2722262144088745,
-    0.2722262144088745
+    0.2665660083293915,
+    0.2665660083293915
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 6008.714353599435,
-     "peak_mem_allocated_gib": 106.40077209472656,
-     "peak_mem_reserved_gib": 107.236328125,
-     "time_to_first_step_s": 76.34401059150696,
-     "time_to_window_s": 87.45734024047852,
-     "step1_loss": 0.9240444302558899,
-     "loss_mean": 0.9199234321713448,
-     "step1_grad_norm": 0.2722262144088745,
-     "grad_norm_median": 0.14641159027814865,
-     "dir": "/vol/opt_inkling_full_caaac702/out/1024x16/head-1"
+     "tokens_per_second_per_gpu": 8038.488131827357,
+     "peak_mem_allocated_gib": 117.5303807258606,
+     "peak_mem_reserved_gib": 117.994140625,
+     "time_to_first_step_s": 49.27393388748169,
+     "time_to_window_s": 57.46998715400696,
+     "step1_loss": 0.9266273975372314,
+     "loss_mean": 0.920129823187987,
+     "step1_grad_norm": 0.2665660083293915,
+     "grad_norm_median": 0.1451362743973732,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/1024x16/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 6019.489256829769,
-     "peak_mem_allocated_gib": 106.40077304840088,
-     "peak_mem_reserved_gib": 107.021484375,
-     "time_to_first_step_s": 57.49806237220764,
-     "time_to_window_s": 68.55538201332092,
-     "step1_loss": 0.9240444302558899,
-     "loss_mean": 0.9199234321713448,
-     "step1_grad_norm": 0.2722262144088745,
-     "grad_norm_median": 0.14641159027814865,
-     "dir": "/vol/opt_inkling_full_caaac702/out/1024x16/head-2"
+     "tokens_per_second_per_gpu": 8040.110996271543,
+     "peak_mem_allocated_gib": 117.53038167953491,
+     "peak_mem_reserved_gib": 117.994140625,
+     "time_to_first_step_s": 45.667094469070435,
+     "time_to_window_s": 53.868462800979614,
+     "step1_loss": 0.9266273975372314,
+     "loss_mean": 0.920129823187987,
+     "step1_grad_norm": 0.2665660083293915,
+     "grad_norm_median": 0.1451362743973732,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/1024x16/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 6020.366540378872,
-     "peak_mem_allocated_gib": 106.40077304840088,
-     "peak_mem_reserved_gib": 107.197265625,
-     "time_to_first_step_s": 57.02467107772827,
-     "time_to_window_s": 68.15773129463196,
-     "step1_loss": 0.9240444302558899,
-     "loss_mean": 0.9199234321713448,
-     "step1_grad_norm": 0.2722262144088745,
-     "grad_norm_median": 0.14641159027814865,
-     "dir": "/vol/opt_inkling_full_caaac702/out/1024x16/head-3"
+     "tokens_per_second_per_gpu": 8039.8797264584955,
+     "peak_mem_allocated_gib": 117.53038167953491,
+     "peak_mem_reserved_gib": 118.033203125,
+     "time_to_first_step_s": 45.76497459411621,
+     "time_to_window_s": 53.96487236022949,
+     "step1_loss": 0.9266273975372314,
+     "loss_mean": 0.920129823187987,
+     "step1_grad_norm": 0.2665660083293915,
+     "grad_norm_median": 0.1451362743973732,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/1024x16/head-3"
     }
    ],
    "noise_margin": 0.01,
    "within_noise": false,
-   "speedup": 2.231413586212681,
+   "speedup": 2.9707890986171708,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -869,9 +869,9 @@
     },
     "step1_loss": {
      "head": [
-      0.9240444302558899,
-      0.9240444302558899,
-      0.9240444302558899
+      0.9266273975372314,
+      0.9266273975372314,
+      0.9266273975372314
      ],
      "band": [
       0.9162032568454742,
@@ -887,7 +887,7 @@
     "loss_mean": {
      "pass": true,
      "base_mean": 0.9198771665493647,
-     "head_mean": 0.9199234321713448,
+     "head_mean": 0.920129823187987,
      "allowed": 0.004599385832746824,
      "outside": []
     }
@@ -910,15 +910,15 @@
    "base_fits": true,
    "base_peak_allocated_gib": 57.99736261367798,
    "head_fits": true,
-   "head_peak_allocated_gib": 78.67395448684692,
-   "base_rate": 2154.9570694570284,
+   "head_peak_allocated_gib": 74.68702936172485,
+   "base_rate": 2211.917711353509,
    "base_repeats": [
-    2136.888615713445,
-    2154.9570694570284,
-    2197.0341746919125
+    2211.917711353509,
+    2187.2260827734644,
+    2230.361526206911
    ],
-   "base_time_to_first_step_s": 55.86360454559326,
-   "base_time_to_window_s": 59.61662578582764,
+   "base_time_to_first_step_s": 45.18038749694824,
+   "base_time_to_window_s": 48.855347871780396,
    "base_step1_grad_norm": 0.4198315441608429,
    "base_step1_grad_norm_range": [
     0.4198315441608429,
@@ -926,96 +926,96 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 2136.888615713445,
+     "tokens_per_second_per_gpu": 2211.917711353509,
      "peak_mem_allocated_gib": 57.99736261367798,
-     "peak_mem_reserved_gib": 58.908203125,
-     "time_to_first_step_s": 56.835705518722534,
-     "time_to_window_s": 60.68344283103943,
+     "peak_mem_reserved_gib": 58.927734375,
+     "time_to_first_step_s": 44.95807933807373,
+     "time_to_window_s": 48.65334486961365,
      "step1_loss": 1.3997795581817627,
      "loss_mean": 0.8743166886270046,
      "step1_grad_norm": 0.4198315441608429,
      "grad_norm_median": 0.3009849488735199,
-     "dir": "/vol/opt_inkling_full_caaac702/out/2048x1/base-1"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/2048x1/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 2154.9570694570284,
+     "tokens_per_second_per_gpu": 2187.2260827734644,
      "peak_mem_allocated_gib": 57.99736261367798,
      "peak_mem_reserved_gib": 58.908203125,
-     "time_to_first_step_s": 55.24247717857361,
-     "time_to_window_s": 59.04197120666504,
+     "time_to_first_step_s": 45.22143363952637,
+     "time_to_window_s": 48.97391963005066,
      "step1_loss": 1.3997795581817627,
      "loss_mean": 0.8743166886270046,
      "step1_grad_norm": 0.4198315441608429,
      "grad_norm_median": 0.3009849488735199,
-     "dir": "/vol/opt_inkling_full_caaac702/out/2048x1/base-2"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/2048x1/base-2"
     },
     {
-     "tokens_per_second_per_gpu": 2197.0341746919125,
+     "tokens_per_second_per_gpu": 2230.361526206911,
      "peak_mem_allocated_gib": 57.99736261367798,
-     "peak_mem_reserved_gib": 58.908203125,
-     "time_to_first_step_s": 55.86360454559326,
-     "time_to_window_s": 59.61662578582764,
+     "peak_mem_reserved_gib": 58.947265625,
+     "time_to_first_step_s": 45.18038749694824,
+     "time_to_window_s": 48.855347871780396,
      "step1_loss": 1.3997795581817627,
      "loss_mean": 0.8743166886270046,
      "step1_grad_norm": 0.4198315441608429,
      "grad_norm_median": 0.3009849488735199,
-     "dir": "/vol/opt_inkling_full_caaac702/out/2048x1/base-3"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/2048x1/base-3"
     }
    ],
-   "head_rate": 3565.2477788195906,
+   "head_rate": 3977.4034118239365,
    "head_repeats": [
-    3529.1984251881236,
-    3614.980161230404,
-    3565.2477788195906
+    4146.7734704855675,
+    3939.9733316109546,
+    3977.4034118239365
    ],
-   "head_time_to_first_step_s": 54.56275653839111,
-   "head_time_to_window_s": 57.431336641311646,
-   "head_step1_grad_norm": 0.42871394753456116,
+   "head_time_to_first_step_s": 44.45069336891174,
+   "head_time_to_window_s": 46.571147203445435,
+   "head_step1_grad_norm": 0.42269620299339294,
    "head_step1_grad_norm_range": [
-    0.42871394753456116,
-    0.42871394753456116
+    0.42269620299339294,
+    0.42269620299339294
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 3529.1984251881236,
-     "peak_mem_allocated_gib": 78.67395448684692,
-     "peak_mem_reserved_gib": 78.923828125,
-     "time_to_first_step_s": 57.72029209136963,
-     "time_to_window_s": 60.50248336791992,
-     "step1_loss": 1.398887038230896,
-     "loss_mean": 0.8759124415616194,
-     "step1_grad_norm": 0.42871394753456116,
-     "grad_norm_median": 0.31217263638973236,
-     "dir": "/vol/opt_inkling_full_caaac702/out/2048x1/head-1"
+     "tokens_per_second_per_gpu": 4146.7734704855675,
+     "peak_mem_allocated_gib": 74.68702840805054,
+     "peak_mem_reserved_gib": 74.765625,
+     "time_to_first_step_s": 47.16497731208801,
+     "time_to_window_s": 49.304789781570435,
+     "step1_loss": 1.4014177322387695,
+     "loss_mean": 0.8740257670482,
+     "step1_grad_norm": 0.42269620299339294,
+     "grad_norm_median": 0.2836226522922516,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/2048x1/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 3614.980161230404,
-     "peak_mem_allocated_gib": 78.67395448684692,
-     "peak_mem_reserved_gib": 78.923828125,
-     "time_to_first_step_s": 54.498411655426025,
-     "time_to_window_s": 57.35782504081726,
-     "step1_loss": 1.398887038230896,
-     "loss_mean": 0.8759124415616194,
-     "step1_grad_norm": 0.42871394753456116,
-     "grad_norm_median": 0.31217263638973236,
-     "dir": "/vol/opt_inkling_full_caaac702/out/2048x1/head-2"
+     "tokens_per_second_per_gpu": 3939.9733316109546,
+     "peak_mem_allocated_gib": 74.68702936172485,
+     "peak_mem_reserved_gib": 74.765625,
+     "time_to_first_step_s": 44.24820065498352,
+     "time_to_window_s": 46.3825626373291,
+     "step1_loss": 1.4014177322387695,
+     "loss_mean": 0.8740257670482,
+     "step1_grad_norm": 0.42269620299339294,
+     "grad_norm_median": 0.2836226522922516,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/2048x1/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 3565.2477788195906,
-     "peak_mem_allocated_gib": 78.67395448684692,
-     "peak_mem_reserved_gib": 78.923828125,
-     "time_to_first_step_s": 54.56275653839111,
-     "time_to_window_s": 57.431336641311646,
-     "step1_loss": 1.398887038230896,
-     "loss_mean": 0.8759124415616194,
-     "step1_grad_norm": 0.42871394753456116,
-     "grad_norm_median": 0.31217263638973236,
-     "dir": "/vol/opt_inkling_full_caaac702/out/2048x1/head-3"
+     "tokens_per_second_per_gpu": 3977.4034118239365,
+     "peak_mem_allocated_gib": 74.68702936172485,
+     "peak_mem_reserved_gib": 74.765625,
+     "time_to_first_step_s": 44.45069336891174,
+     "time_to_window_s": 46.571147203445435,
+     "step1_loss": 1.4014177322387695,
+     "loss_mean": 0.8740257670482,
+     "step1_grad_norm": 0.42269620299339294,
+     "grad_norm_median": 0.2836226522922516,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/2048x1/head-3"
     }
    ],
-   "noise_margin": 0.048121051530775664,
+   "noise_margin": 0.04114735677796462,
    "within_noise": false,
-   "speedup": 1.6544402806678207,
+   "speedup": 1.798169701977791,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -1035,9 +1035,9 @@
     },
     "step1_loss": {
      "head": [
-      1.398887038230896,
-      1.398887038230896,
-      1.398887038230896
+      1.4014177322387695,
+      1.4014177322387695,
+      1.4014177322387695
      ],
      "band": [
       1.3857817625999451,
@@ -1053,7 +1053,7 @@
     "loss_mean": {
      "pass": true,
      "base_mean": 0.8743166886270046,
-     "head_mean": 0.8759124415616194,
+     "head_mean": 0.8740257670482,
      "allowed": 0.0043715834431350235,
      "outside": []
     }
@@ -1076,15 +1076,15 @@
    "base_fits": true,
    "base_peak_allocated_gib": 119.16471719741821,
    "head_fits": true,
-   "head_peak_allocated_gib": 106.40098667144775,
-   "base_rate": 2865.221609466224,
+   "head_peak_allocated_gib": 117.53058004379272,
+   "base_rate": 2872.4993836146427,
    "base_repeats": [
-    2865.153763210329,
-    2865.221609466224,
-    2867.1092209857356
+    2872.074345466631,
+    2874.0206711621254,
+    2872.4993836146427
    ],
-   "base_time_to_first_step_s": 61.76590156555176,
-   "base_time_to_window_s": 84.6381356716156,
+   "base_time_to_first_step_s": 47.85793876647949,
+   "base_time_to_window_s": 70.67592763900757,
    "base_step1_grad_norm": 0.23032483458518982,
    "base_step1_grad_norm_range": [
     0.23032483458518982,
@@ -1092,96 +1092,96 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 2865.153763210329,
+     "tokens_per_second_per_gpu": 2872.074345466631,
      "peak_mem_allocated_gib": 119.16471719741821,
-     "peak_mem_reserved_gib": 126.169921875,
-     "time_to_first_step_s": 61.25591039657593,
-     "time_to_window_s": 84.14235663414001,
+     "peak_mem_reserved_gib": 126.052734375,
+     "time_to_first_step_s": 47.85793876647949,
+     "time_to_window_s": 70.67592763900757,
      "step1_loss": 0.9852314591407776,
      "loss_mean": 0.9090267221132914,
      "step1_grad_norm": 0.23032483458518982,
      "grad_norm_median": 0.13423805683851242,
-     "dir": "/vol/opt_inkling_full_caaac702/out/2048x8/base-1"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/2048x8/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 2865.221609466224,
+     "tokens_per_second_per_gpu": 2874.0206711621254,
      "peak_mem_allocated_gib": 119.16471719741821,
-     "peak_mem_reserved_gib": 126.05078125,
-     "time_to_first_step_s": 61.91177415847778,
-     "time_to_window_s": 84.80423784255981,
+     "peak_mem_reserved_gib": 126.16796875,
+     "time_to_first_step_s": 48.81647872924805,
+     "time_to_window_s": 71.63545370101929,
      "step1_loss": 0.9852314591407776,
      "loss_mean": 0.9090267221132914,
      "step1_grad_norm": 0.23032483458518982,
      "grad_norm_median": 0.13423805683851242,
-     "dir": "/vol/opt_inkling_full_caaac702/out/2048x8/base-2"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/2048x8/base-2"
     },
     {
-     "tokens_per_second_per_gpu": 2867.1092209857356,
+     "tokens_per_second_per_gpu": 2872.4993836146427,
      "peak_mem_allocated_gib": 119.16471719741821,
-     "peak_mem_reserved_gib": 126.013671875,
-     "time_to_first_step_s": 61.76590156555176,
-     "time_to_window_s": 84.6381356716156,
+     "peak_mem_reserved_gib": 126.01171875,
+     "time_to_first_step_s": 47.846760988235474,
+     "time_to_window_s": 70.65132117271423,
      "step1_loss": 0.9852314591407776,
      "loss_mean": 0.9090267221132914,
      "step1_grad_norm": 0.23032483458518982,
      "grad_norm_median": 0.13423805683851242,
-     "dir": "/vol/opt_inkling_full_caaac702/out/2048x8/base-3"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/2048x8/base-3"
     }
    ],
-   "head_rate": 5536.78731508879,
+   "head_rate": 7274.2967753934745,
    "head_repeats": [
-    5546.120310432938,
-    5536.78731508879,
-    5535.735146080388
+    7272.735597891797,
+    7274.2967753934745,
+    7279.524025330754
    ],
-   "head_time_to_first_step_s": 57.47247552871704,
-   "head_time_to_window_s": 69.61386275291443,
-   "head_step1_grad_norm": 0.2351846545934677,
+   "head_time_to_first_step_s": 44.32320785522461,
+   "head_time_to_window_s": 53.37510275840759,
+   "head_step1_grad_norm": 0.23637360334396362,
    "head_step1_grad_norm_range": [
-    0.2351846545934677,
-    0.2351846545934677
+    0.23637360334396362,
+    0.23637360334396362
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 5546.120310432938,
-     "peak_mem_allocated_gib": 106.40098571777344,
-     "peak_mem_reserved_gib": 107.216796875,
-     "time_to_first_step_s": 68.48951411247253,
-     "time_to_window_s": 80.49739384651184,
-     "step1_loss": 0.9834733605384827,
-     "loss_mean": 0.9091281294822693,
-     "step1_grad_norm": 0.2351846545934677,
-     "grad_norm_median": 0.1369951143860817,
-     "dir": "/vol/opt_inkling_full_caaac702/out/2048x8/head-1"
+     "tokens_per_second_per_gpu": 7272.735597891797,
+     "peak_mem_allocated_gib": 117.53057909011841,
+     "peak_mem_reserved_gib": 118.033203125,
+     "time_to_first_step_s": 47.540387868881226,
+     "time_to_window_s": 56.5916383266449,
+     "step1_loss": 0.9857839345932007,
+     "loss_mean": 0.9091147283713022,
+     "step1_grad_norm": 0.23637360334396362,
+     "grad_norm_median": 0.13696787506341934,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/2048x8/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 5536.78731508879,
-     "peak_mem_allocated_gib": 106.40098667144775,
-     "peak_mem_reserved_gib": 107.216796875,
-     "time_to_first_step_s": 57.47247552871704,
-     "time_to_window_s": 69.61386275291443,
-     "step1_loss": 0.9834733605384827,
-     "loss_mean": 0.9091281294822693,
-     "step1_grad_norm": 0.2351846545934677,
-     "grad_norm_median": 0.1369951143860817,
-     "dir": "/vol/opt_inkling_full_caaac702/out/2048x8/head-2"
+     "tokens_per_second_per_gpu": 7274.2967753934745,
+     "peak_mem_allocated_gib": 117.53058004379272,
+     "peak_mem_reserved_gib": 118.033203125,
+     "time_to_first_step_s": 44.32320785522461,
+     "time_to_window_s": 53.37510275840759,
+     "step1_loss": 0.9857839345932007,
+     "loss_mean": 0.9091147283713022,
+     "step1_grad_norm": 0.23637360334396362,
+     "grad_norm_median": 0.13696787506341934,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/2048x8/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 5535.735146080388,
-     "peak_mem_allocated_gib": 106.40098667144775,
-     "peak_mem_reserved_gib": 107.216796875,
-     "time_to_first_step_s": 57.31806445121765,
-     "time_to_window_s": 69.37318730354309,
-     "step1_loss": 0.9834733605384827,
-     "loss_mean": 0.9091281294822693,
-     "step1_grad_norm": 0.2351846545934677,
-     "grad_norm_median": 0.1369951143860817,
-     "dir": "/vol/opt_inkling_full_caaac702/out/2048x8/head-3"
+     "tokens_per_second_per_gpu": 7279.524025330754,
+     "peak_mem_allocated_gib": 117.53058004379272,
+     "peak_mem_reserved_gib": 117.974609375,
+     "time_to_first_step_s": 44.01262044906616,
+     "time_to_window_s": 53.05915379524231,
+     "step1_loss": 0.9857839345932007,
+     "loss_mean": 0.9091147283713022,
+     "step1_grad_norm": 0.23637360334396362,
+     "grad_norm_median": 0.13696787506341934,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/2048x8/head-3"
     }
    ],
    "noise_margin": 0.01,
    "within_noise": false,
-   "speedup": 1.9324115442924727,
+   "speedup": 2.5323928063788754,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -1201,9 +1201,9 @@
     },
     "step1_loss": {
      "head": [
-      0.9834733605384827,
-      0.9834733605384827,
-      0.9834733605384827
+      0.9857839345932007,
+      0.9857839345932007,
+      0.9857839345932007
      ],
      "band": [
       0.9753791445493698,
@@ -1219,7 +1219,7 @@
     "loss_mean": {
      "pass": true,
      "base_mean": 0.9090267221132914,
-     "head_mean": 0.9091281294822693,
+     "head_mean": 0.9091147283713022,
      "allowed": 0.0045451336105664574,
      "outside": []
     }
@@ -1242,15 +1242,15 @@
    "base_fits": true,
    "base_peak_allocated_gib": 66.73558282852173,
    "head_fits": true,
-   "head_peak_allocated_gib": 107.24498462677002,
-   "base_rate": 2668.2937239955872,
+   "head_peak_allocated_gib": 99.2366075515747,
+   "base_rate": 2681.6017658215205,
    "base_repeats": [
-    2663.0925110493504,
-    2668.2937239955872,
-    2669.6620002301515
+    2692.303517374032,
+    2681.6017658215205,
+    2680.0721476338895
    ],
-   "base_time_to_first_step_s": 57.0949432849884,
-   "base_time_to_window_s": 63.24382019042969,
+   "base_time_to_first_step_s": 44.321136713027954,
+   "base_time_to_window_s": 50.433984994888306,
    "base_step1_grad_norm": 0.26315775513648987,
    "base_step1_grad_norm_range": [
     0.26315775513648987,
@@ -1258,96 +1258,96 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 2663.0925110493504,
+     "tokens_per_second_per_gpu": 2692.303517374032,
      "peak_mem_allocated_gib": 66.73558282852173,
-     "peak_mem_reserved_gib": 68.5,
-     "time_to_first_step_s": 57.153236389160156,
-     "time_to_window_s": 63.31450581550598,
+     "peak_mem_reserved_gib": 68.51953125,
+     "time_to_first_step_s": 44.515403509140015,
+     "time_to_window_s": 50.60821604728699,
      "step1_loss": 1.2130169868469238,
      "loss_mean": 0.8453278218706449,
      "step1_grad_norm": 0.26315775513648987,
      "grad_norm_median": 0.213677279651165,
-     "dir": "/vol/opt_inkling_full_caaac702/out/4096x1/base-1"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/4096x1/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 2668.2937239955872,
+     "tokens_per_second_per_gpu": 2681.6017658215205,
      "peak_mem_allocated_gib": 66.73558282852173,
-     "peak_mem_reserved_gib": 68.5,
-     "time_to_first_step_s": 57.0949432849884,
-     "time_to_window_s": 63.24382019042969,
+     "peak_mem_reserved_gib": 68.48046875,
+     "time_to_first_step_s": 44.321136713027954,
+     "time_to_window_s": 50.433984994888306,
      "step1_loss": 1.2130169868469238,
      "loss_mean": 0.8453278218706449,
      "step1_grad_norm": 0.26315775513648987,
      "grad_norm_median": 0.213677279651165,
-     "dir": "/vol/opt_inkling_full_caaac702/out/4096x1/base-2"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/4096x1/base-2"
     },
     {
-     "tokens_per_second_per_gpu": 2669.6620002301515,
+     "tokens_per_second_per_gpu": 2680.0721476338895,
      "peak_mem_allocated_gib": 66.73558282852173,
-     "peak_mem_reserved_gib": 68.5,
-     "time_to_first_step_s": 57.09054923057556,
-     "time_to_window_s": 63.22942781448364,
+     "peak_mem_reserved_gib": 68.51953125,
+     "time_to_first_step_s": 43.97848105430603,
+     "time_to_window_s": 50.095966815948486,
      "step1_loss": 1.2130169868469238,
      "loss_mean": 0.8453278218706449,
      "step1_grad_norm": 0.26315775513648987,
      "grad_norm_median": 0.213677279651165,
-     "dir": "/vol/opt_inkling_full_caaac702/out/4096x1/base-3"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/4096x1/base-3"
     }
    ],
-   "head_rate": 5204.682182919247,
+   "head_rate": 6296.68786326082,
    "head_repeats": [
-    5236.633661258443,
-    5193.34089207014,
-    5204.682182919247
+    6331.690657245204,
+    6224.676539168346,
+    6296.68786326082
    ],
-   "head_time_to_first_step_s": 55.74811935424805,
-   "head_time_to_window_s": 59.72284507751465,
-   "head_step1_grad_norm": 0.2627127468585968,
+   "head_time_to_first_step_s": 43.2099347114563,
+   "head_time_to_window_s": 45.98362493515015,
+   "head_step1_grad_norm": 0.2718765437602997,
    "head_step1_grad_norm_range": [
-    0.2627127468585968,
-    0.2627127468585968
+    0.2718765437602997,
+    0.2718765437602997
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 5236.633661258443,
-     "peak_mem_allocated_gib": 107.24498462677002,
-     "peak_mem_reserved_gib": 107.6640625,
-     "time_to_first_step_s": 55.74811935424805,
-     "time_to_window_s": 59.72284507751465,
-     "step1_loss": 1.211539387702942,
-     "loss_mean": 0.8445428609848022,
-     "step1_grad_norm": 0.2627127468585968,
-     "grad_norm_median": 0.21002282202243805,
-     "dir": "/vol/opt_inkling_full_caaac702/out/4096x1/head-1"
+     "tokens_per_second_per_gpu": 6331.690657245204,
+     "peak_mem_allocated_gib": 99.2366075515747,
+     "peak_mem_reserved_gib": 99.38671875,
+     "time_to_first_step_s": 43.2099347114563,
+     "time_to_window_s": 45.94313669204712,
+     "step1_loss": 1.2150059938430786,
+     "loss_mean": 0.8449597557385763,
+     "step1_grad_norm": 0.2718765437602997,
+     "grad_norm_median": 0.2143392264842987,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/4096x1/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 5193.34089207014,
-     "peak_mem_allocated_gib": 107.24498462677002,
-     "peak_mem_reserved_gib": 107.6640625,
-     "time_to_first_step_s": 55.910635471343994,
-     "time_to_window_s": 59.876176595687866,
-     "step1_loss": 1.211539387702942,
-     "loss_mean": 0.8445428609848022,
-     "step1_grad_norm": 0.2627127468585968,
-     "grad_norm_median": 0.21002282202243805,
-     "dir": "/vol/opt_inkling_full_caaac702/out/4096x1/head-2"
+     "tokens_per_second_per_gpu": 6224.676539168346,
+     "peak_mem_allocated_gib": 99.2366075515747,
+     "peak_mem_reserved_gib": 99.38671875,
+     "time_to_first_step_s": 43.19887971878052,
+     "time_to_window_s": 45.98362493515015,
+     "step1_loss": 1.2150059938430786,
+     "loss_mean": 0.8449597557385763,
+     "step1_grad_norm": 0.2718765437602997,
+     "grad_norm_median": 0.2143392264842987,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/4096x1/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 5204.682182919247,
-     "peak_mem_allocated_gib": 107.24498462677002,
-     "peak_mem_reserved_gib": 107.68359375,
-     "time_to_first_step_s": 55.30626893043518,
-     "time_to_window_s": 59.10383701324463,
-     "step1_loss": 1.211539387702942,
-     "loss_mean": 0.8445428609848022,
-     "step1_grad_norm": 0.2627127468585968,
-     "grad_norm_median": 0.21002282202243805,
-     "dir": "/vol/opt_inkling_full_caaac702/out/4096x1/head-3"
+     "tokens_per_second_per_gpu": 6296.68786326082,
+     "peak_mem_allocated_gib": 99.2366075515747,
+     "peak_mem_reserved_gib": 99.40625,
+     "time_to_first_step_s": 43.59740090370178,
+     "time_to_window_s": 46.330535888671875,
+     "step1_loss": 1.2150059938430786,
+     "loss_mean": 0.8449597557385763,
+     "step1_grad_norm": 0.2718765437602997,
+     "grad_norm_median": 0.2143392264842987,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/4096x1/head-3"
     }
    ],
-   "noise_margin": 0.01,
+   "noise_margin": 0.019099454496059348,
    "within_noise": false,
-   "speedup": 1.950565687770532,
+   "speedup": 2.3481069946759234,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -1367,9 +1367,9 @@
     },
     "step1_loss": {
      "head": [
-      1.211539387702942,
-      1.211539387702942,
-      1.211539387702942
+      1.2150059938430786,
+      1.2150059938430786,
+      1.2150059938430786
      ],
      "band": [
       1.2008868169784546,
@@ -1385,7 +1385,7 @@
     "loss_mean": {
      "pass": true,
      "base_mean": 0.8453278218706449,
-     "head_mean": 0.8445428609848022,
+     "head_mean": 0.8449597557385763,
      "allowed": 0.004226639109353224,
      "outside": []
     }
@@ -1408,15 +1408,15 @@
    "base_fits": true,
    "base_peak_allocated_gib": 136.64117670059204,
    "head_fits": true,
-   "head_peak_allocated_gib": 108.29177522659302,
-   "base_rate": 2896.9904978331447,
+   "head_peak_allocated_gib": 119.42280912399292,
+   "base_rate": 2901.405547937972,
    "base_repeats": [
-    2898.7463918858684,
-    2896.577627128731,
-    2896.9904978331447
+    2901.2507844836005,
+    2901.405547937972,
+    2901.757038461761
    ],
-   "base_time_to_first_step_s": 62.851404905319214,
-   "base_time_to_window_s": 92.21418619155884,
+   "base_time_to_first_step_s": 49.98822617530823,
+   "base_time_to_window_s": 78.48927712440491,
    "base_step1_grad_norm": 0.20017386972904205,
    "base_step1_grad_norm_range": [
     0.20017386972904205,
@@ -1424,96 +1424,96 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 2898.7463918858684,
-     "peak_mem_allocated_gib": 136.64117670059204,
-     "peak_mem_reserved_gib": 137.71484375,
-     "time_to_first_step_s": 62.9063560962677,
-     "time_to_window_s": 92.26509809494019,
-     "step1_loss": 0.99323570728302,
-     "loss_mean": 0.9029593442877134,
-     "step1_grad_norm": 0.20017386972904205,
-     "grad_norm_median": 0.11850620806217194,
-     "dir": "/vol/opt_inkling_full_caaac702/out/4096x5/base-1"
-    },
-    {
-     "tokens_per_second_per_gpu": 2896.577627128731,
+     "tokens_per_second_per_gpu": 2901.2507844836005,
      "peak_mem_allocated_gib": 136.64117670059204,
      "peak_mem_reserved_gib": 137.7734375,
-     "time_to_first_step_s": 61.3512499332428,
-     "time_to_window_s": 90.58787631988525,
+     "time_to_first_step_s": 50.93137240409851,
+     "time_to_window_s": 79.42824172973633,
      "step1_loss": 0.99323570728302,
      "loss_mean": 0.9029593442877134,
      "step1_grad_norm": 0.20017386972904205,
      "grad_norm_median": 0.11850620806217194,
-     "dir": "/vol/opt_inkling_full_caaac702/out/4096x5/base-2"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/4096x5/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 2896.9904978331447,
+     "tokens_per_second_per_gpu": 2901.405547937972,
      "peak_mem_allocated_gib": 136.64117670059204,
-     "peak_mem_reserved_gib": 137.75390625,
-     "time_to_first_step_s": 62.851404905319214,
-     "time_to_window_s": 92.21418619155884,
+     "peak_mem_reserved_gib": 138.6328125,
+     "time_to_first_step_s": 49.98822617530823,
+     "time_to_window_s": 78.48927712440491,
      "step1_loss": 0.99323570728302,
      "loss_mean": 0.9029593442877134,
      "step1_grad_norm": 0.20017386972904205,
      "grad_norm_median": 0.11850620806217194,
-     "dir": "/vol/opt_inkling_full_caaac702/out/4096x5/base-3"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/4096x5/base-2"
+    },
+    {
+     "tokens_per_second_per_gpu": 2901.757038461761,
+     "peak_mem_allocated_gib": 136.64117670059204,
+     "peak_mem_reserved_gib": 137.7734375,
+     "time_to_first_step_s": 49.69854211807251,
+     "time_to_window_s": 78.2052412033081,
+     "step1_loss": 0.99323570728302,
+     "loss_mean": 0.9029593442877134,
+     "step1_grad_norm": 0.20017386972904205,
+     "grad_norm_median": 0.11850620806217194,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/4096x5/base-3"
     }
    ],
-   "head_rate": 5162.500631172081,
+   "head_rate": 6625.841889441292,
    "head_repeats": [
-    5162.500631172081,
-    5156.369433286004,
-    5162.814146432565
+    6631.0126352551415,
+    6625.841889441292,
+    6610.957865170586
    ],
-   "head_time_to_first_step_s": 58.224076986312866,
-   "head_time_to_window_s": 74.33884978294373,
-   "head_step1_grad_norm": 0.20411498844623566,
+   "head_time_to_first_step_s": 44.46286058425903,
+   "head_time_to_window_s": 56.88039755821228,
+   "head_step1_grad_norm": 0.20269490778446198,
    "head_step1_grad_norm_range": [
-    0.20411498844623566,
-    0.20411498844623566
+    0.20269490778446198,
+    0.20269490778446198
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 5162.500631172081,
-     "peak_mem_allocated_gib": 108.29177522659302,
-     "peak_mem_reserved_gib": 109.236328125,
-     "time_to_first_step_s": 58.224076986312866,
-     "time_to_window_s": 74.33884978294373,
-     "step1_loss": 0.9929596781730652,
-     "loss_mean": 0.9031371052066485,
-     "step1_grad_norm": 0.20411498844623566,
-     "grad_norm_median": 0.11644259095191956,
-     "dir": "/vol/opt_inkling_full_caaac702/out/4096x5/head-1"
+     "tokens_per_second_per_gpu": 6631.0126352551415,
+     "peak_mem_allocated_gib": 119.42280912399292,
+     "peak_mem_reserved_gib": 120.0390625,
+     "time_to_first_step_s": 45.928431034088135,
+     "time_to_window_s": 58.34127950668335,
+     "step1_loss": 0.9941508173942566,
+     "loss_mean": 0.9030725707610449,
+     "step1_grad_norm": 0.20269490778446198,
+     "grad_norm_median": 0.11264612153172493,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/4096x5/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 5156.369433286004,
-     "peak_mem_allocated_gib": 108.29177522659302,
-     "peak_mem_reserved_gib": 109.236328125,
-     "time_to_first_step_s": 58.56089639663696,
-     "time_to_window_s": 74.64320349693298,
-     "step1_loss": 0.9929596781730652,
-     "loss_mean": 0.9031371052066485,
-     "step1_grad_norm": 0.20411498844623566,
-     "grad_norm_median": 0.11644259095191956,
-     "dir": "/vol/opt_inkling_full_caaac702/out/4096x5/head-2"
+     "tokens_per_second_per_gpu": 6625.841889441292,
+     "peak_mem_allocated_gib": 119.42280912399292,
+     "peak_mem_reserved_gib": 120.01953125,
+     "time_to_first_step_s": 44.38786315917969,
+     "time_to_window_s": 56.79295325279236,
+     "step1_loss": 0.9941508173942566,
+     "loss_mean": 0.9030725707610449,
+     "step1_grad_norm": 0.20269490778446198,
+     "grad_norm_median": 0.11264612153172493,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/4096x5/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 5162.814146432565,
-     "peak_mem_allocated_gib": 108.29177522659302,
-     "peak_mem_reserved_gib": 109.255859375,
-     "time_to_first_step_s": 58.06959867477417,
-     "time_to_window_s": 74.05597996711731,
-     "step1_loss": 0.9929596781730652,
-     "loss_mean": 0.9031371052066485,
-     "step1_grad_norm": 0.20411498844623566,
-     "grad_norm_median": 0.11644259095191956,
-     "dir": "/vol/opt_inkling_full_caaac702/out/4096x5/head-3"
+     "tokens_per_second_per_gpu": 6610.957865170586,
+     "peak_mem_allocated_gib": 119.42280912399292,
+     "peak_mem_reserved_gib": 120.0390625,
+     "time_to_first_step_s": 44.46286058425903,
+     "time_to_window_s": 56.88039755821228,
+     "step1_loss": 0.9941508173942566,
+     "loss_mean": 0.9030725707610449,
+     "step1_grad_norm": 0.20269490778446198,
+     "grad_norm_median": 0.11264612153172493,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/4096x5/head-3"
     }
    ],
    "noise_margin": 0.01,
    "within_noise": false,
-   "speedup": 1.7820219414021083,
+   "speedup": 2.2836662369210243,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -1533,9 +1533,9 @@
     },
     "step1_loss": {
      "head": [
-      0.9929596781730652,
-      0.9929596781730652,
-      0.9929596781730652
+      0.9941508173942566,
+      0.9941508173942566,
+      0.9941508173942566
      ],
      "band": [
       0.9833033502101898,
@@ -1551,7 +1551,7 @@
     "loss_mean": {
      "pass": true,
      "base_mean": 0.9029593442877134,
-     "head_mean": 0.9031371052066485,
+     "head_mean": 0.9030725707610449,
      "allowed": 0.0045147967214385675,
      "outside": []
     }
@@ -1574,15 +1574,15 @@
    "base_fits": true,
    "base_peak_allocated_gib": 84.21206903457642,
    "head_fits": true,
-   "head_peak_allocated_gib": 112.87171840667725,
-   "base_rate": 2739.060642678841,
+   "head_peak_allocated_gib": 121.62872982025146,
+   "base_rate": 2748.930139300406,
    "base_repeats": [
-    2734.3994237578804,
-    2739.1553707002263,
-    2739.060642678841
+    2750.597508822517,
+    2745.5916530604118,
+    2748.930139300406
    ],
-   "base_time_to_first_step_s": 58.83585238456726,
-   "base_time_to_window_s": 70.80002355575562,
+   "base_time_to_first_step_s": 45.78503346443176,
+   "base_time_to_window_s": 57.69265818595886,
    "base_step1_grad_norm": 0.20094069838523865,
    "base_step1_grad_norm_range": [
     0.20094069838523865,
@@ -1590,96 +1590,96 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 2734.3994237578804,
+     "tokens_per_second_per_gpu": 2750.597508822517,
      "peak_mem_allocated_gib": 84.21206903457642,
-     "peak_mem_reserved_gib": 87.70703125,
-     "time_to_first_step_s": 57.30778908729553,
-     "time_to_window_s": 69.29100584983826,
+     "peak_mem_reserved_gib": 87.84375,
+     "time_to_first_step_s": 45.89174151420593,
+     "time_to_window_s": 57.8060417175293,
      "step1_loss": 1.079122543334961,
      "loss_mean": 0.8509369020660719,
      "step1_grad_norm": 0.20094069838523865,
      "grad_norm_median": 0.15442130714654922,
-     "dir": "/vol/opt_inkling_full_caaac702/out/8192x1/base-1"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/8192x1/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 2739.1553707002263,
+     "tokens_per_second_per_gpu": 2745.5916530604118,
      "peak_mem_allocated_gib": 84.21206903457642,
      "peak_mem_reserved_gib": 87.7265625,
-     "time_to_first_step_s": 58.91386413574219,
-     "time_to_window_s": 70.88181781768799,
+     "time_to_first_step_s": 45.03742694854736,
+     "time_to_window_s": 56.97539567947388,
      "step1_loss": 1.079122543334961,
      "loss_mean": 0.8509369020660719,
      "step1_grad_norm": 0.20094069838523865,
      "grad_norm_median": 0.15442130714654922,
-     "dir": "/vol/opt_inkling_full_caaac702/out/8192x1/base-2"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/8192x1/base-2"
     },
     {
-     "tokens_per_second_per_gpu": 2739.060642678841,
+     "tokens_per_second_per_gpu": 2748.930139300406,
      "peak_mem_allocated_gib": 84.21206903457642,
-     "peak_mem_reserved_gib": 87.765625,
-     "time_to_first_step_s": 58.83585238456726,
-     "time_to_window_s": 70.80002355575562,
+     "peak_mem_reserved_gib": 87.7265625,
+     "time_to_first_step_s": 45.78503346443176,
+     "time_to_window_s": 57.69265818595886,
      "step1_loss": 1.079122543334961,
      "loss_mean": 0.8509369020660719,
      "step1_grad_norm": 0.20094069838523865,
      "grad_norm_median": 0.15442130714654922,
-     "dir": "/vol/opt_inkling_full_caaac702/out/8192x1/base-3"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/8192x1/base-3"
     }
    ],
-   "head_rate": 4801.225702049321,
+   "head_rate": 6288.0771645761,
    "head_repeats": [
-    4798.360187818339,
-    4802.34163908883,
-    4801.225702049321
+    6288.0771645761,
+    6283.634350650973,
+    6288.497147831744
    ],
-   "head_time_to_first_step_s": 56.65917611122131,
-   "head_time_to_window_s": 64.06642246246338,
-   "head_step1_grad_norm": 0.19897806644439697,
+   "head_time_to_first_step_s": 43.511218547821045,
+   "head_time_to_window_s": 48.76024770736694,
+   "head_step1_grad_norm": 0.20363837480545044,
    "head_step1_grad_norm_range": [
-    0.19897806644439697,
-    0.19897806644439697
+    0.20363837480545044,
+    0.20363837480545044
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 4798.360187818339,
-     "peak_mem_allocated_gib": 112.87171840667725,
-     "peak_mem_reserved_gib": 113.439453125,
-     "time_to_first_step_s": 56.698554277420044,
-     "time_to_window_s": 64.12385082244873,
-     "step1_loss": 1.0779985189437866,
-     "loss_mean": 0.8510550955931345,
-     "step1_grad_norm": 0.19897806644439697,
-     "grad_norm_median": 0.1500208079814911,
-     "dir": "/vol/opt_inkling_full_caaac702/out/8192x1/head-1"
+     "tokens_per_second_per_gpu": 6288.0771645761,
+     "peak_mem_allocated_gib": 121.62872982025146,
+     "peak_mem_reserved_gib": 121.88671875,
+     "time_to_first_step_s": 43.511218547821045,
+     "time_to_window_s": 48.76024770736694,
+     "step1_loss": 1.0797169208526611,
+     "loss_mean": 0.8506009529034296,
+     "step1_grad_norm": 0.20363837480545044,
+     "grad_norm_median": 0.14938020706176758,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/8192x1/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 4802.34163908883,
-     "peak_mem_allocated_gib": 112.87171840667725,
-     "peak_mem_reserved_gib": 113.439453125,
-     "time_to_first_step_s": 56.64493274688721,
-     "time_to_window_s": 63.937116622924805,
-     "step1_loss": 1.0779985189437866,
-     "loss_mean": 0.8510550955931345,
-     "step1_grad_norm": 0.19897806644439697,
-     "grad_norm_median": 0.1500208079814911,
-     "dir": "/vol/opt_inkling_full_caaac702/out/8192x1/head-2"
+     "tokens_per_second_per_gpu": 6283.634350650973,
+     "peak_mem_allocated_gib": 121.62872982025146,
+     "peak_mem_reserved_gib": 121.88671875,
+     "time_to_first_step_s": 43.19069170951843,
+     "time_to_window_s": 48.53174877166748,
+     "step1_loss": 1.0797169208526611,
+     "loss_mean": 0.8506009529034296,
+     "step1_grad_norm": 0.20363837480545044,
+     "grad_norm_median": 0.14938020706176758,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/8192x1/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 4801.225702049321,
-     "peak_mem_allocated_gib": 112.87171840667725,
-     "peak_mem_reserved_gib": 113.439453125,
-     "time_to_first_step_s": 56.65917611122131,
-     "time_to_window_s": 64.06642246246338,
-     "step1_loss": 1.0779985189437866,
-     "loss_mean": 0.8510550955931345,
-     "step1_grad_norm": 0.19897806644439697,
-     "grad_norm_median": 0.1500208079814911,
-     "dir": "/vol/opt_inkling_full_caaac702/out/8192x1/head-3"
+     "tokens_per_second_per_gpu": 6288.497147831744,
+     "peak_mem_allocated_gib": 121.62872982025146,
+     "peak_mem_reserved_gib": 121.88671875,
+     "time_to_first_step_s": 43.549766302108765,
+     "time_to_window_s": 48.807212591171265,
+     "step1_loss": 1.0797169208526611,
+     "loss_mean": 0.8506009529034296,
+     "step1_grad_norm": 0.20363837480545044,
+     "grad_norm_median": 0.14938020706176758,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/8192x1/head-3"
     }
    ],
    "noise_margin": 0.01,
    "within_noise": false,
-   "speedup": 1.7528730935119614,
+   "speedup": 2.287463429745943,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -1699,9 +1699,9 @@
     },
     "step1_loss": {
      "head": [
-      1.0779985189437866,
-      1.0779985189437866,
-      1.0779985189437866
+      1.0797169208526611,
+      1.0797169208526611,
+      1.0797169208526611
      ],
      "band": [
       1.0683313179016114,
@@ -1717,7 +1717,7 @@
     "loss_mean": {
      "pass": true,
      "base_mean": 0.8509369020660719,
-     "head_mean": 0.8510550955931345,
+     "head_mean": 0.8506009529034296,
      "allowed": 0.0042546845103303595,
      "outside": []
     }
@@ -1740,15 +1740,15 @@
    "base_fits": true,
    "base_peak_allocated_gib": 119.16492319107056,
    "head_fits": true,
-   "head_peak_allocated_gib": 106.40145874023438,
-   "base_rate": 2811.3338592268024,
+   "head_peak_allocated_gib": 117.53096055984497,
+   "base_rate": 2816.6066169547644,
    "base_repeats": [
-    2811.3338592268024,
-    2812.6483186268774,
-    2809.937125677664
+    2816.1380026558472,
+    2816.6066169547644,
+    2820.304110024139
    ],
-   "base_time_to_first_step_s": 62.00786209106445,
-   "base_time_to_window_s": 85.32841658592224,
+   "base_time_to_first_step_s": 48.57719016075134,
+   "base_time_to_window_s": 71.82815957069397,
    "base_step1_grad_norm": 0.190872922539711,
    "base_step1_grad_norm_range": [
     0.190872922539711,
@@ -1756,96 +1756,96 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 2811.3338592268024,
+     "tokens_per_second_per_gpu": 2816.1380026558472,
      "peak_mem_allocated_gib": 119.16492319107056,
-     "peak_mem_reserved_gib": 125.9921875,
-     "time_to_first_step_s": 62.00786209106445,
-     "time_to_window_s": 85.32841658592224,
+     "peak_mem_reserved_gib": 126.091796875,
+     "time_to_first_step_s": 48.247780084609985,
+     "time_to_window_s": 71.53036260604858,
      "step1_loss": 0.8742834329605103,
      "loss_mean": 0.8781431019306183,
      "step1_grad_norm": 0.190872922539711,
      "grad_norm_median": 0.11831703782081604,
-     "dir": "/vol/opt_inkling_full_caaac702/out/8192x2/base-1"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/8192x2/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 2812.6483186268774,
+     "tokens_per_second_per_gpu": 2816.6066169547644,
+     "peak_mem_allocated_gib": 119.16492319107056,
+     "peak_mem_reserved_gib": 126.12890625,
+     "time_to_first_step_s": 48.64798164367676,
+     "time_to_window_s": 71.92495584487915,
+     "step1_loss": 0.8742834329605103,
+     "loss_mean": 0.8781431019306183,
+     "step1_grad_norm": 0.190872922539711,
+     "grad_norm_median": 0.11831703782081604,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/8192x2/base-2"
+    },
+    {
+     "tokens_per_second_per_gpu": 2820.304110024139,
      "peak_mem_allocated_gib": 119.16492319107056,
      "peak_mem_reserved_gib": 125.974609375,
-     "time_to_first_step_s": 61.843116998672485,
-     "time_to_window_s": 85.15692377090454,
+     "time_to_first_step_s": 48.57719016075134,
+     "time_to_window_s": 71.82815957069397,
      "step1_loss": 0.8742834329605103,
      "loss_mean": 0.8781431019306183,
      "step1_grad_norm": 0.190872922539711,
      "grad_norm_median": 0.11831703782081604,
-     "dir": "/vol/opt_inkling_full_caaac702/out/8192x2/base-2"
-    },
-    {
-     "tokens_per_second_per_gpu": 2809.937125677664,
-     "peak_mem_allocated_gib": 119.16492319107056,
-     "peak_mem_reserved_gib": 126.130859375,
-     "time_to_first_step_s": 63.59135818481445,
-     "time_to_window_s": 86.8898708820343,
-     "step1_loss": 0.8742834329605103,
-     "loss_mean": 0.8781431019306183,
-     "step1_grad_norm": 0.190872922539711,
-     "grad_norm_median": 0.11831703782081604,
-     "dir": "/vol/opt_inkling_full_caaac702/out/8192x2/base-3"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/8192x2/base-3"
     }
    ],
-   "head_rate": 4718.805583937532,
+   "head_rate": 6049.45161608034,
    "head_repeats": [
-    4720.170647411219,
-    4717.887340672161,
-    4718.805583937532
+    6049.471319702982,
+    6049.45161608034,
+    6048.714585785097
    ],
-   "head_time_to_first_step_s": 57.45625567436218,
-   "head_time_to_window_s": 71.59864711761475,
-   "head_step1_grad_norm": 0.1945214569568634,
+   "head_time_to_first_step_s": 44.8010630607605,
+   "head_time_to_window_s": 55.685500621795654,
+   "head_step1_grad_norm": 0.19486452639102936,
    "head_step1_grad_norm_range": [
-    0.1945214569568634,
-    0.1945214569568634
+    0.19486452639102936,
+    0.19486452639102936
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 4720.170647411219,
-     "peak_mem_allocated_gib": 106.40145874023438,
-     "peak_mem_reserved_gib": 107.197265625,
-     "time_to_first_step_s": 57.45625567436218,
-     "time_to_window_s": 71.59864711761475,
-     "step1_loss": 0.8744083046913147,
-     "loss_mean": 0.8781472245852152,
-     "step1_grad_norm": 0.1945214569568634,
-     "grad_norm_median": 0.11695176362991333,
-     "dir": "/vol/opt_inkling_full_caaac702/out/8192x2/head-1"
+     "tokens_per_second_per_gpu": 6049.471319702982,
+     "peak_mem_allocated_gib": 117.53096055984497,
+     "peak_mem_reserved_gib": 118.033203125,
+     "time_to_first_step_s": 44.55476689338684,
+     "time_to_window_s": 55.430607080459595,
+     "step1_loss": 0.8755937814712524,
+     "loss_mean": 0.8782430017987887,
+     "step1_grad_norm": 0.19486452639102936,
+     "grad_norm_median": 0.11948094889521599,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/8192x2/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 4717.887340672161,
-     "peak_mem_allocated_gib": 106.40145874023438,
-     "peak_mem_reserved_gib": 107.177734375,
-     "time_to_first_step_s": 59.47894525527954,
-     "time_to_window_s": 73.66061544418335,
-     "step1_loss": 0.8744083046913147,
-     "loss_mean": 0.8781472245852152,
-     "step1_grad_norm": 0.1945214569568634,
-     "grad_norm_median": 0.11695176362991333,
-     "dir": "/vol/opt_inkling_full_caaac702/out/8192x2/head-2"
+     "tokens_per_second_per_gpu": 6049.45161608034,
+     "peak_mem_allocated_gib": 117.53096055984497,
+     "peak_mem_reserved_gib": 118.033203125,
+     "time_to_first_step_s": 44.85085153579712,
+     "time_to_window_s": 55.7304208278656,
+     "step1_loss": 0.8755937814712524,
+     "loss_mean": 0.8782430017987887,
+     "step1_grad_norm": 0.19486452639102936,
+     "grad_norm_median": 0.11948094889521599,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/8192x2/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 4718.805583937532,
-     "peak_mem_allocated_gib": 106.40145874023438,
-     "peak_mem_reserved_gib": 107.041015625,
-     "time_to_first_step_s": 56.720728635787964,
-     "time_to_window_s": 70.8037896156311,
-     "step1_loss": 0.8744083046913147,
-     "loss_mean": 0.8781472245852152,
-     "step1_grad_norm": 0.1945214569568634,
-     "grad_norm_median": 0.11695176362991333,
-     "dir": "/vol/opt_inkling_full_caaac702/out/8192x2/head-3"
+     "tokens_per_second_per_gpu": 6048.714585785097,
+     "peak_mem_allocated_gib": 117.53096055984497,
+     "peak_mem_reserved_gib": 117.994140625,
+     "time_to_first_step_s": 44.8010630607605,
+     "time_to_window_s": 55.685500621795654,
+     "step1_loss": 0.8755937814712524,
+     "loss_mean": 0.8782430017987887,
+     "step1_grad_norm": 0.19486452639102936,
+     "grad_norm_median": 0.11948094889521599,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/8192x2/head-3"
     }
    ],
    "noise_margin": 0.01,
    "within_noise": false,
-   "speedup": 1.6784934910702278,
+   "speedup": 2.1477800910021423,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -1865,9 +1865,9 @@
     },
     "step1_loss": {
      "head": [
-      0.8744083046913147,
-      0.8744083046913147,
-      0.8744083046913147
+      0.8755937814712524,
+      0.8755937814712524,
+      0.8755937814712524
      ],
      "band": [
       0.8655405986309052,
@@ -1883,7 +1883,7 @@
     "loss_mean": {
      "pass": true,
      "base_mean": 0.8781431019306183,
-     "head_mean": 0.8781472245852152,
+     "head_mean": 0.8782430017987887,
      "allowed": 0.004390715509653091,
      "outside": []
     }
@@ -1906,15 +1906,15 @@
    "base_fits": true,
    "base_peak_allocated_gib": 119.16522455215454,
    "head_fits": true,
-   "head_peak_allocated_gib": 106.33178234100342,
-   "base_rate": 2609.251971210976,
+   "head_peak_allocated_gib": 118.67991209030151,
+   "base_rate": 2617.232881433933,
    "base_repeats": [
-    2609.8848073196987,
-    2609.251971210976,
-    2606.205583821219
+    2617.232881433933,
+    2618.3457201966394,
+    2615.6283021000418
    ],
-   "base_time_to_first_step_s": 62.65516471862793,
-   "base_time_to_window_s": 87.78437829017639,
+   "base_time_to_first_step_s": 48.98647689819336,
+   "base_time_to_window_s": 74.04432201385498,
    "base_step1_grad_norm": 0.20461636781692505,
    "base_step1_grad_norm_range": [
     0.20461636781692505,
@@ -1922,96 +1922,96 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 2609.8848073196987,
+     "tokens_per_second_per_gpu": 2617.232881433933,
+     "peak_mem_allocated_gib": 119.16522455215454,
+     "peak_mem_reserved_gib": 126.1484375,
+     "time_to_first_step_s": 49.13136696815491,
+     "time_to_window_s": 74.15739583969116,
+     "step1_loss": 0.8588260412216187,
+     "loss_mean": 0.8636394267280897,
+     "step1_grad_norm": 0.20461636781692505,
+     "grad_norm_median": 0.11022457852959633,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/16384x1/base-1"
+    },
+    {
+     "tokens_per_second_per_gpu": 2618.3457201966394,
      "peak_mem_allocated_gib": 119.16522455215454,
      "peak_mem_reserved_gib": 125.9921875,
-     "time_to_first_step_s": 62.65516471862793,
-     "time_to_window_s": 87.78437829017639,
+     "time_to_first_step_s": 48.651076316833496,
+     "time_to_window_s": 73.68861126899719,
      "step1_loss": 0.8588260412216187,
      "loss_mean": 0.8636394267280897,
      "step1_grad_norm": 0.20461636781692505,
      "grad_norm_median": 0.11022457852959633,
-     "dir": "/vol/opt_inkling_full_caaac702/out/16384x1/base-1"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/16384x1/base-2"
     },
     {
-     "tokens_per_second_per_gpu": 2609.251971210976,
+     "tokens_per_second_per_gpu": 2615.6283021000418,
      "peak_mem_allocated_gib": 119.16522455215454,
-     "peak_mem_reserved_gib": 126.03125,
-     "time_to_first_step_s": 63.23818230628967,
-     "time_to_window_s": 88.3622796535492,
+     "peak_mem_reserved_gib": 126.0703125,
+     "time_to_first_step_s": 48.98647689819336,
+     "time_to_window_s": 74.04432201385498,
      "step1_loss": 0.8588260412216187,
      "loss_mean": 0.8636394267280897,
      "step1_grad_norm": 0.20461636781692505,
      "grad_norm_median": 0.11022457852959633,
-     "dir": "/vol/opt_inkling_full_caaac702/out/16384x1/base-2"
-    },
-    {
-     "tokens_per_second_per_gpu": 2606.205583821219,
-     "peak_mem_allocated_gib": 119.16522455215454,
-     "peak_mem_reserved_gib": 125.97265625,
-     "time_to_first_step_s": 61.835917472839355,
-     "time_to_window_s": 86.98644828796387,
-     "step1_loss": 0.8588260412216187,
-     "loss_mean": 0.8636394267280897,
-     "step1_grad_norm": 0.20461636781692505,
-     "grad_norm_median": 0.11022457852959633,
-     "dir": "/vol/opt_inkling_full_caaac702/out/16384x1/base-3"
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/16384x1/base-3"
     }
    ],
-   "head_rate": 4070.8579015944774,
+   "head_rate": 5052.609804707767,
    "head_repeats": [
-    4067.620707690337,
-    4076.8410538411135,
-    4070.8579015944774
+    5051.276017881527,
+    5052.609804707767,
+    5056.295393511351
    ],
-   "head_time_to_first_step_s": 57.92924976348877,
-   "head_time_to_window_s": 74.32009673118591,
-   "head_step1_grad_norm": 0.21314853429794312,
+   "head_time_to_first_step_s": 45.432379484176636,
+   "head_time_to_window_s": 58.45420050621033,
+   "head_step1_grad_norm": 0.2163701206445694,
    "head_step1_grad_norm_range": [
-    0.21314853429794312,
-    0.21314853429794312
+    0.2163701206445694,
+    0.2163701206445694
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 4067.620707690337,
-     "peak_mem_allocated_gib": 106.33178234100342,
-     "peak_mem_reserved_gib": 107.19921875,
-     "time_to_first_step_s": 57.92924976348877,
-     "time_to_window_s": 74.32009673118591,
-     "step1_loss": 0.8596856594085693,
-     "loss_mean": 0.8635353073477745,
-     "step1_grad_norm": 0.21314853429794312,
-     "grad_norm_median": 0.1134120486676693,
-     "dir": "/vol/opt_inkling_full_caaac702/out/16384x1/head-1"
+     "tokens_per_second_per_gpu": 5051.276017881527,
+     "peak_mem_allocated_gib": 118.67991209030151,
+     "peak_mem_reserved_gib": 119.205078125,
+     "time_to_first_step_s": 45.50049710273743,
+     "time_to_window_s": 58.525216817855835,
+     "step1_loss": 0.8599517941474915,
+     "loss_mean": 0.8637773940960566,
+     "step1_grad_norm": 0.2163701206445694,
+     "grad_norm_median": 0.10975055396556854,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/16384x1/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 4076.8410538411135,
-     "peak_mem_allocated_gib": 106.33178234100342,
-     "peak_mem_reserved_gib": 107.19921875,
-     "time_to_first_step_s": 58.56405210494995,
-     "time_to_window_s": 74.91571187973022,
-     "step1_loss": 0.8596856594085693,
-     "loss_mean": 0.8635353073477745,
-     "step1_grad_norm": 0.21314853429794312,
-     "grad_norm_median": 0.1134120486676693,
-     "dir": "/vol/opt_inkling_full_caaac702/out/16384x1/head-2"
+     "tokens_per_second_per_gpu": 5052.609804707767,
+     "peak_mem_allocated_gib": 118.67991209030151,
+     "peak_mem_reserved_gib": 119.205078125,
+     "time_to_first_step_s": 45.432379484176636,
+     "time_to_window_s": 58.45420050621033,
+     "step1_loss": 0.8599517941474915,
+     "loss_mean": 0.8637773940960566,
+     "step1_grad_norm": 0.2163701206445694,
+     "grad_norm_median": 0.10975055396556854,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/16384x1/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 4070.8579015944774,
-     "peak_mem_allocated_gib": 106.33178234100342,
-     "peak_mem_reserved_gib": 107.04296875,
-     "time_to_first_step_s": 57.561455965042114,
-     "time_to_window_s": 73.72569537162781,
-     "step1_loss": 0.8596856594085693,
-     "loss_mean": 0.8635353073477745,
-     "step1_grad_norm": 0.21314853429794312,
-     "grad_norm_median": 0.1134120486676693,
-     "dir": "/vol/opt_inkling_full_caaac702/out/16384x1/head-3"
+     "tokens_per_second_per_gpu": 5056.295393511351,
+     "peak_mem_allocated_gib": 118.67991209030151,
+     "peak_mem_reserved_gib": 119.205078125,
+     "time_to_first_step_s": 45.06584143638611,
+     "time_to_window_s": 58.07833504676819,
+     "step1_loss": 0.8599517941474915,
+     "loss_mean": 0.8637773940960566,
+     "step1_grad_norm": 0.2163701206445694,
+     "grad_norm_median": 0.10975055396556854,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/16384x1/head-3"
     }
    ],
    "noise_margin": 0.01,
    "within_noise": false,
-   "speedup": 1.5601628154390768,
+   "speedup": 1.930515943212335,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -2031,9 +2031,9 @@
     },
     "step1_loss": {
      "head": [
-      0.8596856594085693,
-      0.8596856594085693,
-      0.8596856594085693
+      0.8599517941474915,
+      0.8599517941474915,
+      0.8599517941474915
      ],
      "band": [
       0.8502377808094025,
@@ -2049,7 +2049,7 @@
     "loss_mean": {
      "pass": true,
      "base_mean": 0.8636394267280897,
-     "head_mean": 0.8635353073477745,
+     "head_mean": 0.8637773940960566,
      "allowed": 0.004318197133640449,
      "outside": []
     }
@@ -2072,62 +2072,62 @@
    "base_fits": false,
    "base_peak_allocated_gib": null,
    "head_fits": true,
-   "head_peak_allocated_gib": 103.4127745628357,
-   "head_rate": 3213.486239800755,
+   "head_peak_allocated_gib": 111.4189920425415,
+   "head_rate": 3731.902123646217,
    "head_repeats": [
-    3211.9467667570398,
-    3219.7142717329048,
-    3213.486239800755
+    3730.0602967711866,
+    3733.587317650517,
+    3731.902123646217
    ],
-   "head_time_to_first_step_s": 63.787444829940796,
-   "head_time_to_window_s": 104.54642510414124,
-   "head_step1_grad_norm": 0.24573351442813873,
+   "head_time_to_first_step_s": 50.67031717300415,
+   "head_time_to_window_s": 85.88872385025024,
+   "head_step1_grad_norm": 0.24621355533599854,
    "head_step1_grad_norm_range": [
-    0.24573351442813873,
-    0.24573351442813873
+    0.24621355533599854,
+    0.24621355533599854
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 3211.9467667570398,
-     "peak_mem_allocated_gib": 103.4127745628357,
-     "peak_mem_reserved_gib": 104.646484375,
-     "time_to_first_step_s": 63.787444829940796,
-     "time_to_window_s": 104.54642510414124,
-     "step1_loss": 0.8970769047737122,
-     "loss_mean": 0.8723113412658373,
-     "step1_grad_norm": 0.24573351442813873,
-     "grad_norm_median": 0.08596151322126389,
-     "dir": "/vol/opt_inkling_full_caaac702/out/32768x1/head-1"
+     "tokens_per_second_per_gpu": 3730.0602967711866,
+     "peak_mem_allocated_gib": 111.4189920425415,
+     "peak_mem_reserved_gib": 112.669921875,
+     "time_to_first_step_s": 50.67031717300415,
+     "time_to_window_s": 85.88872385025024,
+     "step1_loss": 0.8973105549812317,
+     "loss_mean": 0.8722327301899592,
+     "step1_grad_norm": 0.24621355533599854,
+     "grad_norm_median": 0.08265312761068344,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/32768x1/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 3219.7142717329048,
-     "peak_mem_allocated_gib": 103.4127745628357,
-     "peak_mem_reserved_gib": 104.587890625,
-     "time_to_first_step_s": 62.73825526237488,
-     "time_to_window_s": 103.46478915214539,
-     "step1_loss": 0.8970769047737122,
-     "loss_mean": 0.8723113412658373,
-     "step1_grad_norm": 0.24573351442813873,
-     "grad_norm_median": 0.08596151322126389,
-     "dir": "/vol/opt_inkling_full_caaac702/out/32768x1/head-2"
+     "tokens_per_second_per_gpu": 3733.587317650517,
+     "peak_mem_allocated_gib": 111.4189920425415,
+     "peak_mem_reserved_gib": 112.689453125,
+     "time_to_first_step_s": 50.608280420303345,
+     "time_to_window_s": 85.71417450904846,
+     "step1_loss": 0.8973105549812317,
+     "loss_mean": 0.8722327301899592,
+     "step1_grad_norm": 0.24621355533599854,
+     "grad_norm_median": 0.08265312761068344,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/32768x1/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 3213.486239800755,
-     "peak_mem_allocated_gib": 103.4127745628357,
-     "peak_mem_reserved_gib": 104.607421875,
-     "time_to_first_step_s": 65.17038989067078,
-     "time_to_window_s": 105.97479772567749,
-     "step1_loss": 0.8970769047737122,
-     "loss_mean": 0.8723113412658373,
-     "step1_grad_norm": 0.24573351442813873,
-     "grad_norm_median": 0.08596151322126389,
-     "dir": "/vol/opt_inkling_full_caaac702/out/32768x1/head-3"
+     "tokens_per_second_per_gpu": 3731.902123646217,
+     "peak_mem_allocated_gib": 111.4189920425415,
+     "peak_mem_reserved_gib": 112.650390625,
+     "time_to_first_step_s": 54.2520170211792,
+     "time_to_window_s": 89.3647894859314,
+     "step1_loss": 0.8973105549812317,
+     "loss_mean": 0.8722327301899592,
+     "step1_grad_norm": 0.24621355533599854,
+     "grad_norm_median": 0.08265312761068344,
+     "dir": "/mnt/shared/compare_opt_inkling_w2/results/inkling2-mini-sft-lora-1gpu/32768x1/head-3"
     }
    ]
   }
  ],
  "verdict": {
-  "gain": 1.785824294974217,
+  "gain": 2.187894354723622,
   "points_measured": 9,
   "points_outside_noise": 9,
   "points_fit_on_head_only": [
@@ -2136,7 +2136,7 @@
   "failed": [],
   "pass": true
  },
- "wall_seconds": 12173.5,
- "launch_seconds": 11865.5,
+ "wall_seconds": 9466.6,
+ "launch_seconds": 10249.9,
  "launches": 87
 }
