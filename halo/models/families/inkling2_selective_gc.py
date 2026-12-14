@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -19,11 +20,23 @@ from halo.runtime.ranks import get_global_world_size
 logger = logging.getLogger(__name__)
 
 GIB = 1 << 30
-# Minimum free device headroom kept outside PyTorch reserved memory so HBM stays OOM-safe across GPU sizes.
-MIN_SAFETY_MARGIN_BYTES = 16 * GIB
-SAFETY_MARGIN_FRACTION = 0.12
-MIN_FRAG_RATIO = 1.04
+# Calibrated free device headroom kept outside PyTorch reserved memory across GPU sizes (48..180 GiB):
+# - Clamped 7.5% safety margin in [5, 11] GiB (~10.5 GiB on 140 GiB H200, ~6.0 GiB on 80 GiB H100, 11 GiB on 180 GiB B200).
+# - Dynamic fragmentation floor: 1.02x under expandable_segments:True (observed 1.004-1.013x across all 12 H200 points),
+#   1.05x otherwise, while still honoring any higher measured Step-1 reserved/allocated ratio up to 1.25x.
+# - Monotonic high-watermark ratchet tightens by 1 checkpointed layer if reserved memory ever exceeds 96% of device total.
+MIN_SAFETY_MARGIN_BYTES = 5 * GIB
+MAX_SAFETY_MARGIN_BYTES = 11 * GIB
+SAFETY_MARGIN_FRACTION = 0.075
+MIN_FRAG_RATIO_EXPANDABLE = 1.02
+MIN_FRAG_RATIO = 1.05
 MAX_FRAG_RATIO = 1.25
+RATCHET_RESERVED_FRACTION = 0.96
+
+
+def _expandable_segments_enabled() -> bool:
+    conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "") or os.environ.get("PYTORCH_ALLOC_CONF", "")
+    return "expandable_segments:true" in conf.lower()
 
 _SELECTIVE_GC_ENABLED = env_flag("HALO_INKLING2_SELECTIVE_GC", True)
 _CONTROLLER_ATTR = "_halo_selective_gc_controller"
@@ -93,6 +106,7 @@ def select_uncheckpointed_suffix(
     current_reserved: int,
     opt_state_reserve: int = 0,
     memory_fraction: float = 1.0,
+    expandable_segments: bool | None = None,
 ) -> SelectiveGCPlan:
     """Choose the largest suffix ``[N - K, N)`` of layer calls to run uncheckpointed within the safe HBM budget.
 
@@ -121,7 +135,7 @@ def select_uncheckpointed_suffix(
 
     effective_total = int(total_bytes * memory_fraction) if 0.0 < memory_fraction < 1.0 else total_bytes
     non_torch_bytes = max(0, (total_bytes - free_bytes) - current_reserved)
-    safety_margin = max(MIN_SAFETY_MARGIN_BYTES, int(effective_total * SAFETY_MARGIN_FRACTION))
+    safety_margin = min(MAX_SAFETY_MARGIN_BYTES, max(MIN_SAFETY_MARGIN_BYTES, int(effective_total * SAFETY_MARGIN_FRACTION)))
     usable_reserved = min(effective_total - safety_margin, total_bytes - non_torch_bytes - safety_margin)
     if usable_reserved <= 0:
         return SelectiveGCPlan(
@@ -134,8 +148,10 @@ def select_uncheckpointed_suffix(
             total_device_bytes=effective_total,
         )
 
+    use_expandable = _expandable_segments_enabled() if expandable_segments is None else bool(expandable_segments)
+    min_frag = MIN_FRAG_RATIO_EXPANDABLE if use_expandable else MIN_FRAG_RATIO
     raw_frag = step1_reserved / max(step1_peak, 1)
-    frag_ratio = min(MAX_FRAG_RATIO, max(MIN_FRAG_RATIO, raw_frag))
+    frag_ratio = min(MAX_FRAG_RATIO, max(min_frag, raw_frag))
     alloc_budget = int(usable_reserved / frag_ratio)
 
     best_k = 0
@@ -268,6 +284,33 @@ class SelectiveCheckpointingController:
 
         if self._plan is None:
             self._start_probe(model, tokens=tokens, expected_calls=expected_calls, device=device)
+            return
+
+        # Monotonic high-watermark ratchet: if reserved HBM exceeded 96% of effective total on the previous step,
+        # checkpoint one additional layer call (never loosen) to guard against unmodeled transient spikes.
+        if self._plan.uncheckpointed_calls > 0 and self._plan.total_device_bytes > 0:
+            max_res = self._reader.max_reserved(device)
+            if max_res > int(self._plan.total_device_bytes * RATCHET_RESERVED_FRACTION):
+                new_unck = self._plan.uncheckpointed_calls - 1
+                self._plan = SelectiveGCPlan(
+                    skip_start=self._plan.num_calls - new_unck,
+                    num_calls=self._plan.num_calls,
+                    uncheckpointed_calls=new_unck,
+                    predicted_peak_bytes=self._plan.predicted_peak_bytes,
+                    alloc_budget_bytes=self._plan.alloc_budget_bytes,
+                    step1_peak_bytes=self._plan.step1_peak_bytes,
+                    total_device_bytes=self._plan.total_device_bytes,
+                )
+                self._reader.reset_peak(device)
+                logger.warning(
+                    "Inkling2Loop selective checkpointing (THM-G1 ratchet): max_reserved=%.2f GiB > %.0f%% of %.2f GiB; "
+                    "tightening uncheckpointed suffix to %d/%d layer calls.",
+                    max_res / GIB,
+                    RATCHET_RESERVED_FRACTION * 100.0,
+                    self._plan.total_device_bytes / GIB,
+                    new_unck,
+                    self._plan.num_calls,
+                )
 
     def _start_probe(
         self,

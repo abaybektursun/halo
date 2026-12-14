@@ -45,6 +45,7 @@ __all__ = [
     "fused_l2clip_norms_enabled",
     "fused_log_scaled_l2clip",
     "fused_scaled_l2clip",
+    "fused_unweighted_rmsnorm",
 ]
 
 _TRITON_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
@@ -223,13 +224,14 @@ if _HAS_TRITON:
             return tl.float16
         return tl.float32
 
-    @triton.jit(do_not_specialize=["M"])
+    @triton.jit(do_not_specialize=["M", "S"])
     def _l2clip_norm_fwd_small_k(
         x_ptr,
         scale_ptr,
         pos_ptr,
         out_ptr,
         M,
+        S,
         G: tl.constexpr,
         D: tl.constexpr,
         BD: tl.constexpr,
@@ -240,6 +242,7 @@ if _HAS_TRITON:
         HAS_SCALE: tl.constexpr,
         HAS_POS: tl.constexpr,
         IS_RMS: tl.constexpr,
+        TRANSPOSE_OUT: tl.constexpr,
         OUT_DTYPE: tl.constexpr,
     ):
         m = tl.program_id(0).to(tl.int64)
@@ -272,7 +275,13 @@ if _HAS_TRITON:
                 ratio = tl.maximum(ratio, 1.0)
                 tau = 1.0 + log_alpha * tl.log(ratio)
                 y = y.to(OUT_DTYPE).to(tl.float32) * tau
-        tl.store(out_ptr + base + offs_d, y.to(OUT_DTYPE), mask=mask_d)
+        if TRANSPOSE_OUT:
+            b = m // S
+            s_idx = m % S
+            out_base = ((b * G + g) * S + s_idx) * D
+            tl.store(out_ptr + out_base + offs_d, y.to(OUT_DTYPE), mask=mask_d, eviction_policy="evict_first")
+        else:
+            tl.store(out_ptr + base + offs_d, y.to(OUT_DTYPE), mask=mask_d, eviction_policy="evict_first")
 
     @triton.jit(do_not_specialize=["M"])
     def _l2clip_norm_fwd_large_k(
@@ -341,7 +350,7 @@ if _HAS_TRITON:
                     y = y.to(OUT_DTYPE).to(tl.float32) * tau
             tl.store(out_ptr + base + offs_d, y.to(OUT_DTYPE), mask=mask_d)
 
-    @triton.jit(do_not_specialize=["M", "NUM_SPLITS"])
+    @triton.jit(do_not_specialize=["M", "S", "NUM_SPLITS"])
     def _l2clip_norm_bwd_small_k(
         dy_ptr,
         x_ptr,
@@ -350,6 +359,7 @@ if _HAS_TRITON:
         dx_ptr,
         ds_part_ptr,
         M,
+        S,
         G: tl.constexpr,
         D: tl.constexpr,
         BD: tl.constexpr,
@@ -362,6 +372,7 @@ if _HAS_TRITON:
         HAS_POS: tl.constexpr,
         IS_RMS: tl.constexpr,
         COMPUTE_DSCALE: tl.constexpr,
+        TRANSPOSE_OUT: tl.constexpr,
         IN_DTYPE: tl.constexpr,
     ):
         split_id = tl.program_id(0).to(tl.int64)
@@ -375,8 +386,18 @@ if _HAS_TRITON:
         m = split_id
         while m < M:
             base = m * (G * D) + g * D
-            x = tl.load(x_ptr + base + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-            dy = tl.load(dy_ptr + base + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+            x = tl.load(x_ptr + base + offs_d, mask=mask_d, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            if TRANSPOSE_OUT:
+                b = m // S
+                s_idx = m % S
+                dy_base = ((b * G + g) * S + s_idx) * D
+                dy = tl.load(dy_ptr + dy_base + offs_d, mask=mask_d, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+            else:
+                dy = tl.load(dy_ptr + base + offs_d, mask=mask_d, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
             if IS_RMS:
                 sum_sq = tl.sum(x * x, axis=0)
                 inv_r = tl.rsqrt(sum_sq / D + eps)
@@ -414,7 +435,7 @@ if _HAS_TRITON:
                         ds_acc += d_u * x
                 else:
                     d_x = d_u
-            tl.store(dx_ptr + base + offs_d, d_x.to(IN_DTYPE), mask=mask_d)
+            tl.store(dx_ptr + base + offs_d, d_x.to(IN_DTYPE), mask=mask_d, eviction_policy="evict_first")
             m += NUM_SPLITS
         if COMPUTE_DSCALE:
             ds_base = split_id * (G * D) + g * D
@@ -571,6 +592,7 @@ def _fwd_impl(
     log_alpha: float,
     log_n_floor: float,
     eps: float,
+    transpose_out: bool = False,
 ) -> torch.Tensor:
     with torch.autocast(device_type=hidden_states.device.type, enabled=False):
         orig_shape = hidden_states.shape
@@ -578,16 +600,26 @@ def _fwd_impl(
         has_scale = scale is not None
         has_pos = position_ids is not None
         x, _, sc, pos_flat, m, g, d = _normalize_tensors(hidden_states, scale, position_ids)
-        out = torch.empty_like(x)
+        fused_transpose = bool(transpose_out and len(orig_shape) == 4 and d <= _SMALL_D_THRESHOLD)
+        seq_len = int(orig_shape[1]) if fused_transpose else 1
         out_tl = _torch_to_tl_dtype(hidden_states.dtype)
         if d <= _SMALL_D_THRESHOLD:
             bd = max(16, triton.next_power_of_2(d))
+            if fused_transpose:
+                out = torch.empty(
+                    (orig_shape[0], orig_shape[2], orig_shape[1], orig_shape[3]),
+                    device=x.device,
+                    dtype=x.dtype,
+                )
+            else:
+                out = torch.empty_like(x)
             _l2clip_norm_fwd_small_k[(m, g)](
                 x,
                 sc,
                 pos_flat,
                 out,
                 m,
+                seq_len,
                 g,
                 d,
                 bd,
@@ -598,30 +630,33 @@ def _fwd_impl(
                 has_scale,
                 has_pos,
                 is_rms,
+                fused_transpose,
                 out_tl,
-                num_warps=2,
+                num_warps=1,
             )
-        else:
-            _l2clip_norm_fwd_large_k[(m, g)](
-                x,
-                sc,
-                pos_flat,
-                out,
-                m,
-                g,
-                d,
-                _LARGE_BLOCK_D,
-                threshold,
-                log_alpha,
-                log_n_floor,
-                eps,
-                has_scale,
-                has_pos,
-                is_rms,
-                out_tl,
-                num_warps=8,
-            )
-        return out.reshape(orig_shape)
+            return out if fused_transpose else out.reshape(orig_shape)
+        out = torch.empty_like(x)
+        _l2clip_norm_fwd_large_k[(m, g)](
+            x,
+            sc,
+            pos_flat,
+            out,
+            m,
+            g,
+            d,
+            _LARGE_BLOCK_D,
+            threshold,
+            log_alpha,
+            log_n_floor,
+            eps,
+            has_scale,
+            has_pos,
+            is_rms,
+            out_tl,
+            num_warps=8,
+        )
+        res = out.reshape(orig_shape)
+        return res.transpose(1, 2).contiguous() if transpose_out else res
 
 
 class _FusedL2ClipNormFn(torch.autograd.Function):
@@ -635,14 +670,25 @@ class _FusedL2ClipNormFn(torch.autograd.Function):
         log_alpha: float,
         log_n_floor: float,
         eps: float,
+        transpose_out: bool = False,
     ) -> torch.Tensor:
-        out = _fwd_impl(hidden_states, scale, position_ids, threshold, log_alpha, log_n_floor, eps)
+        out = _fwd_impl(
+            hidden_states,
+            scale,
+            position_ids,
+            threshold,
+            log_alpha,
+            log_n_floor,
+            eps,
+            transpose_out=transpose_out,
+        )
         if any(ctx.needs_input_grad[:2]):
             ctx.save_for_backward(hidden_states, scale, position_ids)
             ctx.threshold = threshold
             ctx.log_alpha = log_alpha
             ctx.log_n_floor = log_n_floor
             ctx.eps = eps
+            ctx.transpose_out = bool(transpose_out)
         return out
 
     @staticmethod
@@ -650,21 +696,29 @@ class _FusedL2ClipNormFn(torch.autograd.Function):
     def backward(ctx, grad_output: torch.Tensor):
         need_x, need_scale = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         if not (need_x or need_scale):
-            return None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None
 
         hidden_states, scale, position_ids = ctx.saved_tensors
         threshold = ctx.threshold
         log_alpha = ctx.log_alpha
         log_n_floor = ctx.log_n_floor
         eps = ctx.eps
+        transpose_out = ctx.transpose_out
         is_rms = threshold <= 0.0
         orig_shape = hidden_states.shape
         has_scale = scale is not None
         has_pos = position_ids is not None
         compute_dscale = has_scale and need_scale
+        fused_transpose = bool(transpose_out and len(orig_shape) == 4 and orig_shape[-1] <= _SMALL_D_THRESHOLD)
+        seq_len = int(orig_shape[1]) if fused_transpose else 1
 
         with torch.autocast(device_type=hidden_states.device.type, enabled=False):
-            x, dy, sc, pos_flat, m, g, d = _normalize_tensors(hidden_states, scale, position_ids, grad_output)
+            if fused_transpose:
+                x, _, sc, pos_flat, m, g, d = _normalize_tensors(hidden_states, scale, position_ids, None)
+                dy = grad_output.contiguous()
+            else:
+                grad_in = grad_output.transpose(1, 2) if transpose_out else grad_output
+                x, dy, sc, pos_flat, m, g, d = _normalize_tensors(hidden_states, scale, position_ids, grad_in)
             assert dy is not None
             dx = torch.empty_like(x)
             in_tl = _torch_to_tl_dtype(hidden_states.dtype)
@@ -684,6 +738,7 @@ class _FusedL2ClipNormFn(torch.autograd.Function):
                     dx,
                     ds_part,
                     m,
+                    seq_len,
                     g,
                     d,
                     bd,
@@ -696,8 +751,9 @@ class _FusedL2ClipNormFn(torch.autograd.Function):
                     has_pos,
                     is_rms,
                     compute_dscale,
+                    fused_transpose,
                     in_tl,
-                    num_warps=2,
+                    num_warps=1,
                 )
                 if compute_dscale:
                     d_scale_out = torch.empty((g, d), dtype=torch.float32, device=x.device)
@@ -759,7 +815,7 @@ class _FusedL2ClipNormFn(torch.autograd.Function):
                         d_scale = d_scale.squeeze(0)
 
             dx_out = dx.reshape(orig_shape) if need_x else None
-            return dx_out, d_scale, None, None, None, None, None
+            return dx_out, d_scale, None, None, None, None, None, None
 
 
 def fused_l2clip_norm(
@@ -771,6 +827,7 @@ def fused_l2clip_norm(
     log_scaling_alpha: float = 0.1,
     log_scaling_n_floor: float = 8192.0,
     eps: float = 1e-6,
+    transpose_out: bool = False,
 ) -> torch.Tensor:
     """Unified fused Triton entry point for Inkling-2 L2Clip, ScaledL2Clip, LogScaledL2Clip, and RMSNorm."""
     thr = float(threshold)
@@ -778,7 +835,7 @@ def fused_l2clip_norm(
     n_floor = float(log_scaling_n_floor)
     eps_f = float(eps)
     if not _can_use_triton_l2clip_norm(hidden_states, scale, position_ids, thr, n_floor, eps_f):
-        return eager_l2clip_norm(
+        out = eager_l2clip_norm(
             hidden_states,
             scale,
             position_ids,
@@ -787,21 +844,40 @@ def fused_l2clip_norm(
             log_scaling_n_floor=n_floor,
             eps=eps_f,
         )
+        return out.transpose(1, 2).contiguous() if transpose_out else out
     if torch.is_grad_enabled() and (hidden_states.requires_grad or (scale is not None and scale.requires_grad)):
-        return _FusedL2ClipNormFn.apply(hidden_states, scale, position_ids, thr, alpha, n_floor, eps_f)
-    return _fwd_impl(hidden_states, scale, position_ids, thr, alpha, n_floor, eps_f)
+        return _FusedL2ClipNormFn.apply(
+            hidden_states, scale, position_ids, thr, alpha, n_floor, eps_f, bool(transpose_out)
+        )
+    return _fwd_impl(
+        hidden_states,
+        scale,
+        position_ids,
+        thr,
+        alpha,
+        n_floor,
+        eps_f,
+        transpose_out=bool(transpose_out),
+    )
 
 
-def fused_l2clip(hidden_states: torch.Tensor, threshold: float, *, eps: float = 1e-6) -> torch.Tensor:
+def fused_l2clip(
+    hidden_states: torch.Tensor, threshold: float, *, eps: float = 1e-6, transpose_out: bool = False
+) -> torch.Tensor:
     """Fused Triton ``Inkling2LoopL2Clip``."""
-    return fused_l2clip_norm(hidden_states, None, None, threshold=threshold, eps=eps)
+    return fused_l2clip_norm(hidden_states, None, None, threshold=threshold, eps=eps, transpose_out=transpose_out)
 
 
 def fused_scaled_l2clip(
-    hidden_states: torch.Tensor, scale: torch.Tensor, threshold: float, *, eps: float = 1e-6
+    hidden_states: torch.Tensor,
+    scale: torch.Tensor,
+    threshold: float,
+    *,
+    eps: float = 1e-6,
+    transpose_out: bool = False,
 ) -> torch.Tensor:
     """Fused Triton ``Inkling2LoopScaledL2Clip``."""
-    return fused_l2clip_norm(hidden_states, scale, None, threshold=threshold, eps=eps)
+    return fused_l2clip_norm(hidden_states, scale, None, threshold=threshold, eps=eps, transpose_out=transpose_out)
 
 
 def fused_log_scaled_l2clip(
@@ -813,6 +889,7 @@ def fused_log_scaled_l2clip(
     log_scaling_n_floor: float,
     *,
     eps: float = 1e-6,
+    transpose_out: bool = False,
 ) -> torch.Tensor:
     """Fused Triton ``Inkling2LoopLogScaledL2Clip``."""
     return fused_l2clip_norm(
@@ -823,9 +900,17 @@ def fused_log_scaled_l2clip(
         log_scaling_alpha=log_scaling_alpha,
         log_scaling_n_floor=log_scaling_n_floor,
         eps=eps,
+        transpose_out=transpose_out,
     )
 
 
 def fused_inkling2_rmsnorm(hidden_states: torch.Tensor, weight: torch.Tensor, *, eps: float = 1e-6) -> torch.Tensor:
     """Fused Triton ``Inkling2LoopRMSNorm`` (Gemma fp32 weight multiply)."""
     return fused_l2clip_norm(hidden_states, weight, None, threshold=0.0, eps=eps)
+
+
+def fused_unweighted_rmsnorm(
+    hidden_states: torch.Tensor, *, eps: float = 1e-6, transpose_out: bool = False
+) -> torch.Tensor:
+    """Fused Triton weightless ``Inkling2LoopUnweightedRMSNorm`` with optional ``[B, S, H, D] -> [B, H, S, D]``."""
+    return fused_l2clip_norm(hidden_states, None, None, threshold=0.0, eps=eps, transpose_out=transpose_out)

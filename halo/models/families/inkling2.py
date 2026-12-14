@@ -29,6 +29,7 @@ from halo.kernels.inkling2_l2clip_norms import (
     fused_l2clip_norms_enabled,
     fused_log_scaled_l2clip,
     fused_scaled_l2clip,
+    fused_unweighted_rmsnorm,
 )
 from halo.kernels.inkling2_moe_fused_swiglu import (
     _MOE_SWIGLU_MAX_DECODE_TOKENS,
@@ -36,6 +37,7 @@ from halo.kernels.inkling2_moe_fused_swiglu import (
     fused_moe_swiglu_compiled_enabled,
     fused_moe_swiglu_enabled,
 )
+from halo.kernels.inkling2_sink_transpose import fused_sink_scale_transpose
 from halo.kernels.inkling2_topk_router import fused_sigmoid_topk_renormalize
 from halo.kernels.message_gate import (
     _K11_COMPILED_MAX_NATIVE_ROWS,
@@ -49,6 +51,7 @@ from halo.kernels.softcap_linear_ce import zero_sync_softcap_linear_ce
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.families.inkling2_selective_gc import selective_gc_text_model_forward
+from halo.models.families.peft_lora_addmm import patch_peft_lora_linear
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -581,6 +584,11 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
                 )
             )
         ):
+            w_gates_2h = (
+                _concat_gate_weights(self, fg, mg)
+                if not torch.compiler.is_compiling() and not fg.weight.requires_grad and not mg.weight.requires_grad
+                else None
+            )
             return fused_message_gate(
                 hidden_states,
                 message,
@@ -588,6 +596,7 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
                 fg.weight,
                 mg.weight,
                 eps=eps,
+                w_gates_2h=w_gates_2h,
             )
         if not torch.compiler.is_compiling():
             down_dtype = _linear_weight_dtype(down, hidden_states.dtype)
@@ -723,9 +732,145 @@ def _relative_distance_forward(upstream):
     return get_relative_distance
 
 
+_SCALED_L2CLIP_CLASSES = (
+    inkling2_modeling.Inkling2ScaledL2Clip,
+    inkling2_loop_modeling.Inkling2LoopScaledL2Clip,
+)
+_LOG_SCALED_L2CLIP_CLASSES = (
+    inkling2_modeling.Inkling2LogScaledL2Clip,
+    inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip,
+)
+_L2CLIP_CLASSES = (
+    inkling2_modeling.Inkling2L2Clip,
+    inkling2_loop_modeling.Inkling2LoopL2Clip,
+)
+_UNWEIGHTED_RMSNORM_CLASSES = (
+    inkling2_modeling.Inkling2UnweightedRMSNorm,
+    inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm,
+)
+
+
+def _has_hooks_or_fsdp(mod: nn.Module) -> bool:
+    return bool(
+        hasattr(mod, "_fsdp_state")
+        or type(mod).__name__.startswith("FSDP")
+        or mod._forward_hooks
+        or mod._forward_pre_hooks
+        or mod._backward_hooks
+        or getattr(mod, "_backward_pre_hooks", None)
+    )
+
+
+def _try_fused_norm_bhsd(
+    norm_mod: nn.Module, states: torch.Tensor, position_ids: torch.Tensor | None = None
+) -> torch.Tensor | None:
+    """Apply ``norm_mod`` and fuse ``.transpose(1, 2)`` directly into contiguous ``[B, H, S, D]`` on CUDA."""
+    if (
+        torch.compiler.is_compiling()
+        or not fused_l2clip_norms_enabled()
+        or not _l2clip_norms_mod._is_cuda_tensor(states)
+        or type(states) is not torch.Tensor
+        or states.ndim != 4
+        or states.numel() == 0
+        or states.shape[-1] > _l2clip_norms_mod._SMALL_D_THRESHOLD
+        or states.dtype not in _TRITON_DTYPES
+        or _has_hooks_or_fsdp(norm_mod)
+    ):
+        return None
+    if isinstance(norm_mod, _LOG_SCALED_L2CLIP_CLASSES):
+        if (
+            position_ids is None
+            or not _l2clip_norms_mod._is_cuda_tensor(position_ids)
+            or type(position_ids) is not torch.Tensor
+            or position_ids.device != states.device
+            or not isinstance(norm_mod.scale, torch.Tensor)
+            or not _l2clip_norms_mod._is_cuda_tensor(norm_mod.scale)
+            or type(norm_mod.scale.data) is not torch.Tensor
+            or norm_mod.scale.device != states.device
+            or norm_mod.scale.dtype not in _TRITON_DTYPES
+            or tuple(norm_mod.scale.shape) != tuple(states.shape[-2:])
+            or _has_hooks_or_fsdp(norm_mod.l2_clip)
+            or _has_hooks_or_fsdp(norm_mod.log_scale)
+            or not _is_positive_number(norm_mod.l2_clip.threshold)
+            or not _is_positive_number(norm_mod.log_scale.log_scaling_n_floor)
+        ):
+            return None
+        return fused_log_scaled_l2clip(
+            states,
+            norm_mod.scale,
+            position_ids,
+            float(norm_mod.l2_clip.threshold),
+            float(norm_mod.log_scale.log_scaling_alpha),
+            float(norm_mod.log_scale.log_scaling_n_floor),
+            eps=1e-6,
+            transpose_out=True,
+        )
+    if isinstance(norm_mod, _SCALED_L2CLIP_CLASSES):
+        if (
+            not isinstance(norm_mod.scale, torch.Tensor)
+            or not _l2clip_norms_mod._is_cuda_tensor(norm_mod.scale)
+            or type(norm_mod.scale.data) is not torch.Tensor
+            or norm_mod.scale.device != states.device
+            or norm_mod.scale.dtype not in _TRITON_DTYPES
+            or tuple(norm_mod.scale.shape) != tuple(states.shape[-2:])
+            or not _is_positive_number(norm_mod.threshold)
+        ):
+            return None
+        return fused_scaled_l2clip(states, norm_mod.scale, float(norm_mod.threshold), eps=1e-6, transpose_out=True)
+    if isinstance(norm_mod, _L2CLIP_CLASSES):
+        if not _is_positive_number(norm_mod.threshold):
+            return None
+        return fused_l2clip(states, float(norm_mod.threshold), eps=1e-6, transpose_out=True)
+    if isinstance(norm_mod, _UNWEIGHTED_RMSNORM_CLASSES):
+        eps = float(getattr(norm_mod, "eps", getattr(norm_mod, "variance_epsilon", 1e-6)))
+        return fused_unweighted_rmsnorm(states, eps=eps, transpose_out=True)
+    return None
+
+
+def _query_projection_forward(upstream):
+    """Fuses K20 L2Clip norm with ``transpose(1, 2)`` so ``query_states`` arrives contiguous ``[B, H, S, D]``."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        states = self.linear(hidden_states)
+        states = states.view(*states.shape[:-1], -1, self.head_dim)
+        fused = _try_fused_norm_bhsd(self.norm, states, position_ids)
+        if fused is not None:
+            return fused
+        return self.norm(states, position_ids).transpose(1, 2)
+
+    return forward
+
+
+def _key_value_projection_forward(upstream):
+    """Fuses K20 L2Clip/RMSNorm with ``transpose(1, 2)`` so ``key_states``/``value_states`` arrive contiguous."""
+
+    @takes_legacy_cache_names
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        cache=None,
+        conv_mask: torch.Tensor | None = None,
+        cache_offset: int = 0,
+        **kwargs,
+    ) -> torch.Tensor:
+        states = self.linear(hidden_states)
+        states = self.sconv(
+            states, hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+        )
+        states = states.view(*states.shape[:-1], -1, self.head_dim)
+        fused = _try_fused_norm_bhsd(self.norm, states)
+        if fused is not None:
+            return fused
+        return self.norm(states).transpose(1, 2)
+
+    return forward
+
+
 def _relative_position_bias_forward(upstream):
-    """Under ``inkling2_relative_flex``, the ``[batch, heads, q_len, rel_extent]`` logits in place of the dense
-    ``[batch, heads, q_len, kv_len]`` bias the eager path adds."""
+    """Under ``inkling2_relative_flex``, emits contiguous ``[batch, heads, q_len, rel_extent]`` logits directly
+    (eliminating 48 KiB strided ``q_idx`` jumps across the 201 MB bias plane inside FlexAttention)."""
 
     def forward(self, hidden_states, relative_distance, position_ids):
         # A KV-cache decode step has fewer queries than keys and runs the eager attention.
@@ -736,9 +881,11 @@ def _relative_position_bias_forward(upstream):
                 relative_distance = positions[:, None] - positions[None, :]
             return upstream(self, hidden_states, relative_distance, position_ids)
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
-        relative_states = self.norm(relative_states, position_ids)
-        # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
-        return (relative_states @ self.proj).transpose(1, 2)
+        rel_bhsd = _try_fused_norm_bhsd(self.norm, relative_states, position_ids)
+        if rel_bhsd is None:
+            rel_bhsd = self.norm(relative_states, position_ids).transpose(1, 2).contiguous()
+        # rel_bhsd: contiguous [batch, num_heads, q_len, d_rel] -> contiguous [batch, num_heads, q_len, rel_extent]
+        return rel_bhsd @ self.proj
 
     return forward
 
@@ -1044,15 +1191,29 @@ def warm_inkling2_triton_kernels(model: nn.Module) -> None:
             out = fused_gated_out_proj_act(a_out, g_log)
             torch.autograd.grad(out.sum(), (a_out, g_log))
 
-            # K20 L2Clip + LogScaledL2Clip + RMSNorm (F+B)
+            # K20 L2Clip + LogScaledL2Clip + UnweightedRMSNorm (F+B, both normal and fused BHSD transpose)
             x_h = torch.zeros((1, t_len, num_heads, head_dim), device=device, dtype=dtype, requires_grad=True)
             sc = torch.ones((num_heads, head_dim), device=device, dtype=dtype)
             pos = torch.arange(t_len, device=device, dtype=torch.int64).unsqueeze(0)
-            out = fused_log_scaled_l2clip(x_h, sc, pos, 1.0, 0.1, 8192.0)
-            torch.autograd.grad(out.sum(), (x_h,))
+            for tr in (False, True):
+                out = fused_log_scaled_l2clip(x_h, sc, pos, 1.0, 0.1, 8192.0, transpose_out=tr)
+                torch.autograd.grad(out.sum(), (x_h,))
+                out = fused_scaled_l2clip(x_h, sc, 1.0, transpose_out=tr)
+                torch.autograd.grad(out.sum(), (x_h,))
+                out = fused_l2clip(x_h, 1.0, transpose_out=tr)
+                torch.autograd.grad(out.sum(), (x_h,))
+                out = fused_unweighted_rmsnorm(x_h, transpose_out=tr)
+                torch.autograd.grad(out.sum(), (x_h,))
             x_c = torch.zeros((1, t_len, hidden), device=device, dtype=dtype, requires_grad=True)
             out = fused_l2clip(x_c, 1.0)
             torch.autograd.grad(out.sum(), (x_c,))
+
+            # Fused FlexAttention sink-scale + transpose(1, 2) (F+B)
+            o_sink = torch.zeros((1, num_heads, t_len, head_dim), device=device, dtype=dtype, requires_grad=True)
+            lse_sink = torch.zeros((1, num_heads, t_len), device=device, dtype=torch.float32, requires_grad=True)
+            s_sink = torch.zeros((1, num_heads, t_len, 1), device=device, dtype=dtype, requires_grad=True)
+            out = fused_sink_scale_transpose(o_sink, lse_sink, s_sink)
+            torch.autograd.grad(out.sum(), (o_sink, lse_sink, s_sink))
 
             # K04 ShortConv (static F+B)
             w_lag = torch.zeros((4, hidden), device=device, dtype=dtype)
@@ -1177,6 +1338,18 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "hidden_states"),
         "_rms_norm_forward",
     )
+    q_proj_cls = cls("QueryProjection")
+    verify_upstream_parameters(
+        q_proj_cls.forward,
+        ("self", "hidden_states", "position_ids"),
+        "_query_projection_forward",
+    )
+    kv_proj_cls = cls("KeyValueProjection")
+    verify_upstream_parameters(
+        kv_proj_cls.forward,
+        ("self", "hidden_states", "cache", "conv_mask", "cache_offset", "kwargs"),
+        "_key_value_projection_forward",
+    )
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
@@ -1188,6 +1361,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(scaled_l2_clip_cls, _scaled_l2_clip_forward(scaled_l2_clip_cls.forward))
     patch_layer_forward(log_scaled_l2_clip_cls, _log_scaled_l2_clip_forward(log_scaled_l2_clip_cls.forward))
     patch_layer_forward(rms_norm_cls, _rms_norm_forward(rms_norm_cls.forward))
+    patch_layer_forward(q_proj_cls, _query_projection_forward(q_proj_cls.forward))
+    patch_layer_forward(kv_proj_cls, _key_value_projection_forward(kv_proj_cls.forward))
     patch_layer_forward(
         cls("RelativePositionBias"), _relative_position_bias_forward(upstream["relative_position_bias"])
     )
@@ -1239,4 +1414,5 @@ def apply_inkling2_patches() -> None:
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
+    patch_peft_lora_linear()
     register_kernel_warmup(warm_inkling2_triton_kernels)

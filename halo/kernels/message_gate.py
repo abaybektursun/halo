@@ -302,6 +302,7 @@ def _k11_forward_impl(
     w_mg: torch.Tensor,
     eps: float,
     save_bwd: bool,
+    w_gates_2h: torch.Tensor | None = None,
 ):
     h2d, lead = _as_2d_rows(hidden)
     m2d, _ = _as_2d_rows(message)
@@ -405,10 +406,15 @@ def _k11_forward_impl(
         down_out = F.linear(gate_in, wd).float()
         del gate_in
         down_up = down_out if down_out.dtype == wfg.dtype else down_out.to(wfg.dtype)
-        fg_raw = F.linear(down_up, wfg)
-        mg_raw = F.linear(down_up, wmg)
-        out = _launch_tanh_mix_fwd(h2d, m2d, fg_raw, mg_raw)
-        del fg_raw, mg_raw
+        if w_gates_2h is not None and w_gates_2h.dtype == wfg.dtype:
+            gates_2h = F.linear(down_up, w_gates_2h)
+            out = _launch_tanh_mix_fwd(h2d, m2d, gates_2h[:, :H], gates_2h[:, H:])
+            del gates_2h
+        else:
+            fg_raw = F.linear(down_up, wfg)
+            mg_raw = F.linear(down_up, wmg)
+            out = _launch_tanh_mix_fwd(h2d, m2d, fg_raw, mg_raw)
+            del fg_raw, mg_raw
     return out.view(*lead, H), h2d, m2d, wd, wfg, wmg, down_out, rstd_h, rstd_m, lead
 
 
@@ -449,14 +455,16 @@ class _FusedMessageGateV2(torch.autograd.Function):
         w_fg: torch.Tensor,
         w_mg: torch.Tensor,
         eps: float,
+        w_gates_2h: torch.Tensor | None = None,
     ) -> torch.Tensor:
         save_bwd = any(ctx.needs_input_grad[:5])
         with torch.autocast(hidden.device.type, enabled=False):
             out, h2d, m2d, wd, wfg, wmg, down_out, rstd_h, rstd_m, lead = _k11_forward_impl(
-                hidden, message, w_down, w_fg, w_mg, eps, save_bwd
+                hidden, message, w_down, w_fg, w_mg, eps, save_bwd, w_gates_2h=w_gates_2h
             )
         if save_bwd:
             ctx.save_for_backward(h2d, m2d, wd, wfg, wmg, down_out, rstd_h, rstd_m)
+            ctx.w_gates_2h = w_gates_2h if (w_gates_2h is not None and not ctx.needs_input_grad[3] and not ctx.needs_input_grad[4]) else None
             ctx.meta = (lead, h2d.shape[1])
         return out
 
@@ -470,17 +478,30 @@ class _FusedMessageGateV2(torch.autograd.Function):
         needs_ddown = needs_dh or needs_dm or needs_dwd
         needs_dfg = needs_dwfg or needs_ddown
         needs_dmg = needs_dwmg or needs_ddown
+        w_gates_2h = ctx.w_gates_2h
+        use_packed = w_gates_2h is not None and w_gates_2h.dtype == wfg.dtype and not needs_dwfg and not needs_dwmg
 
         with torch.autocast(h2d.device.type, enabled=False):
             down_up = down_out if down_out.dtype == wfg.dtype else down_out.to(wfg.dtype)
-            fg_raw = F.linear(down_up, wfg)
-            mg_raw = F.linear(down_up, wmg)
+            if use_packed:
+                gates_2h = F.linear(down_up, w_gates_2h)
+                fg_raw = gates_2h[:, :H]
+                mg_raw = gates_2h[:, H:]
+            else:
+                fg_raw = F.linear(down_up, wfg)
+                mg_raw = F.linear(down_up, wmg)
 
             dy2d = dout.contiguous().view(M, H)
             dh_mix = torch.empty((M, H), device=h2d.device, dtype=torch.float32) if needs_dh else None
             dm_mix = torch.empty((M, H), device=h2d.device, dtype=torch.float32) if needs_dm else None
-            dfg = torch.empty((M, H), device=wfg.device, dtype=wfg.dtype) if needs_dfg else None
-            dmg = torch.empty((M, H), device=wmg.device, dtype=wmg.dtype) if needs_dmg else None
+            if use_packed and needs_ddown:
+                dgates = torch.empty((M, 2 * H), device=wfg.device, dtype=wfg.dtype)
+                dfg = dgates[:, :H]
+                dmg = dgates[:, H:]
+            else:
+                dgates = None
+                dfg = torch.empty((M, H), device=wfg.device, dtype=wfg.dtype) if needs_dfg else None
+                dmg = torch.empty((M, H), device=wmg.device, dtype=wmg.dtype) if needs_dmg else None
 
             block_mix = min(1024, max(128, triton.next_power_of_2(H)))
             _tanh_gate_mix_bwd_kernel[(M, triton.cdiv(H, block_mix))](
@@ -511,14 +532,19 @@ class _FusedMessageGateV2(torch.autograd.Function):
                 BLOCK_H=block_mix,
             )
             del fg_raw, mg_raw
+            if use_packed:
+                del gates_2h
 
             dwfg = torch.matmul(dfg.t(), down_up) if needs_dwfg else None
             dwmg = torch.matmul(dmg.t(), down_up) if needs_dwmg else None
             d_down = None
             if needs_ddown:
-                assert dfg is not None and dmg is not None
-                d_down = torch.matmul(dfg, wfg).float() + torch.matmul(dmg, wmg).float()
-            del dfg, dmg
+                if dgates is not None:
+                    d_down = torch.matmul(dgates, w_gates_2h).float()
+                else:
+                    assert dfg is not None and dmg is not None
+                    d_down = torch.matmul(dfg, wfg).float() + torch.matmul(dmg, wmg).float()
+            del dfg, dmg, dgates
 
             dwd = None
             dh = None
@@ -598,6 +624,7 @@ class _FusedMessageGateV2(torch.autograd.Function):
             dwfg,
             dwmg,
             None,
+            None,
         )
 
 
@@ -650,6 +677,7 @@ def fused_message_gate(
     w_mg: torch.Tensor,
     *,
     eps: float = 1e-6,
+    w_gates_2h: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Super-fused 2-kernel Inkling-2-Mini MessageGate forward + exact analytical backward.
 
@@ -681,9 +709,11 @@ def fused_message_gate(
 
     if not torch.is_grad_enabled() or not any(t.requires_grad for t in (hidden, message, w_down, w_fg, w_mg)):
         with torch.autocast(hidden.device.type, enabled=False):
-            out, *_ = _k11_forward_impl(hidden, message, w_down, w_fg, w_mg, float(eps), False)
+            out, *_ = _k11_forward_impl(
+                hidden, message, w_down, w_fg, w_mg, float(eps), False, w_gates_2h=w_gates_2h
+            )
         return out
-    return _FusedMessageGateV2.apply(hidden, message, w_down, w_fg, w_mg, float(eps))
+    return _FusedMessageGateV2.apply(hidden, message, w_down, w_fg, w_mg, float(eps), w_gates_2h)
 
 
 # =============================================================================

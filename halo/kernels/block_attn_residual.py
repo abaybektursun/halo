@@ -174,6 +174,27 @@ def _decode_stage2_combine_k(
     tl.store(OUT + (t * Q + qo)[:, None] * H + ho[None, :], acc, mask=qm[:, None] & hm[None, :])
 
 
+def _select_train_block_h(h: int, q: int, q_pad: int) -> tuple[int, int, int]:
+    """Return ``(block_h, num_warps, num_stages)`` maximizing 128-bit vector loads with 0 B SM90/SM120 spill."""
+    if q == 1:
+        if h >= 1024:
+            return 1024, 4, 2
+        if h >= 512:
+            return 512, 4, 2
+        if h >= 256:
+            return 256, 4, 2
+        return 128, 4, 2
+    if q_pad <= 4:
+        if h >= 512:
+            return 512, 4, 1
+        if h >= 256:
+            return 256, 4, 1
+        return 128, 4, 1
+    if q_pad <= 8:
+        return (256 if h >= 256 else 128), 4, 1
+    return 128, 4, 1
+
+
 @triton.jit(do_not_specialize=["n_tokens"])
 def _train_fwd_k(
     BS,
@@ -193,6 +214,7 @@ def _train_fwd_k(
     BLOCK_H: tl.constexpr,
     K_PAD: tl.constexpr,
     Q_PAD: tl.constexpr,
+    Q_IS_1: tl.constexpr,
     SAVE_BWD: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
@@ -203,56 +225,302 @@ def _train_fwd_k(
     scale_f32 = tl.cast(scale, tl.float32)
 
     ko = tl.arange(0, K_PAD)
-    qo = tl.arange(0, Q_PAD)
     km = ko < KP1
-    qm = qo < Q
-    valid_2d = km[:, None] & qm[None, :]
 
-    sum_sq = tl.zeros([K_PAD], dtype=tl.float32)
-    dots = tl.zeros([K_PAD, Q_PAD], dtype=tl.float32)
-    for h0 in range(0, H, BLOCK_H):
-        ho = h0 + tl.arange(0, BLOCK_H)
-        hm = ho < H
-        qv = tl.load(QP + qo[:, None] * H + ho[None, :], mask=qm[:, None] & hm[None, :], other=0.0).to(tl.float32)
+    if Q_IS_1:
+        sum_sq = tl.zeros([K_PAD], dtype=tl.float32)
+        dots = tl.zeros([K_PAD], dtype=tl.float32)
+        # k-outer, h0-inner: sequential contiguous streaming of BS[t, k, :] and 1 warp reduction per k.
         for k in range(KP1):
-            if k < K:
-                s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
-            else:
-                s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
-            ss_k = tl.sum(s * s, axis=0)
-            dot_k = tl.sum(qv * s[None, :], axis=1)
+            ss_vec = tl.zeros([BLOCK_H], dtype=tl.float32)
+            dot_vec = tl.zeros([BLOCK_H], dtype=tl.float32)
+            for h0 in range(0, H, BLOCK_H):
+                ho = h0 + tl.arange(0, BLOCK_H)
+                hm = ho < H
+                qv = tl.load(QP + ho, mask=hm, other=0.0).to(tl.float32)
+                if k < K:
+                    s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(
+                        tl.float32
+                    )
+                else:
+                    s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
+                ss_vec += s * s
+                dot_vec += qv * s
+            ss_k = tl.sum(ss_vec, axis=0)
+            dot_k = tl.sum(dot_vec, axis=0)
+            k_is = ko == k
+            sum_sq += tl.where(k_is, ss_k, 0.0)
+            dots += tl.where(k_is, dot_k, 0.0)
+
+        rstd = tl.where(km, tl.rsqrt((sum_sq * inv_h_f32 + eps_f32).to(tl.float32)), 0.0).to(tl.float32)
+        scores = (dots * (rstd * scale_f32)).to(tl.float32)
+        scores_m = tl.where(km, scores, -3.0e38)
+        mx = tl.max(scores_m, axis=0)
+        ex = tl.where(km, tl.exp(scores_m - mx), 0.0)
+        se = tl.sum(ex, axis=0)
+        w = (ex / se).to(tl.float32)
+
+        if SAVE_BWD:
+            tl.store(RSTD_SAVE + t * KP1 + ko, rstd, mask=km)
+            tl.store(W_SAVE + t * KP1 + ko, w, mask=km)
+
+        w_rstd = (w * rstd).to(tl.float32)
+        for h0 in range(0, H, BLOCK_H):
+            ho = h0 + tl.arange(0, BLOCK_H)
+            hm = ho < H
+            acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+            for k in range(KP1):
+                if k < K:
+                    s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                else:
+                    s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                wr_k = tl.sum(tl.where(ko == k, w_rstd, 0.0), axis=0)
+                acc += wr_k * s
+            tl.store(OUT + t * H + ho, acc, mask=hm)
+    else:
+        qo = tl.arange(0, Q_PAD)
+        qm = qo < Q
+        valid_2d = km[:, None] & qm[None, :]
+
+        sum_sq = tl.zeros([K_PAD], dtype=tl.float32)
+        dots = tl.zeros([K_PAD, Q_PAD], dtype=tl.float32)
+        for k in range(KP1):
+            ss_vec = tl.zeros([BLOCK_H], dtype=tl.float32)
+            dot_vec = tl.zeros([Q_PAD, BLOCK_H], dtype=tl.float32)
+            for h0 in range(0, H, BLOCK_H):
+                ho = h0 + tl.arange(0, BLOCK_H)
+                hm = ho < H
+                qv = tl.load(QP + qo[:, None] * H + ho[None, :], mask=qm[:, None] & hm[None, :], other=0.0).to(
+                    tl.float32
+                )
+                if k < K:
+                    s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(
+                        tl.float32
+                    )
+                else:
+                    s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
+                ss_vec += s * s
+                dot_vec += qv * s[None, :]
+            ss_k = tl.sum(ss_vec, axis=0)
+            dot_k = tl.sum(dot_vec, axis=1)
             k_is = ko == k
             sum_sq += tl.where(k_is, ss_k, 0.0)
             dots += tl.where(k_is[:, None], dot_k[None, :], 0.0)
 
-    rstd = tl.where(km, tl.rsqrt((sum_sq * inv_h_f32 + eps_f32).to(tl.float32)), 0.0).to(tl.float32)
-    scores = (dots * (rstd[:, None] * scale_f32)).to(tl.float32)
-    scores_m = tl.where(valid_2d, scores, -3.0e38)
-    mx = tl.where(qm, tl.max(scores_m, axis=0), 0.0)
-    ex = tl.where(valid_2d, tl.exp(scores_m - mx[None, :]), 0.0)
-    se = tl.sum(ex, axis=0)
-    inv_se = tl.where(qm, 1.0 / tl.where(qm, se, 1.0), 0.0)
-    w = (ex * inv_se[None, :]).to(tl.float32)
+        rstd = tl.where(km, tl.rsqrt((sum_sq * inv_h_f32 + eps_f32).to(tl.float32)), 0.0).to(tl.float32)
+        scores = (dots * (rstd[:, None] * scale_f32)).to(tl.float32)
+        scores_m = tl.where(valid_2d, scores, -3.0e38)
+        mx = tl.where(qm, tl.max(scores_m, axis=0), 0.0)
+        ex = tl.where(valid_2d, tl.exp(scores_m - mx[None, :]), 0.0)
+        se = tl.sum(ex, axis=0)
+        inv_se = tl.where(qm, 1.0 / tl.where(qm, se, 1.0), 0.0)
+        w = (ex * inv_se[None, :]).to(tl.float32)
 
-    if SAVE_BWD:
-        tl.store(RSTD_SAVE + t * KP1 + ko, rstd, mask=km)
-        tl.store(W_SAVE + (t * KP1 + ko[:, None]) * Q + qo[None, :], w, mask=valid_2d)
+        if SAVE_BWD:
+            tl.store(RSTD_SAVE + t * KP1 + ko, rstd, mask=km)
+            tl.store(W_SAVE + (t * KP1 + ko[:, None]) * Q + qo[None, :], w, mask=valid_2d)
 
-    w_rstd = (w * rstd[:, None]).to(tl.float32)
-    for h0 in range(0, H, BLOCK_H):
-        ho = h0 + tl.arange(0, BLOCK_H)
-        hm = ho < H
-        acc = tl.zeros([Q_PAD, BLOCK_H], dtype=tl.float32)
+        w_rstd = (w * rstd[:, None]).to(tl.float32)
+        for h0 in range(0, H, BLOCK_H):
+            ho = h0 + tl.arange(0, BLOCK_H)
+            hm = ho < H
+            acc = tl.zeros([Q_PAD, BLOCK_H], dtype=tl.float32)
+            for k in range(KP1):
+                if k < K:
+                    s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                else:
+                    s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                wr_k = tl.sum(tl.where((ko == k)[:, None], w_rstd, 0.0), axis=0)
+                acc += wr_k[:, None] * s[None, :]
+            tl.store(OUT + (t * Q + qo)[:, None] * H + ho[None, :], acc, mask=qm[:, None] & hm[None, :])
+
+
+@triton.jit(do_not_specialize=["n_tokens"])
+def _train_bwd_fused_nodq_k(
+    BS,
+    PBS,
+    QP,
+    G,
+    W_SAVE,
+    RSTD_SAVE,
+    DBS,
+    DPBS,
+    n_tokens,
+    K,
+    KP1,
+    Q,
+    H,
+    inv_h,
+    scale,
+    BLOCK_H: tl.constexpr,
+    K_PAD: tl.constexpr,
+    Q_PAD: tl.constexpr,
+    Q_IS_1: tl.constexpr,
+    NEEDS_DB: tl.constexpr,
+    NEEDS_DP: tl.constexpr,
+):
+    """Single-kernel L2-resident backward when ``need_dq == False`` (eliminates intermediate buffers & 2nd HBM pass)."""
+    t = tl.program_id(0).to(tl.int64)
+    if t >= n_tokens:
+        return
+    inv_h_f32 = tl.cast(inv_h, tl.float32)
+    scale_f32 = tl.cast(scale, tl.float32)
+
+    ko = tl.arange(0, K_PAD)
+    km = ko < KP1
+
+    if Q_IS_1:
+        s_dout = tl.zeros([K_PAD], dtype=tl.float32)
+        s_q = tl.zeros([K_PAD], dtype=tl.float32)
         for k in range(KP1):
-            if k < K:
-                s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_first").to(
-                    tl.float32
-                )
-            else:
-                s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            wr_k = tl.sum(tl.where((ko == k)[:, None], w_rstd, 0.0), axis=0)
-            acc += wr_k[:, None] * s[None, :]
-        tl.store(OUT + (t * Q + qo)[:, None] * H + ho[None, :], acc, mask=qm[:, None] & hm[None, :])
+            dg_vec = tl.zeros([BLOCK_H], dtype=tl.float32)
+            dq_vec = tl.zeros([BLOCK_H], dtype=tl.float32)
+            for h0 in range(0, H, BLOCK_H):
+                ho = h0 + tl.arange(0, BLOCK_H)
+                hm = ho < H
+                gv = tl.load(G + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
+                qv = tl.load(QP + ho, mask=hm, other=0.0).to(tl.float32)
+                if k < K:
+                    s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(
+                        tl.float32
+                    )
+                else:
+                    s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
+                dg_vec += gv * s
+                dq_vec += qv * s
+            d_g = tl.sum(dg_vec, axis=0)
+            d_q = tl.sum(dq_vec, axis=0)
+            k_is = ko == k
+            s_dout += tl.where(k_is, d_g, 0.0)
+            s_q += tl.where(k_is, d_q, 0.0)
+
+        rstd = tl.load(RSTD_SAVE + t * KP1 + ko, mask=km, other=0.0)
+        w = tl.load(W_SAVE + t * KP1 + ko, mask=km, other=0.0)
+        dw = (rstd * s_dout).to(tl.float32)
+        dot_wdw = tl.sum(w * dw, axis=0).to(tl.float32)
+        dscore = (w * (dw - dot_wdw) * scale_f32).to(tl.float32)
+        c = (rstd * rstd * inv_h_f32 * (w * s_dout + dscore * s_q)).to(tl.float32)
+
+        a_vec = (w * rstd).to(tl.float32)
+        b_vec = (dscore * rstd).to(tl.float32)
+        e_vec = (-c * rstd).to(tl.float32)
+
+        for h0 in range(0, H, BLOCK_H):
+            ho = h0 + tl.arange(0, BLOCK_H)
+            hm = ho < H
+            gv = tl.load(G + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            qv = tl.load(QP + ho, mask=hm, other=0.0).to(tl.float32)
+            for k in range(KP1):
+                if k < K:
+                    s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                else:
+                    s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                k_is = ko == k
+                a_k = tl.sum(tl.where(k_is, a_vec, 0.0), axis=0)
+                b_k = tl.sum(tl.where(k_is, b_vec, 0.0), axis=0)
+                e_k = tl.sum(tl.where(k_is, e_vec, 0.0), axis=0)
+                ds = a_k * gv + b_k * qv + e_k * s
+                if k < K:
+                    if NEEDS_DB:
+                        tl.store(
+                            DBS + (t * K + k) * H + ho,
+                            ds.to(DBS.dtype.element_ty),
+                            mask=hm,
+                            eviction_policy="evict_first",
+                        )
+                else:
+                    if NEEDS_DP:
+                        tl.store(
+                            DPBS + t * H + ho,
+                            ds.to(DPBS.dtype.element_ty),
+                            mask=hm,
+                            eviction_policy="evict_first",
+                        )
+    else:
+        qo = tl.arange(0, Q_PAD)
+        qm = qo < Q
+        valid_2d = km[:, None] & qm[None, :]
+
+        s_dout = tl.zeros([K_PAD, Q_PAD], dtype=tl.float32)
+        s_q = tl.zeros([K_PAD, Q_PAD], dtype=tl.float32)
+        for k in range(KP1):
+            dg_vec = tl.zeros([Q_PAD, BLOCK_H], dtype=tl.float32)
+            dq_vec = tl.zeros([Q_PAD, BLOCK_H], dtype=tl.float32)
+            for h0 in range(0, H, BLOCK_H):
+                ho = h0 + tl.arange(0, BLOCK_H)
+                hm = ho < H
+                m2 = qm[:, None] & hm[None, :]
+                gv = tl.load(
+                    G + (t * Q + qo)[:, None] * H + ho[None, :], mask=m2, other=0.0, eviction_policy="evict_last"
+                ).to(tl.float32)
+                qv = tl.load(QP + qo[:, None] * H + ho[None, :], mask=m2, other=0.0).to(tl.float32)
+                if k < K:
+                    s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(
+                        tl.float32
+                    )
+                else:
+                    s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
+                dg_vec += gv * s[None, :]
+                dq_vec += qv * s[None, :]
+            d_g = tl.sum(dg_vec, axis=1)
+            d_q = tl.sum(dq_vec, axis=1)
+            k_is = ko == k
+            s_dout += tl.where(k_is[:, None], d_g[None, :], 0.0)
+            s_q += tl.where(k_is[:, None], d_q[None, :], 0.0)
+
+        rstd = tl.load(RSTD_SAVE + t * KP1 + ko, mask=km, other=0.0)
+        w = tl.load(W_SAVE + (t * KP1 + ko[:, None]) * Q + qo[None, :], mask=valid_2d, other=0.0)
+        dw = (rstd[:, None] * s_dout).to(tl.float32)
+        dot_wdw = tl.sum(w * dw, axis=0).to(tl.float32)
+        dscore = (w * (dw - dot_wdw[None, :]) * scale_f32).to(tl.float32)
+        c = (rstd * rstd * inv_h_f32 * tl.sum(w * s_dout + dscore * s_q, axis=1)).to(tl.float32)
+
+        a_mat = (w * rstd[:, None]).to(tl.float32)
+        b_mat = (dscore * rstd[:, None]).to(tl.float32)
+        e_vec = (-c * rstd).to(tl.float32)
+
+        for h0 in range(0, H, BLOCK_H):
+            ho = h0 + tl.arange(0, BLOCK_H)
+            hm = ho < H
+            m2 = qm[:, None] & hm[None, :]
+            gv = tl.load(
+                G + (t * Q + qo)[:, None] * H + ho[None, :], mask=m2, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+            qv = tl.load(QP + qo[:, None] * H + ho[None, :], mask=m2, other=0.0).to(tl.float32)
+            for k in range(KP1):
+                if k < K:
+                    s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                else:
+                    s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                k_is = ko == k
+                a_k = tl.sum(tl.where(k_is[:, None], a_mat, 0.0), axis=0)
+                b_k = tl.sum(tl.where(k_is[:, None], b_mat, 0.0), axis=0)
+                e_k = tl.sum(tl.where(k_is, e_vec, 0.0), axis=0)
+                ds = tl.sum(a_k[:, None] * gv + b_k[:, None] * qv, axis=0) + e_k * s
+                if k < K:
+                    if NEEDS_DB:
+                        tl.store(
+                            DBS + (t * K + k) * H + ho,
+                            ds.to(DBS.dtype.element_ty),
+                            mask=hm,
+                            eviction_policy="evict_first",
+                        )
+                else:
+                    if NEEDS_DP:
+                        tl.store(
+                            DPBS + t * H + ho,
+                            ds.to(DPBS.dtype.element_ty),
+                            mask=hm,
+                            eviction_policy="evict_first",
+                        )
 
 
 @triton.jit(do_not_specialize=["n_tokens"])
@@ -276,6 +544,7 @@ def _train_bwd_scalars_k(
     BLOCK_H: tl.constexpr,
     K_PAD: tl.constexpr,
     Q_PAD: tl.constexpr,
+    Q_IS_1: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
     if t >= n_tokens:
@@ -284,43 +553,88 @@ def _train_bwd_scalars_k(
     scale_f32 = tl.cast(scale, tl.float32)
 
     ko = tl.arange(0, K_PAD)
-    qo = tl.arange(0, Q_PAD)
     km = ko < KP1
-    qm = qo < Q
-    valid_2d = km[:, None] & qm[None, :]
 
-    s_dout = tl.zeros([K_PAD, Q_PAD], dtype=tl.float32)
-    s_q = tl.zeros([K_PAD, Q_PAD], dtype=tl.float32)
-    for h0 in range(0, H, BLOCK_H):
-        ho = h0 + tl.arange(0, BLOCK_H)
-        hm = ho < H
-        m2 = qm[:, None] & hm[None, :]
-        gv = tl.load(G + (t * Q + qo)[:, None] * H + ho[None, :], mask=m2, other=0.0, eviction_policy="evict_last").to(
-            tl.float32
-        )
-        qv = tl.load(QP + qo[:, None] * H + ho[None, :], mask=m2, other=0.0).to(tl.float32)
+    if Q_IS_1:
+        s_dout = tl.zeros([K_PAD], dtype=tl.float32)
+        s_q = tl.zeros([K_PAD], dtype=tl.float32)
         for k in range(KP1):
-            if k < K:
-                s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
-            else:
-                s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
-            d_g = tl.sum(gv * s[None, :], axis=1)
-            d_q = tl.sum(qv * s[None, :], axis=1)
+            dg_vec = tl.zeros([BLOCK_H], dtype=tl.float32)
+            dq_vec = tl.zeros([BLOCK_H], dtype=tl.float32)
+            for h0 in range(0, H, BLOCK_H):
+                ho = h0 + tl.arange(0, BLOCK_H)
+                hm = ho < H
+                gv = tl.load(G + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
+                qv = tl.load(QP + ho, mask=hm, other=0.0).to(tl.float32)
+                if k < K:
+                    s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(
+                        tl.float32
+                    )
+                else:
+                    s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
+                dg_vec += gv * s
+                dq_vec += qv * s
+            d_g = tl.sum(dg_vec, axis=0)
+            d_q = tl.sum(dq_vec, axis=0)
+            k_is = ko == k
+            s_dout += tl.where(k_is, d_g, 0.0)
+            s_q += tl.where(k_is, d_q, 0.0)
+
+        rstd = tl.load(RSTD_SAVE + t * KP1 + ko, mask=km, other=0.0)
+        w = tl.load(W_SAVE + t * KP1 + ko, mask=km, other=0.0)
+        dw = (rstd * s_dout).to(tl.float32)
+        dot_wdw = tl.sum(w * dw, axis=0).to(tl.float32)
+        dscore = (w * (dw - dot_wdw) * scale_f32).to(tl.float32)
+        c = (rstd * rstd * inv_h_f32 * (w * s_dout + dscore * s_q)).to(tl.float32)
+
+        tl.store(A_OUT + t * KP1 + ko, (w * rstd).to(tl.float32), mask=km)
+        tl.store(B_OUT + t * KP1 + ko, (dscore * rstd).to(tl.float32), mask=km)
+        tl.store(E_OUT + t * KP1 + ko, (-c * rstd).to(tl.float32), mask=km)
+    else:
+        qo = tl.arange(0, Q_PAD)
+        qm = qo < Q
+        valid_2d = km[:, None] & qm[None, :]
+
+        s_dout = tl.zeros([K_PAD, Q_PAD], dtype=tl.float32)
+        s_q = tl.zeros([K_PAD, Q_PAD], dtype=tl.float32)
+        for k in range(KP1):
+            dg_vec = tl.zeros([Q_PAD, BLOCK_H], dtype=tl.float32)
+            dq_vec = tl.zeros([Q_PAD, BLOCK_H], dtype=tl.float32)
+            for h0 in range(0, H, BLOCK_H):
+                ho = h0 + tl.arange(0, BLOCK_H)
+                hm = ho < H
+                m2 = qm[:, None] & hm[None, :]
+                gv = tl.load(
+                    G + (t * Q + qo)[:, None] * H + ho[None, :], mask=m2, other=0.0, eviction_policy="evict_last"
+                ).to(tl.float32)
+                qv = tl.load(QP + qo[:, None] * H + ho[None, :], mask=m2, other=0.0).to(tl.float32)
+                if k < K:
+                    s = tl.load(BS + (t * K + k) * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(
+                        tl.float32
+                    )
+                else:
+                    s = tl.load(PBS + t * H + ho, mask=hm, other=0.0, eviction_policy="evict_last").to(tl.float32)
+                dg_vec += gv * s[None, :]
+                dq_vec += qv * s[None, :]
+            d_g = tl.sum(dg_vec, axis=1)
+            d_q = tl.sum(dq_vec, axis=1)
             k_is = ko == k
             s_dout += tl.where(k_is[:, None], d_g[None, :], 0.0)
             s_q += tl.where(k_is[:, None], d_q[None, :], 0.0)
 
-    rstd = tl.load(RSTD_SAVE + t * KP1 + ko, mask=km, other=0.0)
-    w = tl.load(W_SAVE + (t * KP1 + ko[:, None]) * Q + qo[None, :], mask=valid_2d, other=0.0)
-    dw = (rstd[:, None] * s_dout).to(tl.float32)
-    dot_wdw = tl.sum(w * dw, axis=0).to(tl.float32)
-    dscore = (w * (dw - dot_wdw[None, :]) * scale_f32).to(tl.float32)
-    c = (rstd * rstd * inv_h_f32 * tl.sum(w * s_dout + dscore * s_q, axis=1)).to(tl.float32)
+        rstd = tl.load(RSTD_SAVE + t * KP1 + ko, mask=km, other=0.0)
+        w = tl.load(W_SAVE + (t * KP1 + ko[:, None]) * Q + qo[None, :], mask=valid_2d, other=0.0)
+        dw = (rstd[:, None] * s_dout).to(tl.float32)
+        dot_wdw = tl.sum(w * dw, axis=0).to(tl.float32)
+        dscore = (w * (dw - dot_wdw[None, :]) * scale_f32).to(tl.float32)
+        c = (rstd * rstd * inv_h_f32 * tl.sum(w * s_dout + dscore * s_q, axis=1)).to(tl.float32)
 
-    # Store pre-scaled coefficients: A[t, q, k] = w*rstd, B[t, q, k] = dscore*rstd, E[t, k] = -c*rstd
-    tl.store(A_OUT + (t * Q + qo[None, :]) * KP1 + ko[:, None], (w * rstd[:, None]).to(tl.float32), mask=valid_2d)
-    tl.store(B_OUT + (t * Q + qo[None, :]) * KP1 + ko[:, None], (dscore * rstd[:, None]).to(tl.float32), mask=valid_2d)
-    tl.store(E_OUT + t * KP1 + ko, (-c * rstd).to(tl.float32), mask=km)
+        # Store pre-scaled coefficients: A[t, q, k] = w*rstd, B[t, q, k] = dscore*rstd, E[t, k] = -c*rstd
+        tl.store(A_OUT + (t * Q + qo[None, :]) * KP1 + ko[:, None], (w * rstd[:, None]).to(tl.float32), mask=valid_2d)
+        tl.store(
+            B_OUT + (t * Q + qo[None, :]) * KP1 + ko[:, None], (dscore * rstd[:, None]).to(tl.float32), mask=valid_2d
+        )
+        tl.store(E_OUT + t * KP1 + ko, (-c * rstd).to(tl.float32), mask=km)
 
 
 @triton.jit(do_not_specialize=["n_tokens", "chunk_size"])
@@ -475,8 +789,7 @@ def _bar_v2_forward_impl(
                 num_warps=4,
             )
         else:
-            bh = 256 if h >= 256 else 128
-            nw = 8 if bh >= 256 else 4
+            bh, nw, ns = _select_train_block_h(h, q, q_pad)
             _train_fwd_k[(n,)](
                 bs_p,
                 pbs,
@@ -495,9 +808,10 @@ def _bar_v2_forward_impl(
                 BLOCK_H=bh,
                 K_PAD=k_pad,
                 Q_PAD=q_pad,
+                Q_IS_1=(q == 1),
                 SAVE_BWD=save_bwd,
                 num_warps=nw,
-                num_stages=2,
+                num_stages=ns,
             )
     return out, bs, pbs, qf, w_save, rstd_save, n, k, q, h
 
@@ -528,68 +842,96 @@ def _bar_v2_backward_impl(
         kp1 = k + 1
         q_pad = _np2(q)
         k_pad = _np2(kp1)
-        g_flat = grad.detach().contiguous().float().view(n, q, h)
+        g_flat = grad.detach().contiguous().view(n, q, h)
         bs_p = bs if k > 0 else pbs
-        bh = 256 if h >= 256 else 128
-        hs = triton.cdiv(h, bh)
-        nw = 8 if bh >= 256 else 4
-        a_buf = torch.empty((n, q, kp1), device=pbs.device, dtype=torch.float32)
-        b_buf = torch.empty((n, q, kp1), device=pbs.device, dtype=torch.float32)
-        e_buf = torch.empty((n, kp1), device=pbs.device, dtype=torch.float32)
-        _train_bwd_scalars_k[(n,)](
-            bs_p,
-            pbs,
-            qf,
-            g_flat,
-            w_save,
-            rstd_save,
-            a_buf,
-            b_buf,
-            e_buf,
-            n,
-            k,
-            kp1,
-            q,
-            h,
-            1.0 / float(h),
-            float(h) ** -0.5,
-            BLOCK_H=bh,
-            K_PAD=k_pad,
-            Q_PAD=q_pad,
-            num_warps=nw,
-            num_stages=2,
-        )
-        n_cta = min(n, max(1, 2112 // max(1, hs)))
-        chunk = triton.cdiv(n, n_cta)
-        n_cta = triton.cdiv(n, chunk)
-        dqp = torch.empty((n_cta, q, h), device=pbs.device, dtype=torch.float32) if need_dq else pbs
-        _train_bwd_apply_k[(n_cta, hs)](
-            bs_p,
-            pbs,
-            qf,
-            g_flat,
-            a_buf,
-            b_buf,
-            e_buf,
-            dbs if need_db_nz else pbs,
-            dpbs if need_dp else pbs,
-            dqp,
-            n,
-            chunk,
-            k,
-            kp1,
-            q,
-            h,
-            BLOCK_H=bh,
-            Q_PAD=q_pad,
-            NEEDS_DB=need_db_nz,
-            NEEDS_DP=bool(need_dp),
-            NEEDS_DQ=bool(need_dq),
-            num_warps=4,
-            num_stages=2,
-        )
-        if need_dq:
-            _dq_reduce_k[(q, hs)](dqp, dq, n_cta, q, h, BLOCK_H=bh, num_warps=4)
+        bh, nw, ns = _select_train_block_h(h, q, q_pad)
+        q_is_1 = q == 1
+        if not need_dq:
+            _train_bwd_fused_nodq_k[(n,)](
+                bs_p,
+                pbs,
+                qf,
+                g_flat,
+                w_save,
+                rstd_save,
+                dbs if need_db_nz else pbs,
+                dpbs if need_dp else pbs,
+                n,
+                k,
+                kp1,
+                q,
+                h,
+                1.0 / float(h),
+                float(h) ** -0.5,
+                BLOCK_H=bh,
+                K_PAD=k_pad,
+                Q_PAD=q_pad,
+                Q_IS_1=q_is_1,
+                NEEDS_DB=need_db_nz,
+                NEEDS_DP=bool(need_dp),
+                num_warps=nw,
+                num_stages=ns,
+            )
+        else:
+            apply_bh = 256 if h >= 256 else 128
+            hs = triton.cdiv(h, apply_bh)
+            a_buf = torch.empty((n, q, kp1), device=pbs.device, dtype=torch.float32)
+            b_buf = torch.empty((n, q, kp1), device=pbs.device, dtype=torch.float32)
+            e_buf = torch.empty((n, kp1), device=pbs.device, dtype=torch.float32)
+            _train_bwd_scalars_k[(n,)](
+                bs_p,
+                pbs,
+                qf,
+                g_flat,
+                w_save,
+                rstd_save,
+                a_buf,
+                b_buf,
+                e_buf,
+                n,
+                k,
+                kp1,
+                q,
+                h,
+                1.0 / float(h),
+                float(h) ** -0.5,
+                BLOCK_H=bh,
+                K_PAD=k_pad,
+                Q_PAD=q_pad,
+                Q_IS_1=q_is_1,
+                num_warps=nw,
+                num_stages=ns,
+            )
+            n_cta = min(n, max(1, 2112 // max(1, hs)))
+            chunk = triton.cdiv(n, n_cta)
+            n_cta = triton.cdiv(n, chunk)
+            dqp = torch.empty((n_cta, q, h), device=pbs.device, dtype=torch.float32)
+            _train_bwd_apply_k[(n_cta, hs)](
+                bs_p,
+                pbs,
+                qf,
+                g_flat,
+                a_buf,
+                b_buf,
+                e_buf,
+                dbs if need_db_nz else pbs,
+                dpbs if need_dp else pbs,
+                dqp,
+                n,
+                chunk,
+                k,
+                kp1,
+                q,
+                h,
+                BLOCK_H=apply_bh,
+                Q_PAD=q_pad,
+                NEEDS_DB=need_db_nz,
+                NEEDS_DP=bool(need_dp),
+                NEEDS_DQ=True,
+                num_warps=4,
+                num_stages=2,
+            )
+            _dq_reduce_k[(q, hs)](dqp, dq, n_cta, q, h, BLOCK_H=apply_bh, num_warps=4)
     return (
         None if dbs is None else dbs.view(bs_shape),
         None if dpbs is None else dpbs.view(pbs_shape),

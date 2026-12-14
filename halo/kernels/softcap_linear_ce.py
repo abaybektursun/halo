@@ -24,7 +24,7 @@ def _device_caps(device_index: int) -> tuple[int, tuple[int, int]]:
 def _triton_tanh(x):
     """Overflow-free odd fp32 tanh(x) accurate across (-inf, +inf)."""
     ax = tl.abs(x)
-    e = tl.exp(-2.0 * ax)
+    e = tl.math.exp2((-2.8853900817779268) * ax)
     x2 = x * x
     poly = x * (1.0 - x2 * (1.0 / 3.0 - x2 * (2.0 / 15.0)))
     t_far = tl.where(x >= 0.0, (1.0 - e) / (1.0 + e), -(1.0 - e) / (1.0 + e))
@@ -36,7 +36,7 @@ def _triton_softcap_fwd_jac(u, softcap, inv_softcap):
     """Returns (softcap * tanh(u / softcap), sech^2(u / softcap)) from pre-cap u."""
     x = u * inv_softcap
     ax = tl.abs(x)
-    e = tl.exp(-2.0 * ax)
+    e = tl.math.exp2((-2.8853900817779268) * ax)
     x2 = x * x
     poly = x * (1.0 - x2 * (1.0 / 3.0 - x2 * (2.0 / 15.0)))
     t_far = tl.where(x >= 0.0, (1.0 - e) / (1.0 + e), -(1.0 - e) / (1.0 + e))
@@ -224,32 +224,34 @@ def _softcap_ce_row_fused_kernel(
     grid = tl.num_programs(0)
     for rel_row in range(pid, n_act_chunk, grid):
         abs_row = m_offset + rel_row
-        row_ptr = u_ptr + rel_row.to(tl.int64) * stride_um
+        row_ptr = u_ptr + tl.cast(rel_row, tl.int64) * stride_um
         target = tl.load(y_ptr + abs_row).to(tl.int64)
+        tgt_valid = (target >= 0) & (target < V)
+        y_val = tl.load(row_ptr + target, mask=tgt_valid, other=0.0).to(tl.float32)
+        if HAS_SOFTCAP:
+            y_val = tl.where(tgt_valid, softcap * _triton_tanh(y_val * inv_softcap), 0.0)
 
         m = tl.full([], -float("inf"), dtype=tl.float32)
         s_exp = tl.full([], 0.0, dtype=tl.float32)
-        y_val = tl.full([], 0.0, dtype=tl.float32)
         best_val = tl.full([], -float("inf"), dtype=tl.float32)
         best_idx = tl.full([], 0, dtype=tl.int32)
 
         for off in range(0, V, BLOCK_V):
             cols = off + tl.arange(0, BLOCK_V)
             mask = cols < V
-            u = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            u = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
             z = (softcap * _triton_tanh(u * inv_softcap)) if HAS_SOFTCAP else u
             z_masked = tl.where(mask, z, -float("inf"))
             mb = tl.max(z_masked, axis=0)
-            if COMPUTE_ACC:
-                blk_arg = tl.min(tl.where((z_masked == mb) & mask, cols, V), axis=0)
-                better = mb > best_val
-                best_idx = tl.where(better, blk_arg, best_idx)
-                best_val = tl.where(better, mb, best_val)
+            if COMPUTE_ACC:  # noqa: SIM102 - static constexpr branch pruning for Triton JIT
+                if mb > best_val:
+                    blk_arg = tl.min(tl.where((z_masked == mb) & mask, cols, V), axis=0)
+                    best_idx = blk_arg
+                    best_val = mb
             new_m = tl.maximum(m, mb)
             exp_scale = tl.where(m == -float("inf"), 0.0, tl.exp(m - new_m))
             s_exp = s_exp * exp_scale + tl.sum(tl.where(mask, tl.exp(z_masked - new_m), 0.0), axis=0)
             m = new_m
-            y_val += tl.sum(tl.where(mask & (cols.to(tl.int64) == target), z, 0.0), axis=0)
 
         lse = m + tl.log(s_exp)
         tl.store(loss_ptr + abs_row, lse - y_val)
@@ -260,7 +262,7 @@ def _softcap_ce_row_fused_kernel(
             for off in range(0, V, BLOCK_V):
                 cols = off + tl.arange(0, BLOCK_V)
                 mask = cols < V
-                u = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                u = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
                 if HAS_SOFTCAP:
                     z, sech2 = _triton_softcap_fwd_jac(u, softcap, inv_softcap)
                 else:
@@ -373,6 +375,7 @@ def _pred_gemm_dh_kernel(
     mask_m = offs_m < n_act_chunk
     mask_n = offs_n < N_out
     offs_k_init = tl.arange(0, BK)
+    EVEN_N: tl.constexpr = N_out % BN == 0
 
     a_ptrs = a_ptr + offs_m[:, None].to(tl.int64) * stride_am + (k_start + offs_k_init)[None, :] * stride_ak
     b_ptrs = b_ptr + (k_start + offs_k_init)[:, None].to(tl.int64) * stride_bk + offs_n[None, :] * stride_bn
@@ -380,7 +383,10 @@ def _pred_gemm_dh_kernel(
     for k0 in range(k_start, k_end, BK):
         mask_k = (k0 + offs_k_init) < k_end
         a_tile = tl.load(a_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0)
-        b_tile = tl.load(b_ptrs, mask=mask_k[:, None] & mask_n[None, :], other=0.0)
+        if EVEN_N:
+            b_tile = tl.load(b_ptrs, mask=mask_k[:, None], other=0.0)
+        else:
+            b_tile = tl.load(b_ptrs, mask=mask_k[:, None] & mask_n[None, :], other=0.0)
         if USE_IEEE:
             acc = tl.dot(a_tile, b_tile.to(a_tile.dtype), acc, input_precision="ieee")
         else:

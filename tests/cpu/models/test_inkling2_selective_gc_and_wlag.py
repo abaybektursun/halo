@@ -178,7 +178,7 @@ def test_select_uncheckpointed_suffix_h200_sweeps_and_small_gpu_safety():
     assert plan_1k.skip_start == 0
     assert plan_1k.predicted_peak_bytes <= plan_1k.alloc_budget_bytes
 
-    # H200 141 GiB, 16k tokens: 48 calls @ 2.8 GiB -> partial suffix fits cleanly with >= 16 GiB margin.
+    # H200 141 GiB, 16k tokens: 48 calls @ 2.8 GiB -> partial suffix fits cleanly with >= 10 GiB safety reserve.
     plan_16k = select_uncheckpointed_suffix(
         [int(2.8 * GIB)] * 48,
         forward_head_peak=int(67.0 * GIB),
@@ -187,21 +187,37 @@ def test_select_uncheckpointed_suffix_h200_sweeps_and_small_gpu_safety():
         total_bytes=int(141 * GIB),
         free_bytes=int(62 * GIB),
         current_reserved=int(77 * GIB),
+        expandable_segments=True,
     )
-    assert 12 <= plan_16k.uncheckpointed_calls <= 20
+    assert 15 <= plan_16k.uncheckpointed_calls <= 22
     assert plan_16k.skip_start == 48 - plan_16k.uncheckpointed_calls
     assert plan_16k.predicted_peak_bytes <= plan_16k.alloc_budget_bytes
-    assert plan_16k.total_device_bytes - plan_16k.alloc_budget_bytes >= 16 * GIB
+    assert plan_16k.total_device_bytes - plan_16k.alloc_budget_bytes >= 12 * GIB
 
-    # H100 80 GiB, 8k tokens: step1 peak 61.3 GiB already past safe budget -> stays 100% checkpointed.
+    # H200 139.8 GiB, 4096x5 (real Wave-1 telemetry): calibrated budget (~126 GiB) uncheckpoints >= 10/48 calls
+    # (up from 7/48 under the old 16 GiB + 1.04x cushion) while preserving >= 12 GiB total cushion.
+    plan_4096x5 = select_uncheckpointed_suffix(
+        [int(4.10 * GIB)] * 48,
+        forward_head_peak=int(80.53 * GIB),
+        step1_peak=int(80.53 * GIB),
+        step1_reserved=int(81.20 * GIB),
+        total_bytes=int(139.80 * GIB),
+        free_bytes=int(57.50 * GIB),
+        current_reserved=int(81.20 * GIB),
+        expandable_segments=True,
+    )
+    assert 9 <= plan_4096x5.uncheckpointed_calls <= 13
+    assert plan_4096x5.total_device_bytes - plan_4096x5.alloc_budget_bytes >= 12 * GIB
+
+    # H100 80 GiB, tight memory: step1 peak 72 GiB already past safe budget -> stays 100% checkpointed.
     plan_h100 = select_uncheckpointed_suffix(
         [int(1.6 * GIB)] * 48,
-        forward_head_peak=int(58.0 * GIB),
-        step1_peak=int(61.3 * GIB),
-        step1_reserved=int(64.0 * GIB),
+        forward_head_peak=int(68.0 * GIB),
+        step1_peak=int(72.0 * GIB),
+        step1_reserved=int(75.0 * GIB),
         total_bytes=int(80 * GIB),
-        free_bytes=int(14 * GIB),
-        current_reserved=int(64 * GIB),
+        free_bytes=int(3 * GIB),
+        current_reserved=int(75 * GIB),
     )
     assert plan_h100.uncheckpointed_calls == 0
     assert plan_h100.skip_start == 48
@@ -209,12 +225,12 @@ def test_select_uncheckpointed_suffix_h200_sweeps_and_small_gpu_safety():
     # L40S 48 GiB: tight memory -> cleanly stays 100% checkpointed.
     plan_l40s = select_uncheckpointed_suffix(
         [int(0.5 * GIB)] * 48,
-        forward_head_peak=int(31.0 * GIB),
-        step1_peak=int(34.0 * GIB),
-        step1_reserved=int(36.0 * GIB),
+        forward_head_peak=int(37.0 * GIB),
+        step1_peak=int(40.0 * GIB),
+        step1_reserved=int(42.0 * GIB),
         total_bytes=int(48 * GIB),
-        free_bytes=int(10 * GIB),
-        current_reserved=int(36 * GIB),
+        free_bytes=int(4 * GIB),
+        current_reserved=int(42 * GIB),
     )
     assert plan_l40s.uncheckpointed_calls == 0
 
@@ -241,7 +257,7 @@ def test_select_uncheckpointed_suffix_h200_sweeps_and_small_gpu_safety():
         total_bytes=int(141 * GIB),
         free_bytes=int(62 * GIB),
         current_reserved=int(77 * GIB),
-        memory_fraction=0.60,
+        memory_fraction=0.55,
     )
     assert plan_tight_cap.uncheckpointed_calls == 0
 
@@ -254,7 +270,7 @@ def test_select_uncheckpointed_suffix_h200_sweeps_and_small_gpu_safety():
         total_bytes=int(141 * GIB),
         free_bytes=int(80 * GIB),
         current_reserved=int(59 * GIB),
-        opt_state_reserve=int(65.0 * GIB),
+        opt_state_reserve=int(72.0 * GIB),
     )
     assert plan_opt.uncheckpointed_calls == 0
 

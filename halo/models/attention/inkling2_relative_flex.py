@@ -16,6 +16,8 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.kernels.inkling2_sink_transpose import fused_sink_scale_transpose
+
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
@@ -38,10 +40,17 @@ _ATTENTION_CLASSES = (
     inkling2_loop_modeling.Inkling2LoopFullAttention,
 )
 
-# Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
-# SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
+# Backward tiles of the 16-bit head_dim-128 kernels:
+# - On Hopper SM90 (>= 200 KiB opt-in SMEM), the native 64x128 / 128x64 WGMMA tiles fit cleanly under 227 KiB once
+#   pipelined at ``num_stages=2`` (instead of default 3), restoring 4x larger score tiles and full 64xN WGMMA.
+# - On Blackwell DC SM100+ (>= 200 KiB opt-in SMEM), 64x64 tiles at ``num_stages=2`` stay well below 227 KiB even
+#   with a captured 4D ``position_bias`` tensor in ``score_mod``.
+# - Mid-SMEM GPUs (e.g. A100 163 KiB) keep 32/64/64/32; compact GPUs (< 128 KiB, e.g. SM89 L40S / SM120) use 32x32.
+# fp32 inputs keep PyTorch defaults, whose fp32 accumulation these tiles drop.
+_KERNEL_OPTIONS_SM90 = {"BLOCK_M1": 64, "BLOCK_N1": 128, "BLOCK_M2": 128, "BLOCK_N2": 64, "num_stages": 2}
+_KERNEL_OPTIONS_SM100 = {"BLOCK_M1": 64, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 64, "num_stages": 2}
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
-# Compact fallback for GPUs with <= 100 KiB opt-in SMEM per block (e.g. Ada SM89 L40S, where defaults need 128 KiB).
+# Compact fallback for GPUs with <= 100 KiB opt-in SMEM per block (e.g. Ada SM89 L40S, SM120 workstation).
 _KERNEL_OPTIONS_COMPACT = {
     "BLOCK_M": 64,
     "BLOCK_N": 64,
@@ -51,12 +60,22 @@ _KERNEL_OPTIONS_COMPACT = {
     "BLOCK_N2": 32,
 }
 _COMPACT_SMEM_THRESHOLD = 131584
+_LARGE_SMEM_THRESHOLD = 200000
 
 
 @functools.lru_cache(maxsize=16)
 def _cuda_kernel_options(device_index: int) -> dict[str, int]:
-    smem_optin = getattr(torch.cuda.get_device_properties(device_index), "shared_memory_per_block_optin", 0)
-    return _KERNEL_OPTIONS_COMPACT if 0 < smem_optin < _COMPACT_SMEM_THRESHOLD else _KERNEL_OPTIONS
+    props = torch.cuda.get_device_properties(device_index)
+    smem_optin = getattr(props, "shared_memory_per_block_optin", 0)
+    if 0 < smem_optin < _COMPACT_SMEM_THRESHOLD:
+        return _KERNEL_OPTIONS_COMPACT
+    if smem_optin >= _LARGE_SMEM_THRESHOLD:
+        major = getattr(props, "major", 0)
+        if major == 9:
+            return _KERNEL_OPTIONS_SM90
+        if major >= 10:
+            return _KERNEL_OPTIONS_SM100
+    return _KERNEL_OPTIONS
 
 
 def _select_kernel_options(query: torch.Tensor) -> dict[str, int] | None:
@@ -293,13 +312,11 @@ def inkling2_relative_flex_attention(
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
         query, key, value = (torch.nn.functional.pad(t, (0, 0, 0, padding)) for t in (query, key, value))
-        # Padded in the layout the relative-logits patch emits, a transposed [batch, q_len, heads, rel_extent].
-        position_bias = torch.nn.functional.pad(position_bias.transpose(1, 2), (0, 0, 0, 0, 0, padding)).transpose(
-            1, 2
-        )
+        position_bias = torch.nn.functional.pad(position_bias.contiguous(), (0, 0, 0, padding))
     else:
-        # The compiled graph guards on strides, and the layers hand over transposed views and copies alike.
+        # The compiled graph guards on strides; contiguous [B, H, S, *] avoids 48 KiB TLB/L2 jumps on position_bias.
         query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
+        position_bias = position_bias.contiguous()
     records_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, position_bias))
     if records_grad:
         # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
@@ -344,9 +361,7 @@ def inkling2_relative_flex_attention(
             out = torch.cat(outputs)[:, :, :length]
             lse = torch.cat(normalizers)[:, :, :length]
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
-    sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
-    out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
-    return out.transpose(1, 2).contiguous(), None
+    return fused_sink_scale_transpose(out, lse, sinks), None
 
 
 def register_inkling2_relative_flex() -> str:
@@ -402,8 +417,8 @@ def warm_inkling2_relative_flex_kernels(
                     zeros(batch, call.kv_heads, seq, call.head_dim),
                     None,
                     call.scaling,
-                    # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
-                    position_bias=zeros(batch, seq, call.heads, call.extent).transpose(1, 2),
+                    # Contiguous [batch, heads, seq, rel_extent] matching _relative_position_bias_forward.
+                    position_bias=zeros(batch, call.heads, seq, call.extent),
                     sinks=zeros(batch, call.heads, seq, 1),
                     position_ids=pos,
                 )
