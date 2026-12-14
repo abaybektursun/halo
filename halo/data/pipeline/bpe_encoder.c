@@ -10,28 +10,34 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(HALO_PART_1) && !defined(HALO_PART_2A) && !defined(HALO_PART_2B) && !defined(HALO_PART_2C) && \
-    !defined(HALO_PART_3A) && !defined(HALO_PART_3B) && !defined(HALO_PART_3C) && !defined(HALO_PART_3D) && !defined(HALO_PART_3E) && !defined(HALO_PART_3F) && \
+#if !defined(HALO_PART_1) && !defined(HALO_PART_2A) && !defined(HALO_PART_2B1) && !defined(HALO_PART_2B2) && !defined(HALO_PART_2C) && \
+    !defined(HALO_PART_3A1) && !defined(HALO_PART_3A2) && !defined(HALO_PART_3B) && !defined(HALO_PART_3C) && !defined(HALO_PART_3C2) && \
+    !defined(HALO_PART_3D) && !defined(HALO_PART_3D2) && !defined(HALO_PART_3E) && !defined(HALO_PART_3F1) && !defined(HALO_PART_3F2) && \
     !defined(HALO_PART_4A) && !defined(HALO_PART_4B) && !defined(HALO_PART_4C)
-#define HALO_PART_1  1
-#define HALO_PART_2A 1
-#define HALO_PART_2B 1
-#define HALO_PART_2C 1
-#define HALO_PART_3A 1
-#define HALO_PART_3B 1
-#define HALO_PART_3C 1
-#define HALO_PART_3D 1
-#define HALO_PART_3E 1
-#define HALO_PART_3F 1
-#define HALO_PART_4A 1
-#define HALO_PART_4B 1
-#define HALO_PART_4C 1
+#define HALO_PART_1   1
+#define HALO_PART_2A  1
+#define HALO_PART_2B1 1
+#define HALO_PART_2B2 1
+#define HALO_PART_2C  1
+#define HALO_PART_3A1 1
+#define HALO_PART_3A2 1
+#define HALO_PART_3B  1
+#define HALO_PART_3C  1
+#define HALO_PART_3C2 1
+#define HALO_PART_3D  1
+#define HALO_PART_3D2 1
+#define HALO_PART_3E  1
+#define HALO_PART_3F1 1
+#define HALO_PART_3F2 1
+#define HALO_PART_4A  1
+#define HALO_PART_4B  1
+#define HALO_PART_4C  1
 #define HALO_INTERNAL static
 #else
 #define HALO_INTERNAL __attribute__((visibility("hidden")))
 #endif
 
-#if defined(HALO_PART_2B) || defined(HALO_PART_4B)
+#if defined(HALO_PART_2A) || defined(HALO_PART_2B1) || defined(HALO_PART_2B2) || defined(HALO_PART_3E) || defined(HALO_PART_4B) || defined(HALO_PART_4C)
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -93,6 +99,7 @@ enum {
 #define CLS_MASK        0x07u
 #define FLAG_NFC_UNSAFE 0x08u
 #define FLAG_HAS_CCC    0x10u
+#define FLAG_NFC_MAYBE  0x20u
 
 enum {
     REGEX_QWEN_1   = 0,
@@ -595,7 +602,160 @@ static const NonBmpRun kNonBmpRuns[987] = {
 };
 
 
+/* Exact BMP Canonical_Combining_Class != 0 runs: (start << 16) | (len << 8) | ccc (Unicode Stability Policy) */
+static const u32 kBmpCccRuns[295] = {
+    0x030015e6u, 0x031501e8u, 0x031604dcu, 0x031a01e8u, 0x031b01d8u, 0x031c05dcu, 0x032102cau, 0x032304dcu, 0x032702cau, 0x03290bdcu,
+    0x03340501u, 0x033904dcu, 0x033d08e6u, 0x034501f0u, 0x034601e6u, 0x034703dcu, 0x034a03e6u, 0x034d02dcu, 0x035003e6u, 0x035304dcu,
+    0x035701e6u, 0x035801e8u, 0x035902dcu, 0x035b01e6u, 0x035c01e9u, 0x035d02eau, 0x035f01e9u, 0x036002eau, 0x036201e9u, 0x03630de6u,
+    0x048305e6u, 0x059101dcu, 0x059204e6u, 0x059601dcu, 0x059703e6u, 0x059a01deu, 0x059b01dcu, 0x059c06e6u, 0x05a206dcu, 0x05a802e6u,
+    0x05aa01dcu, 0x05ab02e6u, 0x05ad01deu, 0x05ae01e4u, 0x05af01e6u, 0x05b0010au, 0x05b1010bu, 0x05b2010cu, 0x05b3010du, 0x05b4010eu,
+    0x05b5010fu, 0x05b60110u, 0x05b70111u, 0x05b80112u, 0x05b90213u, 0x05bb0114u, 0x05bc0115u, 0x05bd0116u, 0x05bf0117u, 0x05c10118u,
+    0x05c20119u, 0x05c401e6u, 0x05c501dcu, 0x05c70112u, 0x061008e6u, 0x0618011eu, 0x0619011fu, 0x061a0120u, 0x064b011bu, 0x064c011cu,
+    0x064d011du, 0x064e011eu, 0x064f011fu, 0x06500120u, 0x06510121u, 0x06520122u, 0x065302e6u, 0x065502dcu, 0x065705e6u, 0x065c01dcu,
+    0x065d02e6u, 0x065f01dcu, 0x06700123u, 0x06d607e6u, 0x06df04e6u, 0x06e301dcu, 0x06e401e6u, 0x06e702e6u, 0x06ea01dcu, 0x06eb02e6u,
+    0x06ed01dcu, 0x07110124u, 0x073001e6u, 0x073101dcu, 0x073202e6u, 0x073401dcu, 0x073502e6u, 0x073703dcu, 0x073a01e6u, 0x073b02dcu,
+    0x073d01e6u, 0x073e01dcu, 0x073f03e6u, 0x074201dcu, 0x074301e6u, 0x074401dcu, 0x074501e6u, 0x074601dcu, 0x074701e6u, 0x074801dcu,
+    0x074902e6u, 0x07eb07e6u, 0x07f201dcu, 0x07f301e6u, 0x07fd01dcu, 0x081604e6u, 0x081b09e6u, 0x082503e6u, 0x082905e6u, 0x085903dcu,
+    0x089801e6u, 0x089903dcu, 0x089c04e6u, 0x08ca05e6u, 0x08cf05dcu, 0x08d40ee6u, 0x08e301dcu, 0x08e402e6u, 0x08e601dcu, 0x08e702e6u,
+    0x08e901dcu, 0x08ea03e6u, 0x08ed03dcu, 0x08f0011bu, 0x08f1011cu, 0x08f2011du, 0x08f303e6u, 0x08f601dcu, 0x08f702e6u, 0x08f902dcu,
+    0x08fb05e6u, 0x093c0107u, 0x094d0109u, 0x095101e6u, 0x095201dcu, 0x095302e6u, 0x09bc0107u, 0x09cd0109u, 0x09fe01e6u, 0x0a3c0107u,
+    0x0a4d0109u, 0x0abc0107u, 0x0acd0109u, 0x0b3c0107u, 0x0b4d0109u, 0x0bcd0109u, 0x0c3c0107u, 0x0c4d0109u, 0x0c550154u, 0x0c56015bu,
+    0x0cbc0107u, 0x0ccd0109u, 0x0d3b0209u, 0x0d4d0109u, 0x0dca0109u, 0x0e380267u, 0x0e3a0109u, 0x0e48046bu, 0x0eb80276u, 0x0eba0109u,
+    0x0ec8047au, 0x0f1802dcu, 0x0f3501dcu, 0x0f3701dcu, 0x0f3901d8u, 0x0f710181u, 0x0f720182u, 0x0f740184u, 0x0f7a0482u, 0x0f800182u,
+    0x0f8202e6u, 0x0f840109u, 0x0f8602e6u, 0x0fc601dcu, 0x10370107u, 0x10390209u, 0x108d01dcu, 0x135d03e6u, 0x17140209u, 0x17340109u,
+    0x17d20109u, 0x17dd01e6u, 0x18a901e4u, 0x193901deu, 0x193a01e6u, 0x193b01dcu, 0x1a1701e6u, 0x1a1801dcu, 0x1a600109u, 0x1a7508e6u,
+    0x1a7f01dcu, 0x1ab005e6u, 0x1ab506dcu, 0x1abb02e6u, 0x1abd01dcu, 0x1abf02dcu, 0x1ac102e6u, 0x1ac302dcu, 0x1ac505e6u, 0x1aca01dcu,
+    0x1acb04e6u, 0x1b340107u, 0x1b440109u, 0x1b6b01e6u, 0x1b6c01dcu, 0x1b6d07e6u, 0x1baa0209u, 0x1be60107u, 0x1bf20209u, 0x1c370107u,
+    0x1cd003e6u, 0x1cd40101u, 0x1cd505dcu, 0x1cda02e6u, 0x1cdc04dcu, 0x1ce001e6u, 0x1ce20701u, 0x1ced01dcu, 0x1cf401e6u, 0x1cf802e6u,
+    0x1dc002e6u, 0x1dc201dcu, 0x1dc307e6u, 0x1dca01dcu, 0x1dcb02e6u, 0x1dcd01eau, 0x1dce01d6u, 0x1dcf01dcu, 0x1dd001cau, 0x1dd125e6u,
+    0x1df601e8u, 0x1df702e4u, 0x1df901dcu, 0x1dfa01dau, 0x1dfb01e6u, 0x1dfc01e9u, 0x1dfd01dcu, 0x1dfe01e6u, 0x1dff01dcu, 0x20d002e6u,
+    0x20d20201u, 0x20d404e6u, 0x20d80301u, 0x20db02e6u, 0x20e101e6u, 0x20e50201u, 0x20e701e6u, 0x20e801dcu, 0x20e901e6u, 0x20ea0201u,
+    0x20ec04dcu, 0x20f001e6u, 0x2cef03e6u, 0x2d7f0109u, 0x2de020e6u, 0x302a01dau, 0x302b01e4u, 0x302c01e8u, 0x302d01deu, 0x302e02e0u,
+    0x30990208u, 0xa66f01e6u, 0xa6740ae6u, 0xa69e02e6u, 0xa6f002e6u, 0xa8060109u, 0xa82c0109u, 0xa8c40109u, 0xa8e012e6u, 0xa92b03dcu,
+    0xa9530109u, 0xa9b30107u, 0xa9c00109u, 0xaab001e6u, 0xaab202e6u, 0xaab401dcu, 0xaab702e6u, 0xaabe02e6u, 0xaac101e6u, 0xaaf60109u,
+    0xabed0109u, 0xfb1e011au, 0xfe2007e6u, 0xfe2707dcu, 0xfe2e02e6u,
+};
+
+static const u16 kNfcQcMaybeBmp[54] = {
+    0x0300u, 0x0301u, 0x0302u, 0x0303u, 0x0304u, 0x0306u, 0x0307u, 0x0308u, 0x0309u, 0x030au, 0x030bu, 0x030cu,
+    0x030fu, 0x0311u, 0x0313u, 0x0314u, 0x031bu, 0x0323u, 0x0324u, 0x0325u, 0x0326u, 0x0327u, 0x0328u, 0x032du,
+    0x032eu, 0x0330u, 0x0331u, 0x0338u, 0x0342u, 0x0345u, 0x0653u, 0x0654u, 0x0655u, 0x093cu, 0x09beu, 0x09d7u,
+    0x0b3eu, 0x0b56u, 0x0b57u, 0x0bbeu, 0x0bd7u, 0x0c56u, 0x0cc2u, 0x0cd5u, 0x0cd6u, 0x0d3eu, 0x0d57u, 0x0dcau,
+    0x0dcfu, 0x0ddfu, 0x102eu, 0x1b35u, 0x3099u, 0x309au,
+};
+
+static const u32 kNfcCanonPairsBmp[928] = {
+    0x003c0338u, 0x003d0338u, 0x003e0338u, 0x00410300u, 0x00410301u, 0x00410302u, 0x00410303u, 0x00410304u, 0x00410306u, 0x00410307u,
+    0x00410308u, 0x00410309u, 0x0041030au, 0x0041030cu, 0x0041030fu, 0x00410311u, 0x00410323u, 0x00410325u, 0x00410328u, 0x00420307u,
+    0x00420323u, 0x00420331u, 0x00430301u, 0x00430302u, 0x00430307u, 0x0043030cu, 0x00430327u, 0x00440307u, 0x0044030cu, 0x00440323u,
+    0x00440327u, 0x0044032du, 0x00440331u, 0x00450300u, 0x00450301u, 0x00450302u, 0x00450303u, 0x00450304u, 0x00450306u, 0x00450307u,
+    0x00450308u, 0x00450309u, 0x0045030cu, 0x0045030fu, 0x00450311u, 0x00450323u, 0x00450327u, 0x00450328u, 0x0045032du, 0x00450330u,
+    0x00460307u, 0x00470301u, 0x00470302u, 0x00470304u, 0x00470306u, 0x00470307u, 0x0047030cu, 0x00470327u, 0x00480302u, 0x00480307u,
+    0x00480308u, 0x0048030cu, 0x00480323u, 0x00480327u, 0x0048032eu, 0x00490300u, 0x00490301u, 0x00490302u, 0x00490303u, 0x00490304u,
+    0x00490306u, 0x00490307u, 0x00490308u, 0x00490309u, 0x0049030cu, 0x0049030fu, 0x00490311u, 0x00490323u, 0x00490328u, 0x00490330u,
+    0x004a0302u, 0x004b0301u, 0x004b030cu, 0x004b0323u, 0x004b0327u, 0x004b0331u, 0x004c0301u, 0x004c030cu, 0x004c0323u, 0x004c0327u,
+    0x004c032du, 0x004c0331u, 0x004d0301u, 0x004d0307u, 0x004d0323u, 0x004e0300u, 0x004e0301u, 0x004e0303u, 0x004e0307u, 0x004e030cu,
+    0x004e0323u, 0x004e0327u, 0x004e032du, 0x004e0331u, 0x004f0300u, 0x004f0301u, 0x004f0302u, 0x004f0303u, 0x004f0304u, 0x004f0306u,
+    0x004f0307u, 0x004f0308u, 0x004f0309u, 0x004f030bu, 0x004f030cu, 0x004f030fu, 0x004f0311u, 0x004f031bu, 0x004f0323u, 0x004f0328u,
+    0x00500301u, 0x00500307u, 0x00520301u, 0x00520307u, 0x0052030cu, 0x0052030fu, 0x00520311u, 0x00520323u, 0x00520327u, 0x00520331u,
+    0x00530301u, 0x00530302u, 0x00530307u, 0x0053030cu, 0x00530323u, 0x00530326u, 0x00530327u, 0x00540307u, 0x0054030cu, 0x00540323u,
+    0x00540326u, 0x00540327u, 0x0054032du, 0x00540331u, 0x00550300u, 0x00550301u, 0x00550302u, 0x00550303u, 0x00550304u, 0x00550306u,
+    0x00550308u, 0x00550309u, 0x0055030au, 0x0055030bu, 0x0055030cu, 0x0055030fu, 0x00550311u, 0x0055031bu, 0x00550323u, 0x00550324u,
+    0x00550328u, 0x0055032du, 0x00550330u, 0x00560303u, 0x00560323u, 0x00570300u, 0x00570301u, 0x00570302u, 0x00570307u, 0x00570308u,
+    0x00570323u, 0x00580307u, 0x00580308u, 0x00590300u, 0x00590301u, 0x00590302u, 0x00590303u, 0x00590304u, 0x00590307u, 0x00590308u,
+    0x00590309u, 0x00590323u, 0x005a0301u, 0x005a0302u, 0x005a0307u, 0x005a030cu, 0x005a0323u, 0x005a0331u, 0x00610300u, 0x00610301u,
+    0x00610302u, 0x00610303u, 0x00610304u, 0x00610306u, 0x00610307u, 0x00610308u, 0x00610309u, 0x0061030au, 0x0061030cu, 0x0061030fu,
+    0x00610311u, 0x00610323u, 0x00610325u, 0x00610328u, 0x00620307u, 0x00620323u, 0x00620331u, 0x00630301u, 0x00630302u, 0x00630307u,
+    0x0063030cu, 0x00630327u, 0x00640307u, 0x0064030cu, 0x00640323u, 0x00640327u, 0x0064032du, 0x00640331u, 0x00650300u, 0x00650301u,
+    0x00650302u, 0x00650303u, 0x00650304u, 0x00650306u, 0x00650307u, 0x00650308u, 0x00650309u, 0x0065030cu, 0x0065030fu, 0x00650311u,
+    0x00650323u, 0x00650327u, 0x00650328u, 0x0065032du, 0x00650330u, 0x00660307u, 0x00670301u, 0x00670302u, 0x00670304u, 0x00670306u,
+    0x00670307u, 0x0067030cu, 0x00670327u, 0x00680302u, 0x00680307u, 0x00680308u, 0x0068030cu, 0x00680323u, 0x00680327u, 0x0068032eu,
+    0x00680331u, 0x00690300u, 0x00690301u, 0x00690302u, 0x00690303u, 0x00690304u, 0x00690306u, 0x00690308u, 0x00690309u, 0x0069030cu,
+    0x0069030fu, 0x00690311u, 0x00690323u, 0x00690328u, 0x00690330u, 0x006a0302u, 0x006a030cu, 0x006b0301u, 0x006b030cu, 0x006b0323u,
+    0x006b0327u, 0x006b0331u, 0x006c0301u, 0x006c030cu, 0x006c0323u, 0x006c0327u, 0x006c032du, 0x006c0331u, 0x006d0301u, 0x006d0307u,
+    0x006d0323u, 0x006e0300u, 0x006e0301u, 0x006e0303u, 0x006e0307u, 0x006e030cu, 0x006e0323u, 0x006e0327u, 0x006e032du, 0x006e0331u,
+    0x006f0300u, 0x006f0301u, 0x006f0302u, 0x006f0303u, 0x006f0304u, 0x006f0306u, 0x006f0307u, 0x006f0308u, 0x006f0309u, 0x006f030bu,
+    0x006f030cu, 0x006f030fu, 0x006f0311u, 0x006f031bu, 0x006f0323u, 0x006f0328u, 0x00700301u, 0x00700307u, 0x00720301u, 0x00720307u,
+    0x0072030cu, 0x0072030fu, 0x00720311u, 0x00720323u, 0x00720327u, 0x00720331u, 0x00730301u, 0x00730302u, 0x00730307u, 0x0073030cu,
+    0x00730323u, 0x00730326u, 0x00730327u, 0x00740307u, 0x00740308u, 0x0074030cu, 0x00740323u, 0x00740326u, 0x00740327u, 0x0074032du,
+    0x00740331u, 0x00750300u, 0x00750301u, 0x00750302u, 0x00750303u, 0x00750304u, 0x00750306u, 0x00750308u, 0x00750309u, 0x0075030au,
+    0x0075030bu, 0x0075030cu, 0x0075030fu, 0x00750311u, 0x0075031bu, 0x00750323u, 0x00750324u, 0x00750328u, 0x0075032du, 0x00750330u,
+    0x00760303u, 0x00760323u, 0x00770300u, 0x00770301u, 0x00770302u, 0x00770307u, 0x00770308u, 0x0077030au, 0x00770323u, 0x00780307u,
+    0x00780308u, 0x00790300u, 0x00790301u, 0x00790302u, 0x00790303u, 0x00790304u, 0x00790307u, 0x00790308u, 0x00790309u, 0x0079030au,
+    0x00790323u, 0x007a0301u, 0x007a0302u, 0x007a0307u, 0x007a030cu, 0x007a0323u, 0x007a0331u, 0x00a80300u, 0x00a80301u, 0x00a80342u,
+    0x00c20300u, 0x00c20301u, 0x00c20303u, 0x00c20309u, 0x00c40304u, 0x00c50301u, 0x00c60301u, 0x00c60304u, 0x00c70301u, 0x00ca0300u,
+    0x00ca0301u, 0x00ca0303u, 0x00ca0309u, 0x00cf0301u, 0x00d40300u, 0x00d40301u, 0x00d40303u, 0x00d40309u, 0x00d50301u, 0x00d50304u,
+    0x00d50308u, 0x00d60304u, 0x00d80301u, 0x00dc0300u, 0x00dc0301u, 0x00dc0304u, 0x00dc030cu, 0x00e20300u, 0x00e20301u, 0x00e20303u,
+    0x00e20309u, 0x00e40304u, 0x00e50301u, 0x00e60301u, 0x00e60304u, 0x00e70301u, 0x00ea0300u, 0x00ea0301u, 0x00ea0303u, 0x00ea0309u,
+    0x00ef0301u, 0x00f40300u, 0x00f40301u, 0x00f40303u, 0x00f40309u, 0x00f50301u, 0x00f50304u, 0x00f50308u, 0x00f60304u, 0x00f80301u,
+    0x00fc0300u, 0x00fc0301u, 0x00fc0304u, 0x00fc030cu, 0x01020300u, 0x01020301u, 0x01020303u, 0x01020309u, 0x01030300u, 0x01030301u,
+    0x01030303u, 0x01030309u, 0x01120300u, 0x01120301u, 0x01130300u, 0x01130301u, 0x014c0300u, 0x014c0301u, 0x014d0300u, 0x014d0301u,
+    0x015a0307u, 0x015b0307u, 0x01600307u, 0x01610307u, 0x01680301u, 0x01690301u, 0x016a0308u, 0x016b0308u, 0x017f0307u, 0x01a00300u,
+    0x01a00301u, 0x01a00303u, 0x01a00309u, 0x01a00323u, 0x01a10300u, 0x01a10301u, 0x01a10303u, 0x01a10309u, 0x01a10323u, 0x01af0300u,
+    0x01af0301u, 0x01af0303u, 0x01af0309u, 0x01af0323u, 0x01b00300u, 0x01b00301u, 0x01b00303u, 0x01b00309u, 0x01b00323u, 0x01b7030cu,
+    0x01ea0304u, 0x01eb0304u, 0x02260304u, 0x02270304u, 0x02280306u, 0x02290306u, 0x022e0304u, 0x022f0304u, 0x0292030cu, 0x03910300u,
+    0x03910301u, 0x03910304u, 0x03910306u, 0x03910313u, 0x03910314u, 0x03910345u, 0x03950300u, 0x03950301u, 0x03950313u, 0x03950314u,
+    0x03970300u, 0x03970301u, 0x03970313u, 0x03970314u, 0x03970345u, 0x03990300u, 0x03990301u, 0x03990304u, 0x03990306u, 0x03990308u,
+    0x03990313u, 0x03990314u, 0x039f0300u, 0x039f0301u, 0x039f0313u, 0x039f0314u, 0x03a10314u, 0x03a50300u, 0x03a50301u, 0x03a50304u,
+    0x03a50306u, 0x03a50308u, 0x03a50314u, 0x03a90300u, 0x03a90301u, 0x03a90313u, 0x03a90314u, 0x03a90345u, 0x03ac0345u, 0x03ae0345u,
+    0x03b10300u, 0x03b10301u, 0x03b10304u, 0x03b10306u, 0x03b10313u, 0x03b10314u, 0x03b10342u, 0x03b10345u, 0x03b50300u, 0x03b50301u,
+    0x03b50313u, 0x03b50314u, 0x03b70300u, 0x03b70301u, 0x03b70313u, 0x03b70314u, 0x03b70342u, 0x03b70345u, 0x03b90300u, 0x03b90301u,
+    0x03b90304u, 0x03b90306u, 0x03b90308u, 0x03b90313u, 0x03b90314u, 0x03b90342u, 0x03bf0300u, 0x03bf0301u, 0x03bf0313u, 0x03bf0314u,
+    0x03c10313u, 0x03c10314u, 0x03c50300u, 0x03c50301u, 0x03c50304u, 0x03c50306u, 0x03c50308u, 0x03c50313u, 0x03c50314u, 0x03c50342u,
+    0x03c90300u, 0x03c90301u, 0x03c90313u, 0x03c90314u, 0x03c90342u, 0x03c90345u, 0x03ca0300u, 0x03ca0301u, 0x03ca0342u, 0x03cb0300u,
+    0x03cb0301u, 0x03cb0342u, 0x03ce0345u, 0x03d20301u, 0x03d20308u, 0x04060308u, 0x04100306u, 0x04100308u, 0x04130301u, 0x04150300u,
+    0x04150306u, 0x04150308u, 0x04160306u, 0x04160308u, 0x04170308u, 0x04180300u, 0x04180304u, 0x04180306u, 0x04180308u, 0x041a0301u,
+    0x041e0308u, 0x04230304u, 0x04230306u, 0x04230308u, 0x0423030bu, 0x04270308u, 0x042b0308u, 0x042d0308u, 0x04300306u, 0x04300308u,
+    0x04330301u, 0x04350300u, 0x04350306u, 0x04350308u, 0x04360306u, 0x04360308u, 0x04370308u, 0x04380300u, 0x04380304u, 0x04380306u,
+    0x04380308u, 0x043a0301u, 0x043e0308u, 0x04430304u, 0x04430306u, 0x04430308u, 0x0443030bu, 0x04470308u, 0x044b0308u, 0x044d0308u,
+    0x04560308u, 0x0474030fu, 0x0475030fu, 0x04d80308u, 0x04d90308u, 0x04e80308u, 0x04e90308u, 0x06270653u, 0x06270654u, 0x06270655u,
+    0x06480654u, 0x064a0654u, 0x06c10654u, 0x06d20654u, 0x06d50654u, 0x0928093cu, 0x0930093cu, 0x0933093cu, 0x09c709beu, 0x09c709d7u,
+    0x0b470b3eu, 0x0b470b56u, 0x0b470b57u, 0x0b920bd7u, 0x0bc60bbeu, 0x0bc60bd7u, 0x0bc70bbeu, 0x0c460c56u, 0x0cbf0cd5u, 0x0cc60cc2u,
+    0x0cc60cd5u, 0x0cc60cd6u, 0x0cca0cd5u, 0x0d460d3eu, 0x0d460d57u, 0x0d470d3eu, 0x0dd90dcau, 0x0dd90dcfu, 0x0dd90ddfu, 0x0ddc0dcau,
+    0x1025102eu, 0x1b051b35u, 0x1b071b35u, 0x1b091b35u, 0x1b0b1b35u, 0x1b0d1b35u, 0x1b111b35u, 0x1b3a1b35u, 0x1b3c1b35u, 0x1b3e1b35u,
+    0x1b3f1b35u, 0x1b421b35u, 0x1e360304u, 0x1e370304u, 0x1e5a0304u, 0x1e5b0304u, 0x1e620307u, 0x1e630307u, 0x1ea00302u, 0x1ea00306u,
+    0x1ea10302u, 0x1ea10306u, 0x1eb80302u, 0x1eb90302u, 0x1ecc0302u, 0x1ecd0302u, 0x1f000300u, 0x1f000301u, 0x1f000342u, 0x1f000345u,
+    0x1f010300u, 0x1f010301u, 0x1f010342u, 0x1f010345u, 0x1f020345u, 0x1f030345u, 0x1f040345u, 0x1f050345u, 0x1f060345u, 0x1f070345u,
+    0x1f080300u, 0x1f080301u, 0x1f080342u, 0x1f080345u, 0x1f090300u, 0x1f090301u, 0x1f090342u, 0x1f090345u, 0x1f0a0345u, 0x1f0b0345u,
+    0x1f0c0345u, 0x1f0d0345u, 0x1f0e0345u, 0x1f0f0345u, 0x1f100300u, 0x1f100301u, 0x1f110300u, 0x1f110301u, 0x1f180300u, 0x1f180301u,
+    0x1f190300u, 0x1f190301u, 0x1f200300u, 0x1f200301u, 0x1f200342u, 0x1f200345u, 0x1f210300u, 0x1f210301u, 0x1f210342u, 0x1f210345u,
+    0x1f220345u, 0x1f230345u, 0x1f240345u, 0x1f250345u, 0x1f260345u, 0x1f270345u, 0x1f280300u, 0x1f280301u, 0x1f280342u, 0x1f280345u,
+    0x1f290300u, 0x1f290301u, 0x1f290342u, 0x1f290345u, 0x1f2a0345u, 0x1f2b0345u, 0x1f2c0345u, 0x1f2d0345u, 0x1f2e0345u, 0x1f2f0345u,
+    0x1f300300u, 0x1f300301u, 0x1f300342u, 0x1f310300u, 0x1f310301u, 0x1f310342u, 0x1f380300u, 0x1f380301u, 0x1f380342u, 0x1f390300u,
+    0x1f390301u, 0x1f390342u, 0x1f400300u, 0x1f400301u, 0x1f410300u, 0x1f410301u, 0x1f480300u, 0x1f480301u, 0x1f490300u, 0x1f490301u,
+    0x1f500300u, 0x1f500301u, 0x1f500342u, 0x1f510300u, 0x1f510301u, 0x1f510342u, 0x1f590300u, 0x1f590301u, 0x1f590342u, 0x1f600300u,
+    0x1f600301u, 0x1f600342u, 0x1f600345u, 0x1f610300u, 0x1f610301u, 0x1f610342u, 0x1f610345u, 0x1f620345u, 0x1f630345u, 0x1f640345u,
+    0x1f650345u, 0x1f660345u, 0x1f670345u, 0x1f680300u, 0x1f680301u, 0x1f680342u, 0x1f680345u, 0x1f690300u, 0x1f690301u, 0x1f690342u,
+    0x1f690345u, 0x1f6a0345u, 0x1f6b0345u, 0x1f6c0345u, 0x1f6d0345u, 0x1f6e0345u, 0x1f6f0345u, 0x1f700345u, 0x1f740345u, 0x1f7c0345u,
+    0x1fb60345u, 0x1fbf0300u, 0x1fbf0301u, 0x1fbf0342u, 0x1fc60345u, 0x1ff60345u, 0x1ffe0300u, 0x1ffe0301u, 0x1ffe0342u, 0x21900338u,
+    0x21920338u, 0x21940338u, 0x21d00338u, 0x21d20338u, 0x21d40338u, 0x22030338u, 0x22080338u, 0x220b0338u, 0x22230338u, 0x22250338u,
+    0x223c0338u, 0x22430338u, 0x22450338u, 0x22480338u, 0x224d0338u, 0x22610338u, 0x22640338u, 0x22650338u, 0x22720338u, 0x22730338u,
+    0x22760338u, 0x22770338u, 0x227a0338u, 0x227b0338u, 0x227c0338u, 0x227d0338u, 0x22820338u, 0x22830338u, 0x22860338u, 0x22870338u,
+    0x22910338u, 0x22920338u, 0x22a20338u, 0x22a80338u, 0x22a90338u, 0x22ab0338u, 0x22b20338u, 0x22b30338u, 0x22b40338u, 0x22b50338u,
+    0x30463099u, 0x304b3099u, 0x304d3099u, 0x304f3099u, 0x30513099u, 0x30533099u, 0x30553099u, 0x30573099u, 0x30593099u, 0x305b3099u,
+    0x305d3099u, 0x305f3099u, 0x30613099u, 0x30643099u, 0x30663099u, 0x30683099u, 0x306f3099u, 0x306f309au, 0x30723099u, 0x3072309au,
+    0x30753099u, 0x3075309au, 0x30783099u, 0x3078309au, 0x307b3099u, 0x307b309au, 0x309d3099u, 0x30a63099u, 0x30ab3099u, 0x30ad3099u,
+    0x30af3099u, 0x30b13099u, 0x30b33099u, 0x30b53099u, 0x30b73099u, 0x30b93099u, 0x30bb3099u, 0x30bd3099u, 0x30bf3099u, 0x30c13099u,
+    0x30c43099u, 0x30c63099u, 0x30c83099u, 0x30cf3099u, 0x30cf309au, 0x30d23099u, 0x30d2309au, 0x30d53099u, 0x30d5309au, 0x30d83099u,
+    0x30d8309au, 0x30db3099u, 0x30db309au, 0x30ef3099u, 0x30f03099u, 0x30f13099u, 0x30f23099u, 0x30fd3099u,
+};
+
+HALO_INTERNAL int halo_nfc_pair_composes(u32 a, u32 b) {
+    if (a >= 0x10000u || b >= 0x10000u) return 1;
+    u32 key = (a << 16) | b;
+    size_t lo = 0, hi = sizeof(kNfcCanonPairsBmp) / sizeof(kNfcCanonPairsBmp[0]);
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        u32 v = kNfcCanonPairsBmp[mid];
+        if (key < v) hi = mid;
+        else if (key > v) lo = mid + 1;
+        else return 1;
+    }
+    return 0;
+}
+
 HALO_INTERNAL u8 g_bmp[65536];
+HALO_INTERNAL u8 g_bmp_ccc[65536];
 HALO_INTERNAL u8 g_ascii_cls[128];
 HALO_INTERNAL int16_t g_u2b[324];
 static pthread_once_t g_tables_once = PTHREAD_ONCE_INIT;
@@ -611,6 +771,20 @@ static void init_global_tables_impl(void) {
         if (st + cnt <= 65536u) {
             memset(g_bmp + st, val, cnt);
         }
+    }
+    memset(g_bmp_ccc, 0, sizeof(g_bmp_ccc));
+    size_t ncruns = sizeof(kBmpCccRuns) / sizeof(kBmpCccRuns[0]);
+    for (size_t i = 0; i < ncruns; ++i) {
+        u32 e = kBmpCccRuns[i];
+        u32 st = e >> 16;
+        u32 cnt = (e >> 8) & 0xFFu;
+        u8 ccc = (u8)(e & 0xFFu);
+        if (st + cnt <= 65536u) {
+            memset(g_bmp_ccc + st, ccc, cnt);
+        }
+    }
+    for (size_t i = 0; i < sizeof(kNfcQcMaybeBmp) / sizeof(kNfcQcMaybeBmp[0]); ++i) {
+        g_bmp[kNfcQcMaybeBmp[i]] |= FLAG_NFC_MAYBE;
     }
     for (int i = 0; i < 128; ++i) {
         g_ascii_cls[i] = g_bmp[i] & CLS_MASK;
@@ -692,9 +866,11 @@ HALO_INTERNAL int halo_decode_cp_raw(const u8 *s, size_t len, size_t pos, u32 *o
 }
 #else
 extern u8 g_bmp[65536];
+extern u8 g_bmp_ccc[65536];
 extern u8 g_ascii_cls[128];
 extern int16_t g_u2b[324];
 extern void halo_bpe_ensure_tables(void);
+extern int halo_nfc_pair_composes(u32 a, u32 b);
 extern u8 halo_lookup_nonbmp(u32 cp);
 extern int halo_decode_cp_raw(const u8 *s, size_t len, size_t pos, u32 *out_cp, size_t *out_clen, u8 *out_entry);
 #endif
@@ -722,7 +898,7 @@ static inline u64 hash_aes_v16_bytes(const u8 *p, size_t n) {
         st = __builtin_ia32_aesenc128(st ^ (halo_v2di)v1, k1);
         st = __builtin_ia32_aesenc128(st, k1);
     }
-    return ((u64)st[0] ^ (u64)st[1]) | 1ULL;
+    return ((u64)st[0] ^ (u64)st[1]) | 2ULL;
 #else
     const __m128i k1 = _mm_set_epi64x((long long)0x9e3779b97f4a7c15ULL, (long long)0x517cc1b727220a95ULL);
     __m128i state = _mm_set_epi64x((long long)(n * 0xff51afd7ed558ccdULL), (long long)0x2545f4914f6cdd1dULL);
@@ -742,7 +918,7 @@ static inline u64 hash_aes_v16_bytes(const u8 *p, size_t n) {
     }
     u64 lo = (u64)_mm_cvtsi128_si64(state);
     u64 hi = (u64)_mm_extract_epi64(state, 1);
-    return (lo ^ hi) | 1ULL;
+    return (lo ^ hi) | 2ULL;
 #endif
 }
 
@@ -758,7 +934,7 @@ static inline u64 halo_hash_v16(halo_v16qi v0, size_t n) {
     halo_v2di st = { (long long)0x2545f4914f6cdd1dULL, (long long)(n * 0xff51afd7ed558ccdULL) };
     st = __builtin_ia32_aesenc128(st ^ (halo_v2di)v0, k1);
     st = __builtin_ia32_aesenc128(st, k1);
-    return ((u64)st[0] ^ (u64)st[1]) | 1ULL;
+    return ((u64)st[0] ^ (u64)st[1]) | 2ULL;
 }
 
 static inline int halo_eq_v16_mem(halo_v16qi va, const u8 *b16) {
@@ -793,7 +969,7 @@ static inline u64 hash_bytes_scalar(const u8 *p, size_t n) {
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33;
-    return h | 1ULL;
+    return h | 2ULL;
 }
 
 static inline u64 hash_bytes_fast(const u8 *p, size_t n) {
@@ -830,6 +1006,7 @@ typedef struct {
     u8 *arena;
     size_t arena_len;
     size_t arena_cap;
+    u8 slots_mmap;
 } VocabMap;
 
 HALO_INTERNAL int halo_vmap_init(VocabMap *vm, size_t cap);
@@ -909,13 +1086,25 @@ typedef struct {
 
 /* --- Persistent BPE model --- */
 typedef struct {
-    u64 key;
+    u64 key; /* bit 63 set -> valid stored key; 0 -> empty; 1 -> writing lock */
     u32 rank;
     i32 merged_id;
 } MergeSlot;
 
 #define MERGE_BLOOM_WORDS 65536u /* 512 KB = 4M bits (blocked 2-bit L2 Bloom filter, <5% FPR even at 515k merges) */
 #define MERGE_BLOOM_MASK  (MERGE_BLOOM_WORDS - 1u)
+
+#define SC_COUNT 262144u /* 8 MB shared L3 lock-free multi-token word cache */
+#define SC_MASK  (SC_COUNT - 1u)
+
+typedef struct __attribute__((aligned(32))) {
+    u32 state; /* 0=empty, 1=writing, 2=ready */
+    u8  len;
+    u8  ntoks;
+    u16 pad;
+    i32 toks[3];
+    u8  bytes[16];
+} SharedSlot;
 
 typedef struct {
     u32 cp;
@@ -927,9 +1116,11 @@ typedef struct {
     u32 ascii_pair[128 * 128]; /* 64 KB: bit 31==0 -> merged id; bit 31==1 -> unmerged (byte_to_id[a], byte_to_id[b]) */
     u32 bp_rank[128 * 128];    /* 64 KB: initial ASCII byte-pair merge rank (UINT32_MAX if none) */
     i32 bp_merged[128 * 128];  /* 64 KB: initial ASCII byte-pair merged token id */
-    u64 merge_bloom[MERGE_BLOOM_WORDS]; /* 256 KB L2 Bloom filter rejecting ~98% non-mergeable pairs */
+    u64 merge_bloom[MERGE_BLOOM_WORDS]; /* 512 KB L2 Bloom filter rejecting non-mergeable pairs */
     MergeSlot *merges;
     size_t merge_mask;
+    size_t merge_cap;
+    u8 merges_mmap;
     VocabMap vmap;
     i32 direct_vmap;
     i32 ignore_merges;
@@ -945,6 +1136,7 @@ typedef struct {
     u8 added_first[256];
     int num_first_bytes;
     u8 first_bytes[4];
+    SharedSlot *shared_wc;
     /* SentencePiece / Metaspace BPE (REGEX_GEMMA_SP) tables; unused for ByteLevel models */
     i32 is_sp;
     i32 sp_byte_fb[256];
@@ -955,6 +1147,7 @@ typedef struct {
     u8 sp_cross_ms_left[256]; /* 1 if any merge has !ALL_MS lhs ending in byte b and HAS_MS rhs */
     i32 sp_cross_ms_only_gt;  /* 1 if the ONLY cross-MS merge is ('>', ' </'); 2 if 0 cross-MS merges */
     i32 sp_fast_ascii_scan;   /* 1 if all printable non-digit ASCII (0x21..0x7E \ '0'..'9') have class 0 */
+    i32 sp_alpha_isolated;    /* 1 if no merge crosses ASCII alpha <-> ASCII non-alpha (except single leading ' ') */
     i32 sp_ms_max_run;
     i32 sp_nl_max_run;
     i32 sp_tab_max_run;
@@ -1016,6 +1209,49 @@ static inline int sp_decode_utf8_cp(const u8 *s, size_t len, size_t pos, u32 *ou
     return 0;
 }
 
+enum {
+    SP_TOK_BYTE_FB = 1u << 0,
+    SP_TOK_ALL_MS  = 1u << 1,
+    SP_TOK_HAS_MS  = 1u << 2,
+    SP_TOK_ALL_NL  = 1u << 3,
+    SP_TOK_HAS_NL  = 1u << 4,
+    SP_TOK_ALL_TAB = 1u << 5,
+    SP_TOK_HAS_TAB = 1u << 6,
+};
+
+static inline int sp_parse_byte_fb(const u8 *s, size_t len) {
+    if (len != 6 || s[0] != '<' || s[1] != '0' || s[2] != 'x' || s[5] != '>') return -1;
+    int hi = (s[3] >= '0' && s[3] <= '9') ? (s[3] - '0') : ((s[3] >= 'A' && s[3] <= 'F') ? (s[3] - 'A' + 10) : -1);
+    int lo = (s[4] >= '0' && s[4] <= '9') ? (s[4] - '0') : ((s[4] >= 'A' && s[4] <= 'F') ? (s[4] - 'A' + 10) : -1);
+    if (hi < 0 || lo < 0) return -1;
+    return (hi << 4) | lo;
+}
+
+/* Normalize UTF-8 vocab/merge string for REGEX_GEMMA_SP: reject literal ASCII space, map U+2581 -> ' '. */
+static inline ssize_t sp_utf8_norm_ms_inline(const u8 *src, size_t src_len, u8 **dst, size_t *dst_cap) {
+    if (src_len > *dst_cap) {
+        size_t nc = src_len < 256 ? 256 : src_len * 2;
+        u8 *nb = (u8 *)realloc(*dst, nc);
+        if (!nb) return -1;
+        *dst = nb;
+        *dst_cap = nc;
+    }
+    u8 *d = *dst;
+    size_t i = 0, out = 0;
+    while (i < src_len) {
+        u8 b = src[i];
+        if (b == ' ') return -1;
+        if (b == 0xE2u && i + 2 < src_len && src[i + 1] == 0x96u && src[i + 2] == 0x81u) {
+            d[out++] = ' ';
+            i += 3;
+        } else {
+            d[out++] = b;
+            i++;
+        }
+    }
+    return (ssize_t)out;
+}
+
 static inline const MergeSlot *merge_lookup(const BpeModel *m, i32 a, i32 b) {
     u64 key = ((u64)(u32)a << 32) | (u32)b;
     u64 h = hash_pair(key);
@@ -1023,19 +1259,20 @@ static inline const MergeSlot *merge_lookup(const BpeModel *m, i32 a, i32 b) {
     if (__builtin_expect((m->merge_bloom[(h >> 16) & MERGE_BLOOM_MASK] & bmask) != bmask, 1)) {
         return NULL;
     }
+    u64 skey = key | (1ULL << 63);
     size_t mask = m->merge_mask;
     size_t idx = (size_t)h & mask;
     const MergeSlot *tab = m->merges;
     for (;;) {
         u64 k = tab[idx].key;
-        if (k == key) return &tab[idx];
-        if (k == UINT64_MAX) return NULL;
+        if (k == skey) return &tab[idx];
+        if (k == 0ULL) return NULL;
         idx = (idx + 1) & mask;
     }
 }
 
 /* Shared ThreadCtx & Job structs across Part 3 (BPE/Arrow) and Part 4 (Parquet/Finalize) */
-#define W2_COUNT 16384    /* 1 MB L2-resident 2-way cache (32,768 slots) */
+#define W2_COUNT 65536    /* 4 MB THP-backed 2-way cache (131,072 slots) */
 #define W2_MASK  (W2_COUNT - 1)
 #define W32_MAX_BYTES 15
 #define W32_MAX_TOKS  3
@@ -1148,7 +1385,6 @@ HALO_INTERNAL int halo_read_json_string(JsonCur *c, u8 **buf, size_t *out_len, s
 HALO_INTERNAL int halo_skip_json_value(JsonCur *c);
 HALO_INTERNAL int halo_read_json_i64(JsonCur *c, i64 *out);
 HALO_INTERNAL ssize_t halo_bytelevel_utf8_to_raw(const u8 *src, size_t src_len, u8 **dst, size_t *dst_cap);
-HALO_INTERNAL ssize_t halo_sp_utf8_norm_ms(const u8 *src, size_t src_len, u8 **dst, size_t *dst_cap);
 
 #ifdef HALO_PART_2A
 HALO_INTERNAL int halo_vmap_init(VocabMap *vm, size_t cap) {
@@ -1166,7 +1402,10 @@ HALO_INTERNAL int halo_vmap_init(VocabMap *vm, size_t cap) {
 }
 
 HALO_INTERNAL void halo_vmap_free(VocabMap *vm) {
-    free(vm->slots);
+    if (vm->slots) {
+        if (vm->slots_mmap) munmap(vm->slots, vm->cap * sizeof(VocabSlot));
+        else free(vm->slots);
+    }
     free(vm->arena);
     memset(vm, 0, sizeof(*vm));
 }
@@ -1182,8 +1421,10 @@ static int vmap_grow(VocabMap *vm) {
         while (ns[idx].hash != 0) idx = (idx + 1) & mask;
         ns[idx] = vm->slots[i];
     }
-    free(vm->slots);
+    if (vm->slots_mmap) munmap(vm->slots, vm->cap * sizeof(VocabSlot));
+    else free(vm->slots);
     vm->slots = ns;
+    vm->slots_mmap = 0;
     vm->cap = ncap;
     return 0;
 }
@@ -1575,31 +1816,6 @@ HALO_INTERNAL ssize_t halo_bytelevel_utf8_to_raw(const u8 *src, size_t src_len, 
     }
     return (ssize_t)out;
 }
-
-/* Normalize UTF-8 vocab/merge string for REGEX_GEMMA_SP: reject literal ASCII space, map U+2581 -> ' '. */
-HALO_INTERNAL ssize_t halo_sp_utf8_norm_ms(const u8 *src, size_t src_len, u8 **dst, size_t *dst_cap) {
-    if (src_len > *dst_cap) {
-        size_t nc = src_len < 256 ? 256 : src_len * 2;
-        u8 *nb = (u8 *)realloc(*dst, nc);
-        if (!nb) return -1;
-        *dst = nb;
-        *dst_cap = nc;
-    }
-    u8 *d = *dst;
-    size_t i = 0, out = 0;
-    while (i < src_len) {
-        u8 b = src[i];
-        if (b == ' ') return -1;
-        if (b == 0xE2u && i + 2 < src_len && src[i + 1] == 0x96u && src[i + 2] == 0x81u) {
-            d[out++] = ' ';
-            i += 3;
-        } else {
-            d[out++] = b;
-            i++;
-        }
-    }
-    return (ssize_t)out;
-}
 #endif /* HALO_PART_2A */
 
 #ifdef HALO_PART_2C
@@ -1624,7 +1840,7 @@ static int verify_canonical_bpe_token(const BpeModel *m, const u8 *tok, size_t l
                 size_t clen = 0;
                 if (!sp_decode_utf8_cp(tok, len, i, &cp, &clen)) return 0;
                 i32 cid = sp_lookup_cp(m, cp);
-                if (cid < 0) return 0; /* byte-fallback tokens never merge into a multi-char token */
+                if (cid < 0) return 0;
                 ids[n++] = cid;
                 i += clen;
             }
@@ -1710,74 +1926,60 @@ typedef struct {
 extern void *halo_verify_vmap_worker(void *arg);
 #endif /* HALO_PART_2C */
 
-#ifdef HALO_PART_2B
-#define build_added_trie halo_build_added_trie
-#define free_added_trie halo_free_added_trie
+typedef struct {
+    u64 key;
+    i32 merged_id;
+} RawMerge;
+
+typedef struct {
+    int is_sp;
+    i32 *sp_bmp_id;
+    i32 *sp_byte_fb;
+    u8 *tok_flags;
+    u8 *tok_first_byte;
+    u8 *tok_last_byte;
+    u8 *tok_len_run;
+    size_t tok_meta_cap;
+    SpNonBmpSlot **out_nonbmp;
+    size_t *out_nonbmp_len;
+    int *out_seen_byte_fb;
+} SpVocabParOut;
+
+HALO_INTERNAL int halo_try_parse_vocab_parallel(
+    const char *vocab_lbrace,
+    const char *json_end,
+    i32 byte_to_id[256],
+    VocabMap *out_vmap,
+    i32 *out_vocab_count,
+    i32 *out_max_vocab_id,
+    int *out_seen_bytes,
+    const char **out_after_rbrace,
+    SpVocabParOut *sp_out
+);
+HALO_INTERNAL int halo_try_parse_merges_parallel(
+    const char *merges_lbracket,
+    const char *json_end,
+    const VocabMap *vmap,
+    int is_sp,
+    RawMerge **out_rm,
+    size_t *out_len
+);
+HALO_INTERNAL int halo_build_merge_table_parallel(
+    const RawMerge *raw_merges,
+    size_t rm_len,
+    u64 merge_bloom[MERGE_BLOOM_WORDS],
+    MergeSlot **out_merges,
+    size_t *out_mask,
+    size_t *out_cap,
+    u8 *out_mmap
+);
+
+#ifdef HALO_PART_2B1
 #define read_json_string halo_read_json_string
-#define skip_json_value halo_skip_json_value
 #define read_json_i64 halo_read_json_i64
 #define bytelevel_utf8_to_raw halo_bytelevel_utf8_to_raw
-#define sp_utf8_norm_ms halo_sp_utf8_norm_ms
 
-enum {
-    SP_TOK_BYTE_FB = 1u << 0,
-    SP_TOK_ALL_MS  = 1u << 1,
-    SP_TOK_HAS_MS  = 1u << 2,
-    SP_TOK_ALL_NL  = 1u << 3,
-    SP_TOK_HAS_NL  = 1u << 4,
-    SP_TOK_ALL_TAB = 1u << 5,
-    SP_TOK_HAS_TAB = 1u << 6,
-};
-
-static inline int sp_parse_byte_fb(const u8 *s, size_t len) {
-    if (len != 6 || s[0] != '<' || s[1] != '0' || s[2] != 'x' || s[5] != '>') return -1;
-    int hi = (s[3] >= '0' && s[3] <= '9') ? (s[3] - '0') : ((s[3] >= 'A' && s[3] <= 'F') ? (s[3] - 'A' + 10) : -1);
-    int lo = (s[4] >= '0' && s[4] <= '9') ? (s[4] - '0') : ((s[4] >= 'A' && s[4] <= 'F') ? (s[4] - 'A' + 10) : -1);
-    if (hi < 0 || lo < 0) return -1;
-    return (hi << 4) | lo;
-}
-
-static int sp_verify_run_divmod(
-    const BpeModel *m,
-    u8 ch,
-    i32 *out_max_run,
-    i32 run_ids[33],
-    u32 *out_r1
-) {
-    u8 buf[34];
-    memset(buf, ch, sizeof(buf));
-    i32 max_run = 0;
-    for (i32 k = 1; k <= 32; ++k) {
-        i32 id = vmap_find(&m->vmap, buf, (size_t)k);
-        if (id < 0) break;
-        run_ids[k] = id;
-        max_run = k;
-    }
-    if (max_run <= 0) return -1;
-    if (vmap_find(&m->vmap, buf, (size_t)(max_run + 1)) >= 0) return -1;
-    if (max_run == 1) {
-        if (merge_lookup(m, run_ids[1], run_ids[1]) != NULL) return -1;
-        *out_max_run = 1;
-        *out_r1 = 0;
-        return 0;
-    }
-    const MergeSlot *ms1 = merge_lookup(m, run_ids[1], run_ids[1]);
-    if (!ms1 || ms1->merged_id != run_ids[2]) return -1;
-    u32 r1 = ms1->rank;
-    for (i32 j = 2; j < max_run; ++j) {
-        const MergeSlot *msj = merge_lookup(m, run_ids[j], run_ids[1]);
-        if (!msj || msj->merged_id != run_ids[j + 1] || msj->rank >= r1) return -1;
-    }
-    for (i32 j = 1; j <= max_run; ++j) {
-        if (merge_lookup(m, run_ids[max_run], run_ids[j]) != NULL) return -1;
-        if (merge_lookup(m, run_ids[j], run_ids[max_run]) != NULL) return -1;
-    }
-    *out_max_run = max_run;
-    *out_r1 = r1;
-    return 0;
-}
-
-static inline void skip_ws_2b(JsonCur *c) {
+static inline void skip_ws_2b1(JsonCur *c) {
     while (c->p < c->end) {
         u8 ch = (u8)*c->p;
         if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') c->p++;
@@ -1785,12 +1987,438 @@ static inline void skip_ws_2b(JsonCur *c) {
     }
 }
 #undef skip_ws
-#define skip_ws skip_ws_2b
+#define skip_ws skip_ws_2b1
 
 typedef struct {
-    u64 key;
-    i32 merged_id;
-} RawMerge;
+    u64 hash;
+    i32 id;
+    u32 len;
+    union {
+        u8  inl[VMAP_INLINE_MAX];
+        u32 off;
+    } u;
+} RawVocab;
+
+typedef struct {
+    const char *start;
+    const char *end;
+    int is_sp;
+    i32 *sp_bmp_id;
+    u8 *tok_flags;
+    u8 *tok_first_byte;
+    u8 *tok_last_byte;
+    u8 *tok_len_run;
+    size_t tok_meta_cap;
+    RawVocab *out;
+    size_t count;
+    size_t entries;
+    u8 *arena;
+    size_t arena_len;
+    SpNonBmpSlot *nb_out;
+    size_t nb_count;
+    i32 byte_to_id[256];
+    i32 sp_byte_fb[256];
+    i32 max_vocab_id;
+    int err;
+} VocabParseSlice;
+
+static void *parse_vocab_worker(void *arg) {
+    VocabParseSlice *sl = (VocabParseSlice *)arg;
+    for (int i = 0; i < 256; ++i) {
+        sl->byte_to_id[i] = -1;
+        sl->sp_byte_fb[i] = -1;
+    }
+    sl->max_vocab_id = -1;
+    int is_sp = sl->is_sp;
+    JsonCur vc = {sl->start, sl->end};
+    u8 *sbuf = NULL, *rbuf = NULL;
+    size_t scap = 0, rcap = 0, slen = 0;
+    size_t cap = 4096, cnt = 0, entries = 0;
+    size_t acap = 4096, alen = 0;
+    size_t nb_cap = 0, nb_cnt = 0;
+    SpNonBmpSlot *nb_arr = NULL;
+    RawVocab *arr = (RawVocab *)malloc(cap * sizeof(RawVocab));
+    u8 *arena = (u8 *)malloc(acap);
+    if (!arr || !arena) { free(arr); free(arena); sl->err = 1; return NULL; }
+
+    skip_ws(&vc);
+    while (vc.p < vc.end && *vc.p != '}') {
+        if (read_json_string(&vc, &sbuf, &slen, &scap) != 0) goto bad;
+        skip_ws(&vc);
+        if (vc.p >= vc.end || *vc.p != ':') goto bad;
+        vc.p++;
+        i64 id64 = 0;
+        if (read_json_i64(&vc, &id64) != 0 || id64 < 0 || id64 > INT32_MAX) goto bad;
+        entries++;
+        i32 tid = (i32)id64;
+        if (tid > sl->max_vocab_id) sl->max_vocab_id = tid;
+        if (!is_sp) {
+            ssize_t rlen = bytelevel_utf8_to_raw(sbuf, slen, &rbuf, &rcap);
+            if (rlen > 0) {
+                if (cnt == cap) {
+                    size_t nc = cap * 2;
+                    RawVocab *na = (RawVocab *)realloc(arr, nc * sizeof(RawVocab));
+                    if (!na) goto bad;
+                    arr = na; cap = nc;
+                }
+                RawVocab *rv = &arr[cnt++];
+                rv->hash = hash_bytes_fast(rbuf, (size_t)rlen);
+                rv->id = tid;
+                rv->len = (u32)rlen;
+                if ((size_t)rlen <= VMAP_INLINE_MAX) {
+                    memset(rv->u.inl, 0, VMAP_INLINE_MAX);
+                    memcpy(rv->u.inl, rbuf, (size_t)rlen);
+                } else {
+                    if (alen + (size_t)rlen > acap) {
+                        size_t nc = acap * 2;
+                        while (nc < alen + (size_t)rlen) nc *= 2;
+                        u8 *nb = (u8 *)realloc(arena, nc);
+                        if (!nb) goto bad;
+                        arena = nb; acap = nc;
+                    }
+                    rv->u.off = (u32)alen;
+                    memcpy(arena + alen, rbuf, (size_t)rlen);
+                    alen += (size_t)rlen;
+                }
+                if (rlen == 1) sl->byte_to_id[rbuf[0]] = tid;
+            }
+        } else {
+            if ((size_t)tid >= sl->tok_meta_cap) goto bad;
+            u8 tf = 0;
+            int fb = sp_parse_byte_fb(sbuf, slen);
+            if (fb >= 0) {
+                sl->sp_byte_fb[fb] = tid;
+                tf |= SP_TOK_BYTE_FB;
+            }
+            ssize_t rlen = sp_utf8_norm_ms_inline(sbuf, slen, &rbuf, &rcap);
+            if (rlen < 0) goto bad;
+            if (rlen > 0) {
+                if (cnt == cap) {
+                    size_t nc = cap * 2;
+                    RawVocab *na = (RawVocab *)realloc(arr, nc * sizeof(RawVocab));
+                    if (!na) goto bad;
+                    arr = na; cap = nc;
+                }
+                RawVocab *rv = &arr[cnt++];
+                rv->hash = hash_bytes_fast(rbuf, (size_t)rlen);
+                rv->id = tid;
+                rv->len = (u32)rlen;
+                if ((size_t)rlen <= VMAP_INLINE_MAX) {
+                    memset(rv->u.inl, 0, VMAP_INLINE_MAX);
+                    memcpy(rv->u.inl, rbuf, (size_t)rlen);
+                } else {
+                    if (alen + (size_t)rlen > acap) {
+                        size_t nc = acap * 2;
+                        while (nc < alen + (size_t)rlen) nc *= 2;
+                        u8 *nb = (u8 *)realloc(arena, nc);
+                        if (!nb) goto bad;
+                        arena = nb; acap = nc;
+                    }
+                    rv->u.off = (u32)alen;
+                    memcpy(arena + alen, rbuf, (size_t)rlen);
+                    alen += (size_t)rlen;
+                }
+                u8 all_ms = 1, has_ms = 0, all_nl = 1, has_nl = 0, all_tab = 1, has_tab = 0;
+                for (ssize_t j = 0; j < rlen; ++j) {
+                    u8 b = rbuf[j];
+                    if (b == ' ') has_ms = 1; else all_ms = 0;
+                    if (b == '\n') has_nl = 1; else all_nl = 0;
+                    if (b == '\t') has_tab = 1; else all_tab = 0;
+                }
+                if (all_ms) tf |= SP_TOK_ALL_MS;
+                if (has_ms) tf |= SP_TOK_HAS_MS;
+                if (all_nl) tf |= SP_TOK_ALL_NL;
+                if (has_nl) tf |= SP_TOK_HAS_NL;
+                if (all_tab) tf |= SP_TOK_ALL_TAB;
+                if (has_tab) tf |= SP_TOK_HAS_TAB;
+                sl->tok_flags[tid] = tf;
+                sl->tok_first_byte[tid] = rbuf[0];
+                sl->tok_last_byte[tid] = rbuf[rlen - 1];
+                sl->tok_len_run[tid] = (rlen <= 255) ? (u8)rlen : 255;
+
+                u32 cp = 0;
+                size_t clen = 0;
+                if (sp_decode_utf8_cp(rbuf, (size_t)rlen, 0, &cp, &clen) && clen == (size_t)rlen) {
+                    if (cp < 0x80u) {
+                        sl->byte_to_id[cp] = tid;
+                        sl->sp_bmp_id[cp] = tid;
+                    } else if (cp < 0x10000u) {
+                        sl->sp_bmp_id[cp] = tid;
+                    } else {
+                        if (nb_cnt == nb_cap) {
+                            size_t nc = nb_cap ? nb_cap * 2 : 256;
+                            SpNonBmpSlot *na = (SpNonBmpSlot *)realloc(nb_arr, nc * sizeof(SpNonBmpSlot));
+                            if (!na) goto bad;
+                            nb_arr = na; nb_cap = nc;
+                        }
+                        nb_arr[nb_cnt].cp = cp;
+                        nb_arr[nb_cnt].id = tid;
+                        nb_cnt++;
+                    }
+                }
+            } else {
+                sl->tok_flags[tid] = tf;
+            }
+        }
+        skip_ws(&vc);
+        if (vc.p < vc.end && *vc.p == ',') { vc.p++; skip_ws(&vc); }
+    }
+    sl->out = arr;
+    sl->count = cnt;
+    sl->entries = entries;
+    sl->arena = arena;
+    sl->arena_len = alen;
+    sl->nb_out = nb_arr;
+    sl->nb_count = nb_cnt;
+    free(sbuf); free(rbuf);
+    return NULL;
+
+bad:
+    free(arr); free(arena); free(nb_arr); free(sbuf); free(rbuf);
+    sl->out = NULL; sl->arena = NULL; sl->nb_out = NULL;
+    sl->count = 0; sl->entries = 0; sl->arena_len = 0; sl->nb_count = 0; sl->err = 1;
+    return NULL;
+}
+
+typedef struct {
+    const RawVocab *items;
+    size_t count;
+    u32 arena_base;
+    VocabSlot *slots;
+    size_t mask;
+} VmapInsArg;
+
+static void *vmap_insert_worker(void *arg) {
+    VmapInsArg *ia = (VmapInsArg *)arg;
+    VocabSlot *slots = ia->slots;
+    size_t mask = ia->mask;
+    u32 abase = ia->arena_base;
+    const RawVocab *items = ia->items;
+    size_t cnt = ia->count;
+    for (size_t i = 0; i < cnt; ++i) {
+        const RawVocab *rv = &items[i];
+        u64 h = rv->hash;
+        size_t idx = (size_t)h & mask;
+        for (;;) {
+            u64 cur = __atomic_load_n(&slots[idx].hash, __ATOMIC_RELAXED);
+            if (cur == 0ULL) {
+                if (__atomic_compare_exchange_n(&slots[idx].hash, &cur, 1ULL, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                    slots[idx].id = rv->id;
+                    slots[idx].len = rv->len;
+                    if (rv->len <= VMAP_INLINE_MAX) {
+                        memcpy(slots[idx].u.inl, rv->u.inl, VMAP_INLINE_MAX);
+                    } else {
+                        slots[idx].u.off = abase + rv->u.off;
+                    }
+                    __atomic_store_n(&slots[idx].hash, h, __ATOMIC_RELEASE);
+                    break;
+                }
+                continue;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+    return NULL;
+}
+
+HALO_INTERNAL int halo_try_parse_vocab_parallel(
+    const char *vocab_lbrace,
+    const char *json_end,
+    i32 byte_to_id[256],
+    VocabMap *out_vmap,
+    i32 *out_vocab_count,
+    i32 *out_max_vocab_id,
+    int *out_seen_bytes,
+    const char **out_after_rbrace,
+    SpVocabParOut *sp_out
+) {
+    if (vocab_lbrace >= json_end || *vocab_lbrace != '{') return -1;
+    const char *p = vocab_lbrace + 1;
+    if ((size_t)(json_end - p) < (1u << 17)) return -1;
+    if (*p == '\r') p++;
+    if (p >= json_end || *p != '\n') return -1;
+    p++;
+    size_t indent = 0;
+    while (p + indent < json_end && p[indent] == ' ') indent++;
+    if (indent < 2 || indent > 16 || p + indent >= json_end || p[indent] != '"') return -1;
+    const char *body_start = p + indent;
+
+    /* Locate closing "\n" + (indent-2 spaces) + "}" */
+    char end_pat[20];
+    end_pat[0] = '\n';
+    memset(end_pat + 1, ' ', indent - 2);
+    end_pat[indent - 1] = '}';
+    size_t end_pat_len = indent;
+    const char *found_end = (const char *)memmem(body_start, (size_t)(json_end - body_start), end_pat, end_pat_len);
+    if (!found_end) return -1;
+    const char *body_end = found_end;
+    if ((size_t)(body_end - body_start) < (1u << 17)) return -1;
+
+    char pat[20];
+    pat[0] = '\n';
+    memset(pat + 1, ' ', indent);
+    pat[1 + indent] = '"';
+    size_t pat_len = 2 + indent;
+
+    int is_sp = (sp_out && sp_out->is_sp) ? 1 : 0;
+    const int VP = 16;
+    const char *bounds[17];
+    bounds[0] = body_start;
+    bounds[VP] = body_end;
+    size_t span = (size_t)(body_end - body_start);
+    for (int t = 1; t < VP; ++t) {
+        const char *approx = body_start + (span * (size_t)t) / (size_t)VP;
+        if (approx < bounds[t - 1]) approx = bounds[t - 1];
+        const char *f = (const char *)memmem(approx, (size_t)(body_end - approx), pat, pat_len);
+        bounds[t] = f ? (f + 1 + indent) : body_end;
+    }
+
+    VocabParseSlice slices[16];
+    pthread_t th[15];
+    u8 launched[16] = {0};
+    for (int t = 0; t < VP; ++t) {
+        memset(&slices[t], 0, sizeof(slices[t]));
+        slices[t].start = bounds[t];
+        slices[t].end = bounds[t + 1];
+        slices[t].is_sp = is_sp;
+        if (is_sp) {
+            slices[t].sp_bmp_id = sp_out->sp_bmp_id;
+            slices[t].tok_flags = sp_out->tok_flags;
+            slices[t].tok_first_byte = sp_out->tok_first_byte;
+            slices[t].tok_last_byte = sp_out->tok_last_byte;
+            slices[t].tok_len_run = sp_out->tok_len_run;
+            slices[t].tok_meta_cap = sp_out->tok_meta_cap;
+        }
+    }
+    for (int t = 1; t < VP; ++t) {
+        if (slices[t].start < slices[t].end &&
+            pthread_create(&th[t - 1], NULL, parse_vocab_worker, &slices[t]) == 0) {
+            launched[t] = 1;
+        }
+    }
+    if (slices[0].start < slices[0].end) parse_vocab_worker(&slices[0]);
+    for (int t = 1; t < VP; ++t) {
+        if (!launched[t] && slices[t].start < slices[t].end) parse_vocab_worker(&slices[t]);
+    }
+    for (int t = 1; t < VP; ++t) {
+        if (launched[t]) pthread_join(th[t - 1], NULL);
+    }
+
+    int any_err = 0;
+    size_t total = 0, total_entries = 0, total_arena = 0, total_nb = 0;
+    i32 max_vid = -1;
+    int seen_b = 0, seen_fb = 0;
+    for (int i = 0; i < 256; ++i) {
+        byte_to_id[i] = -1;
+        if (is_sp) sp_out->sp_byte_fb[i] = -1;
+    }
+    for (int t = 0; t < VP; ++t) {
+        if (slices[t].err) any_err = 1;
+        total += slices[t].count;
+        total_entries += slices[t].entries;
+        total_arena += slices[t].arena_len;
+        total_nb += slices[t].nb_count;
+        if (slices[t].max_vocab_id > max_vid) max_vid = slices[t].max_vocab_id;
+        for (int b = 0; b < 256; ++b) {
+            if (slices[t].byte_to_id[b] >= 0) {
+                if (byte_to_id[b] < 0) seen_b++;
+                byte_to_id[b] = slices[t].byte_to_id[b];
+            }
+            if (is_sp && slices[t].sp_byte_fb[b] >= 0) {
+                if (sp_out->sp_byte_fb[b] < 0) seen_fb++;
+                sp_out->sp_byte_fb[b] = slices[t].sp_byte_fb[b];
+            }
+        }
+    }
+    if (any_err || total == 0 || (!is_sp && seen_b != 256) || (is_sp && (seen_fb != 256 || byte_to_id[' '] < 0))) {
+        for (int t = 0; t < VP; ++t) { free(slices[t].out); free(slices[t].arena); free(slices[t].nb_out); }
+        return -1;
+    }
+
+    size_t cap = 16;
+    while (cap < total * 2 + 16) cap <<= 1;
+    size_t slots_bytes = cap * sizeof(VocabSlot);
+    VocabSlot *slots = (VocabSlot *)mmap(NULL, slots_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    u8 slots_mmap = 1;
+    if (slots == MAP_FAILED) {
+        slots = (VocabSlot *)calloc(cap, sizeof(VocabSlot));
+        slots_mmap = 0;
+    } else {
+        madvise(slots, slots_bytes, MADV_HUGEPAGE);
+    }
+    size_t arena_cap = total_arena < (1u << 16) ? (1u << 16) : total_arena;
+    u8 *arena = (u8 *)malloc(arena_cap);
+    SpNonBmpSlot *nb_merged = NULL;
+    if (is_sp && total_nb > 0) {
+        nb_merged = (SpNonBmpSlot *)malloc(total_nb * sizeof(SpNonBmpSlot));
+    }
+    if (!slots || !arena || (is_sp && total_nb > 0 && !nb_merged)) {
+        if (slots) { if (slots_mmap) munmap(slots, slots_bytes); else free(slots); }
+        free(arena);
+        free(nb_merged);
+        for (int t = 0; t < VP; ++t) { free(slices[t].out); free(slices[t].arena); free(slices[t].nb_out); }
+        return -1;
+    }
+
+    u32 abases[16];
+    size_t aoff = 0, nboff = 0;
+    for (int t = 0; t < VP; ++t) {
+        abases[t] = (u32)aoff;
+        if (slices[t].arena_len > 0) {
+            memcpy(arena + aoff, slices[t].arena, slices[t].arena_len);
+            aoff += slices[t].arena_len;
+        }
+        free(slices[t].arena);
+        slices[t].arena = NULL;
+        if (is_sp && slices[t].nb_count > 0) {
+            memcpy(nb_merged + nboff, slices[t].nb_out, slices[t].nb_count * sizeof(SpNonBmpSlot));
+            nboff += slices[t].nb_count;
+        }
+        free(slices[t].nb_out);
+        slices[t].nb_out = NULL;
+    }
+
+    VmapInsArg iargs[16];
+    memset(launched, 0, sizeof(launched));
+    for (int t = 0; t < VP; ++t) {
+        iargs[t].items = slices[t].out;
+        iargs[t].count = slices[t].count;
+        iargs[t].arena_base = abases[t];
+        iargs[t].slots = slots;
+        iargs[t].mask = cap - 1;
+    }
+    for (int t = 1; t < VP; ++t) {
+        if (iargs[t].count > 0 && pthread_create(&th[t - 1], NULL, vmap_insert_worker, &iargs[t]) == 0) {
+            launched[t] = 1;
+        }
+    }
+    if (iargs[0].count > 0) vmap_insert_worker(&iargs[0]);
+    for (int t = 1; t < VP; ++t) {
+        if (!launched[t] && iargs[t].count > 0) vmap_insert_worker(&iargs[t]);
+    }
+    for (int t = 1; t < VP; ++t) {
+        if (launched[t]) pthread_join(th[t - 1], NULL);
+    }
+    for (int t = 0; t < VP; ++t) free(slices[t].out);
+
+    out_vmap->slots = slots;
+    out_vmap->cap = cap;
+    out_vmap->size = total;
+    out_vmap->arena = arena;
+    out_vmap->arena_len = aoff;
+    out_vmap->arena_cap = arena_cap;
+    out_vmap->slots_mmap = slots_mmap;
+    *out_vocab_count = (i32)total_entries;
+    *out_max_vocab_id = max_vid;
+    *out_seen_bytes = seen_b;
+    *out_after_rbrace = found_end + end_pat_len;
+    if (is_sp) {
+        *sp_out->out_nonbmp = nb_merged;
+        *sp_out->out_nonbmp_len = nboff;
+        *sp_out->out_seen_byte_fb = seen_fb;
+    }
+    return 0;
+}
 
 /* Parse a sequence of merge entries in [p..end) into thread-local RawMerge array. */
 typedef struct {
@@ -1819,13 +2447,13 @@ static void *parse_merges_worker(void *arg) {
         if (*mc.p == '[') {
             mc.p++;
             if (read_json_string(&mc, &sbuf, &slen, &scap) != 0) goto bad;
-            rl1 = is_sp ? sp_utf8_norm_ms(sbuf, slen, &rbuf1, &rcap1)
+            rl1 = is_sp ? sp_utf8_norm_ms_inline(sbuf, slen, &rbuf1, &rcap1)
                         : bytelevel_utf8_to_raw(sbuf, slen, &rbuf1, &rcap1);
             skip_ws(&mc);
             if (mc.p >= mc.end || *mc.p != ',') goto bad;
             mc.p++;
             if (read_json_string(&mc, &sbuf, &slen, &scap) != 0) goto bad;
-            rl2 = is_sp ? sp_utf8_norm_ms(sbuf, slen, &rbuf2, &rcap2)
+            rl2 = is_sp ? sp_utf8_norm_ms_inline(sbuf, slen, &rbuf2, &rcap2)
                         : bytelevel_utf8_to_raw(sbuf, slen, &rbuf2, &rcap2);
             skip_ws(&mc);
             if (mc.p >= mc.end || *mc.p != ']') goto bad;
@@ -1836,9 +2464,9 @@ static void *parse_merges_worker(void *arg) {
             if (!sp) goto bad;
             size_t l1 = (size_t)(sp - sbuf);
             size_t l2 = slen - l1 - 1;
-            rl1 = is_sp ? sp_utf8_norm_ms(sbuf, l1, &rbuf1, &rcap1)
+            rl1 = is_sp ? sp_utf8_norm_ms_inline(sbuf, l1, &rbuf1, &rcap1)
                         : bytelevel_utf8_to_raw(sbuf, l1, &rbuf1, &rcap1);
-            rl2 = is_sp ? sp_utf8_norm_ms(sp + 1, l2, &rbuf2, &rcap2)
+            rl2 = is_sp ? sp_utf8_norm_ms_inline(sp + 1, l2, &rbuf2, &rcap2)
                         : bytelevel_utf8_to_raw(sp + 1, l2, &rbuf2, &rcap2);
         } else {
             goto bad;
@@ -1885,9 +2513,8 @@ bad:
     return NULL;
 }
 
-/* Try to parse a large pretty-printed `"merges": [...]` array in parallel across 12 threads.
- * Returns 0 on success (populating *out_rm / *out_len), -1 to fall back to sequential parser. */
-static int try_parse_merges_parallel(
+/* Try to parse a large pretty-printed `"merges": [...]` array in parallel across 16 threads. */
+HALO_INTERNAL int halo_try_parse_merges_parallel(
     const char *merges_lbracket,
     const char *json_end,
     const VocabMap *vmap,
@@ -1897,9 +2524,8 @@ static int try_parse_merges_parallel(
 ) {
     if (merges_lbracket >= json_end || *merges_lbracket != '[') return -1;
     const char *p = merges_lbracket + 1;
-    if ((size_t)(json_end - p) < (1u << 17)) return -1; /* small file: sequential is already <0.5ms */
+    if ((size_t)(json_end - p) < (1u << 17)) return -1;
 
-    /* Confirm standard HF pretty-printed format: "[\n" + indent spaces + ('[' or '"') */
     if (*p == '\r') p++;
     if (p >= json_end || *p != '\n') return -1;
     p++;
@@ -1910,7 +2536,6 @@ static int try_parse_merges_parallel(
     if (entry_ch != '[' && entry_ch != '"') return -1;
     const char *body_start = p + indent;
 
-    /* Locate closing ']' near EOF (true for standard HF tokenizer.json: "    ]\n  }\n}") */
     const char *q = json_end;
     while (q > body_start && (q[-1] == ' ' || q[-1] == '\t' || q[-1] == '\r' || q[-1] == '\n')) q--;
     if (q <= body_start || q[-1] != '}') return -1;
@@ -1923,7 +2548,6 @@ static int try_parse_merges_parallel(
     const char *body_end = q - 1;
     if (body_end <= body_start) return -1;
 
-    /* Build delimiter pattern: "\n" + indent spaces + entry_ch (cannot appear inside any JSON string!) */
     char pat[20];
     pat[0] = '\n';
     memset(pat + 1, ' ', indent);
@@ -1939,11 +2563,7 @@ static int try_parse_merges_parallel(
         const char *approx = body_start + (span * (size_t)t) / (size_t)MP;
         if (approx < bounds[t - 1]) approx = bounds[t - 1];
         const char *found = (const char *)memmem(approx, (size_t)(body_end - approx), pat, pat_len);
-        if (!found) {
-            bounds[t] = body_end;
-        } else {
-            bounds[t] = found + 1 + indent;
-        }
+        bounds[t] = found ? (found + 1 + indent) : body_end;
     }
 
     MergeParseSlice slices[16];
@@ -2000,6 +2620,211 @@ static int try_parse_merges_parallel(
     return 0;
 }
 
+typedef struct {
+    const RawMerge *rm;
+    size_t start;
+    size_t end;
+    MergeSlot *mtab;
+    size_t mask;
+    u64 *bloom;
+    int dup_seen;
+} MtabInsArg;
+
+static void *mtab_insert_worker(void *arg) {
+    MtabInsArg *ia = (MtabInsArg *)arg;
+    MergeSlot *mtab = ia->mtab;
+    size_t mask = ia->mask;
+    u64 *bloom = ia->bloom;
+    const RawMerge *rm = ia->rm;
+    int dup = 0;
+    for (size_t r = ia->start; r < ia->end; ++r) {
+        u64 key = rm[r].key;
+        u64 skey = key | (1ULL << 63);
+        u64 h = hash_pair(key);
+        u64 bmask = (1ULL << (h & 63u)) | (1ULL << ((h >> 6) & 63u));
+        __atomic_fetch_or(&bloom[(h >> 16) & MERGE_BLOOM_MASK], bmask, __ATOMIC_RELAXED);
+        size_t idx = (size_t)h & mask;
+        for (;;) {
+            u64 cur = __atomic_load_n(&mtab[idx].key, __ATOMIC_RELAXED);
+            if (cur == 0ULL) {
+                if (__atomic_compare_exchange_n(&mtab[idx].key, &cur, 1ULL, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                    mtab[idx].rank = (u32)r;
+                    mtab[idx].merged_id = rm[r].merged_id;
+                    __atomic_store_n(&mtab[idx].key, skey, __ATOMIC_RELEASE);
+                    break;
+                }
+                continue;
+            }
+            while (cur == 1ULL) cur = __atomic_load_n(&mtab[idx].key, __ATOMIC_ACQUIRE);
+            if (cur == skey) { dup = 1; break; }
+            idx = (idx + 1) & mask;
+        }
+    }
+    ia->dup_seen = dup;
+    return NULL;
+}
+
+HALO_INTERNAL int halo_build_merge_table_parallel(
+    const RawMerge *raw_merges,
+    size_t rm_len,
+    u64 merge_bloom[MERGE_BLOOM_WORDS],
+    MergeSlot **out_merges,
+    size_t *out_mask,
+    size_t *out_cap,
+    u8 *out_mmap
+) {
+    size_t mcap = 16;
+    while (mcap < rm_len * 3 + 16) mcap <<= 1;
+    size_t mbytes = mcap * sizeof(MergeSlot);
+    MergeSlot *mtab = NULL;
+    u8 is_mm = 0;
+    if (mbytes >= (1u << 18)) {
+        mtab = (MergeSlot *)mmap(NULL, mbytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mtab != MAP_FAILED) {
+            is_mm = 1;
+            madvise(mtab, mbytes, MADV_HUGEPAGE);
+        } else {
+            mtab = NULL;
+        }
+    }
+    if (!mtab) {
+        mtab = (MergeSlot *)calloc(mcap, sizeof(MergeSlot));
+        if (!mtab) return -1;
+    }
+    size_t mask = mcap - 1;
+
+    if (rm_len >= 16384u) {
+        const int MP = 16;
+        MtabInsArg iargs[16];
+        pthread_t th[15];
+        u8 launched[16] = {0};
+        for (int t = 0; t < MP; ++t) {
+            iargs[t].rm = raw_merges;
+            iargs[t].start = (rm_len * (size_t)t) / (size_t)MP;
+            iargs[t].end = (rm_len * (size_t)(t + 1)) / (size_t)MP;
+            iargs[t].mtab = mtab;
+            iargs[t].mask = mask;
+            iargs[t].bloom = merge_bloom;
+            iargs[t].dup_seen = 0;
+        }
+        for (int t = 1; t < MP; ++t) {
+            if (pthread_create(&th[t - 1], NULL, mtab_insert_worker, &iargs[t]) == 0) launched[t] = 1;
+        }
+        mtab_insert_worker(&iargs[0]);
+        for (int t = 1; t < MP; ++t) {
+            if (!launched[t]) mtab_insert_worker(&iargs[t]);
+        }
+        for (int t = 1; t < MP; ++t) {
+            if (launched[t]) pthread_join(th[t - 1], NULL);
+        }
+        int any_dup = 0;
+        for (int t = 0; t < MP; ++t) if (iargs[t].dup_seen) any_dup = 1;
+        if (any_dup) {
+            /* Rare duplicate merge key: rebuild deterministically in exact rank order (first wins). */
+            memset(mtab, 0, mbytes);
+            memset(merge_bloom, 0, MERGE_BLOOM_WORDS * sizeof(u64));
+            for (size_t r = 0; r < rm_len; ++r) {
+                u64 key = raw_merges[r].key;
+                u64 skey = key | (1ULL << 63);
+                u64 h = hash_pair(key);
+                merge_bloom[(h >> 16) & MERGE_BLOOM_MASK] |= (1ULL << (h & 63u)) | (1ULL << ((h >> 6) & 63u));
+                size_t idx = (size_t)h & mask;
+                while (mtab[idx].key != 0ULL) {
+                    if (mtab[idx].key == skey) goto next_dup;
+                    idx = (idx + 1) & mask;
+                }
+                mtab[idx].key = skey;
+                mtab[idx].rank = (u32)r;
+                mtab[idx].merged_id = raw_merges[r].merged_id;
+            next_dup:;
+            }
+        }
+    } else {
+        for (size_t r = 0; r < rm_len; ++r) {
+            u64 key = raw_merges[r].key;
+            u64 skey = key | (1ULL << 63);
+            u64 h = hash_pair(key);
+            merge_bloom[(h >> 16) & MERGE_BLOOM_MASK] |= (1ULL << (h & 63u)) | (1ULL << ((h >> 6) & 63u));
+            size_t idx = (size_t)h & mask;
+            while (mtab[idx].key != 0ULL) {
+                if (mtab[idx].key == skey) goto next_s;
+                idx = (idx + 1) & mask;
+            }
+            mtab[idx].key = skey;
+            mtab[idx].rank = (u32)r;
+            mtab[idx].merged_id = raw_merges[r].merged_id;
+        next_s:;
+        }
+    }
+
+    *out_merges = mtab;
+    *out_mask = mask;
+    *out_cap = mcap;
+    *out_mmap = is_mm;
+    return 0;
+}
+#endif /* HALO_PART_2B1 */
+
+#ifdef HALO_PART_2B2
+#define build_added_trie halo_build_added_trie
+#define free_added_trie halo_free_added_trie
+#ifndef read_json_string
+#define read_json_string halo_read_json_string
+#define read_json_i64 halo_read_json_i64
+#define bytelevel_utf8_to_raw halo_bytelevel_utf8_to_raw
+#endif
+#define skip_json_value halo_skip_json_value
+
+static inline void skip_ws_2b(JsonCur *c) {
+    while (c->p < c->end) {
+        u8 ch = (u8)*c->p;
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') c->p++;
+        else break;
+    }
+}
+#undef skip_ws
+#define skip_ws skip_ws_2b
+
+static int sp_verify_run_divmod(
+    const BpeModel *m,
+    u8 ch,
+    i32 *out_max_run,
+    i32 run_ids[33],
+    u32 *out_r1
+) {
+    u8 buf[34];
+    memset(buf, ch, sizeof(buf));
+    i32 max_run = 0;
+    for (i32 k = 1; k <= 32; ++k) {
+        i32 id = vmap_find(&m->vmap, buf, (size_t)k);
+        if (id < 0) break;
+        run_ids[k] = id;
+        max_run = k;
+    }
+    if (max_run <= 0) return -1;
+    if (vmap_find(&m->vmap, buf, (size_t)(max_run + 1)) >= 0) return -1;
+    if (max_run == 1) {
+        if (merge_lookup(m, run_ids[1], run_ids[1]) != NULL) return -1;
+        *out_max_run = 1;
+        *out_r1 = 0;
+        return 0;
+    }
+    const MergeSlot *ms1 = merge_lookup(m, run_ids[1], run_ids[1]);
+    if (!ms1 || ms1->merged_id != run_ids[2]) return -1;
+    u32 r1 = ms1->rank;
+    for (i32 j = 2; j < max_run; ++j) {
+        const MergeSlot *msj = merge_lookup(m, run_ids[j], run_ids[1]);
+        if (!msj || msj->merged_id != run_ids[j + 1] || msj->rank >= r1) return -1;
+    }
+    for (i32 j = 1; j <= max_run; ++j) {
+        if (merge_lookup(m, run_ids[max_run], run_ids[j]) != NULL) return -1;
+        if (merge_lookup(m, run_ids[j], run_ids[max_run]) != NULL) return -1;
+    }
+    *out_max_run = max_run;
+    *out_r1 = r1;
+    return 0;
+}
+
 static int parse_vocab_and_merges(
     const char *json_buf,
     size_t json_len,
@@ -2023,10 +2848,16 @@ static int parse_vocab_and_merges(
     i32 max_vocab_id = -1;
 
     VocabMap vmap;
-    if (vmap_init(&vmap, is_sp ? (1u << 19) : (1u << 18)) != 0) return -1;
+    memset(&vmap, 0, sizeof(vmap));
+
+    RawMerge *raw_merges = NULL;
+    size_t rm_len = 0, rm_cap = 0;
+    int seen_bytes = 0;
+    for (int i = 0; i < 256; ++i) byte_to_id[i] = -1;
 
     /* SP-only temporary metadata freed before return */
     u8 *tok_flags = NULL;
+    u8 *tok_first_byte = NULL;
     u8 *tok_last_byte = NULL;
     u8 *tok_len_run = NULL;
     size_t tok_meta_cap = 0;
@@ -2040,15 +2871,11 @@ static int parse_vocab_and_merges(
         for (int i = 0; i < 256; ++i) m->sp_byte_fb[i] = -1;
         tok_meta_cap = 1u << 19;
         tok_flags = (u8 *)calloc(tok_meta_cap, 1);
+        tok_first_byte = (u8 *)calloc(tok_meta_cap, 1);
         tok_last_byte = (u8 *)calloc(tok_meta_cap, 1);
         tok_len_run = (u8 *)calloc(tok_meta_cap, 1);
-        if (!tok_flags || !tok_last_byte || !tok_len_run) goto fail;
+        if (!tok_flags || !tok_first_byte || !tok_last_byte || !tok_len_run) goto fail;
     }
-
-    RawMerge *raw_merges = NULL;
-    size_t rm_len = 0, rm_cap = 0;
-    int seen_bytes = 0;
-    for (int i = 0; i < 256; ++i) byte_to_id[i] = -1;
 
     skip_ws(&cur);
     while (cur.p < cur.end && *cur.p != '}') {
@@ -2073,103 +2900,144 @@ static int parse_vocab_and_merges(
                     has_vocab = 1;
                     skip_ws(&cur);
                     if (cur.p >= cur.end || *cur.p != '{') goto fail;
-                    cur.p++;
-                    skip_ws(&cur);
-                    while (cur.p < cur.end && *cur.p != '}') {
-                        if (read_json_string(&cur, &sbuf, &slen, &scap) != 0) goto fail;
-                        skip_ws(&cur);
-                        if (cur.p >= cur.end || *cur.p != ':') goto fail;
+                    const char *after_v = NULL;
+                    SpVocabParOut sp_par;
+                    memset(&sp_par, 0, sizeof(sp_par));
+                    sp_par.is_sp = is_sp;
+                    sp_par.sp_bmp_id = m->sp_bmp_id;
+                    sp_par.sp_byte_fb = m->sp_byte_fb;
+                    sp_par.tok_flags = tok_flags;
+                    sp_par.tok_first_byte = tok_first_byte;
+                    sp_par.tok_last_byte = tok_last_byte;
+                    sp_par.tok_len_run = tok_len_run;
+                    sp_par.tok_meta_cap = tok_meta_cap;
+                    sp_par.out_nonbmp = &nonbmp_list;
+                    sp_par.out_nonbmp_len = &nonbmp_len;
+                    sp_par.out_seen_byte_fb = &seen_byte_fb;
+                    if (halo_try_parse_vocab_parallel(
+                            cur.p, cur.end, byte_to_id, &vmap, &vocab_entries, &max_vocab_id,
+                            &seen_bytes, &after_v, is_sp ? &sp_par : NULL
+                        ) == 0) {
+                        cur.p = after_v;
+                    } else {
+                        /* Reset any partial parallel state before sequential fallback */
+                        for (int i = 0; i < 256; ++i) byte_to_id[i] = -1;
+                        seen_bytes = 0;
+                        vocab_entries = 0;
+                        max_vocab_id = -1;
+                        if (is_sp) {
+                            for (size_t i = 0; i < 65536u; ++i) m->sp_bmp_id[i] = -1;
+                            for (int i = 0; i < 256; ++i) m->sp_byte_fb[i] = -1;
+                            memset(tok_flags, 0, tok_meta_cap);
+                            memset(tok_first_byte, 0, tok_meta_cap);
+                            memset(tok_last_byte, 0, tok_meta_cap);
+                            memset(tok_len_run, 0, tok_meta_cap);
+                            seen_byte_fb = 0;
+                            nonbmp_len = 0;
+                        }
+                        if (vmap_init(&vmap, is_sp ? (1u << 19) : (1u << 18)) != 0) goto fail;
                         cur.p++;
-                        i64 id64 = 0;
-                        if (read_json_i64(&cur, &id64) != 0 || id64 < 0 || id64 > INT32_MAX) goto fail;
-                        vocab_entries++;
-                        i32 tid = (i32)id64;
-                        if (tid > max_vocab_id) max_vocab_id = tid;
-                        if (!is_sp) {
-                            ssize_t rlen = bytelevel_utf8_to_raw(sbuf, slen, &rbuf1, &rcap1);
-                            if (rlen > 0) {
-                                if (vmap_insert(&vmap, rbuf1, (size_t)rlen, tid) != 0) goto fail;
-                                if (rlen == 1) {
-                                    if (byte_to_id[rbuf1[0]] < 0) seen_bytes++;
-                                    byte_to_id[rbuf1[0]] = tid;
+                        skip_ws(&cur);
+                        while (cur.p < cur.end && *cur.p != '}') {
+                            if (read_json_string(&cur, &sbuf, &slen, &scap) != 0) goto fail;
+                            skip_ws(&cur);
+                            if (cur.p >= cur.end || *cur.p != ':') goto fail;
+                            cur.p++;
+                            i64 id64 = 0;
+                            if (read_json_i64(&cur, &id64) != 0 || id64 < 0 || id64 > INT32_MAX) goto fail;
+                            vocab_entries++;
+                            i32 tid = (i32)id64;
+                            if (tid > max_vocab_id) max_vocab_id = tid;
+                            if (!is_sp) {
+                                ssize_t rlen = bytelevel_utf8_to_raw(sbuf, slen, &rbuf1, &rcap1);
+                                if (rlen > 0) {
+                                    if (vmap_insert(&vmap, rbuf1, (size_t)rlen, tid) != 0) goto fail;
+                                    if (rlen == 1) {
+                                        if (byte_to_id[rbuf1[0]] < 0) seen_bytes++;
+                                        byte_to_id[rbuf1[0]] = tid;
+                                    }
                                 }
-                            }
-                        } else {
-                            if ((size_t)tid >= tok_meta_cap) {
-                                if ((size_t)tid >= (1u << 24)) goto fail;
-                                size_t nc = tok_meta_cap;
-                                while (nc <= (size_t)tid) nc <<= 1;
-                                u8 *nf = (u8 *)realloc(tok_flags, nc);
-                                u8 *nl = (u8 *)realloc(tok_last_byte, nc);
-                                u8 *nr = (u8 *)realloc(tok_len_run, nc);
-                                if (!nf || !nl || !nr) {
-                                    if (nf) tok_flags = nf;
-                                    if (nl) tok_last_byte = nl;
-                                    if (nr) tok_len_run = nr;
-                                    goto fail;
+                            } else {
+                                if ((size_t)tid >= tok_meta_cap) {
+                                    if ((size_t)tid >= (1u << 24)) goto fail;
+                                    size_t nc = tok_meta_cap;
+                                    while (nc <= (size_t)tid) nc <<= 1;
+                                    u8 *nf = (u8 *)realloc(tok_flags, nc);
+                                    u8 *nfb = (u8 *)realloc(tok_first_byte, nc);
+                                    u8 *nl = (u8 *)realloc(tok_last_byte, nc);
+                                    u8 *nr = (u8 *)realloc(tok_len_run, nc);
+                                    if (!nf || !nfb || !nl || !nr) {
+                                        if (nf) tok_flags = nf;
+                                        if (nfb) tok_first_byte = nfb;
+                                        if (nl) tok_last_byte = nl;
+                                        if (nr) tok_len_run = nr;
+                                        goto fail;
+                                    }
+                                    memset(nf + tok_meta_cap, 0, nc - tok_meta_cap);
+                                    memset(nfb + tok_meta_cap, 0, nc - tok_meta_cap);
+                                    memset(nl + tok_meta_cap, 0, nc - tok_meta_cap);
+                                    memset(nr + tok_meta_cap, 0, nc - tok_meta_cap);
+                                    tok_flags = nf; tok_first_byte = nfb; tok_last_byte = nl; tok_len_run = nr;
+                                    tok_meta_cap = nc;
                                 }
-                                memset(nf + tok_meta_cap, 0, nc - tok_meta_cap);
-                                memset(nl + tok_meta_cap, 0, nc - tok_meta_cap);
-                                memset(nr + tok_meta_cap, 0, nc - tok_meta_cap);
-                                tok_flags = nf; tok_last_byte = nl; tok_len_run = nr;
-                                tok_meta_cap = nc;
-                            }
-                            int fb = sp_parse_byte_fb(sbuf, slen);
-                            if (fb >= 0) {
-                                if (m->sp_byte_fb[fb] < 0) seen_byte_fb++;
-                                m->sp_byte_fb[fb] = tid;
-                                tok_flags[tid] |= SP_TOK_BYTE_FB;
-                            }
-                            ssize_t rlen = sp_utf8_norm_ms(sbuf, slen, &rbuf1, &rcap1);
-                            if (rlen < 0) goto fail;
-                            if (rlen > 0) {
-                                if (vmap_insert(&vmap, rbuf1, (size_t)rlen, tid) != 0) goto fail;
-                                u8 all_ms = 1, has_ms = 0, all_nl = 1, has_nl = 0, all_tab = 1, has_tab = 0;
-                                for (ssize_t j = 0; j < rlen; ++j) {
-                                    u8 b = rbuf1[j];
-                                    if (b == ' ') has_ms = 1; else all_ms = 0;
-                                    if (b == '\n') has_nl = 1; else all_nl = 0;
-                                    if (b == '\t') has_tab = 1; else all_tab = 0;
+                                int fb = sp_parse_byte_fb(sbuf, slen);
+                                if (fb >= 0) {
+                                    if (m->sp_byte_fb[fb] < 0) seen_byte_fb++;
+                                    m->sp_byte_fb[fb] = tid;
+                                    tok_flags[tid] |= SP_TOK_BYTE_FB;
                                 }
-                                u8 tf = tok_flags[tid];
-                                if (all_ms) tf |= SP_TOK_ALL_MS;
-                                if (has_ms) tf |= SP_TOK_HAS_MS;
-                                if (all_nl) tf |= SP_TOK_ALL_NL;
-                                if (has_nl) tf |= SP_TOK_HAS_NL;
-                                if (all_tab) tf |= SP_TOK_ALL_TAB;
-                                if (has_tab) tf |= SP_TOK_HAS_TAB;
-                                tok_flags[tid] = tf;
-                                tok_last_byte[tid] = rbuf1[rlen - 1];
-                                tok_len_run[tid] = (rlen <= 255) ? (u8)rlen : 255;
+                                ssize_t rlen = sp_utf8_norm_ms_inline(sbuf, slen, &rbuf1, &rcap1);
+                                if (rlen < 0) goto fail;
+                                if (rlen > 0) {
+                                    if (vmap_insert(&vmap, rbuf1, (size_t)rlen, tid) != 0) goto fail;
+                                    u8 all_ms = 1, has_ms = 0, all_nl = 1, has_nl = 0, all_tab = 1, has_tab = 0;
+                                    for (ssize_t j = 0; j < rlen; ++j) {
+                                        u8 b = rbuf1[j];
+                                        if (b == ' ') has_ms = 1; else all_ms = 0;
+                                        if (b == '\n') has_nl = 1; else all_nl = 0;
+                                        if (b == '\t') has_tab = 1; else all_tab = 0;
+                                    }
+                                    u8 tf = tok_flags[tid];
+                                    if (all_ms) tf |= SP_TOK_ALL_MS;
+                                    if (has_ms) tf |= SP_TOK_HAS_MS;
+                                    if (all_nl) tf |= SP_TOK_ALL_NL;
+                                    if (has_nl) tf |= SP_TOK_HAS_NL;
+                                    if (all_tab) tf |= SP_TOK_ALL_TAB;
+                                    if (has_tab) tf |= SP_TOK_HAS_TAB;
+                                    tok_flags[tid] = tf;
+                                    tok_first_byte[tid] = rbuf1[0];
+                                    tok_last_byte[tid] = rbuf1[rlen - 1];
+                                    tok_len_run[tid] = (rlen <= 255) ? (u8)rlen : 255;
 
-                                u32 cp = 0;
-                                size_t clen = 0;
-                                if (sp_decode_utf8_cp(rbuf1, (size_t)rlen, 0, &cp, &clen) && clen == (size_t)rlen) {
-                                    if (cp < 0x80u) {
-                                        byte_to_id[cp] = tid;
-                                        m->sp_bmp_id[cp] = tid;
-                                    } else if (cp < 0x10000u) {
-                                        m->sp_bmp_id[cp] = tid;
-                                    } else {
-                                        if (nonbmp_len == nonbmp_cap) {
-                                            size_t nc = nonbmp_cap ? nonbmp_cap * 2 : 4096;
-                                            SpNonBmpSlot *na = (SpNonBmpSlot *)realloc(nonbmp_list, nc * sizeof(SpNonBmpSlot));
-                                            if (!na) goto fail;
-                                            nonbmp_list = na;
-                                            nonbmp_cap = nc;
+                                    u32 cp = 0;
+                                    size_t clen = 0;
+                                    if (sp_decode_utf8_cp(rbuf1, (size_t)rlen, 0, &cp, &clen) && clen == (size_t)rlen) {
+                                        if (cp < 0x80u) {
+                                            byte_to_id[cp] = tid;
+                                            m->sp_bmp_id[cp] = tid;
+                                        } else if (cp < 0x10000u) {
+                                            m->sp_bmp_id[cp] = tid;
+                                        } else {
+                                            if (nonbmp_len == nonbmp_cap) {
+                                                size_t nc = nonbmp_cap ? nonbmp_cap * 2 : 4096;
+                                                SpNonBmpSlot *na = (SpNonBmpSlot *)realloc(nonbmp_list, nc * sizeof(SpNonBmpSlot));
+                                                if (!na) goto fail;
+                                                nonbmp_list = na;
+                                                nonbmp_cap = nc;
+                                            }
+                                            nonbmp_list[nonbmp_len].cp = cp;
+                                            nonbmp_list[nonbmp_len].id = tid;
+                                            nonbmp_len++;
                                         }
-                                        nonbmp_list[nonbmp_len].cp = cp;
-                                        nonbmp_list[nonbmp_len].id = tid;
-                                        nonbmp_len++;
                                     }
                                 }
                             }
+                            skip_ws(&cur);
+                            if (cur.p < cur.end && *cur.p == ',') { cur.p++; skip_ws(&cur); }
                         }
-                        skip_ws(&cur);
-                        if (cur.p < cur.end && *cur.p == ',') { cur.p++; skip_ws(&cur); }
+                        if (cur.p >= cur.end || *cur.p != '}') goto fail;
+                        cur.p++;
                     }
-                    if (cur.p >= cur.end || *cur.p != '}') goto fail;
-                    cur.p++;
                     if (has_merges) break;
                 } else if (klen == 6 && memcmp(kbuf, "merges", 6) == 0) {
                     has_merges = 1;
@@ -2212,7 +3080,7 @@ static int parse_vocab_and_merges(
                 }
             }
 
-            if (try_parse_merges_parallel(merges_start, json_buf + json_len, &vmap, is_sp, &raw_merges, &rm_len) != 0) {
+            if (halo_try_parse_merges_parallel(merges_start, json_buf + json_len, &vmap, is_sp, &raw_merges, &rm_len) != 0) {
                 JsonCur mc = {merges_start, json_buf + json_len};
                 skip_ws(&mc);
                 if (mc.p >= mc.end || *mc.p != '[') goto fail;
@@ -2227,13 +3095,13 @@ static int parse_vocab_and_merges(
                     if (*mc.p == '[') {
                         mc.p++;
                         if (read_json_string(&mc, &sbuf, &slen, &scap) != 0) goto fail;
-                        rl1 = is_sp ? sp_utf8_norm_ms(sbuf, slen, &rbuf1, &rcap1)
+                        rl1 = is_sp ? sp_utf8_norm_ms_inline(sbuf, slen, &rbuf1, &rcap1)
                                     : bytelevel_utf8_to_raw(sbuf, slen, &rbuf1, &rcap1);
                         skip_ws(&mc);
                         if (mc.p >= mc.end || *mc.p != ',') goto fail;
                         mc.p++;
                         if (read_json_string(&mc, &sbuf, &slen, &scap) != 0) goto fail;
-                        rl2 = is_sp ? sp_utf8_norm_ms(sbuf, slen, &rbuf2, &rcap2)
+                        rl2 = is_sp ? sp_utf8_norm_ms_inline(sbuf, slen, &rbuf2, &rcap2)
                                     : bytelevel_utf8_to_raw(sbuf, slen, &rbuf2, &rcap2);
                         skip_ws(&mc);
                         if (mc.p >= mc.end || *mc.p != ']') goto fail;
@@ -2244,9 +3112,9 @@ static int parse_vocab_and_merges(
                         if (!sp) goto fail;
                         size_t l1 = (size_t)(sp - sbuf);
                         size_t l2 = slen - l1 - 1;
-                        rl1 = is_sp ? sp_utf8_norm_ms(sbuf, l1, &rbuf1, &rcap1)
+                        rl1 = is_sp ? sp_utf8_norm_ms_inline(sbuf, l1, &rbuf1, &rcap1)
                                     : bytelevel_utf8_to_raw(sbuf, l1, &rbuf1, &rcap1);
-                        rl2 = is_sp ? sp_utf8_norm_ms(sp + 1, l2, &rbuf2, &rcap2)
+                        rl2 = is_sp ? sp_utf8_norm_ms_inline(sp + 1, l2, &rbuf2, &rcap2)
                                     : bytelevel_utf8_to_raw(sp + 1, l2, &rbuf2, &rcap2);
                     } else {
                         goto fail;
@@ -2290,39 +3158,24 @@ static int parse_vocab_and_merges(
     }
     if (!found_model) goto fail;
 
-    size_t mcap = 16;
-    while (mcap < rm_len * 3 + 16) mcap <<= 1;
-    MergeSlot *mtab = (MergeSlot *)malloc(mcap * sizeof(MergeSlot));
-    if (!mtab) goto fail;
-    memset(mtab, 0xFF, mcap * sizeof(MergeSlot));
-    size_t mask = mcap - 1;
-    for (size_t r = 0; r < rm_len; ++r) {
-        u64 key = raw_merges[r].key;
-        u64 h = hash_pair(key);
-        merge_bloom[(h >> 16) & MERGE_BLOOM_MASK] |= (1ULL << (h & 63u)) | (1ULL << ((h >> 6) & 63u));
-        size_t idx = (size_t)h & mask;
-        while (mtab[idx].key != UINT64_MAX) {
-            if (mtab[idx].key == key) goto next_merge;
-            idx = (idx + 1) & mask;
-        }
-        mtab[idx].key = key;
-        mtab[idx].rank = (u32)r;
-        mtab[idx].merged_id = raw_merges[r].merged_id;
-    next_merge:;
+    if (halo_build_merge_table_parallel(
+            raw_merges, rm_len, merge_bloom, &m->merges, &m->merge_mask, &m->merge_cap, &m->merges_mmap
+        ) != 0) {
+        goto fail;
     }
-
-    m->merges = mtab;
-    m->merge_mask = mask;
     m->vmap = vmap;
     m->vocab_count = vocab_entries;
     *out_max_vocab_id = max_vocab_id;
 
     if (is_sp) {
-        /* Prove exact SP BPE segmentation invariants on the loaded merge table (~1 ms). */
+        /* Prove exact SP BPE segmentation + alpha-isolation invariants on the loaded merge table (~1 ms). */
         u8 *id_in_merge = (u8 *)calloc((size_t)(max_vocab_id + 1), 1);
         if (!id_in_merge) {
-            m->merges = NULL;
-            free(mtab);
+            if (m->merges) {
+                if (m->merges_mmap) munmap(m->merges, m->merge_cap * sizeof(MergeSlot));
+                else free(m->merges);
+                m->merges = NULL;
+            }
             memset(&m->vmap, 0, sizeof(m->vmap));
             goto fail;
         }
@@ -2330,6 +3183,7 @@ static int parse_vocab_and_merges(
         size_t cross_ms_cnt = 0;
         i32 last_cross_id1 = -1, last_cross_id2 = -1;
         int sp_ok = 1;
+        int alpha_iso = 1;
         for (size_t r = 0; r < rm_len; ++r) {
             i32 id1 = (i32)(raw_merges[r].key >> 32);
             i32 id2 = (i32)(raw_merges[r].key & 0xFFFFFFFFu);
@@ -2352,6 +3206,14 @@ static int parse_vocab_and_merges(
                 cross_ms_cnt++;
                 last_cross_id1 = id1;
                 last_cross_id2 = id2;
+            }
+            if (alpha_iso) {
+                u8 lb1 = tok_last_byte[id1];
+                u8 fb2 = tok_first_byte[id2];
+                int a1 = ((lb1 | 0x20u) >= 'a' && (lb1 | 0x20u) <= 'z');
+                int a2 = ((fb2 | 0x20u) >= 'a' && (fb2 | 0x20u) <= 'z');
+                if (a1 && fb2 < 0x80u && !a2) alpha_iso = 0;
+                if (a2 && lb1 < 0x80u && !a1 && !(f1 & SP_TOK_ALL_MS)) alpha_iso = 0;
             }
         }
         u32 r1_ms = 0, r1_nl = 0, r1_tab = 0;
@@ -2384,11 +3246,15 @@ static int parse_vocab_and_merges(
                 if (m->sp_ascii_class[b] != 0) { fast_ok = 0; break; }
             }
             m->sp_fast_ascii_scan = fast_ok;
+            m->sp_alpha_isolated = (alpha_iso && m->sp_cross_ms_only_gt >= 1) ? 1 : 0;
         }
         free(id_in_merge);
         if (!sp_ok) {
-            m->merges = NULL;
-            free(mtab);
+            if (m->merges) {
+                if (m->merges_mmap) munmap(m->merges, m->merge_cap * sizeof(MergeSlot));
+                else free(m->merges);
+                m->merges = NULL;
+            }
             memset(&m->vmap, 0, sizeof(m->vmap));
             goto fail;
         }
@@ -2431,13 +3297,13 @@ static int parse_vocab_and_merges(
     }
     m->has_non_monotonic = non_monotonic;
 
-    free(tok_flags); free(tok_last_byte); free(tok_len_run); free(nonbmp_list);
+    free(tok_flags); free(tok_first_byte); free(tok_last_byte); free(tok_len_run); free(nonbmp_list);
     free(raw_merges);
     free(kbuf); free(sbuf); free(rbuf1); free(rbuf2); free(cbuf);
     return 0;
 
 fail:
-    free(tok_flags); free(tok_last_byte); free(tok_len_run); free(nonbmp_list);
+    free(tok_flags); free(tok_first_byte); free(tok_last_byte); free(tok_len_run); free(nonbmp_list);
     free(m->sp_bmp_id); m->sp_bmp_id = NULL;
     free(m->sp_nonbmp); m->sp_nonbmp = NULL;
     free(raw_merges);
@@ -2540,7 +3406,10 @@ void *halo_bpe_create(
     if (num_added > 0 && added_tokens && added_lens) {
         if (build_added_trie(added_tokens, added_lens, added_ids, num_added, &m->added_trie) != 0) {
             vmap_free(&m->vmap);
-            free(m->merges);
+            if (m->merges) {
+                if (m->merges_mmap) munmap(m->merges, m->merge_cap * sizeof(MergeSlot));
+                else free(m->merges);
+            }
             free(m->sp_bmp_id);
             free(m->sp_nonbmp);
             free(m);
@@ -2560,6 +3429,11 @@ void *halo_bpe_create(
             }
         }
     }
+    m->shared_wc = (SharedSlot *)mmap(
+        NULL, (size_t)SC_COUNT * sizeof(SharedSlot), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0
+    );
+    if (m->shared_wc == MAP_FAILED) m->shared_wc = NULL;
+    else madvise(m->shared_wc, (size_t)SC_COUNT * sizeof(SharedSlot), MADV_HUGEPAGE);
     return m;
 }
 
@@ -2609,17 +3483,23 @@ void halo_bpe_free(void *ptr) {
     if (!m) return;
     free_added_trie(&m->added_trie);
     vmap_free(&m->vmap);
-    free(m->merges);
+    if (m->merges) {
+        if (m->merges_mmap) munmap(m->merges, m->merge_cap * sizeof(MergeSlot));
+        else free(m->merges);
+    }
+    if (m->shared_wc) munmap(m->shared_wc, (size_t)SC_COUNT * sizeof(SharedSlot));
     free(m->sp_bmp_id);
     free(m->sp_nonbmp);
     free(m);
 }
-#endif /* HALO_PART_2B */
+#endif /* HALO_PART_2B2 */
 
 HALO_INTERNAL int halo_tctx_init(ThreadCtx *tc);
 HALO_INTERNAL void halo_tctx_free(ThreadCtx *tc);
+HALO_INTERNAL size_t halo_bpe_merge_stack(const BpeModel *m, const u8 *tok, size_t len, i32 *ids);
 HALO_INTERNAL int halo_encode_pretoken_long(const BpeModel *m, ThreadCtx *tc, const u8 *tok, size_t len);
 HALO_INTERNAL int halo_encode_pretoken_slow(const BpeModel *m, ThreadCtx *tc, const u8 *tok, size_t len, u64 h);
+HALO_INTERNAL int halo_encode_span_qwen_ascii(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len);
 HALO_INTERNAL int halo_scan_next_span(
     const BpeModel *m,
     const u8 *s,
@@ -2634,6 +3514,7 @@ HALO_INTERNAL size_t halo_tekken_next_utf8(const u8 *s, size_t len, size_t pos);
 HALO_INTERNAL size_t halo_qwen_next_utf8(const u8 *s, size_t len, size_t pos, i32 max_digits);
 HALO_INTERNAL int halo_encode_span_tekken_ascii(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len);
 HALO_INTERNAL int halo_encode_span_tekken(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len);
+HALO_INTERNAL int halo_encode_span_qwen(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len);
 HALO_INTERNAL int halo_encode_span_gemma_ascii(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len);
 HALO_INTERNAL int halo_encode_span_gemma_utf8(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len);
 HALO_INTERNAL i32 halo_encode_one_doc(
@@ -2685,23 +3566,27 @@ static inline size_t trie_match_longest(const AddedTrie *t, const u8 *s, size_t 
     *out_id = best_id;
     return best_len;
 }
+#endif /* HALO_PART_3B (trie) */
 
+#ifdef HALO_PART_3E
 HALO_INTERNAL int halo_tctx_init(ThreadCtx *tc) {
     memset(tc, 0, sizeof(*tc));
-    if (posix_memalign((void **)&tc->w2, 64, W2_COUNT * sizeof(WordSet64)) != 0) {
+    size_t w2_bytes = (size_t)W2_COUNT * sizeof(WordSet64);
+    tc->w2 = (WordSet64 *)mmap(NULL, w2_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tc->w2 == MAP_FAILED) {
         tc->w2 = NULL;
         return -1;
     }
-    memset(tc->w2, 0, W2_COUNT * sizeof(WordSet64));
+    madvise(tc->w2, w2_bytes, MADV_HUGEPAGE);
     if (posix_memalign((void **)&tc->wlong, 64, W64_COUNT * sizeof(WordSlot64)) != 0) {
-        free(tc->w2); tc->w2 = NULL; tc->wlong = NULL;
+        munmap(tc->w2, w2_bytes); tc->w2 = NULL; tc->wlong = NULL;
         return -1;
     }
     memset(tc->wlong, 0, W64_COUNT * sizeof(WordSlot64));
     tc->out_cap = 1 << 18;
     tc->out_buf = (i32 *)malloc(tc->out_cap * sizeof(i32));
     if (!tc->out_buf) {
-        free(tc->w2); free(tc->wlong);
+        munmap(tc->w2, w2_bytes); free(tc->wlong);
         memset(tc, 0, sizeof(*tc));
         return -1;
     }
@@ -2709,7 +3594,7 @@ HALO_INTERNAL int halo_tctx_init(ThreadCtx *tc) {
 }
 
 HALO_INTERNAL void halo_tctx_free(ThreadCtx *tc) {
-    free(tc->w2);
+    if (tc->w2) munmap(tc->w2, (size_t)W2_COUNT * sizeof(WordSet64));
     free(tc->wlong);
     free(tc->out_buf);
     free(tc->ll_id);
@@ -2864,30 +3749,11 @@ HALO_INTERNAL int halo_encode_pretoken_long(const BpeModel *m, ThreadCtx *tc, co
     }
     return 0;
 }
-#endif /* HALO_PART_3B (part 1) */
+#endif /* HALO_PART_3E (tctx + long) */
 
-#ifdef HALO_PART_3A
-static inline int bytes_eq_short32(const u8 *a, const u8 *b, size_t len) {
-#if HALO_USE_AVX512
-#if HALO_USE_GCC_BUILTINS
-    u32 m = (len == 32) ? 0xFFFFFFFFu : ((1u << len) - 1u);
-    halo_v32qi zero = {0};
-    halo_v32qi va = __builtin_ia32_loaddquqi256_mask((const char *)a, zero, m);
-    halo_v32qi vb = __builtin_ia32_loaddquqi256_mask((const char *)b, zero, m);
-    return __builtin_ia32_cmpb256_mask(va, vb, 4, 0xFFFFFFFFu) == 0;
-#else
-    __mmask32 m = (len == 32) ? (__mmask32)0xFFFFFFFFu : (__mmask32)((1u << len) - 1u);
-    __m256i va = _mm256_maskz_loadu_epi8(m, a);
-    __m256i vb = _mm256_maskz_loadu_epi8(m, b);
-    return _mm256_cmpneq_epi8_mask(va, vb) == 0;
-#endif
-#else
-    return memcmp(a, b, len) == 0;
-#endif
-}
-
+#ifdef HALO_PART_3A1
 /* Incremental neighbor-only exact BPE merge into stack buffer ids[0..len) for len <= 48. */
-static size_t bpe_merge_stack(const BpeModel *m, const u8 *tok, size_t len, i32 *ids) {
+HALO_INTERNAL size_t halo_bpe_merge_stack(const BpeModel *m, const u8 *tok, size_t len, i32 *ids) {
     size_t n = 0;
     u32 pr[48];
     i32 pm[48];
@@ -3016,6 +3882,28 @@ static size_t bpe_merge_stack(const BpeModel *m, const u8 *tok, size_t len, i32 
     }
     return n;
 }
+#endif /* HALO_PART_3A1 */
+
+#ifdef HALO_PART_3A2
+#define bpe_merge_stack halo_bpe_merge_stack
+static inline int bytes_eq_short32(const u8 *a, const u8 *b, size_t len) {
+#if HALO_USE_AVX512
+#if HALO_USE_GCC_BUILTINS
+    u32 m = (len == 32) ? 0xFFFFFFFFu : ((1u << len) - 1u);
+    halo_v32qi zero = {0};
+    halo_v32qi va = __builtin_ia32_loaddquqi256_mask((const char *)a, zero, m);
+    halo_v32qi vb = __builtin_ia32_loaddquqi256_mask((const char *)b, zero, m);
+    return __builtin_ia32_cmpb256_mask(va, vb, 4, 0xFFFFFFFFu) == 0;
+#else
+    __mmask32 m = (len == 32) ? (__mmask32)0xFFFFFFFFu : (__mmask32)((1u << len) - 1u);
+    __m256i va = _mm256_maskz_loadu_epi8(m, a);
+    __m256i vb = _mm256_maskz_loadu_epi8(m, b);
+    return _mm256_cmpneq_epi8_mask(va, vb) == 0;
+#endif
+#else
+    return memcmp(a, b, len) == 0;
+#endif
+}
 
 static inline void wslot_store15(WordSlot32 *dst, const u8 *tok, size_t len, const i32 *ids, size_t n) {
     memset(dst->bytes, 0, 16);
@@ -3044,7 +3932,26 @@ HALO_INTERNAL int halo_encode_pretoken_slow(const BpeModel *m, ThreadCtx *tc, co
             }
         }
         i32 ids[W32_MAX_BYTES];
-        size_t n = bpe_merge_stack(m, tok, len, ids);
+        size_t n = 0;
+        SharedSlot *sc = m->shared_wc ? &m->shared_wc[h & SC_MASK] : NULL;
+        if (sc && __atomic_load_n(&sc->state, __ATOMIC_ACQUIRE) == 2u &&
+            sc->len == (u8)len && memcmp(sc->bytes, tok, len) == 0) {
+            n = sc->ntoks;
+            memcpy(ids, sc->toks, n * sizeof(i32));
+        } else {
+            n = bpe_merge_stack(m, tok, len, ids);
+            if (sc && n <= W32_MAX_TOKS) {
+                u32 exp = 0;
+                if (__atomic_compare_exchange_n(&sc->state, &exp, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                    memset(sc->bytes, 0, 16);
+                    memcpy(sc->bytes, tok, len);
+                    sc->len = (u8)len;
+                    sc->ntoks = (u8)n;
+                    memcpy(sc->toks, ids, n * sizeof(i32));
+                    __atomic_store_n(&sc->state, 2u, __ATOMIC_RELEASE);
+                }
+            }
+        }
         if (n <= W32_MAX_TOKS) {
             s2->way[1] = s2->way[0];
             wslot_store15(&s2->way[0], tok, len, ids, n);
@@ -3109,7 +4016,8 @@ HALO_INTERNAL int halo_encode_pretoken_slow(const BpeModel *m, ThreadCtx *tc, co
     }
     return halo_encode_pretoken_long(m, tc, tok, len);
 }
-#endif /* HALO_PART_3A */
+#undef bpe_merge_stack
+#endif /* HALO_PART_3A2 */
 
 #ifdef HALO_PART_3B
 /* --- Fused single-pass AVX-512 span scan: finds next added token AND validates UTF-8/NFC simultaneously! ---
@@ -3135,6 +4043,7 @@ HALO_INTERNAL int halo_scan_next_span(
     size_t pos = start;
     int has_non_ascii = 0;
     int prev_ccc = 0;
+    u32 prev_cp = 0;
 
     *match_len = 0;
     *match_id = -1;
@@ -3168,6 +4077,7 @@ HALO_INTERNAL int halo_scan_next_span(
             u64 events = m_hi | m_ad;
             if (__builtin_expect(events == 0, 1)) {
                 prev_ccc = 0;
+                prev_cp = s[pos + 63];
                 pos += 64;
                 continue;
             }
@@ -3186,6 +4096,7 @@ HALO_INTERNAL int halo_scan_next_span(
                         }
                     }
                     prev_ccc = 0;
+                    prev_cp = b;
                     pos++;
                 } else {
                     has_non_ascii = 1;
@@ -3202,10 +4113,20 @@ HALO_INTERNAL int halo_scan_next_span(
                     u32 cp = 0; size_t clen = 0; u8 entry = 0;
                     if (!decode_cp_raw(s, len, pos, &cp, &clen, &entry)) return 0;
                     if (has_nfc) {
-                        if (entry & FLAG_NFC_UNSAFE) return 0;
-                        int hc = (entry & FLAG_HAS_CCC) != 0;
-                        if (hc && prev_ccc) return 0;
-                        prev_ccc = hc;
+                        if (entry & FLAG_NFC_UNSAFE) {
+                            if (!(entry & FLAG_NFC_MAYBE) || prev_ccc != 0 || halo_nfc_pair_composes(prev_cp, cp)) {
+                                return 0;
+                            }
+                        }
+                        if (entry & FLAG_HAS_CCC) {
+                            if (cp >= 0x10000u) return 0;
+                            int c = (int)g_bmp_ccc[cp];
+                            if (c == 0 || c < prev_ccc) return 0;
+                            prev_ccc = c;
+                        } else {
+                            prev_ccc = 0;
+                            prev_cp = cp;
+                        }
                     }
                     pos += clen;
                 }
@@ -3228,16 +4149,27 @@ HALO_INTERNAL int halo_scan_next_span(
         }
         if (__builtin_expect(b < 0x80, 1)) {
             prev_ccc = 0;
+            prev_cp = b;
             pos++;
         } else {
             has_non_ascii = 1;
             u32 cp = 0; size_t clen = 0; u8 entry = 0;
             if (!decode_cp_raw(s, len, pos, &cp, &clen, &entry)) return 0;
             if (has_nfc) {
-                if (entry & FLAG_NFC_UNSAFE) return 0;
-                int hc = (entry & FLAG_HAS_CCC) != 0;
-                if (hc && prev_ccc) return 0;
-                prev_ccc = hc;
+                if (entry & FLAG_NFC_UNSAFE) {
+                    if (!(entry & FLAG_NFC_MAYBE) || prev_ccc != 0 || halo_nfc_pair_composes(prev_cp, cp)) {
+                        return 0;
+                    }
+                }
+                if (entry & FLAG_HAS_CCC) {
+                    if (cp >= 0x10000u) return 0;
+                    int c = (int)g_bmp_ccc[cp];
+                    if (c == 0 || c < prev_ccc) return 0;
+                    prev_ccc = c;
+                } else {
+                    prev_ccc = 0;
+                    prev_cp = cp;
+                }
             }
             pos += clen;
         }
@@ -3245,10 +4177,78 @@ HALO_INTERNAL int halo_scan_next_span(
     *span_end = len;
     return has_non_ascii ? 2 : 1;
 }
+
+HALO_INTERNAL i32 halo_encode_one_doc(
+    const BpeModel *m,
+    ThreadCtx *tc,
+    const u8 *s,
+    size_t len,
+    i32 eos_id,
+    i32 truncate_cap,
+    int check_nfc
+) {
+    if (len == 0) return -1;
+    size_t mark = tc->out_len;
+    size_t span_start = 0;
+
+    for (;;) {
+        size_t span_end = len, mlen = 0;
+        i32 mid = -1;
+        int v = halo_scan_next_span(m, s, span_start, len, check_nfc, &span_end, &mlen, &mid);
+        if (__builtin_expect(v == 0, 0)) { tc->out_len = mark; return -2; }
+        if (mlen > 0 && (!m->native_added_ok || mid < 0)) { tc->out_len = mark; return -2; }
+        if (span_end > span_start) {
+            int rc;
+            if (__builtin_expect(v == 1, 1)) {
+                if (m->regex_mode == REGEX_GEMMA_SP) {
+                    rc = halo_encode_span_gemma_ascii(m, tc, s + span_start, span_end - span_start);
+                } else if (m->regex_mode == REGEX_TEKKEN) {
+                    rc = halo_encode_span_tekken_ascii(m, tc, s + span_start, span_end - span_start);
+                } else {
+                    rc = halo_encode_span_qwen_ascii(m, tc, s + span_start, span_end - span_start);
+                }
+            } else {
+                if (m->regex_mode == REGEX_GEMMA_SP) {
+                    rc = halo_encode_span_gemma_utf8(m, tc, s + span_start, span_end - span_start);
+                } else if (m->regex_mode == REGEX_TEKKEN) {
+                    rc = halo_encode_span_tekken(m, tc, s + span_start, span_end - span_start);
+                } else {
+                    rc = halo_encode_span_qwen(m, tc, s + span_start, span_end - span_start);
+                }
+            }
+            if (rc != 0) { tc->out_len = mark; return rc; }
+        }
+        if (mlen == 0) break;
+        if (tctx_reserve(tc, 1) != 0) { tc->out_len = mark; return -3; }
+        tc->out_buf[tc->out_len++] = mid;
+        span_start = span_end + mlen;
+        if (span_start >= len) break;
+    }
+
+    size_t ntoks = tc->out_len - mark;
+    if (truncate_cap >= 0 && ntoks > (size_t)truncate_cap) {
+        ntoks = (size_t)truncate_cap;
+        tc->out_len = mark + ntoks;
+    }
+    if (eos_id >= 0) {
+        if (tctx_reserve(tc, 1) != 0) { tc->out_len = mark; return -3; }
+        tc->out_buf[tc->out_len++] = eos_id;
+        ntoks++;
+    }
+    if (ntoks == 0) {
+        tc->out_len = mark;
+        return -1;
+    }
+    if (ntoks > (size_t)INT32_MAX) {
+        tc->out_len = mark;
+        return -3;
+    }
+    return (i32)ntoks;
+}
 #endif /* HALO_PART_3B */
 
-#if defined(HALO_PART_3C) || defined(HALO_PART_3D) || defined(HALO_PART_3F)
-/* Fast inlined 1MB L2 WordCache + 64KB 2-byte ASCII LUT + single-byte LUT (zero tctx_reserve when caller pre-reserved!) */
+#if defined(HALO_PART_3C) || defined(HALO_PART_3C2) || defined(HALO_PART_3F1) || defined(HALO_PART_3F2) || defined(HALO_PART_3D) || defined(HALO_PART_3D2) || defined(HALO_PART_3F1) || defined(HALO_PART_3F2)
+/* Fast inlined THP WordCache + 64KB 2-byte ASCII LUT + single-byte LUT (zero tctx_reserve when caller pre-reserved!) */
 static inline int encode_pretoken_prereserved(const BpeModel *m, ThreadCtx *tc, const u8 *tok, size_t len, i32 **pout) {
     i32 *out = *pout;
     if (len == 1) {
@@ -3343,7 +4343,7 @@ static inline int encode_pretoken_prereserved(const BpeModel *m, ThreadCtx *tc, 
 }
 #endif
 
-#if defined(HALO_PART_3C) || defined(HALO_PART_3D) || defined(HALO_PART_3E)
+#if defined(HALO_PART_3C) || defined(HALO_PART_3C2) || defined(HALO_PART_3F1) || defined(HALO_PART_3F2) || defined(HALO_PART_3D) || defined(HALO_PART_3D2) || defined(HALO_PART_3F1) || defined(HALO_PART_3F2) || defined(HALO_PART_3E)
 /* --- Pre-tokenizer helpers --- */
 static inline int is_letter_cls(u8 c) { return c >= CLS_LU_LT && c <= CLS_LM_LO; }
 static inline int is_tek_up(u8 c) { return c == CLS_LU_LT || c == CLS_LM_LO || c == CLS_MARK; }
@@ -3355,7 +4355,7 @@ static inline int is_ascii_upper(u8 b) { return (u8)(b - 'A') < 26u; }
 static inline int is_ascii_lower(u8 b) { return (u8)(b - 'a') < 26u; }
 #endif
 
-#ifdef HALO_PART_3C
+#if defined(HALO_PART_3C) || defined(HALO_PART_3C2) || defined(HALO_PART_3F1) || defined(HALO_PART_3F2)
 static inline size_t scan_ascii_alpha_end(const u8 *s, size_t len, size_t q) {
 #if HALO_USE_GCC_BUILTINS
     while (q + 16 <= len) {
@@ -3376,7 +4376,7 @@ static inline size_t scan_ascii_alpha_end(const u8 *s, size_t len, size_t q) {
 }
 #endif
 
-#ifdef HALO_PART_3D
+#if defined(HALO_PART_3D) || defined(HALO_PART_3D2)
 static inline size_t scan_ascii_tekken_word_end(const u8 *s, size_t len, size_t q) {
 #if HALO_USE_GCC_BUILTINS
     if (__builtin_expect(q + 16 <= len, 1)) {
@@ -3670,7 +4670,10 @@ HALO_INTERNAL int halo_encode_span_tekken_ascii(const BpeModel *m, ThreadCtx *tc
     tc->out_len = (size_t)(out - tc->out_buf);
     return 0;
 }
+#endif /* HALO_PART_3D */
 
+#ifdef HALO_PART_3D2
+#define tekken_next_utf8 halo_tekken_next_utf8
 /* Unified ASCII-first pre-tokenizer for mixed-Unicode Tekken spans */
 HALO_INTERNAL int halo_encode_span_tekken(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len) {
     if (tctx_reserve(tc, len) != 0) return -3;
@@ -3745,47 +4748,12 @@ HALO_INTERNAL int halo_encode_span_tekken(const BpeModel *m, ThreadCtx *tc, cons
     return 0;
 }
 #undef tekken_next_utf8
-#endif /* HALO_PART_3D */
+#endif /* HALO_PART_3D2 (tekken utf8) */
 
-#ifdef HALO_PART_3F
-/* --- Ultra-fast exact SentencePiece / Metaspace BPE (Gemma 4) span encoders --- */
-static inline size_t scan_gemma_ascii_word_end(
-    const u8 *s,
-    size_t len,
-    size_t q,
-    const u8 *acls,
-    int fast_scan
-) {
-#if HALO_USE_GCC_BUILTINS
-    if (__builtin_expect(fast_scan != 0, 1)) {
-        const halo_v16qi v_pr_lo = {0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21};
-        const halo_v16qi v_pr_lm = {0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E};
-        const halo_v16qi v_dg_lo = {'0','0','0','0','0','0','0','0','0','0','0','0','0','0','0','0'};
-        const halo_v16qi v_dg_lm = {10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10};
-        while (q + 16 <= len) {
-            halo_v16qi v;
-            memcpy(&v, s + q, 16);
-            u32 m_pr = (u32)(u16)__builtin_ia32_ucmpb128_mask(v - v_pr_lo, v_pr_lm, 1, (u16)0xFFFFu);
-            u32 m_dg = (u32)(u16)__builtin_ia32_ucmpb128_mask(v - v_dg_lo, v_dg_lm, 1, (u16)0xFFFFu);
-            u32 ok = m_pr & ~m_dg;
-            if (__builtin_expect(ok != 0xFFFFu, 1)) {
-                q += (size_t)__builtin_ctz((~ok) & 0xFFFFu);
-                while (q < len && acls[s[q]] == 0) q++;
-                return q;
-            }
-            q += 16;
-        }
-    }
-#else
-    (void)fast_scan;
-#endif
-    while (q < len && acls[s[q]] == 0) q++;
-    return q;
-}
-
+#if defined(HALO_PART_3F1) || defined(HALO_PART_3F2)
 static inline int sp_is_cross_ms_ascii(const BpeModel *m, const u8 *s, size_t len, size_t q, size_t word_start) {
     if (__builtin_expect(q <= word_start, 0)) return 0;
-    if (q + 1 < len && s[q + 1] == ' ') return 0; /* run of >=2 spaces always merges first */
+    if (q + 1 < len && s[q + 1] == ' ') return 0;
     if (__builtin_expect(m->sp_cross_ms_only_gt == 1, 1)) {
         return (s[q - 1] == '>' && q + 2 < len && s[q + 1] == '<' && s[q + 2] == '/');
     }
@@ -3802,31 +4770,42 @@ static inline i32 *sp_emit_run(i32 *out, size_t k, i32 max_run, const i32 run_id
     if (k > 0) *out++ = run_ids[k];
     return out;
 }
+#endif
+
+#ifdef HALO_PART_3F1
+HALO_INTERNAL int halo_encode_span_gemma_ascii_slow(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len);
 
 HALO_INTERNAL int halo_encode_span_gemma_ascii(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len) {
+    if (__builtin_expect(m->sp_alpha_isolated == 0, 0)) {
+        return halo_encode_span_gemma_ascii_slow(m, tc, s, len);
+    }
     if (tctx_reserve(tc, len) != 0) return -3;
     i32 *out = tc->out_buf + tc->out_len;
     const u8 *acls = m->sp_ascii_class;
     const i32 *b2id = m->byte_to_id;
-    int fast_scan = m->sp_fast_ascii_scan;
     i32 ms_max = m->sp_ms_max_run;
     size_t pos = 0;
 
     while (pos < len) {
         u8 b0 = s[pos];
+        size_t wstart, wend;
         if (__builtin_expect(b0 == ' ', 1)) {
-            if (__builtin_expect(pos + 1 < len && s[pos + 1] != ' ', 1)) {
-                if (__builtin_expect(acls[s[pos + 1]] == 0, 1)) {
-                    size_t q = scan_gemma_ascii_word_end(s, len, pos + 2, acls, fast_scan);
+            if (__builtin_expect(pos + 1 < len && is_ascii_alpha(s[pos + 1]), 1)) {
+                wstart = pos;
+                wend = scan_ascii_alpha_end(s, len, pos + 2);
+                goto emit_ga;
+            }
+            if (pos + 1 < len && s[pos + 1] != ' ') {
+                if (acls[s[pos + 1]] == 0) {
+                    size_t q = pos + 2;
+                    while (q < len && acls[s[q]] == 0 && !is_ascii_alpha(s[q])) q++;
                     while (__builtin_expect(q < len && s[q] == ' ' && sp_is_cross_ms_ascii(m, s, len, q, pos), 0)) {
                         q++;
-                        if (q < len && acls[s[q]] == 0) {
-                            q = scan_gemma_ascii_word_end(s, len, q + 1, acls, fast_scan);
-                        }
+                        while (q < len && acls[s[q]] == 0 && !is_ascii_alpha(s[q])) q++;
                     }
-                    if (encode_pretoken_prereserved(m, tc, s + pos, q - pos, &out) != 0) return -3;
-                    pos = q;
-                    continue;
+                    wstart = pos;
+                    wend = q;
+                    goto emit_ga;
                 }
                 *out++ = b2id[' '];
                 pos++;
@@ -3844,39 +4823,45 @@ HALO_INTERNAL int halo_encode_span_gemma_ascii(const BpeModel *m, ThreadCtx *tc,
                 *out++ = m->sp_ms_run_id[k];
                 pos = q;
             } else if (k == 1) {
-                /* Leftover single space at q - 1 (preceded by run[max_run] if q - pos >= 2, else EOF). */
-                pos = q - 1;
-                if (q < len && acls[s[q]] == 0) {
-                    size_t wend = scan_gemma_ascii_word_end(s, len, q + 1, acls, fast_scan);
-                    while (__builtin_expect(wend < len && s[wend] == ' ' && sp_is_cross_ms_ascii(m, s, len, wend, pos), 0)) {
-                        wend++;
-                        if (wend < len && acls[s[wend]] == 0) {
-                            wend = scan_gemma_ascii_word_end(s, len, wend + 1, acls, fast_scan);
-                        }
-                    }
-                    if (encode_pretoken_prereserved(m, tc, s + pos, wend - pos, &out) != 0) return -3;
-                    pos = wend;
-                } else {
-                    *out++ = b2id[' '];
-                    pos = q;
+                wstart = q - 1;
+                if (q < len && is_ascii_alpha(s[q])) {
+                    wend = scan_ascii_alpha_end(s, len, q + 1);
+                    goto emit_ga;
                 }
+                if (q < len && acls[s[q]] == 0) {
+                    wend = q + 1;
+                    while (wend < len && acls[s[wend]] == 0 && !is_ascii_alpha(s[wend])) wend++;
+                    while (__builtin_expect(wend < len && s[wend] == ' ' && sp_is_cross_ms_ascii(m, s, len, wend, wstart), 0)) {
+                        wend++;
+                        while (wend < len && acls[s[wend]] == 0 && !is_ascii_alpha(s[wend])) wend++;
+                    }
+                    goto emit_ga;
+                }
+                *out++ = b2id[' '];
+                pos = q;
             } else {
                 pos = q;
             }
             continue;
         }
+        if (__builtin_expect(is_ascii_alpha(b0), 1)) {
+            wstart = pos;
+            wend = scan_ascii_alpha_end(s, len, pos + 1);
+            goto emit_ga;
+        }
         u8 c0 = acls[b0];
-        if (__builtin_expect(c0 == 0, 1)) {
-            size_t q = scan_gemma_ascii_word_end(s, len, pos + 1, acls, fast_scan);
+        if (c0 == 0) {
+            size_t q = pos + 1;
+            while (q < len && acls[s[q]] == 0 && !is_ascii_alpha(s[q])) q++;
             while (__builtin_expect(q < len && s[q] == ' ' && sp_is_cross_ms_ascii(m, s, len, q, pos), 0)) {
                 q++;
-                if (q < len && acls[s[q]] == 0) {
-                    q = scan_gemma_ascii_word_end(s, len, q + 1, acls, fast_scan);
-                }
+                while (q < len && acls[s[q]] == 0 && !is_ascii_alpha(s[q])) q++;
             }
-            if (encode_pretoken_prereserved(m, tc, s + pos, q - pos, &out) != 0) return -3;
-            pos = q;
-        } else if (c0 == 4) {
+            wstart = pos;
+            wend = q;
+            goto emit_ga;
+        }
+        if (c0 == 4) {
             *out++ = b2id[b0];
             pos++;
             while (pos < len && acls[s[pos]] == 4) {
@@ -3893,19 +4878,134 @@ HALO_INTERNAL int halo_encode_span_gemma_ascii(const BpeModel *m, ThreadCtx *tc,
             out = sp_emit_run(out, q - pos, m->sp_tab_max_run, m->sp_tab_run_id);
             pos = q;
         }
+        continue;
+    emit_ga:
+        if (encode_pretoken_prereserved(m, tc, s + wstart, wend - wstart, &out) != 0) return -3;
+        pos = wend;
     }
     tc->out_len = (size_t)(out - tc->out_buf);
     return 0;
 }
+#endif /* HALO_PART_3F1 */
 
-static inline int sp_is_ms_at(const u8 *s, size_t len, size_t pos, size_t *step) {
+#ifdef HALO_PART_3F2
+HALO_INTERNAL int halo_sp_utf8_slow_step(
+    const BpeModel *m,
+    ThreadCtx *tc,
+    const u8 *s,
+    size_t len,
+    size_t *ppos,
+    i32 **pout
+);
+
+HALO_INTERNAL int halo_encode_span_gemma_utf8(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len) {
+    if (tctx_reserve(tc, len) != 0) return -3;
+    i32 *out = tc->out_buf + tc->out_len;
+    const u8 *acls = m->sp_ascii_class;
+    const i32 *b2id = m->byte_to_id;
+    int alpha_iso = m->sp_alpha_isolated;
+    size_t pos = 0;
+
+    while (pos < len) {
+        u8 b0 = s[pos];
+        size_t wend;
+        if (__builtin_expect(alpha_iso != 0, 1)) {
+            if (__builtin_expect(b0 == ' ', 1)) {
+                if (__builtin_expect(pos + 1 < len && is_ascii_alpha(s[pos + 1]), 1)) {
+                    size_t q = scan_ascii_alpha_end(s, len, pos + 2);
+                    if (__builtin_expect(q == len || s[q] < 0x80u, 1)) {
+                        wend = q;
+                        goto emit_gu;
+                    }
+                } else if (pos + 1 < len && s[pos + 1] < 0x80u && acls[s[pos + 1]] == 0) {
+                    size_t q = pos + 2;
+                    while (q < len && s[q] < 0x80u && acls[s[q]] == 0 && !is_ascii_alpha(s[q])) q++;
+                    if (__builtin_expect(
+                            q == len || (s[q] < 0x80u && !(s[q] == ' ' && sp_is_cross_ms_ascii(m, s, len, q, pos))),
+                            1)) {
+                        wend = q;
+                        goto emit_gu;
+                    }
+                }
+            } else if (__builtin_expect(is_ascii_alpha(b0), 1)) {
+                size_t q = scan_ascii_alpha_end(s, len, pos + 1);
+                if (__builtin_expect(q == len || s[q] < 0x80u, 1)) {
+                    wend = q;
+                    goto emit_gu;
+                }
+            } else if (__builtin_expect(b0 < 0x80u, 1)) {
+                u8 c0 = acls[b0];
+                if (c0 == 0) {
+                    size_t q = pos + 1;
+                    while (q < len && s[q] < 0x80u && acls[s[q]] == 0 && !is_ascii_alpha(s[q])) q++;
+                    if (__builtin_expect(
+                            q == len || (s[q] < 0x80u && !(s[q] == ' ' && sp_is_cross_ms_ascii(m, s, len, q, pos))),
+                            1)) {
+                        wend = q;
+                        goto emit_gu;
+                    }
+                } else if (c0 == 4) {
+                    *out++ = b2id[b0];
+                    pos++;
+                    while (pos < len && s[pos] < 0x80u && acls[s[pos]] == 4) {
+                        *out++ = b2id[s[pos++]];
+                    }
+                    continue;
+                } else if (c0 == 2) {
+                    size_t q = pos + 1;
+                    while (q < len && s[q] == '\n') q++;
+                    out = sp_emit_run(out, q - pos, m->sp_nl_max_run, m->sp_nl_run_id);
+                    pos = q;
+                    continue;
+                } else if (c0 == 3) {
+                    size_t q = pos + 1;
+                    while (q < len && s[q] == '\t') q++;
+                    out = sp_emit_run(out, q - pos, m->sp_tab_max_run, m->sp_tab_run_id);
+                    pos = q;
+                    continue;
+                }
+            }
+        }
+        if (halo_sp_utf8_slow_step(m, tc, s, len, &pos, &out) != 0) return -3;
+        continue;
+    emit_gu:
+        if (encode_pretoken_prereserved(m, tc, s + pos, wend - pos, &out) != 0) return -3;
+        pos = wend;
+    }
+    tc->out_len = (size_t)(out - tc->out_buf);
+    return 0;
+}
+#endif /* HALO_PART_3F2 */
+
+#ifdef HALO_PART_3E
+static inline int sp_is_cross_ms_ascii_3e(const BpeModel *m, const u8 *s, size_t len, size_t q, size_t word_start) {
+    if (__builtin_expect(q <= word_start, 0)) return 0;
+    if (q + 1 < len && s[q + 1] == ' ') return 0;
+    if (__builtin_expect(m->sp_cross_ms_only_gt == 1, 1)) {
+        return (s[q - 1] == '>' && q + 2 < len && s[q + 1] == '<' && s[q + 2] == '/');
+    }
+    if (m->sp_cross_ms_only_gt == 2) return 0;
+    return m->sp_cross_ms_left[s[q - 1]] != 0;
+}
+
+static inline i32 *sp_emit_run_3e(i32 *out, size_t k, i32 max_run, const i32 run_ids[33]) {
+    i32 max_id = run_ids[max_run];
+    while (k >= (size_t)max_run) {
+        *out++ = max_id;
+        k -= (size_t)max_run;
+    }
+    if (k > 0) *out++ = run_ids[k];
+    return out;
+}
+
+static inline int sp_is_ms_at_3e(const u8 *s, size_t len, size_t pos, size_t *step) {
     u8 b = s[pos];
     if (b == ' ') { *step = 1; return 1; }
     if (b == 0xE2u && pos + 2 < len && s[pos + 1] == 0x96u && s[pos + 2] == 0x81u) { *step = 3; return 1; }
     return 0;
 }
 
-static inline int sp_is_cross_ms_utf8(
+static inline int sp_is_cross_ms_utf8_3e(
     const BpeModel *m,
     const u8 *s,
     size_t len,
@@ -3914,7 +5014,7 @@ static inline int sp_is_cross_ms_utf8(
     u8 prev_byte
 ) {
     size_t nxt_step = 0;
-    if (q + step < len && sp_is_ms_at(s, len, q + step, &nxt_step)) return 0;
+    if (q + step < len && sp_is_ms_at_3e(s, len, q + step, &nxt_step)) return 0;
     if (__builtin_expect(m->sp_cross_ms_only_gt == 1, 1)) {
         return (prev_byte == '>' && q + step + 1 < len && s[q + step] == '<' && s[q + step + 1] == '/');
     }
@@ -3922,8 +5022,7 @@ static inline int sp_is_cross_ms_utf8(
     return m->sp_cross_ms_left[prev_byte] != 0;
 }
 
-/* Check if position q starts a valid non-barrier word character (not EOF, not MS, not \n/\t/isolated, not byte-fb). */
-static inline int sp_is_word_start_utf8(const BpeModel *m, const u8 *s, size_t len, size_t q) {
+static inline int sp_is_word_start_utf8_3e(const BpeModel *m, const u8 *s, size_t len, size_t q) {
     if (q >= len) return 0;
     u8 b = s[q];
     if (b < 0x80u) return m->sp_ascii_class[b] == 0;
@@ -3934,7 +5033,20 @@ static inline int sp_is_word_start_utf8(const BpeModel *m, const u8 *s, size_t l
     return sp_lookup_cp(m, cp) >= 0;
 }
 
-static int sp_emit_word_utf8_norm(
+static int sp_emit_word_direct_3e(const BpeModel *m, ThreadCtx *tc, const u8 *tok, size_t len, i32 **pout) {
+    if (len == 0) return 0;
+    if (len == 1) {
+        *(*pout)++ = m->byte_to_id[tok[0]];
+        return 0;
+    }
+    tc->out_len = (size_t)(*pout - tc->out_buf);
+    u64 h = (len <= W32_MAX_BYTES) ? hash_bytes_fast(tok, len) : 0;
+    if (halo_encode_pretoken_slow(m, tc, tok, len, h) != 0) return -3;
+    *pout = tc->out_buf + tc->out_len;
+    return 0;
+}
+
+static int sp_emit_word_utf8_norm_3e(
     const BpeModel *m,
     ThreadCtx *tc,
     const u8 *s,
@@ -3944,11 +5056,13 @@ static int sp_emit_word_utf8_norm(
     int has_lit_ms,
     i32 **pout
 ) {
-    if (__builtin_expect(!prepend_space && !has_lit_ms, 1)) {
-        return encode_pretoken_prereserved(m, tc, s + body_start, body_end - body_start, pout);
+    if (!prepend_space && !has_lit_ms) {
+        return sp_emit_word_direct_3e(m, tc, s + body_start, body_end - body_start, pout);
     }
     size_t max_len = (body_end - body_start) + (prepend_space ? 1u : 0u);
+    if (max_len == 0) return 0;
     u8 stack_buf[256];
+    stack_buf[0] = 0;
     u8 *buf = (max_len <= sizeof(stack_buf)) ? stack_buf : (u8 *)malloc(max_len);
     if (!buf) return -3;
     size_t w = 0;
@@ -3962,217 +5076,155 @@ static int sp_emit_word_utf8_norm(
             buf[w++] = s[p++];
         }
     }
-    int rc = encode_pretoken_prereserved(m, tc, buf, w, pout);
+    int rc = sp_emit_word_direct_3e(m, tc, buf, w, pout);
     if (buf != stack_buf) free(buf);
     return rc;
 }
 
-static inline size_t scan_gemma_utf8_ascii_end(
-    const u8 *s,
-    size_t len,
-    size_t q,
-    const u8 *acls,
-    int fast_scan
-) {
-#if HALO_USE_GCC_BUILTINS
-    if (__builtin_expect(fast_scan != 0, 1)) {
-        const halo_v16qi v_pr_lo = {0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21};
-        const halo_v16qi v_pr_lm = {0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E,0x5E};
-        const halo_v16qi v_dg_lo = {'0','0','0','0','0','0','0','0','0','0','0','0','0','0','0','0'};
-        const halo_v16qi v_dg_lm = {10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10};
-        while (q + 16 <= len) {
-            halo_v16qi v;
-            memcpy(&v, s + q, 16);
-            u32 m_pr = (u32)(u16)__builtin_ia32_ucmpb128_mask(v - v_pr_lo, v_pr_lm, 1, (u16)0xFFFFu);
-            u32 m_dg = (u32)(u16)__builtin_ia32_ucmpb128_mask(v - v_dg_lo, v_dg_lm, 1, (u16)0xFFFFu);
-            u32 ok = m_pr & ~m_dg;
-            if (__builtin_expect(ok != 0xFFFFu, 1)) {
-                q += (size_t)__builtin_ctz((~ok) & 0xFFFFu);
-                while (q < len && s[q] < 0x80u && acls[s[q]] == 0) q++;
-                return q;
-            }
-            q += 16;
-        }
-    }
-#else
-    (void)fast_scan;
-#endif
-    while (q < len && s[q] < 0x80u && acls[s[q]] == 0) q++;
-    return q;
-}
-
-HALO_INTERNAL int halo_encode_span_gemma_utf8(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len) {
+HALO_INTERNAL int halo_encode_span_gemma_ascii_slow(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len) {
     if (tctx_reserve(tc, len) != 0) return -3;
     i32 *out = tc->out_buf + tc->out_len;
     const u8 *acls = m->sp_ascii_class;
     const i32 *b2id = m->byte_to_id;
-    int fast_scan = m->sp_fast_ascii_scan;
     i32 ms_max = m->sp_ms_max_run;
     size_t pos = 0;
-
     while (pos < len) {
         u8 b0 = s[pos];
-        /* Ultra-fast ASCII-word path inside mixed-UTF-8 documents (~98% of words in FineWeb-Edu!). */
-        if (__builtin_expect(b0 == ' ', 1)) {
-            if (__builtin_expect(pos + 1 < len && s[pos + 1] < 0x80u && acls[s[pos + 1]] == 0, 1)) {
-                size_t q = scan_gemma_utf8_ascii_end(s, len, pos + 2, acls, fast_scan);
-                if (__builtin_expect(
-                        q == len || (s[q] < 0x80u && !(s[q] == ' ' && sp_is_cross_ms_ascii(m, s, len, q, pos))),
-                        1)) {
-                    if (encode_pretoken_prereserved(m, tc, s + pos, q - pos, &out) != 0) return -3;
+        if (b0 == ' ') {
+            if (pos + 1 < len && s[pos + 1] != ' ') {
+                if (acls[s[pos + 1]] == 0) {
+                    size_t q = pos + 2;
+                    while (q < len && acls[s[q]] == 0) q++;
+                    while (q < len && s[q] == ' ' && sp_is_cross_ms_ascii_3e(m, s, len, q, pos)) {
+                        q++;
+                        while (q < len && acls[s[q]] == 0) q++;
+                    }
+                    if (sp_emit_word_direct_3e(m, tc, s + pos, q - pos, &out) != 0) return -3;
                     pos = q;
                     continue;
                 }
-            }
-        } else if (__builtin_expect(b0 < 0x80u, 1)) {
-            u8 c0 = acls[b0];
-            if (__builtin_expect(c0 == 0, 1)) {
-                size_t q = scan_gemma_utf8_ascii_end(s, len, pos + 1, acls, fast_scan);
-                if (__builtin_expect(
-                        q == len || (s[q] < 0x80u && !(s[q] == ' ' && sp_is_cross_ms_ascii(m, s, len, q, pos))),
-                        1)) {
-                    if (encode_pretoken_prereserved(m, tc, s + pos, q - pos, &out) != 0) return -3;
-                    pos = q;
-                    continue;
-                }
-            } else if (c0 == 4) {
-                *out++ = b2id[b0];
+                *out++ = b2id[' '];
                 pos++;
-                while (pos < len && s[pos] < 0x80u && acls[s[pos]] == 4) {
-                    *out++ = b2id[s[pos++]];
-                }
-                continue;
-            } else if (c0 == 2) {
-                size_t q = pos + 1;
-                while (q < len && s[q] == '\n') q++;
-                out = sp_emit_run(out, q - pos, m->sp_nl_max_run, m->sp_nl_run_id);
-                pos = q;
-                continue;
-            } else if (c0 == 3) {
-                size_t q = pos + 1;
-                while (q < len && s[q] == '\t') q++;
-                out = sp_emit_run(out, q - pos, m->sp_tab_max_run, m->sp_tab_run_id);
-                pos = q;
                 continue;
             }
-        }
-
-        size_t ms_step = 0;
-        if (sp_is_ms_at(s, len, pos, &ms_step)) {
-            /* Count full run of mixed ASCII ' ' and literal U+2581 metaspaces. */
-            size_t q = pos + ms_step;
-            size_t k = 1;
-            size_t last_step = ms_step;
-            while (q < len && sp_is_ms_at(s, len, q, &ms_step)) {
-                q += ms_step;
-                last_step = ms_step;
-                k++;
-            }
+            size_t q = pos + 1;
+            while (q < len && s[q] == ' ') q++;
+            size_t k = q - pos;
             i32 max_id = m->sp_ms_run_id[ms_max];
-            while (k >= (size_t)ms_max) {
-                *out++ = max_id;
-                k -= (size_t)ms_max;
-            }
+            while (k >= (size_t)ms_max) { *out++ = max_id; k -= (size_t)ms_max; }
             if (k >= 2) {
                 *out++ = m->sp_ms_run_id[k];
                 pos = q;
-                continue;
-            }
-            if (k == 0) {
-                pos = q;
-                continue;
-            }
-            /* k == 1 leftover metaspace ending at q. */
-            if (!sp_is_word_start_utf8(m, s, len, q)) {
-                *out++ = b2id[' '];
-                pos = q;
-                continue;
-            }
-            /* Scan word body starting at q, with leading metaspace attached. */
-            int zero_copy_lead = (last_step == 1); /* literal ASCII ' ' right at q - 1! */
-            size_t word_start = zero_copy_lead ? (q - 1) : q;
-            int prepend_space = zero_copy_lead ? 0 : 1;
-            int has_lit_ms = 0;
-            size_t p = q;
-            while (p < len) {
-                u8 b = s[p];
-                if (__builtin_expect(b < 0x80u, 1)) {
-                    if (acls[b] == 0) { p++; continue; }
-                    if (b == ' ' && p > q && sp_is_cross_ms_utf8(m, s, len, p, 1, s[p - 1])) {
-                        p++;
-                        continue;
+            } else if (k == 1) {
+                pos = q - 1;
+                if (q < len && acls[s[q]] == 0) {
+                    size_t wend = q + 1;
+                    while (wend < len && acls[s[wend]] == 0) wend++;
+                    while (wend < len && s[wend] == ' ' && sp_is_cross_ms_ascii_3e(m, s, len, wend, pos)) {
+                        wend++;
+                        while (wend < len && acls[s[wend]] == 0) wend++;
                     }
-                    break;
+                    if (sp_emit_word_direct_3e(m, tc, s + pos, wend - pos, &out) != 0) return -3;
+                    pos = wend;
+                } else {
+                    *out++ = b2id[' '];
+                    pos = q;
                 }
-                if (b == 0xE2u && p + 2 < len && s[p + 1] == 0x96u && s[p + 2] == 0x81u) {
-                    if (p > q && sp_is_cross_ms_utf8(m, s, len, p, 3, s[p - 1])) {
-                        has_lit_ms = 1;
-                        p += 3;
-                        continue;
-                    }
-                    break;
-                }
-                u32 cp = 0;
-                size_t clen = 0;
-                if (!sp_decode_utf8_cp(s, len, p, &cp, &clen) || sp_lookup_cp(m, cp) < 0) break;
-                p += clen;
+            } else {
+                pos = q;
             }
-            if (sp_emit_word_utf8_norm(m, tc, s, word_start, p, prepend_space, has_lit_ms, &out) != 0) return -3;
-            pos = p;
             continue;
         }
-
-        if (b0 < 0x80u) {
-            u8 c0 = acls[b0];
-            if (c0 == 4) {
-                *out++ = b2id[b0];
-                pos++;
-                continue;
+        u8 c0 = acls[b0];
+        if (c0 == 0) {
+            size_t q = pos + 1;
+            while (q < len && acls[s[q]] == 0) q++;
+            while (q < len && s[q] == ' ' && sp_is_cross_ms_ascii_3e(m, s, len, q, pos)) {
+                q++;
+                while (q < len && acls[s[q]] == 0) q++;
             }
-            if (c0 == 2) {
-                size_t q = pos + 1;
-                while (q < len && s[q] == '\n') q++;
-                out = sp_emit_run(out, q - pos, m->sp_nl_max_run, m->sp_nl_run_id);
-                pos = q;
-                continue;
-            }
-            if (c0 == 3) {
-                size_t q = pos + 1;
-                while (q < len && s[q] == '\t') q++;
-                out = sp_emit_run(out, q - pos, m->sp_tab_max_run, m->sp_tab_run_id);
-                pos = q;
-                continue;
-            }
+            if (sp_emit_word_direct_3e(m, tc, s + pos, q - pos, &out) != 0) return -3;
+            pos = q;
+        } else if (c0 == 4) {
+            *out++ = b2id[b0];
+            pos++;
+        } else if (c0 == 2) {
+            size_t q = pos + 1;
+            while (q < len && s[q] == '\n') q++;
+            out = sp_emit_run_3e(out, q - pos, m->sp_nl_max_run, m->sp_nl_run_id);
+            pos = q;
         } else {
-            u32 cp = 0;
-            size_t clen = 0;
-            if (!sp_decode_utf8_cp(s, len, pos, &cp, &clen)) {
-                *out++ = m->sp_byte_fb[b0];
-                pos++;
-                continue;
-            }
-            if (sp_lookup_cp(m, cp) < 0) {
-                for (size_t j = 0; j < clen; ++j) *out++ = m->sp_byte_fb[s[pos + j]];
-                pos += clen;
-                continue;
-            }
+            size_t q = pos + 1;
+            while (q < len && s[q] == '\t') q++;
+            out = sp_emit_run_3e(out, q - pos, m->sp_tab_max_run, m->sp_tab_run_id);
+            pos = q;
         }
+    }
+    tc->out_len = (size_t)(out - tc->out_buf);
+    return 0;
+}
 
-        /* Normal non-barrier word starting at pos (no leading metaspace). */
+HALO_INTERNAL int halo_sp_utf8_slow_step(
+    const BpeModel *m,
+    ThreadCtx *tc,
+    const u8 *s,
+    size_t len,
+    size_t *ppos,
+    i32 **pout
+) {
+    size_t pos = *ppos;
+    i32 *out = *pout;
+    const u8 *acls = m->sp_ascii_class;
+    const i32 *b2id = m->byte_to_id;
+    i32 ms_max = m->sp_ms_max_run;
+    u8 b0 = s[pos];
+
+    size_t ms_step = 0;
+    if (sp_is_ms_at_3e(s, len, pos, &ms_step)) {
+        size_t q = pos + ms_step;
+        size_t k = 1;
+        size_t last_step = ms_step;
+        while (q < len && sp_is_ms_at_3e(s, len, q, &ms_step)) {
+            q += ms_step;
+            last_step = ms_step;
+            k++;
+        }
+        i32 max_id = m->sp_ms_run_id[ms_max];
+        while (k >= (size_t)ms_max) {
+            *out++ = max_id;
+            k -= (size_t)ms_max;
+        }
+        if (k >= 2) {
+            *out++ = m->sp_ms_run_id[k];
+            *ppos = q; *pout = out;
+            return 0;
+        }
+        if (k == 0) {
+            *ppos = q; *pout = out;
+            return 0;
+        }
+        if (!sp_is_word_start_utf8_3e(m, s, len, q)) {
+            *out++ = b2id[' '];
+            *ppos = q; *pout = out;
+            return 0;
+        }
+        int zero_copy_lead = (last_step == 1);
+        size_t word_start = zero_copy_lead ? (q - 1) : q;
+        int prepend_space = zero_copy_lead ? 0 : 1;
         int has_lit_ms = 0;
-        size_t p = pos;
+        size_t p = q;
         while (p < len) {
             u8 b = s[p];
-            if (__builtin_expect(b < 0x80u, 1)) {
+            if (b < 0x80u) {
                 if (acls[b] == 0) { p++; continue; }
-                if (b == ' ' && p > pos && sp_is_cross_ms_utf8(m, s, len, p, 1, s[p - 1])) {
+                if (b == ' ' && p > q && sp_is_cross_ms_utf8_3e(m, s, len, p, 1, s[p - 1])) {
                     p++;
                     continue;
                 }
                 break;
             }
             if (b == 0xE2u && p + 2 < len && s[p + 1] == 0x96u && s[p + 2] == 0x81u) {
-                if (p > pos && sp_is_cross_ms_utf8(m, s, len, p, 3, s[p - 1])) {
+                if (p > q && sp_is_cross_ms_utf8_3e(m, s, len, p, 3, s[p - 1])) {
                     has_lit_ms = 1;
                     p += 3;
                     continue;
@@ -4184,18 +5236,81 @@ HALO_INTERNAL int halo_encode_span_gemma_utf8(const BpeModel *m, ThreadCtx *tc, 
             if (!sp_decode_utf8_cp(s, len, p, &cp, &clen) || sp_lookup_cp(m, cp) < 0) break;
             p += clen;
         }
-        if (sp_emit_word_utf8_norm(m, tc, s, pos, p, 0, has_lit_ms, &out) != 0) return -3;
-        pos = p;
+        if (sp_emit_word_utf8_norm_3e(m, tc, s, word_start, p, prepend_space, has_lit_ms, &out) != 0) return -3;
+        *ppos = p; *pout = out;
+        return 0;
     }
-    tc->out_len = (size_t)(out - tc->out_buf);
+
+    if (b0 < 0x80u) {
+        u8 c0 = acls[b0];
+        if (c0 == 4) {
+            *out++ = b2id[b0];
+            *ppos = pos + 1; *pout = out;
+            return 0;
+        }
+        if (c0 == 2) {
+            size_t q = pos + 1;
+            while (q < len && s[q] == '\n') q++;
+            out = sp_emit_run_3e(out, q - pos, m->sp_nl_max_run, m->sp_nl_run_id);
+            *ppos = q; *pout = out;
+            return 0;
+        }
+        if (c0 == 3) {
+            size_t q = pos + 1;
+            while (q < len && s[q] == '\t') q++;
+            out = sp_emit_run_3e(out, q - pos, m->sp_tab_max_run, m->sp_tab_run_id);
+            *ppos = q; *pout = out;
+            return 0;
+        }
+    } else {
+        u32 cp = 0;
+        size_t clen = 0;
+        if (!sp_decode_utf8_cp(s, len, pos, &cp, &clen)) {
+            *out++ = m->sp_byte_fb[b0];
+            *ppos = pos + 1; *pout = out;
+            return 0;
+        }
+        if (sp_lookup_cp(m, cp) < 0) {
+            for (size_t j = 0; j < clen; ++j) *out++ = m->sp_byte_fb[s[pos + j]];
+            *ppos = pos + clen; *pout = out;
+            return 0;
+        }
+    }
+
+    int has_lit_ms = 0;
+    size_t p = pos;
+    while (p < len) {
+        u8 b = s[p];
+        if (b < 0x80u) {
+            if (acls[b] == 0) { p++; continue; }
+            if (b == ' ' && p > pos && sp_is_cross_ms_utf8_3e(m, s, len, p, 1, s[p - 1])) {
+                p++;
+                continue;
+            }
+            break;
+        }
+        if (b == 0xE2u && p + 2 < len && s[p + 1] == 0x96u && s[p + 2] == 0x81u) {
+            if (p > pos && sp_is_cross_ms_utf8_3e(m, s, len, p, 3, s[p - 1])) {
+                has_lit_ms = 1;
+                p += 3;
+                continue;
+            }
+            break;
+        }
+        u32 cp = 0;
+        size_t clen = 0;
+        if (!sp_decode_utf8_cp(s, len, p, &cp, &clen) || sp_lookup_cp(m, cp) < 0) break;
+        p += clen;
+    }
+    if (sp_emit_word_utf8_norm_3e(m, tc, s, pos, p, 0, has_lit_ms, &out) != 0) return -3;
+    *ppos = p; *pout = out;
     return 0;
 }
-#endif /* HALO_PART_3F */
+#endif /* HALO_PART_3E (gemma cold helpers) */
 
 #ifdef HALO_PART_3C
-#define qwen_next_utf8 halo_qwen_next_utf8
 /* Pure-ASCII ultra-fast Qwen/Llama pre-tokenizer: zero non-ASCII checks, zero per-pretoken reserve, AVX-512VL word scan */
-static int encode_span_qwen_ascii(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len) {
+HALO_INTERNAL int halo_encode_span_qwen_ascii(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len) {
     if (tctx_reserve(tc, len) != 0) return -3;
     i32 *out = tc->out_buf + tc->out_len;
     i32 max_digits = m->max_digits;
@@ -4256,9 +5371,12 @@ static int encode_span_qwen_ascii(const BpeModel *m, ThreadCtx *tc, const u8 *s,
     tc->out_len = (size_t)(out - tc->out_buf);
     return 0;
 }
+#endif /* HALO_PART_3C */
 
+#ifdef HALO_PART_3C2
+#define qwen_next_utf8 halo_qwen_next_utf8
 /* Unified ASCII-first pre-tokenizer for mixed-Unicode Qwen/Llama spans */
-static int encode_span_qwen(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len) {
+HALO_INTERNAL int halo_encode_span_qwen(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_t len) {
     if (tctx_reserve(tc, len) != 0) return -3;
     i32 *out = tc->out_buf + tc->out_len;
     i32 max_digits = m->max_digits;
@@ -4347,76 +5465,8 @@ static int encode_span_qwen(const BpeModel *m, ThreadCtx *tc, const u8 *s, size_
     tc->out_len = (size_t)(out - tc->out_buf);
     return 0;
 }
-
-HALO_INTERNAL i32 halo_encode_one_doc(
-    const BpeModel *m,
-    ThreadCtx *tc,
-    const u8 *s,
-    size_t len,
-    i32 eos_id,
-    i32 truncate_cap,
-    int check_nfc
-) {
-    if (len == 0) return -1;
-    size_t mark = tc->out_len;
-    size_t span_start = 0;
-
-    for (;;) {
-        size_t span_end = len, mlen = 0;
-        i32 mid = -1;
-        int v = halo_scan_next_span(m, s, span_start, len, check_nfc, &span_end, &mlen, &mid);
-        if (__builtin_expect(v == 0, 0)) { tc->out_len = mark; return -2; }
-        if (mlen > 0 && (!m->native_added_ok || mid < 0)) { tc->out_len = mark; return -2; }
-        if (span_end > span_start) {
-            int rc;
-            if (__builtin_expect(v == 1, 1)) {
-                if (m->regex_mode == REGEX_GEMMA_SP) {
-                    rc = halo_encode_span_gemma_ascii(m, tc, s + span_start, span_end - span_start);
-                } else if (m->regex_mode == REGEX_TEKKEN) {
-                    rc = halo_encode_span_tekken_ascii(m, tc, s + span_start, span_end - span_start);
-                } else {
-                    rc = encode_span_qwen_ascii(m, tc, s + span_start, span_end - span_start);
-                }
-            } else {
-                if (m->regex_mode == REGEX_GEMMA_SP) {
-                    rc = halo_encode_span_gemma_utf8(m, tc, s + span_start, span_end - span_start);
-                } else if (m->regex_mode == REGEX_TEKKEN) {
-                    rc = halo_encode_span_tekken(m, tc, s + span_start, span_end - span_start);
-                } else {
-                    rc = encode_span_qwen(m, tc, s + span_start, span_end - span_start);
-                }
-            }
-            if (rc != 0) { tc->out_len = mark; return rc; }
-        }
-        if (mlen == 0) break;
-        if (tctx_reserve(tc, 1) != 0) { tc->out_len = mark; return -3; }
-        tc->out_buf[tc->out_len++] = mid;
-        span_start = span_end + mlen;
-        if (span_start >= len) break;
-    }
-
-    size_t ntoks = tc->out_len - mark;
-    if (truncate_cap >= 0 && ntoks > (size_t)truncate_cap) {
-        ntoks = (size_t)truncate_cap;
-        tc->out_len = mark + ntoks;
-    }
-    if (eos_id >= 0) {
-        if (tctx_reserve(tc, 1) != 0) { tc->out_len = mark; return -3; }
-        tc->out_buf[tc->out_len++] = eos_id;
-        ntoks++;
-    }
-    if (ntoks == 0) {
-        tc->out_len = mark;
-        return -1;
-    }
-    if (ntoks > (size_t)INT32_MAX) {
-        tc->out_len = mark;
-        return -3;
-    }
-    return (i32)ntoks;
-}
 #undef qwen_next_utf8
-#endif /* HALO_PART_3C */
+#endif /* HALO_PART_3C2 (qwen utf8) */
 
 #ifdef HALO_PART_3E
 
@@ -4878,7 +5928,9 @@ HALO_INTERNAL int halo_snappy_decompress_buf(const u8 *src, size_t src_len, u8 *
     *out_len = dp;
     return 0;
 }
+#endif /* HALO_PART_4A */
 
+#ifdef HALO_PART_4C
 HALO_INTERNAL int halo_decode_rle_hybrid(const u8 *src, size_t src_len, int bw, u32 count, u32 *out, size_t *consumed) {
     size_t p = 0;
     u32 written = 0;
@@ -4976,9 +6028,23 @@ HALO_INTERNAL void *halo_parquet_encode_worker(void *arg) {
         if (want_cap < 16384u) want_cap = 16384u;
         if (!tc.out_buf || tc.out_cap < want_cap) {
             free(tc.out_buf);
-            tc.out_buf = (i32 *)malloc(want_cap * sizeof(i32));
+            size_t nbytes = want_cap * sizeof(i32);
+            if (nbytes >= (1u << 20)) {
+                size_t abytes = (nbytes + ((2u << 20) - 1u)) & ~((size_t)(2u << 20) - 1u);
+                void *p = NULL;
+                if (posix_memalign(&p, 2u << 20, abytes) == 0) {
+                    madvise(p, abytes, MADV_HUGEPAGE);
+                    tc.out_buf = (i32 *)p;
+                    tc.out_cap = abytes / sizeof(i32);
+                } else {
+                    tc.out_buf = (i32 *)malloc(nbytes);
+                    tc.out_cap = tc.out_buf ? want_cap : 0;
+                }
+            } else {
+                tc.out_buf = (i32 *)malloc(nbytes);
+                tc.out_cap = tc.out_buf ? want_cap : 0;
+            }
             if (!tc.out_buf) { __atomic_store_n(&job->err, -3, __ATOMIC_RELAXED); break; }
-            tc.out_cap = want_cap;
         }
         tc.out_len = 0;
 
@@ -5157,7 +6223,7 @@ HALO_INTERNAL void *halo_parquet_encode_worker(void *arg) {
     halo_tctx_free(&tc);
     return NULL;
 }
-#endif /* HALO_PART_4A */
+#endif /* HALO_PART_4C (parquet worker) */
 
 #ifdef HALO_PART_4B
 static int thrift_skip(const u8 *buf, size_t len, size_t *pos, u8 ftype) {

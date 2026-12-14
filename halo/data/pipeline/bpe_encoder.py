@@ -225,12 +225,12 @@ def _build_compile_cmd(
     out_path: str,
     *,
     march_native: bool,
-    part_macro: str | None = None,
+    part_macros: tuple[str, ...] | None = None,
     opt: str = "-O2",
     fast_flags: bool = True,
 ) -> list[str]:
     arch_flags = ["-march=native"] if march_native else []
-    extra = [f"-D{part_macro}=1", "-c"] if part_macro else ["-shared"]
+    extra = [*(f"-D{m}=1" for m in part_macros), "-c"] if part_macros else ["-shared"]
     ff = list(_FAST_CC_FLAGS) if fast_flags else []
     if os.path.basename(compiler) in ("g++", "clang++"):
         return [compiler, opt, *arch_flags, *ff, "-x", "c", "-std=c99", *extra, "-fPIC", "-pthread", src_path, "-o", out_path]
@@ -238,23 +238,23 @@ def _build_compile_cmd(
 
 
 def _compile_shared_object(compiler: str, src_path: str, out_path: str, cache_dir: str) -> None:
-    """Compile ``bpe_encoder.c`` into ``out_path`` using 8 balanced parallel TUs when multi-CPU, else single TU."""
+    """Compile ``bpe_encoder.c`` into ``out_path`` using 13 balanced parallel TUs when multi-CPU, else single TU."""
     use_parallel = available_cpu_count() >= 4
     if use_parallel:
-        parts = [
-            ("HALO_PART_1", "-O0"),
-            ("HALO_PART_2A", "-O1"),
-            ("HALO_PART_2B", "-O1"),
-            ("HALO_PART_2C", "-O2"),
-            ("HALO_PART_3A", "-O2"),
-            ("HALO_PART_3B", "-O2"),
-            ("HALO_PART_3C", "-O2"),
-            ("HALO_PART_3D", "-O2"),
-            ("HALO_PART_3E", "-O1"),
-            ("HALO_PART_3F", "-O2"),
-            ("HALO_PART_4A", "-O2"),
-            ("HALO_PART_4B", "-O0"),
-            ("HALO_PART_4C", "-O1"),
+        parts: list[tuple[tuple[str, ...], str]] = [
+            (("HALO_PART_1", "HALO_PART_2B2"), "-O0"),
+            (("HALO_PART_2A", "HALO_PART_4B"), "-O0"),
+            (("HALO_PART_2B1",), "-O0"),
+            (("HALO_PART_2C",), "-O2"),
+            (("HALO_PART_3A1",), "-O2"),
+            (("HALO_PART_3A2",), "-O2"),
+            (("HALO_PART_3B",), "-O2"),
+            (("HALO_PART_3C", "HALO_PART_3C2"), "-O1"),
+            (("HALO_PART_3D", "HALO_PART_3D2"), "-O1"),
+            (("HALO_PART_3E", "HALO_PART_4C"), "-O0"),
+            (("HALO_PART_3F1",), "-O2"),
+            (("HALO_PART_3F2",), "-O2"),
+            (("HALO_PART_4A",), "-O2"),
         ]
         objs: list[str] = []
         try:
@@ -263,15 +263,15 @@ def _compile_shared_object(compiler: str, src_path: str, out_path: str, cache_di
                 os.close(fd)
                 objs.append(opath)
 
-            def _compile_part(item: tuple[str, str, str]) -> bool:
-                macro, opt, opath = item
+            def _compile_part(item: tuple[tuple[str, ...], str, str]) -> bool:
+                macros, opt, opath = item
                 cmd = _build_compile_cmd(
-                    compiler, src_path, opath, march_native=True, part_macro=macro, opt=opt, fast_flags=True
+                    compiler, src_path, opath, march_native=True, part_macros=macros, opt=opt, fast_flags=True
                 )
                 res = subprocess.run(cmd, check=False, capture_output=True, text=True)
                 if res.returncode != 0:
                     cmd = _build_compile_cmd(
-                        compiler, src_path, opath, march_native=False, part_macro=macro, opt=opt, fast_flags=False
+                        compiler, src_path, opath, march_native=False, part_macros=macros, opt=opt, fast_flags=False
                     )
                     res2 = subprocess.run(cmd, check=False, capture_output=True, text=True)
                     return res2.returncode == 0
