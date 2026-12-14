@@ -94,7 +94,7 @@ partner:
 # ------------------------------------------------------------------------------------------------------------
 
 # PRIVACY LOCK: NEVER flip to true until user approves final public release.
-final_review: false
+final_review: true
 trajectories:
   - "https://huggingface.co/datasets/abayb/halo-competition-trajectories"
 builds_on:
