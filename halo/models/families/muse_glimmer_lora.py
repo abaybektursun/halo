@@ -149,6 +149,7 @@ class _SharedInputLoRALinear(torch.autograd.Function):
         with torch.autocast(x.device.type, enabled=False):
             x_2d = x.reshape(-1, k_dim).contiguous()
             m_rows = x_2d.shape[0]
+            scratch = torch.empty_like(x_2d) if (x_2d.is_cuda and any(p > 0.0 for p in p_drops)) else None
             outs: list[torch.Tensor] = []
             hs: list[torch.Tensor] = []
             seeds: list[int] = []
@@ -174,7 +175,7 @@ class _SharedInputLoRALinear(torch.autograd.Function):
                     if p_drop > 0.0
                     else 0
                 )
-                h_2d = philox_dropout_lora_a_fwd(x_2d, a_w, seed, p_drop)
+                h_2d = philox_dropout_lora_a_fwd(x_2d, a_w, seed, p_drop, scratch=scratch)
                 seeds.append(seed)
 
                 if eff_scale != 0.0:
@@ -214,6 +215,7 @@ class _SharedInputLoRALinear(torch.autograd.Function):
         dx_2d: torch.Tensor | None = None
 
         with torch.autocast(x_2d.device.type, enabled=False):
+            scratch = torch.empty_like(x_2d) if (x_2d.is_cuda and any(p > 0.0 for p in ctx.p_drops)) else None
             for i in range(num_branches):
                 dy = grad_outputs[i]
                 if dy is None:
@@ -245,7 +247,7 @@ class _SharedInputLoRALinear(torch.autograd.Function):
                     if dh_2d is None:
                         grad_params[4 * i + 2] = torch.zeros_like(a_w)
                     else:
-                        grad_params[4 * i + 2] = philox_dropout_lora_da(dh_2d, x_2d, seed, p_drop)
+                        grad_params[4 * i + 2] = philox_dropout_lora_da(dh_2d, x_2d, seed, p_drop, scratch=scratch)
 
                 if req_x:
                     if dx_2d is None:
@@ -253,7 +255,7 @@ class _SharedInputLoRALinear(torch.autograd.Function):
                     else:
                         dx_2d.addmm_(dy_2d, w_base, beta=1.0, alpha=1.0)
                     if dh_2d is not None:
-                        philox_dropout_lora_dx_add_(dx_2d, dh_2d, a_w, seed, p_drop)
+                        philox_dropout_lora_dx_add_(dx_2d, dh_2d, a_w, seed, p_drop, scratch=scratch)
 
         if req_x:
             if dx_2d is None:

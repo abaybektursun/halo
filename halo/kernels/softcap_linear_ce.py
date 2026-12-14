@@ -253,6 +253,8 @@ if _HAS_TRITON:
         V,
         softcap,
         inv_softcap,
+        scale_val,
+        HAS_SCALE: tl.constexpr,
         HAS_SOFTCAP: tl.constexpr,
         COMPUTE_ACC: tl.constexpr,
         COMPUTE_GRAD: tl.constexpr,
@@ -272,6 +274,8 @@ if _HAS_TRITON:
             valid_tgt = (target >= 0) & (target < V)
             safe_tgt = tl.where(valid_tgt, target, 0)
             y_val = tl.load(row_ptr + safe_tgt, mask=valid_tgt, other=0.0).to(tl.float32)
+            if HAS_SCALE:
+                y_val = y_val * scale_val
             if HAS_SOFTCAP:
                 y_val = tl.where(valid_tgt, softcap * _triton_tanh(y_val * inv_softcap), 0.0)
 
@@ -284,6 +288,8 @@ if _HAS_TRITON:
                 cols = off + tl.arange(0, BLOCK_V)
                 mask = cols < V
                 u = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+                if HAS_SCALE:
+                    u = u * scale_val
                 z = (softcap * _triton_tanh(u * inv_softcap)) if HAS_SOFTCAP else u
                 z_masked = tl.where(mask, z, -float("inf"))
                 mb = tl.max(z_masked, axis=0)
@@ -308,6 +314,8 @@ if _HAS_TRITON:
                     cols = off + tl.arange(0, BLOCK_V)
                     mask = cols < V
                     u = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                    if HAS_SCALE:
+                        u = u * scale_val
                     if HAS_SOFTCAP:
                         z, sech2 = _triton_softcap_fwd_jac(u, softcap, inv_softcap)
                     else:
@@ -661,7 +669,21 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
             n_valid = n_act_dev.squeeze().to(torch.float32)
             denom = _resolve_denom(n_valid, num_items_in_batch, device).reshape(())
 
-            h_act = torch.empty((n_tokens, hidden_dim), device=device, dtype=dtype)
+            # Hopper/Ampere/Blackwell cuBLAS fast path for dense bf16/fp16 fwd_u and dh GEMMs:
+            # avoids 13x Triton V-chunk launches while preserving zero host syncs and exact FP32
+            # logit_scale + softcap + online softmax inside _softcap_ce_row_fused_kernel.
+            use_cublas_gemm = (
+                not _triton_interpret_enabled()
+                and device.type == "cuda"
+                and not use_ieee
+                and b_gemm is None
+                and (vocab_size % 8 == 0)
+            )
+            h_act = (
+                torch.zeros((n_tokens, hidden_dim), device=device, dtype=dtype)
+                if use_cublas_gemm
+                else torch.empty((n_tokens, hidden_dim), device=device, dtype=dtype)
+            )
             y_act = torch.empty((n_tokens,), device=device, dtype=torch.int64)
             block_h = 1024
             _compact_rows_kernel[(n_tokens, triton.cdiv(hidden_dim, block_h))](
@@ -679,13 +701,20 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
                 num_warps=4,
             )
 
-            dh_act = torch.zeros((n_tokens, hidden_dim), device=device, dtype=torch.float32) if req_h else None
+            if req_h:
+                dh_act = (
+                    torch.empty((n_tokens, hidden_dim), device=device, dtype=dtype)
+                    if use_cublas_gemm
+                    else torch.zeros((n_tokens, hidden_dim), device=device, dtype=torch.float32)
+                )
+            else:
+                dh_act = None
             d_weight = torch.empty((vocab_size, hidden_dim), device=device, dtype=torch.float32) if req_w else None
             d_bias = torch.zeros((vocab_size,), device=device, dtype=torch.float32) if req_b else None
 
             buf_rows = min(chunk_size, n_tokens)
             # Pad trailing stride to a multiple of 8 elements (16-byte vec4/TMA alignment for bf16/fp16/fp32).
-            v_stride = ((vocab_size + 7) // 8) * 8
+            v_stride = vocab_size if use_cublas_gemm else ((vocab_size + 7) // 8) * 8
             logits_buf = torch.empty((buf_rows, v_stride), device=device, dtype=dtype)
             loss_rows = torch.zeros((n_tokens,), device=device, dtype=torch.float32)
             correct_rows = (
@@ -709,34 +738,37 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
                 end = min(start + chunk_size, n_tokens)
                 n = end - start
                 l_view = logits_buf[:n, :vocab_size]
-                _pred_gemm_fwd_u_kernel[(triton.cdiv(n, bm_f), triton.cdiv(vocab_size, bn_f))](
-                    h_act,
-                    w_gemm,
-                    b_gemm if b_gemm is not None else dummy,
-                    l_view,
-                    n_act_dev,
-                    start,
-                    n,
-                    vocab_size,
-                    scale_val,
-                    H=hidden_dim,
-                    stride_hm=h_act.stride(0),
-                    stride_hh=h_act.stride(1),
-                    stride_wv=w_gemm.stride(0),
-                    stride_wh=w_gemm.stride(1),
-                    stride_um=l_view.stride(0),
-                    stride_un=l_view.stride(1),
-                    HAS_SCALE=has_scale,
-                    HAS_BIAS=b_gemm is not None,
-                    EVEN_K=(hidden_dim % bk_f == 0),
-                    USE_IEEE=use_ieee,
-                    BM=bm_f,
-                    BN=bn_f,
-                    BK=bk_f,
-                    GROUP_M=8,
-                    num_warps=nw_f,
-                    num_stages=ns_f,
-                )
+                if use_cublas_gemm:
+                    torch.mm(h_act[start:end], w_gemm.t(), out=l_view)
+                else:
+                    _pred_gemm_fwd_u_kernel[(triton.cdiv(n, bm_f), triton.cdiv(vocab_size, bn_f))](
+                        h_act,
+                        w_gemm,
+                        b_gemm if b_gemm is not None else dummy,
+                        l_view,
+                        n_act_dev,
+                        start,
+                        n,
+                        vocab_size,
+                        scale_val,
+                        H=hidden_dim,
+                        stride_hm=h_act.stride(0),
+                        stride_hh=h_act.stride(1),
+                        stride_wv=w_gemm.stride(0),
+                        stride_wh=w_gemm.stride(1),
+                        stride_um=l_view.stride(0),
+                        stride_un=l_view.stride(1),
+                        HAS_SCALE=has_scale,
+                        HAS_BIAS=b_gemm is not None,
+                        EVEN_K=(hidden_dim % bk_f == 0),
+                        USE_IEEE=use_ieee,
+                        BM=bm_f,
+                        BN=bn_f,
+                        BK=bk_f,
+                        GROUP_M=8,
+                        num_warps=nw_f,
+                        num_stages=ns_f,
+                    )
                 grid_row = min(n, 4 * num_sms)
                 _softcap_ce_row_fused_kernel[(grid_row,)](
                     l_view,
@@ -750,6 +782,8 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
                     vocab_size,
                     cap_val,
                     inv_cap,
+                    scale_val,
+                    HAS_SCALE=(use_cublas_gemm and has_scale),
                     HAS_SOFTCAP=has_softcap,
                     COMPUTE_ACC=return_token_accuracy,
                     COMPUTE_GRAD=compute_grad,
@@ -757,38 +791,41 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
                     num_warps=8,
                 )
                 if dh_act is not None:
-                    # THM-B9 outer-V FP32 promotion: chunk K=V in slices of 16,384 (256 BK=64 tiles) so each
-                    # kernel uses one uninterrupted WGMMA accumulator (0 B spills) and promotes into FP32 dh_act.
-                    dh_v_chunk = vocab_size if use_ieee else 16384
-                    dh_grid = (triton.cdiv(n, bm_h), triton.cdiv(hidden_dim, bn_h))
-                    for v_start in range(0, vocab_size, dh_v_chunk):
-                        v_end = min(v_start + dh_v_chunk, vocab_size)
-                        _pred_gemm_dh_kernel[dh_grid](
-                            l_view,
-                            w_gemm,
-                            dh_act,
-                            n_act_dev,
-                            start,
-                            n,
-                            v_start,
-                            v_end,
-                            N_out=hidden_dim,
-                            stride_am=l_view.stride(0),
-                            stride_ak=l_view.stride(1),
-                            stride_bk=w_gemm.stride(0),
-                            stride_bn=w_gemm.stride(1),
-                            stride_cm=dh_act.stride(0),
-                            stride_cn=dh_act.stride(1),
-                            ACCUMULATE=(v_start > 0),
-                            EVEN_K=((v_end - v_start) % bk_h == 0),
-                            USE_IEEE=use_ieee,
-                            BM=bm_h,
-                            BN=bn_h,
-                            BK=bk_h,
-                            GROUP_M=8,
-                            num_warps=nw_h,
-                            num_stages=ns_h,
-                        )
+                    if use_cublas_gemm:
+                        torch.mm(l_view, w_gemm, out=dh_act[start:end])
+                    else:
+                        # THM-B9 outer-V FP32 promotion: chunk K=V in slices of 16,384 (256 BK=64 tiles) so each
+                        # kernel uses one uninterrupted WGMMA accumulator (0 B spills) and promotes into FP32 dh_act.
+                        dh_v_chunk = vocab_size if use_ieee else 16384
+                        dh_grid = (triton.cdiv(n, bm_h), triton.cdiv(hidden_dim, bn_h))
+                        for v_start in range(0, vocab_size, dh_v_chunk):
+                            v_end = min(v_start + dh_v_chunk, vocab_size)
+                            _pred_gemm_dh_kernel[dh_grid](
+                                l_view,
+                                w_gemm,
+                                dh_act,
+                                n_act_dev,
+                                start,
+                                n,
+                                v_start,
+                                v_end,
+                                N_out=hidden_dim,
+                                stride_am=l_view.stride(0),
+                                stride_ak=l_view.stride(1),
+                                stride_bk=w_gemm.stride(0),
+                                stride_bn=w_gemm.stride(1),
+                                stride_cm=dh_act.stride(0),
+                                stride_cn=dh_act.stride(1),
+                                ACCUMULATE=(v_start > 0),
+                                EVEN_K=((v_end - v_start) % bk_h == 0),
+                                USE_IEEE=use_ieee,
+                                BM=bm_h,
+                                BN=bn_h,
+                                BK=bk_h,
+                                GROUP_M=8,
+                                num_warps=nw_h,
+                                num_stages=ns_h,
+                            )
                 if d_weight is not None:
                     _pred_gemm_dw_kernel[(triton.cdiv(vocab_size, bv_w), triton.cdiv(hidden_dim, bh_w))](
                         l_view,

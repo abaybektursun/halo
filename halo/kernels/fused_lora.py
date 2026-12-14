@@ -240,8 +240,135 @@ if _HAS_TRITON:
             tl.store(dx_ptrs, updated, mask=mask_mk)
 
 
-def philox_dropout_lora_a_fwd(x_2d: torch.Tensor, a_weight: torch.Tensor, seed: int, p_drop: float) -> torch.Tensor:
-    """Launch fused Philox-dropout LoRA-A forward kernel."""
+    @triton.jit(do_not_specialize=["n_elements", "seed"])
+    def _philox_dropout_4x_kernel(
+        x_ptr, out_ptr, n_elements, seed, p_drop, BLOCK: tl.constexpr, USE_INT64: tl.constexpr
+    ):
+        """Vectorized 4x-Philox elementwise dropout (reads x once, writes zeroed x_drop to transient scratch)."""
+        pid = tl.program_id(0)
+        if USE_INT64:
+            base = pid.to(tl.int64) * (4 * BLOCK)
+            o0 = base + tl.arange(0, BLOCK).to(tl.int64)
+            r0, r1, r2, r3 = tl.rand4x(seed, o0.to(tl.int32), n_rounds=7)
+        else:
+            base = pid * (4 * BLOCK)
+            o0 = base + tl.arange(0, BLOCK)
+            r0, r1, r2, r3 = tl.rand4x(seed, o0, n_rounds=7)
+        o1 = o0 + BLOCK
+        o2 = o0 + 2 * BLOCK
+        o3 = o0 + 3 * BLOCK
+
+        m0 = o0 < n_elements
+        x0 = tl.load(x_ptr + o0, mask=m0, other=0.0)
+        tl.store(out_ptr + o0, tl.where(r0 >= p_drop, x0, 0.0).to(x0.dtype), mask=m0)
+
+        m1 = o1 < n_elements
+        x1 = tl.load(x_ptr + o1, mask=m1, other=0.0)
+        tl.store(out_ptr + o1, tl.where(r1 >= p_drop, x1, 0.0).to(x1.dtype), mask=m1)
+
+        m2 = o2 < n_elements
+        x2 = tl.load(x_ptr + o2, mask=m2, other=0.0)
+        tl.store(out_ptr + o2, tl.where(r2 >= p_drop, x2, 0.0).to(x2.dtype), mask=m2)
+
+        m3 = o3 < n_elements
+        x3 = tl.load(x_ptr + o3, mask=m3, other=0.0)
+        tl.store(out_ptr + o3, tl.where(r3 >= p_drop, x3, 0.0).to(x3.dtype), mask=m3)
+
+    @triton.jit(do_not_specialize=["n_elements", "seed"])
+    def _philox_masked_add_4x_kernel(
+        dx_ptr, src_ptr, n_elements, seed, p_drop, BLOCK: tl.constexpr, USE_INT64: tl.constexpr
+    ):
+        """Vectorized 4x-Philox in-place ``dx += M_philox(seed) * src`` using the exact same mask as forward."""
+        pid = tl.program_id(0)
+        if USE_INT64:
+            base = pid.to(tl.int64) * (4 * BLOCK)
+            o0 = base + tl.arange(0, BLOCK).to(tl.int64)
+            r0, r1, r2, r3 = tl.rand4x(seed, o0.to(tl.int32), n_rounds=7)
+        else:
+            base = pid * (4 * BLOCK)
+            o0 = base + tl.arange(0, BLOCK)
+            r0, r1, r2, r3 = tl.rand4x(seed, o0, n_rounds=7)
+        o1 = o0 + BLOCK
+        o2 = o0 + 2 * BLOCK
+        o3 = o0 + 3 * BLOCK
+
+        m0 = o0 < n_elements
+        dx0 = tl.load(dx_ptr + o0, mask=m0, other=0.0)
+        s0 = tl.load(src_ptr + o0, mask=m0, other=0.0)
+        tl.store(
+            dx_ptr + o0,
+            tl.where(r0 >= p_drop, (dx0.to(tl.float32) + s0.to(tl.float32)).to(dx0.dtype), dx0),
+            mask=m0,
+        )
+
+        m1 = o1 < n_elements
+        dx1 = tl.load(dx_ptr + o1, mask=m1, other=0.0)
+        s1 = tl.load(src_ptr + o1, mask=m1, other=0.0)
+        tl.store(
+            dx_ptr + o1,
+            tl.where(r1 >= p_drop, (dx1.to(tl.float32) + s1.to(tl.float32)).to(dx1.dtype), dx1),
+            mask=m1,
+        )
+
+        m2 = o2 < n_elements
+        dx2 = tl.load(dx_ptr + o2, mask=m2, other=0.0)
+        s2 = tl.load(src_ptr + o2, mask=m2, other=0.0)
+        tl.store(
+            dx_ptr + o2,
+            tl.where(r2 >= p_drop, (dx2.to(tl.float32) + s2.to(tl.float32)).to(dx2.dtype), dx2),
+            mask=m2,
+        )
+
+        m3 = o3 < n_elements
+        dx3 = tl.load(dx_ptr + o3, mask=m3, other=0.0)
+        s3 = tl.load(src_ptr + o3, mask=m3, other=0.0)
+        tl.store(
+            dx_ptr + o3,
+            tl.where(r3 >= p_drop, (dx3.to(tl.float32) + s3.to(tl.float32)).to(dx3.dtype), dx3),
+            mask=m3,
+        )
+
+
+def _use_cublas_rand4x_fastpath(t: torch.Tensor) -> bool:
+    return bool(t.is_cuda and not _TRITON_INTERPRET_ACTIVE and os.environ.get("TRITON_INTERPRET") != "1")
+
+
+def _launch_philox_dropout_4x(x_2d: torch.Tensor, out_2d: torch.Tensor, seed: int, p_drop: float) -> None:
+    n_el = x_2d.numel()
+    block = 512
+    grid = (triton.cdiv(n_el, 4 * block),)
+    use_i64 = n_el >= (1 << 31) - 4 * block
+    _philox_dropout_4x_kernel[grid](
+        x_2d, out_2d, n_el, seed, float(p_drop), BLOCK=block, USE_INT64=use_i64, num_warps=4
+    )
+
+
+def _launch_philox_masked_add_4x(dx_2d: torch.Tensor, src_2d: torch.Tensor, seed: int, p_drop: float) -> None:
+    n_el = dx_2d.numel()
+    block = 512
+    grid = (triton.cdiv(n_el, 4 * block),)
+    use_i64 = n_el >= (1 << 31) - 4 * block
+    _philox_masked_add_4x_kernel[grid](
+        dx_2d, src_2d, n_el, seed, float(p_drop), BLOCK=block, USE_INT64=use_i64, num_warps=4
+    )
+
+
+def philox_dropout_lora_a_fwd(
+    x_2d: torch.Tensor,
+    a_weight: torch.Tensor,
+    seed: int,
+    p_drop: float,
+    *,
+    scratch: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Launch fused Philox-dropout LoRA-A forward kernel (cuBLAS + 4x-Philox on CUDA, Triton GEMM under interpret)."""
+    if _use_cublas_rand4x_fastpath(x_2d):
+        if p_drop <= 0.0:
+            return torch.mm(x_2d, a_weight.t())
+        buf = scratch if (scratch is not None and scratch.shape == x_2d.shape) else torch.empty_like(x_2d)
+        _launch_philox_dropout_4x(x_2d, buf, seed, p_drop)
+        return torch.mm(buf, a_weight.t())
+
     m_rows, k_dim = x_2d.shape
     r_dim = a_weight.shape[0]
     h = torch.empty((m_rows, r_dim), device=x_2d.device, dtype=x_2d.dtype)
@@ -283,8 +410,22 @@ def philox_dropout_lora_a_fwd(x_2d: torch.Tensor, a_weight: torch.Tensor, seed: 
     return h
 
 
-def philox_dropout_lora_da(dh_2d: torch.Tensor, x_2d: torch.Tensor, seed: int, p_drop: float) -> torch.Tensor:
+def philox_dropout_lora_da(
+    dh_2d: torch.Tensor,
+    x_2d: torch.Tensor,
+    seed: int,
+    p_drop: float,
+    *,
+    scratch: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Launch atomic-free fused Philox-dropout LoRA-A weight-gradient kernel."""
+    if _use_cublas_rand4x_fastpath(x_2d):
+        if p_drop <= 0.0:
+            return torch.mm(dh_2d.t(), x_2d)
+        buf = scratch if (scratch is not None and scratch.shape == x_2d.shape) else torch.empty_like(x_2d)
+        _launch_philox_dropout_4x(x_2d, buf, seed, p_drop)
+        return torch.mm(dh_2d.t(), buf)
+
     m_rows, r_dim = dh_2d.shape
     k_dim = x_2d.shape[1]
     da = torch.empty((r_dim, k_dim), device=x_2d.device, dtype=x_2d.dtype)
@@ -326,9 +467,24 @@ def philox_dropout_lora_da(dh_2d: torch.Tensor, x_2d: torch.Tensor, seed: int, p
 
 
 def philox_dropout_lora_dx_add_(
-    dx_2d: torch.Tensor, dh_2d: torch.Tensor, a_weight: torch.Tensor, seed: int, p_drop: float
+    dx_2d: torch.Tensor,
+    dh_2d: torch.Tensor,
+    a_weight: torch.Tensor,
+    seed: int,
+    p_drop: float,
+    *,
+    scratch: torch.Tensor | None = None,
 ) -> None:
     """Launch in-place fused ``dx += M_philox(seed) * (dh @ A)`` backward kernel."""
+    if _use_cublas_rand4x_fastpath(dx_2d):
+        if p_drop <= 0.0:
+            dx_2d.addmm_(dh_2d, a_weight, beta=1.0, alpha=1.0)
+            return
+        buf = scratch if (scratch is not None and scratch.shape == dx_2d.shape) else torch.empty_like(dx_2d)
+        torch.mm(dh_2d, a_weight, out=buf)
+        _launch_philox_masked_add_4x(dx_2d, buf, seed, p_drop)
+        return
+
     m_rows, k_dim = dx_2d.shape
     r_dim = a_weight.shape[0]
     use_ieee = dx_2d.dtype == torch.float32
