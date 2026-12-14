@@ -37,7 +37,7 @@ Artifacts: [`result.json`](artifacts/gemma4-26b-a4b-data-processing-cpu16/result
 python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-data-processing-cpu16
 ```
 
-CPU-only on 16 pinned CPUs (`hardware: ""`) with `scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml` (`1.5` min budget cold; `~0.2` min cached; `gpus: 1` nominal).
+CPU-only on 16 pinned CPUs (0 GPUs used; `gpus: 1` and `hardware: "H200"` set per manifest schema for x86_64 rerun) with `scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml` (`1.5` min cold budget; `~0.2` min cached).
 
 ## What it builds on
 

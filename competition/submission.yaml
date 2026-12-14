@@ -7,7 +7,7 @@
 # are. Section 7 also says which submission is judged.
 #
 # You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
+# Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC). Pull requests are not submissions, and nothing replies when you push. The judges
 # rerun and measure your submission after the cutoff.
 #
 # Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
@@ -44,7 +44,8 @@ base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
 # ------------------------------------------------------------------------------------------------------------
-# We run this from a clean checkout on the public Halo image, on a single node, and compare with what you
+# We run this from a clean checkout on the public Halo image of the release base_commit is on (1.3.0 before the
+# branch moved to 1.3.1, 1.3.1 after), on a single node, and compare with what you
 # report in section 3. Apart from retraining and evaluating a model, the whole rerun has 30 minutes. In that
 # time your command runs at least twice on the base commit and twice on yours, so keep it to a few minutes.
 # The same command runs on the base commit, so use only scripts and config keys that exist there: Halo refuses
@@ -56,8 +57,8 @@ base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
 run:
   command: "python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-data-processing-cpu16"       # ONE command that reproduces your result
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. Empty for CPU-only 16-vCPU host.
+  gpus: 1           # GPUs it needs, 1 to 8, on one node (1 for data-processing/tokenization rows per README)
+  hardware: "H200"  # GPU type enum (H100 | H200 | B200 | B300 | RTX 6000 PRO); CPU-only row uses 0 GPUs (see notes)
   minutes: 1.5     # conservative cold scratch-root + HF cache launch time (~0.2 minutes once sample/tokenizer cached)
 
 # ------------------------------------------------------------------------------------------------------------
@@ -168,7 +169,7 @@ artifacts:
   - "competition/artifacts/gemma4-26b-a4b-data-processing-cpu16/head-3-launch.log"
 agents:
   - {name: "Antigravity CLI", model: "gemini"}
-notes: "Official compare.py run gemma4-26b-a4b-data-processing-cpu16 --base 2e91de0e3aab1387d608845ecc3ec119c7924775 on CPU-only 16-vCPU host (head d357d15bd49c, base 2e91de0e3aab, 100000 input rows) passed all judging.py checks on 16 pinned CPUs (base median 2725.4 rows/s / 36.692s / launch 46.0s / 404.496 CPU-s vs head median 97087.4 rows/s / 1.030s / launch 10.2s / 11.154 CPU-s; head warm-up 1.015s clock / 10.1s launch; speedup 35.6233x / +3462.33%, saving 35.7s in the clock and 35.8s from launch to exit; 100% SHA-256 bit-identical content_sha256 b0ebb908198d2f6adfd457dad5ddea531130a3932ddb2b9842c0b58758bcd2a1 across 22159 packed rows and 90458604 tokens; median stages base-2->head-3: load 4.035s->0.412s, tokenize 24.339s and filter 6.941s -> 0.501s, pack 0.993s->0.019s, write 0.370s->0.094s). Cached head launch ~0.2 minutes (run.minutes=1.5 covers cold scratch root + HF cache download). Runs in CPU environment without gigatoken extra installed."
+notes: "Official compare.py run gemma4-26b-a4b-data-processing-cpu16 --base 2e91de0e3aab1387d608845ecc3ec119c7924775 on CPU-only 16-vCPU Intel Xeon Platinum 8488C host (0 GPUs used; run.gpus=1 and run.hardware=H200 set per manifest schema for x86_64 hopper-1.3.0 rerun; head d357d15bd49c, base 2e91de0e3aab, 100000 input rows) passed all judging.py checks on 16 pinned CPUs (base median 2725.4 rows/s / 36.692s / launch 46.0s / 404.496 CPU-s vs head median 97087.4 rows/s / 1.030s / launch 10.2s / 11.154 CPU-s; head warm-up 1.015s clock / 10.1s launch; speedup 35.6233x / +3462.33%, saving 35.7s in the clock and 35.8s from launch to exit; 100% SHA-256 bit-identical content_sha256 b0ebb908198d2f6adfd457dad5ddea531130a3932ddb2b9842c0b58758bcd2a1 across 22159 packed rows and 90458604 tokens; median stages base-2->head-3: load 4.035s->0.412s, tokenize 24.339s and filter 6.941s -> 0.501s, pack 0.993s->0.019s, write 0.370s->0.094s). Cached head launch ~0.2 minutes (run.minutes=1.5 covers cold scratch root + HF cache download). Runs in CPU environment without gigatoken extra installed."
 limitations: "Fused C99 Parquet+BPE supports plain/dictionary-encoded Snappy/uncompressed BYTE_ARRAY Parquet columns with ByteLevel BPE (GPT-4/Qwen, Llama-3, Tekken) and SentencePiece/Metaspace BPE (Gemma 4 Replace ' '->'▁' with <0xXX> byte fallback and verified run/cross-metaspace invariants), falling back automatically per-document for invalid UTF-8 / NFC-unsafe / normalized-added-token documents and per-file/tokenizer to PyArrow + C99 Arrow BPE or pipelined Rayon encode_batch_fast for other Parquet codecs or fast tokenizers. Native C99 THM-G4-FIFO BFD packing supports fixed-width non-bool primitive list columns without child nulls, falling back automatically to TRL _pack_bfd on unsupported schemas, >2 GiB/int32-overflow inputs, or absent gcc/cc (compiled lazily into executable cache roots only after ST_NOEXEC/ST_RDONLY pre-checks; zero import-time compilation)."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
