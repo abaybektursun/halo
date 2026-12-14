@@ -146,6 +146,8 @@ class ModeSetupMixin:
                     excluded_params=self._fsdp_excluded_params(),
                     dp_replicate_size=config.dp_replicate_size,
                 )
+        elif getattr(self, "accelerator", None) is not None and hasattr(self, "_install_local_clip"):
+            self._install_local_clip()
         if mode and is_global_main_process():
             logger.info(f"✓ {mode} mode configured")
 

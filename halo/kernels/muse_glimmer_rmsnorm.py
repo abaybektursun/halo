@@ -134,7 +134,7 @@ def _pick_block_d(D: int) -> tuple[int, bool, int]:
         block_d = max(128, triton.next_power_of_2(D))
         num_warps = 8 if block_d >= 2048 else (4 if block_d >= 512 else 2)
         return block_d, True, num_warps
-    return _MULTI_PASS_BLOCK_D, False, 4
+    return 2048, False, 8
 
 
 if _HAS_TRITON:
@@ -192,26 +192,28 @@ if _HAS_TRITON:
             sum_sq = tl.full([], 0.0, dtype=tl.float32)
             for d0 in range(0, D, BLOCK_D):
                 cols = d0 + tl.arange(0, BLOCK_D)
+                cols = tl.max_contiguous(tl.multiple_of(cols, 16), 16)
                 mask = cols < D
-                x = tl.load(x_row + cols, mask=mask, other=0.0).to(tl.float32)
+                x = tl.load(x_row + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
                 sum_sq += tl.sum(x * x, axis=0)
             rstd = tl.rsqrt(sum_sq * inv_D + eps)
             if SAVE_RSTD:
                 tl.store(rstd_ptr + row64, rstd)
             for d0 in range(0, D, BLOCK_D):
                 cols = d0 + tl.arange(0, BLOCK_D)
+                cols = tl.max_contiguous(tl.multiple_of(cols, 16), 16)
                 mask = cols < D
                 x = tl.load(x_row + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
                 y = x * rstd
                 if HAS_WEIGHT:
-                    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                    w = tl.load(w_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
                     if HAS_OFFSET:
                         w = offset + w
                     y = y * w
                 if HAS_RESIDUAL:
                     r = tl.load(res_row + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
                     y = r + y.to(out_ptr.dtype.element_ty).to(tl.float32)
-                tl.store(out_row + cols, y.to(out_ptr.dtype.element_ty), mask=mask)
+                tl.store(out_row + cols, y.to(out_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
 
     @triton.jit(do_not_specialize=["M"])
     def _rmsnorm_bwd_dx_kernel(
@@ -262,11 +264,12 @@ if _HAS_TRITON:
             dot = tl.full([], 0.0, dtype=tl.float32)
             for d0 in range(0, D, BLOCK_D):
                 cols = d0 + tl.arange(0, BLOCK_D)
+                cols = tl.max_contiguous(tl.multiple_of(cols, 16), 16)
                 mask = cols < D
-                x = tl.load(x_row + cols, mask=mask, other=0.0).to(tl.float32)
-                dy = tl.load(dy_row + cols, mask=mask, other=0.0).to(tl.float32)
+                x = tl.load(x_row + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+                dy = tl.load(dy_row + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
                 if HAS_WEIGHT:
-                    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                    w = tl.load(w_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
                     if HAS_OFFSET:
                         w = offset + w
                     m = dy * w
@@ -276,11 +279,12 @@ if _HAS_TRITON:
             c = dot * inv_D
             for d0 in range(0, D, BLOCK_D):
                 cols = d0 + tl.arange(0, BLOCK_D)
+                cols = tl.max_contiguous(tl.multiple_of(cols, 16), 16)
                 mask = cols < D
                 x = tl.load(x_row + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
                 dy = tl.load(dy_row + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
                 if HAS_WEIGHT:
-                    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                    w = tl.load(w_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
                     if HAS_OFFSET:
                         w = offset + w
                     m = dy * w
@@ -288,7 +292,7 @@ if _HAS_TRITON:
                     m = dy
                 x_hat = x * rstd
                 dx = rstd * (m - x_hat * c)
-                tl.store(dx_row + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+                tl.store(dx_row + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
 
     @triton.jit(do_not_specialize=["M"])
     def _rmsnorm_bwd_dx_dw_kernel(

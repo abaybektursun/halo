@@ -72,9 +72,9 @@ if _HAS_TRITON:
 
     @triton.jit
     def _triton_tanh(x):
-        """Overflow-free odd fp32 tanh(x) with 5th-order Taylor near zero (THM-D3/D7)."""
+        """Overflow-free odd fp32 tanh(x) with 5th-order Taylor near zero and SFU exp2 (THM-D3/D7)."""
         ax = tl.abs(x)
-        e = tl.exp(-2.0 * ax)
+        e = tl.math.exp2((-2.8853900817779268) * ax)
         x2 = x * x
         poly = x * (1.0 - x2 * (1.0 / 3.0 - x2 * (2.0 / 15.0)))
         t_far = tl.where(x >= 0.0, (1.0 - e) / (1.0 + e), -(1.0 - e) / (1.0 + e))
@@ -85,7 +85,7 @@ if _HAS_TRITON:
         """Returns ``(softcap * tanh(u / softcap), sech^2(u / softcap))`` from pre-cap ``u``."""
         x = u * inv_softcap
         ax = tl.abs(x)
-        e = tl.exp(-2.0 * ax)
+        e = tl.math.exp2((-2.8853900817779268) * ax)
         x2 = x * x
         poly = x * (1.0 - x2 * (1.0 / 3.0 - x2 * (2.0 / 15.0)))
         t_far = tl.where(x >= 0.0, (1.0 - e) / (1.0 + e), -(1.0 - e) / (1.0 + e))
@@ -269,31 +269,34 @@ if _HAS_TRITON:
             abs_row = m_offset + rel_row
             row_ptr = u_ptr + tl.cast(rel_row, tl.int64) * stride_um
             target = tl.load(y_ptr + abs_row).to(tl.int64)
+            valid_tgt = (target >= 0) & (target < V)
+            safe_tgt = tl.where(valid_tgt, target, 0)
+            y_val = tl.load(row_ptr + safe_tgt, mask=valid_tgt, other=0.0).to(tl.float32)
+            if HAS_SOFTCAP:
+                y_val = tl.where(valid_tgt, softcap * _triton_tanh(y_val * inv_softcap), 0.0)
 
             m = tl.full([], -float("inf"), dtype=tl.float32)
             s_exp = tl.full([], 0.0, dtype=tl.float32)
-            y_val = tl.full([], 0.0, dtype=tl.float32)
             best_val = tl.full([], -float("inf"), dtype=tl.float32)
             best_idx = tl.full([], 0, dtype=tl.int32)
 
             for off in range(0, V, BLOCK_V):
                 cols = off + tl.arange(0, BLOCK_V)
                 mask = cols < V
-                u = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                u = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
                 z = (softcap * _triton_tanh(u * inv_softcap)) if HAS_SOFTCAP else u
                 z_masked = tl.where(mask, z, -float("inf"))
                 mb = tl.max(z_masked, axis=0)
-                if COMPUTE_ACC:
-                    blk_arg = tl.min(tl.where((z_masked == mb) & mask, cols, V), axis=0)
-                    better = mb > best_val
-                    best_idx = tl.where(better, blk_arg, best_idx)
-                    best_val = tl.where(better, mb, best_val)
+                if COMPUTE_ACC:  # noqa: SIM102
+                    if mb > best_val:
+                        blk_arg = tl.min(tl.where((z_masked == mb) & mask, cols, V), axis=0)
+                        best_idx = blk_arg
+                        best_val = mb
                 new_m = tl.maximum(m, mb)
                 exp_scale = tl.where(m == -float("inf"), 0.0, tl.exp(m - new_m))
                 z_exp = tl.where(mask & (z_masked != -float("inf")), tl.exp(z_masked - new_m), 0.0)
                 s_exp = s_exp * exp_scale + tl.sum(z_exp, axis=0)
                 m = new_m
-                y_val += tl.sum(tl.where(mask & (cols.to(tl.int64) == target), z, 0.0), axis=0)
 
             lse = m + tl.log(s_exp)
             tl.store(loss_ptr + abs_row, lse - y_val)
@@ -304,7 +307,7 @@ if _HAS_TRITON:
                 for off in range(0, V, BLOCK_V):
                     cols = off + tl.arange(0, BLOCK_V)
                     mask = cols < V
-                    u = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                    u = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
                     if HAS_SOFTCAP:
                         z, sech2 = _triton_softcap_fwd_jac(u, softcap, inv_softcap)
                     else:
@@ -351,7 +354,7 @@ if _HAS_TRITON:
         prev = tl.load(db_ptr + offs_v, mask=mask_v, other=0.0).to(tl.float32)
         tl.store(db_ptr + offs_v, prev + acc, mask=mask_v)
 
-    @triton.jit(do_not_specialize=["m_offset", "M_chunk", "K_in"])
+    @triton.jit(do_not_specialize=["m_offset", "M_chunk", "k_start", "k_end"])
     def _pred_gemm_dh_kernel(
         a_ptr,
         b_ptr,
@@ -359,7 +362,8 @@ if _HAS_TRITON:
         n_act_ptr,
         m_offset,
         M_chunk,
-        K_in,
+        k_start,
+        k_end,
         N_out: tl.constexpr,
         stride_am,
         stride_ak,
@@ -367,13 +371,19 @@ if _HAS_TRITON:
         stride_bn,
         stride_cm,
         stride_cn,
+        ACCUMULATE: tl.constexpr,
+        EVEN_K: tl.constexpr,
         USE_IEEE: tl.constexpr,
         BM: tl.constexpr,
         BN: tl.constexpr,
         BK: tl.constexpr,
         GROUP_M: tl.constexpr,
     ):
-        """Atomic-free predicated backward activation GEMM ``dh = du @ W`` with per-tile FP32 promotion (THM-B9)."""
+        """Atomic-free predicated backward activation GEMM ``dh (+)= du[:, k0:k1] @ W[k0:k1, :]`` in FP32.
+
+        Uses a single WGMMA accumulator per V-chunk (0 B register spills) and promotes into FP32 ``dh_act``
+        at each V-chunk boundary (THM-B9: K_chunk <= 16384 keeps WGMMA RMS drift <= 3.0e-5 << u_bf16).
+        """
         n_active = tl.load(n_act_ptr)
         n_act_chunk = tl.minimum(m_offset + M_chunk, n_active) - m_offset
         if n_act_chunk <= 0:
@@ -403,24 +413,41 @@ if _HAS_TRITON:
         mask_m = offs_m < n_act_chunk
         mask_n = offs_n < N_out
         offs_k_init = tl.arange(0, BK)
+        EVEN_N: tl.constexpr = N_out % BN == 0
 
-        a_ptrs = a_ptr + offs_m[:, None].to(tl.int64) * stride_am + offs_k_init[None, :] * stride_ak
-        b_ptrs = b_ptr + offs_k_init[:, None].to(tl.int64) * stride_bk + offs_n[None, :] * stride_bn
+        a_ptrs = a_ptr + offs_m[:, None].to(tl.int64) * stride_am + (k_start + offs_k_init)[None, :] * stride_ak
+        b_ptrs = b_ptr + (k_start + offs_k_init)[:, None].to(tl.int64) * stride_bk + offs_n[None, :] * stride_bn
         acc = tl.zeros([BM, BN], dtype=tl.float32)
-        for k0 in range(0, K_in, BK):
-            mask_k = (k0 + offs_k_init) < K_in
-            a_tile = tl.load(a_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0)
-            b_tile = tl.load(b_ptrs, mask=mask_k[:, None] & mask_n[None, :], other=0.0)
-            # THM-B9: promote each BK-tile dot product to the FP32 CUDA-core accumulator (<= 64-step TC chain).
-            if USE_IEEE:
-                acc = acc + tl.dot(a_tile, b_tile.to(a_tile.dtype), input_precision="ieee", out_dtype=tl.float32)
+        k_full_end = k_start + ((k_end - k_start) // BK) * BK
+        for _k0 in range(k_start, k_full_end, BK):
+            a_tile = tl.load(a_ptrs, mask=mask_m[:, None], other=0.0)
+            if EVEN_N:  # noqa: SIM108
+                b_tile = tl.load(b_ptrs)
             else:
-                acc = acc + tl.dot(a_tile, b_tile.to(a_tile.dtype), out_dtype=tl.float32)
+                b_tile = tl.load(b_ptrs, mask=mask_n[None, :], other=0.0)
+            if USE_IEEE:
+                acc = tl.dot(a_tile, b_tile.to(a_tile.dtype), acc, input_precision="ieee")
+            else:
+                acc = tl.dot(a_tile, b_tile.to(a_tile.dtype), acc)
             a_ptrs += BK * stride_ak
             b_ptrs += BK * stride_bk
+        if not EVEN_K:
+            for k0 in range(k_full_end, k_end, BK):
+                mask_k = (k0 + offs_k_init) < k_end
+                a_tile = tl.load(a_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0)
+                b_tile = tl.load(b_ptrs, mask=mask_k[:, None] & mask_n[None, :], other=0.0)
+                if USE_IEEE:
+                    acc = tl.dot(a_tile, b_tile.to(a_tile.dtype), acc, input_precision="ieee")
+                else:
+                    acc = tl.dot(a_tile, b_tile.to(a_tile.dtype), acc)
+                a_ptrs += BK * stride_ak
+                b_ptrs += BK * stride_bk
 
         c_ptrs = c_ptr + (m_offset + offs_m)[:, None].to(tl.int64) * stride_cm + offs_n[None, :] * stride_cn
         c_mask = mask_m[:, None] & mask_n[None, :]
+        if ACCUMULATE:
+            prev = tl.load(c_ptrs, mask=c_mask, other=0.0).to(tl.float32)
+            acc = prev + acc
         tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=c_mask)
 
     @triton.jit(do_not_specialize=["m_offset", "M_chunk", "V_out"])
@@ -576,6 +603,8 @@ def _dh_tile_config(m_rows: int, hidden_dim: int, cc: tuple[int, int], use_ieee:
     if use_ieee:
         return 64, max(16, min(64, triton.next_power_of_2(hidden_dim))), 32, 4, 2
     if cc in _LARGE_SMEM_CCS and hidden_dim >= 256:
+        if m_rows > 1024:
+            return 128, 64, 64, 8, 3
         return 64, 128, 64, 8, 3
     if cc >= (9, 0) and hidden_dim >= 256:
         return 64, 128, 64, 8, 2
@@ -728,29 +757,38 @@ class _ZeroSyncSoftcapLinearCE(torch.autograd.Function):
                     num_warps=8,
                 )
                 if dh_act is not None:
-                    _pred_gemm_dh_kernel[(triton.cdiv(n, bm_h), triton.cdiv(hidden_dim, bn_h))](
-                        l_view,
-                        w_gemm,
-                        dh_act,
-                        n_act_dev,
-                        start,
-                        n,
-                        vocab_size,
-                        N_out=hidden_dim,
-                        stride_am=l_view.stride(0),
-                        stride_ak=l_view.stride(1),
-                        stride_bk=w_gemm.stride(0),
-                        stride_bn=w_gemm.stride(1),
-                        stride_cm=dh_act.stride(0),
-                        stride_cn=dh_act.stride(1),
-                        USE_IEEE=use_ieee,
-                        BM=bm_h,
-                        BN=bn_h,
-                        BK=bk_h,
-                        GROUP_M=8,
-                        num_warps=nw_h,
-                        num_stages=ns_h,
-                    )
+                    # THM-B9 outer-V FP32 promotion: chunk K=V in slices of 16,384 (256 BK=64 tiles) so each
+                    # kernel uses one uninterrupted WGMMA accumulator (0 B spills) and promotes into FP32 dh_act.
+                    dh_v_chunk = vocab_size if use_ieee else 16384
+                    dh_grid = (triton.cdiv(n, bm_h), triton.cdiv(hidden_dim, bn_h))
+                    for v_start in range(0, vocab_size, dh_v_chunk):
+                        v_end = min(v_start + dh_v_chunk, vocab_size)
+                        _pred_gemm_dh_kernel[dh_grid](
+                            l_view,
+                            w_gemm,
+                            dh_act,
+                            n_act_dev,
+                            start,
+                            n,
+                            v_start,
+                            v_end,
+                            N_out=hidden_dim,
+                            stride_am=l_view.stride(0),
+                            stride_ak=l_view.stride(1),
+                            stride_bk=w_gemm.stride(0),
+                            stride_bn=w_gemm.stride(1),
+                            stride_cm=dh_act.stride(0),
+                            stride_cn=dh_act.stride(1),
+                            ACCUMULATE=(v_start > 0),
+                            EVEN_K=((v_end - v_start) % bk_h == 0),
+                            USE_IEEE=use_ieee,
+                            BM=bm_h,
+                            BN=bn_h,
+                            BK=bk_h,
+                            GROUP_M=8,
+                            num_warps=nw_h,
+                            num_stages=ns_h,
+                        )
                 if d_weight is not None:
                     _pred_gemm_dw_kernel[(triton.cdiv(vocab_size, bv_w), triton.cdiv(hidden_dim, bh_w))](
                         l_view,

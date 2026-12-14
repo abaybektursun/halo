@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -25,13 +26,27 @@ logger = logging.getLogger(__name__)
 
 GIB = 1 << 30
 # Minimum free device headroom kept outside PyTorch reserved memory so HBM stays OOM-safe across GPU sizes.
-MIN_SAFETY_MARGIN_BYTES = 16 * GIB
-SAFETY_MARGIN_FRACTION = 0.12
+# Calibrated from H200 Wave-1 telemetry (105.6 / 139.8 GiB reserved under expandable_segments:True, frag=1.009).
+MIN_SAFETY_MARGIN_BYTES = 6 * GIB
+SAFETY_MARGIN_FRACTION = 0.055
 MIN_FRAG_RATIO = 1.04
+MIN_FRAG_RATIO_EXPANDABLE = 1.015
 MAX_FRAG_RATIO = 1.25
+MAX_FRAG_RATIO_EXPANDABLE = 1.10
+# Uncheckpointed layers already count their saved tensors in suffix_saved and free them as backward runs;
+# only transient backward buffers (~0.25x saved) plus fixed cuBLAS/Triton scratch coexist at peak.
+BWD_WORKSPACE_SAVED_FRACTION = 0.25
+BWD_WORKSPACE_OVERHEAD_BYTES = GIB // 2
+# Runtime self-healing backoff: if observed peak reserved crosses 96% of effective HBM, re-checkpoint one more layer.
+HIGH_WATER_RESERVED_FRACTION = 0.96
 
 _CONTROLLER_ATTR = "_halo_muse_glimmer_selective_gc_controller"
 _local = threading.local()
+
+
+def _expandable_segments_enabled() -> bool:
+    conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "") or os.environ.get("PYTORCH_ALLOC_CONF", "")
+    return "expandable_segments:true" in conf.lower().replace(" ", "")
 
 
 def muse_glimmer_selective_gc_enabled() -> bool:
@@ -98,6 +113,7 @@ def select_uncheckpointed_suffix(
     current_reserved: int,
     opt_state_reserve: int = 0,
     memory_fraction: float = 1.0,
+    expandable_segments: bool | None = None,
 ) -> SelectiveGCPlan:
     """Choose the largest suffix ``[N - K, N)`` of decoder layers to run uncheckpointed within the safe HBM budget.
 
@@ -105,7 +121,7 @@ def select_uncheckpointed_suffix(
     uncheckpointed activation sets *before* the first checkpointed layer (``N - K - 1``) recomputes. Therefore:
 
     - Forward + head + first uncheckpointed backward peak:
-      ``eff_head_peak + sum(saved[N - K : N]) + saved[N - 1]``.
+      ``eff_head_peak + sum(saved[N - K : N]) + bwd_workspace``.
     - Checkpointed recompute peak (when ``K < N``): ``eff_step1_peak`` (same as Step 1).
     """
     num_calls = len(call_saved_bytes)
@@ -137,15 +153,19 @@ def select_uncheckpointed_suffix(
             total_device_bytes=effective_total,
         )
 
+    use_expandable = _expandable_segments_enabled() if expandable_segments is None else bool(expandable_segments)
+    min_frag = MIN_FRAG_RATIO_EXPANDABLE if use_expandable else MIN_FRAG_RATIO
+    max_frag = MAX_FRAG_RATIO_EXPANDABLE if use_expandable else MAX_FRAG_RATIO
     raw_frag = step1_reserved / max(step1_peak, 1)
-    frag_ratio = min(MAX_FRAG_RATIO, max(MIN_FRAG_RATIO, raw_frag))
+    frag_ratio = min(max_frag, max(min_frag, raw_frag))
     alloc_budget = int(usable_reserved / frag_ratio)
 
     best_k = 0
     best_pred = eff_step1_peak
     if eff_step1_peak <= alloc_budget:
         suffix_saved = 0
-        bwd_workspace = max(0, call_saved_bytes[-1])
+        top_saved = max(0, call_saved_bytes[-1])
+        bwd_workspace = int(top_saved * BWD_WORKSPACE_SAVED_FRACTION) + BWD_WORKSPACE_OVERHEAD_BYTES
         for k in range(1, num_calls + 1):
             suffix_saved += max(0, call_saved_bytes[num_calls - k])
             fwd_bwd_peak = eff_head_peak + suffix_saved + bwd_workspace
@@ -255,6 +275,31 @@ class MuseGlimmerSelectiveGCController:
         if self._plan is not None and tokens > self._probed_tokens:
             self._plan = None
             self._probed_tokens = 0
+
+        # Self-healing backoff guard: if previous step's reserved HBM crossed 96% of device capacity,
+        # re-checkpoint one additional layer before the next forward pass.
+        if self._plan is not None and self._plan.uncheckpointed_calls > 0 and self._plan.total_device_bytes > 0:
+            peak_res = self._reader.max_reserved(device)
+            if peak_res > int(self._plan.total_device_bytes * HIGH_WATER_RESERVED_FRACTION):
+                new_k = self._plan.uncheckpointed_calls - 1
+                self._plan = SelectiveGCPlan(
+                    skip_start=self._plan.num_calls - new_k,
+                    num_calls=self._plan.num_calls,
+                    uncheckpointed_calls=new_k,
+                    predicted_peak_bytes=self._plan.predicted_peak_bytes,
+                    alloc_budget_bytes=self._plan.alloc_budget_bytes,
+                    step1_peak_bytes=self._plan.step1_peak_bytes,
+                    total_device_bytes=self._plan.total_device_bytes,
+                )
+                self._reader.reset_peak(device)
+                logger.info(
+                    "MuseGlimmer selective checkpointing (THM-G1): high-water backoff to %d/%d uncheckpointed layers "
+                    "(peak_reserved=%.2f GiB > 96%% of %.2f GiB).",
+                    new_k,
+                    self._plan.num_calls,
+                    peak_res / GIB,
+                    self._plan.total_device_bytes / GIB,
+                )
 
         # Finalize Step 1's probe right before Step 2 begins (after Step 1 backward + optimizer step completed).
         if self.is_probing:

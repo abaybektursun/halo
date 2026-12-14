@@ -25,6 +25,12 @@ import transformers.models.muse_glimmer.modeling_muse_glimmer as muse_glimmer_mo
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, slice_logits_to_keep
 
 from halo.kernels.fused_glu import fused_glu_enabled, resolve_fused_glu_mul
+from halo.kernels.fused_lora import (
+    fused_lora_enabled,
+    philox_dropout_lora_a_fwd,
+    philox_dropout_lora_da,
+    philox_dropout_lora_dx_add_,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.muse_glimmer_attn_gate import fused_sigmoid_gate_mul
 from halo.kernels.muse_glimmer_qk_norm_rope import (
@@ -40,6 +46,7 @@ from halo.kernels.softcap_linear_ce import (
     softcap_linear_ce_enabled,
     zero_sync_softcap_linear_ce,
 )
+from halo.models.families.muse_glimmer_lora import fused_lora_linear, fused_multi_lora_linear
 from halo.models.families.muse_glimmer_selective_gc import selective_gc_text_model_forward
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -91,16 +98,15 @@ def _centered_rms_norm_forward(self, x: torch.Tensor) -> torch.Tensor:
 
 
 def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
-    gate = self.gate_proj(x)
-    up = self.up_proj(x)
+    gate, up = fused_multi_lora_linear((self.gate_proj, self.up_proj), x)
     if gate.is_cuda and fused_glu_enabled() and _is_plain_tensor(gate) and _is_plain_tensor(up):
         combine = getattr(self, _GLU_COMBINE_ATTR, _UNRESOLVED)
         if combine is _UNRESOLVED:
             combine = resolve_fused_glu_mul(getattr(self, "act_fn", None))
             setattr(self, _GLU_COMBINE_ATTR, combine)
         if combine is not None:
-            return self.down_proj(combine(gate, up))
-    return self.down_proj(self.act_fn(gate) * up)
+            return fused_lora_linear(self.down_proj, combine(gate, up))
+    return fused_lora_linear(self.down_proj, self.act_fn(gate) * up)
 
 
 @takes_legacy_cache_names
@@ -115,9 +121,10 @@ def _attention_forward(
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
 
-    q_raw = self.q_proj(hidden_states).view(hidden_shape)
-    k_raw = self.k_proj(hidden_states).view(hidden_shape)
-    value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+    q_lin, k_lin, v_lin = fused_multi_lora_linear((self.q_proj, self.k_proj, self.v_proj), hidden_states)
+    q_raw = q_lin.view(hidden_shape)
+    k_raw = k_lin.view(hidden_shape)
+    value_states = v_lin.view(hidden_shape).transpose(1, 2)
 
     can_fuse_qk = (
         fused_muse_glimmer_qk_norm_rope_enabled()
@@ -164,7 +171,7 @@ def _attention_forward(
     attn_output = attn_output.reshape(*input_shape, -1).contiguous()
     gate = self.gate_proj(hidden_states)
     attn_output = fused_sigmoid_gate_mul(attn_output, gate)
-    attn_output = self.o_proj(attn_output)
+    attn_output = fused_lora_linear(self.o_proj, attn_output)
     return attn_output, attn_weights
 
 
@@ -424,7 +431,26 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
                 mu = torch.randn(1, 16, intermediate_size, device=device, dtype=dtype, requires_grad=True)
                 combine(mg, mu).sum().backward()
 
-        # 5. Warm SoftcapLinearCE (F+B, small V to keep warmup HBM negligible; kernels keep V unspecialized).
+        # 5. Warm fused Philox-dropout LoRA kernels for the model's LoRA rank & projection input widths.
+        if fused_lora_enabled():
+            lora_ranks: set[int] = set()
+            for mod in base.modules():
+                lora_a_dict = getattr(mod, "lora_A", None)
+                if lora_a_dict:
+                    for adapter_mod in lora_a_dict.values():
+                        if isinstance(adapter_mod, nn.Linear) and adapter_mod.weight.ndim == 2:
+                            lora_ranks.add(int(adapter_mod.weight.shape[0]))
+                            break
+            for r_dim in lora_ranks:
+                for k_dim in sorted({hidden_size, num_heads * head_dim, intermediate_size}):
+                    lx = torch.randn(32, k_dim, device=device, dtype=dtype)
+                    la = torch.randn(r_dim, k_dim, device=device, dtype=dtype)
+                    ldh = torch.randn(32, r_dim, device=device, dtype=dtype)
+                    philox_dropout_lora_a_fwd(lx, la, 1, 0.05)
+                    philox_dropout_lora_da(ldh, lx, 1, 0.05)
+                    philox_dropout_lora_dx_add_(lx, ldh, la, 1, 0.05)
+
+        # 6. Warm SoftcapLinearCE (F+B, small V to keep warmup HBM negligible; kernels keep V unspecialized).
         if softcap_linear_ce_enabled():
             hx = torch.randn(1, 32, hidden_size, device=device, dtype=dtype, requires_grad=True)
             hw = torch.randn(256, hidden_size, device=device, dtype=dtype)
