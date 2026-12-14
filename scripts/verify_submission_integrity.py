@@ -190,8 +190,18 @@ def validate_submission_yaml_data(data: Any) -> dict[str, Any]:
             if k in res and not _is_number(res[k]):
                 errors.append(f"result.{k} must be numeric (not quoted string), got {res[k]!r}")
         pts = res.get("points")
-        if not isinstance(pts, list) or not all(_is_number(x) for x in pts):
-            errors.append(f"result.points must be list[number], got {pts!r}")
+        def _is_valid_point(x: Any) -> bool:
+            if _is_number(x):
+                return True
+            return (
+                isinstance(x, dict)
+                and isinstance(x.get("label"), str)
+                and _is_number(x.get("baseline"))
+                and _is_number(x.get("value"))
+            )
+
+        if not isinstance(pts, list) or not all(_is_valid_point(x) for x in pts):
+            errors.append(f"result.points must be list[{{label, baseline, value}}] or list[number], got {pts!r}")
 
     ft = data.get("finetune")
     if isinstance(ft, dict):
