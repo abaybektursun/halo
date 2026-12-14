@@ -15,6 +15,7 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.kernels.head_logprobs import warm_head_logprobs_kernels
 from halo.kernels.nemotron_h_causal_conv1d import (
     can_use_triton_nemotron_h_causal_conv1d,
     fused_nemotron_h_causal_conv1d,
@@ -34,6 +35,7 @@ from halo.kernels.triton_mamba2_ssd import (
     warm_mamba2_ssd_kernels,
 )
 from halo.models.attention.tensor_memo import TensorMemo
+from halo.models.families.nemotron_h_selective_gc import selective_gc_nemotron_h_model_forward
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
@@ -454,27 +456,40 @@ def nemotron_ssd_layouts(
 
 
 def warm_nemotron_ssd(model: nn.Module) -> None:
-    """Compile Triton Mamba-2 SSD kernels for each CUDA mixer geometry at load time. Rank-local."""
-    if not torch.cuda.is_available() or not mamba2_ssd_enabled():
+    """Compile Triton Mamba-2 SSD and chunked head log-prob kernels at load time. Rank-local."""
+    if not torch.cuda.is_available():
         return
+    warmed_head: set[tuple[torch.device, torch.dtype]] = set()
     for device, dtype, d_dtype, dt_bias_dtype, heads, groups, head_dim, state_size, chunk_size in sorted(
         nemotron_ssd_layouts(model), key=str
     ):
         if device.type != "cuda":
             continue
-        warm_mamba2_ssd_kernels(
-            device,
-            dtype,
-            heads,
-            groups,
-            head_dim,
-            state_size,
-            chunk_size,
-            has_d=d_dtype is not None,
-            has_dt_bias=dt_bias_dtype is not None,
-            d_dtype=d_dtype,
-            dt_bias_dtype=dt_bias_dtype,
-        )
+        if (device, dtype) not in warmed_head:
+            warm_head_logprobs_kernels(device, dtype)
+            warmed_head.add((device, dtype))
+        if mamba2_ssd_enabled():
+            warm_mamba2_ssd_kernels(
+                device,
+                dtype,
+                heads,
+                groups,
+                head_dim,
+                state_size,
+                chunk_size,
+                has_d=d_dtype is not None,
+                has_dt_bias=dt_bias_dtype is not None,
+                d_dtype=d_dtype,
+                dt_bias_dtype=dt_bias_dtype,
+            )
+
+
+def _patch_selective_gc() -> None:
+    """Wrap ``NemotronHModel.forward`` with distributed rank-consensus THM-G1 selective activation checkpointing."""
+    model_cls = nemotron_modeling.NemotronHModel
+    if getattr(model_cls.forward, "_nemotron_h_selective_gc_patched", False):
+        return
+    patch_layer_forward(model_cls, selective_gc_nemotron_h_model_forward(model_cls.forward))
 
 
 def apply_nemotron_h_patches() -> None:
@@ -512,6 +527,11 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         nemotron_modeling.causal_conv1d_fn, ("hidden_states", "weight", "bias", "activation", "kwargs"), patch
     )
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHModel.forward,
+        ("self", "input_ids", "inputs_embeds", "position_ids", "cache", "use_cache", "attention_mask", "kwargs"),
+        patch,
+    )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
@@ -521,11 +541,12 @@ def apply_nemotron_h_patches() -> None:
     _patch_gated_rmsnorm()
     _patch_mlp()
     _patch_causal_conv1d()
+    _patch_selective_gc()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(warm_nemotron_ssd)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "
-            "Mamba target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, THM-G1 rank-consensus "
+            "selective GC, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
         )
