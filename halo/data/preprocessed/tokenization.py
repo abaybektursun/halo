@@ -1,16 +1,25 @@
 """Offline tokenization of a corpus: text and VLM rows to input_ids, attention_mask and baked labels."""
 
+import contextlib
 import functools
+import hashlib
 import logging
-from collections.abc import Callable
+import os
+import uuid
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 import torch
 from datasets import Dataset, Features
+from datasets.arrow_writer import ArrowWriter
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
-from transformers import AutoConfig, PreTrainedTokenizer
+from transformers import AutoConfig, PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
@@ -21,9 +30,23 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.bfd_packer import is_native_packer_available
+from halo.data.pipeline.bpe_encoder import encode_arrow_column_native, get_native_bpe_model
+from halo.data.pipeline.coordinated_map import (
+    coordinated_filter,
+    coordinated_map,
+    ensure_cache_dir,
+    resolve_map_num_proc,
+)
+from halo.data.pipeline.map_cache_key import kwargs_fingerprint, rank_stable_dataset_id, stamp_cache_key
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
-from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
+from halo.data.pipeline.text_rows import (
+    build_chat_row_processor,
+    build_text_batch_processor,
+    build_text_row_processor,
+    can_batch_text_tokenize,
+    text_render_kwargs,
+)
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
@@ -36,14 +59,22 @@ from halo.data.vlm_render import (
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.model_preparation import find_generation_config
-from halo.model_loading.tokenizer_backend import install_processor_backend, resolve_tokenizer_backend
+from halo.model_loading.tokenizer_backend import (
+    GigatokenTokenizerProxy,
+    install_processor_backend,
+    resolve_tokenizer_backend,
+)
 from halo.model_loading.tokenizer_setup import (
     record_special_token_id,
     reject_unrendered_reasoning_effort,
     resolve_tokenizer,
 )
+from halo.runtime.ranks import get_global_rank, get_global_world_size, launcher_global_world_size
 
 logger = logging.getLogger(__name__)
+
+_FAST_TEXT_CHUNK_ROWS = 8_192
+_MAX_ARROW_LIST_TOKENS = 1 << 30
 
 # Per-row data failures, dropped with a warning. Image errors are named rather than ``OSError``, so a full disk aborts.
 _VLM_ROW_DATA_ERRORS = (
@@ -214,6 +245,361 @@ def _bake_labels(
     )
 
 
+def _can_fast_tokenize_text(dataset: Dataset, tokenizer: Any, config: PreprocessingConfig) -> bool:
+    """True when plain raw-text tokenization can run in a single in-process pass over PyArrow UTF-8 chunks."""
+    if (
+        config.mode != "text"
+        or config.tokenizer_backend != "hf"
+        or config.train_on_completions_only
+        or len(dataset) == 0
+        or config.text_field not in dataset.column_names
+        or get_global_world_size() > 1
+        or launcher_global_world_size() > 1
+        or type(tokenizer) is GigatokenTokenizerProxy
+        or not can_batch_text_tokenize(tokenizer)
+        or not isinstance(tokenizer, PreTrainedTokenizerFast)
+        or type(tokenizer)._encode_plus is not PreTrainedTokenizerFast._encode_plus
+        or type(tokenizer).__call__ is not PreTrainedTokenizerFast.__call__
+    ):
+        return False
+    backend = getattr(tokenizer, "_tokenizer", None)
+    return backend is not None and hasattr(backend, "encode_batch_fast")
+
+
+def _fast_tokenize_fingerprint(
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizerFast,
+    config: PreprocessingConfig,
+    split_name: str,
+    id_type: pa.DataType,
+) -> str:
+    extras = kwargs_fingerprint(
+        {
+            "tokenizer": tokenizer,
+            "text_field": config.text_field,
+            "max_length": config.max_length,
+            "append_eos": config.append_eos,
+            "pack_sequences": config.pack_sequences,
+            "id_type": str(id_type),
+        }
+    )
+    key = f"fast_text|{split_name}|{rank_stable_dataset_id(dataset)}|{len(dataset)}|{extras}"
+    return hashlib.md5(key.encode()).hexdigest()[:16]
+
+
+def _append_arrow_token_chunks(
+    id_chunks: list[pa.Array],
+    mask_chunks: list[pa.Array],
+    ids_batch: list[list[int]],
+    id_type: pa.DataType,
+    ones_buf: np.ndarray | None = None,
+) -> np.ndarray | None:
+    total_tokens = sum(map(len, ids_batch))
+    if total_tokens > _MAX_ARROW_LIST_TOKENS and len(ids_batch) > 1:
+        mid = len(ids_batch) // 2
+        ones_buf = _append_arrow_token_chunks(id_chunks, mask_chunks, ids_batch[:mid], id_type, ones_buf)
+        return _append_arrow_token_chunks(id_chunks, mask_chunks, ids_batch[mid:], id_type, ones_buf)
+    if ones_buf is None or total_tokens > len(ones_buf):
+        ones_buf = np.ones(max(total_tokens, total_tokens + total_tokens // 4), dtype=np.int8)
+    ids_arr = pa.array(ids_batch, type=pa.list_(id_type))
+    mask_values = pa.array(ones_buf[:total_tokens])
+    mask_chunks.append(pa.ListArray.from_arrays(ids_arr.offsets, mask_values))
+    id_chunks.append(ids_arr)
+    return ones_buf
+
+
+def _extract_valid_text_chunk(
+    text_col: pa.ChunkedArray,
+    indices_col: pa.ChunkedArray | None,
+    start: int,
+    length: int,
+) -> list[str]:
+    if indices_col is None:
+        chunk = text_col.slice(start, length)
+        if hasattr(pa.types, "is_string_view") and pa.types.is_string_view(chunk.type):
+            chunk = chunk.cast(pa.large_string())
+    else:
+        chunk = text_col.take(indices_col.slice(start, length))
+    if chunk.null_count == length:
+        return []
+    non_empty = pc.greater(pc.binary_length(chunk), 0)
+    if chunk.null_count == 0 and pc.all(non_empty).as_py():
+        return chunk.to_pylist()
+    return pc.filter(chunk, non_empty).to_pylist()
+
+
+def _extract_ids_batch(
+    encodings: list[Any],
+    *,
+    eos_id: int | None,
+    add_eos: bool,
+    truncate: bool,
+    cap: int,
+) -> list[list[int]]:
+    if not truncate and add_eos:
+        ids_batch = [enc.ids for enc in encodings]
+        for ids in ids_batch:
+            ids.append(eos_id)
+        return ids_batch
+    if not truncate:
+        return [ids for enc in encodings if (ids := enc.ids)]
+    ids_batch: list[list[int]] = []
+    for enc in encodings:
+        ids = enc.ids
+        if len(ids) > cap:
+            ids = ids[:cap]
+        if add_eos:
+            ids.append(eos_id)
+            ids_batch.append(ids)
+        elif ids:
+            ids_batch.append(ids)
+    return ids_batch
+
+
+def _emit_encoded_chunk(
+    encodings: list[Any],
+    id_chunks: list[pa.Array],
+    mask_chunks: list[pa.Array],
+    ones_buf: np.ndarray | None,
+    id_type: pa.DataType,
+    *,
+    eos_id: int | None,
+    add_eos: bool,
+    truncate: bool,
+    cap: int,
+) -> np.ndarray | None:
+    ids_batch = _extract_ids_batch(encodings, eos_id=eos_id, add_eos=add_eos, truncate=truncate, cap=cap)
+    if not ids_batch:
+        return ones_buf
+    return _append_arrow_token_chunks(id_chunks, mask_chunks, ids_batch, id_type, ones_buf)
+
+
+def _fast_tokenize_text_dataset(
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizerFast,
+    config: PreprocessingConfig,
+    split_name: str,
+) -> Dataset:
+    """Bit-exact single-pass text tokenization using native C99 ByteLevel BPE when eligible, else pipelined Rust
+    Rayon ``encode_batch_fast`` over Arrow chunks."""
+    original_len = len(dataset)
+    num_proc = resolve_map_num_proc(config.num_proc)
+    backend = tokenizer._tokenizer
+    eos_id = tokenizer.eos_token_id
+    add_eos = bool(config.append_eos and eos_id is not None)
+    truncate = not config.pack_sequences
+    cap = config.max_length - 1 if add_eos else config.max_length
+    id_type = pa.int32() if len(tokenizer) < (1 << 31) and (eos_id or 0) < (1 << 31) else pa.int64()
+
+    prev_parallelism = os.environ.get("TOKENIZERS_PARALLELISM")
+    prev_rayon = os.environ.get("RAYON_NUM_THREADS")
+    saved_padding = backend.padding
+    saved_truncation = backend.truncation
+    saved_encode_special = backend.encode_special_tokens
+    split_special = bool(getattr(tokenizer, "split_special_tokens", False))
+
+    op_label = f"[map operation (tokenizing {split_name})] Main (rank {get_global_rank()})"
+    logger.info(f"{op_label}...")
+    fingerprint = _fast_tokenize_fingerprint(dataset, tokenizer, config, split_name, id_type)
+    schema = pa.schema([("input_ids", pa.list_(id_type)), ("attention_mask", pa.list_(pa.int8()))])
+
+    # Only stream to an Arrow cache file when downstream packing must fork worker processes; in-process native BFD
+    # packing consumes the in-memory Arrow table directly with zero intermediate disk I/O.
+    use_disk_cache = bool(config.pack_sequences and not is_native_packer_available())
+    cache_path: str | None = None
+    writer: ArrowWriter | None = None
+    if use_disk_cache:
+        cache_path = os.path.join(ensure_cache_dir(), f"fast-tokenize-{fingerprint}-{uuid.uuid4().hex[:8]}.arrow")
+        writer = ArrowWriter(
+            schema=schema,
+            path=cache_path,
+            fingerprint=fingerprint,
+            writer_batch_size=_FAST_TEXT_CHUNK_ROWS,
+        )
+
+    id_chunks: list[pa.Array] = []
+    mask_chunks: list[pa.Array] = []
+    ones_buf: np.ndarray | None = None
+    total_rows = 0
+
+    text_col = dataset.data.column(config.text_field)
+    text_type = text_col.type
+    if pa.types.is_dictionary(text_type):
+        text_col = text_col.cast(text_type.value_type)
+        text_type = text_col.type
+    is_utf8 = (
+        pa.types.is_string(text_type)
+        or pa.types.is_large_string(text_type)
+        or (hasattr(pa.types, "is_string_view") and pa.types.is_string_view(text_type))
+    )
+    indices_col = dataset._indices.column(0) if getattr(dataset, "_indices", None) is not None else None
+
+    def _iter_valid_text_chunks() -> Iterator[list[str]]:
+        if not is_utf8:
+            return
+        local_col = text_col
+        if indices_col is not None and hasattr(pa.types, "is_string_view") and pa.types.is_string_view(text_type):
+            local_col = text_col.cast(pa.large_string())
+        for start in range(0, original_len, _FAST_TEXT_CHUNK_ROWS):
+            valid = _extract_valid_text_chunk(
+                local_col, indices_col, start, min(_FAST_TEXT_CHUNK_ROWS, original_len - start)
+            )
+            if valid:
+                yield valid
+
+    def _emit(encodings: list[Any]) -> None:
+        nonlocal ones_buf, total_rows
+        if writer is not None:
+            batch_ids: list[pa.Array] = []
+            batch_masks: list[pa.Array] = []
+            ones_buf = _emit_encoded_chunk(
+                encodings,
+                batch_ids,
+                batch_masks,
+                ones_buf,
+                id_type,
+                eos_id=eos_id,
+                add_eos=add_eos,
+                truncate=truncate,
+                cap=cap,
+            )
+            for ids_arr, mask_arr in zip(batch_ids, batch_masks, strict=True):
+                writer.write_table(pa.Table.from_arrays([ids_arr, mask_arr], names=["input_ids", "attention_mask"]))
+                total_rows += len(ids_arr)
+        else:
+            before = len(id_chunks)
+            ones_buf = _emit_encoded_chunk(
+                encodings,
+                id_chunks,
+                mask_chunks,
+                ones_buf,
+                id_type,
+                eos_id=eos_id,
+                add_eos=add_eos,
+                truncate=truncate,
+                cap=cap,
+            )
+            for arr in id_chunks[before:]:
+                total_rows += len(arr)
+
+    succeeded = False
+    try:
+        os.environ["TOKENIZERS_PARALLELISM"] = "true" if num_proc > 1 else "false"
+        if num_proc > 1 and prev_rayon is None:
+            os.environ["RAYON_NUM_THREADS"] = str(num_proc)
+        if saved_padding is not None:
+            backend.no_padding()
+        if saved_truncation is not None:
+            backend.no_truncation()
+        if saved_encode_special != split_special:
+            backend.encode_special_tokens = split_special
+
+        native_done = False
+        if is_utf8 and id_type == pa.int32():
+            native_model = get_native_bpe_model(backend, split_special=split_special)
+            if native_model is not None:
+                native_out = encode_arrow_column_native(
+                    native_model,
+                    backend,
+                    text_col,
+                    indices_col,
+                    eos_id=eos_id,
+                    add_eos=add_eos,
+                    truncate=truncate,
+                    cap=cap,
+                    num_threads=num_proc,
+                )
+                if native_out is not None:
+                    n_ids, n_masks, n_rows = native_out
+                    if writer is not None:
+                        for ids_arr, mask_arr in zip(n_ids, n_masks, strict=True):
+                            writer.write_table(
+                                pa.Table.from_arrays([ids_arr, mask_arr], names=["input_ids", "attention_mask"])
+                            )
+                    else:
+                        id_chunks = n_ids
+                        mask_chunks = n_masks
+                    total_rows = n_rows
+                    native_done = True
+
+        if not native_done:
+            chunk_iter = _iter_valid_text_chunks()
+            first_texts = next(chunk_iter, None)
+            if first_texts is not None:
+                if num_proc <= 1 or original_len <= _FAST_TEXT_CHUNK_ROWS:
+                    _emit(backend.encode_batch_fast(first_texts, add_special_tokens=False))
+                    for valid_texts in chunk_iter:
+                        _emit(backend.encode_batch_fast(valid_texts, add_special_tokens=False))
+                else:
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        future = pool.submit(backend.encode_batch_fast, first_texts, add_special_tokens=False)
+                        for next_texts in chunk_iter:
+                            encodings = future.result()
+                            future = pool.submit(backend.encode_batch_fast, next_texts, add_special_tokens=False)
+                            _emit(encodings)
+                        _emit(future.result())
+        succeeded = True
+    finally:
+        if prev_parallelism is None:
+            os.environ.pop("TOKENIZERS_PARALLELISM", None)
+        else:
+            os.environ["TOKENIZERS_PARALLELISM"] = prev_parallelism
+        if prev_rayon is None:
+            os.environ.pop("RAYON_NUM_THREADS", None)
+        else:
+            os.environ["RAYON_NUM_THREADS"] = prev_rayon
+        if saved_padding is not None:
+            backend.enable_padding(**saved_padding)
+        if saved_truncation is not None:
+            backend.enable_truncation(**saved_truncation)
+        if backend.encode_special_tokens != saved_encode_special:
+            backend.encode_special_tokens = saved_encode_special
+        if not succeeded and writer is not None:
+            with contextlib.suppress(Exception):
+                writer.close()
+            if cache_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(cache_path)
+    logger.info(f"{op_label} completed")
+
+    if total_rows == 0:
+        if writer is not None:
+            with contextlib.suppress(Exception):
+                writer.close()
+            if cache_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(cache_path)
+        raise ValueError(
+            f"Every example in the '{split_name}' split was dropped during tokenization "
+            f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / "
+            f"text_field) or an assistant_message_template that does not match the rendered assistant turn, "
+            f"not max_length={config.max_length}. Inspect one raw example against the config."
+        )
+
+    if writer is not None:
+        assert cache_path is not None
+        try:
+            writer.finalize()
+            tokenized = Dataset.from_file(cache_path)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                writer.close()
+            with contextlib.suppress(OSError):
+                os.unlink(cache_path)
+            raise
+    else:
+        table = pa.Table.from_arrays(
+            [pa.chunked_array(id_chunks), pa.chunked_array(mask_chunks)],
+            names=["input_ids", "attention_mask"],
+        )
+        tokenized = Dataset(table, fingerprint=fingerprint)
+    stamp_cache_key(tokenized, f"fast_tokenize_{fingerprint}")
+    report_rejected_rows(
+        original_len, len(tokenized), f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
+    )
+    return tokenized
+
+
 def tokenize_dataset(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -231,13 +617,28 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
+    if _can_fast_tokenize_text(dataset, tokenizer, config):
+        return _fast_tokenize_text_dataset(dataset, tokenizer, config, split_name)
+    if config.mode == "text" and can_batch_text_tokenize(tokenizer):
+        processor = build_text_batch_processor(
+            tokenizer=tokenizer,
+            max_length=config.max_length,
+            text_field=config.text_field,
+            append_eos=config.append_eos,
+            truncate=not config.pack_sequences,
+        )
+        map_kwargs = {"batched": True, "batch_size": 1000}
+    else:
+        processor = _row_processor(config, tokenizer, eos_token_ids)
+        map_kwargs = {}
     tokenized = coordinated_map(
         dataset,
-        _row_processor(config, tokenizer, eos_token_ids),
+        processor,
         desc=f"tokenizing {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
         # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
         remove_columns=list(dataset.column_names),
+        **map_kwargs,
     )
     tokenized = _drop_rejected_rows(
         tokenized,
