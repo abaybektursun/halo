@@ -1,7 +1,7 @@
 /home/ubuntu/halo-cpu-venv/lib/python3.12/site-packages/fla/utils/hardware.py:62: UserWarning: Triton is not supported on current platform, roll back to CPU.
   _cpu_device_warning()
-[INFO|configuration_utils.py:1035] 2026-12-13 23:27:52,489 >> loading configuration file /home/ubuntu/.cache/huggingface/hub/models--mistralai--Mistral-Small-4-119B-2603/snapshots/a11f36bebf709121056b1dbcc943d1c6afbe494d/config.json
-[INFO|configuration_utils.py:1109] 2026-12-13 23:27:52,500 >> Model config Mistral3Config {
+[INFO|configuration_utils.py:1035] 2026-12-14 01:28:02,324 >> loading configuration file /home/ubuntu/.cache/huggingface/hub/models--mistralai--Mistral-Small-4-119B-2603/snapshots/a11f36bebf709121056b1dbcc943d1c6afbe494d/config.json
+[INFO|configuration_utils.py:1109] 2026-12-14 01:28:02,336 >> Model config Mistral3Config {
   "architectures": [
     "Mistral3ForConditionalGeneration"
   ],
@@ -99,37 +99,36 @@
   "vision_feature_layer": -1
 }
 
-2026-12-13 23:27:52,514 INFO ============================================================
-2026-12-13 23:27:52,514 INFO Dataset Preprocessing (Text SFT)
-2026-12-13 23:27:52,515 INFO ============================================================
-2026-12-13 23:27:52,515 INFO Input: /tmp/halo_compare_opt_mistral_v1/sample/head-3/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
-2026-12-13 23:27:52,515 INFO Output: /tmp/halo_compare_opt_mistral_v1/sample/head-3/output/prepared (type: local)
-2026-12-13 23:27:52,515 INFO Model: /home/ubuntu/.cache/huggingface/hub/models--mistralai--Mistral-Small-4-119B-2603/snapshots/a11f36bebf709121056b1dbcc943d1c6afbe494d
-2026-12-13 23:27:52,515 INFO Max length: 4096
-2026-12-13 23:27:52,515 INFO Pack sequences: True
-2026-12-13 23:27:52,515 INFO Num shards: 1
-2026-12-13 23:27:52,515 INFO ============================================================
-2026-12-13 23:27:53,202 INFO Processing dataset into /tmp/halo_compare_opt_mistral_v1/sample/head-3/output/prepared.halo-staging
-2026-12-13 23:27:53,202 INFO [map operation (tokenizing train)] Main (rank 0)...
-2026-12-13 23:27:53,845 INFO [map operation (tokenizing train)] Main (rank 0) completed
-2026-12-13 23:27:53,846 INFO Filtered out 0/100000 examples (0.0%) rejected during tokenization of 'train' (rows over max_length=4096)
-2026-12-13 23:27:53,848 INFO [packing the train split] Main (rank 0)...
-2026-12-13 23:27:53,867 INFO [packing the train split] Main (rank 0) completed
-Saving the dataset (0/1 shards):   0%|          | 0/22345 [00:00<?, ? examples/s]Saving the dataset (0/1 shards):  90%|████████▉ | 20000/22345 [00:00<00:00, 188722.21 examples/s]Saving the dataset (1/1 shards): 100%|██████████| 22345/22345 [00:00<00:00, 188722.21 examples/s]Saving the dataset (1/1 shards): 100%|██████████| 22345/22345 [00:00<00:00, 187822.85 examples/s]
-2026-12-13 23:27:53,989 INFO Saved metadata to /tmp/halo_compare_opt_mistral_v1/sample/head-3/output/prepared.halo-staging/metadata.json
-2026-12-13 23:27:53,989 INFO ============================================================
-2026-12-13 23:27:53,989 INFO Preprocessing Complete
-2026-12-13 23:27:53,989 INFO ============================================================
-2026-12-13 23:27:53,989 INFO Train examples: 22345
-2026-12-13 23:27:53,989 INFO Test examples: 0
-2026-12-13 23:27:53,989 INFO Num shards: 1
-2026-12-13 23:27:53,989 INFO Packed: True
-2026-12-13 23:27:53,989 INFO ============================================================
-2026-12-13 23:27:54,042 INFO Saved to /tmp/halo_compare_opt_mistral_v1/sample/head-3/output/prepared
-2026-12-13 23:27:54,042 INFO Done!
-2026-12-13 23:27:55,107 INFO Loading tokenizer from /home/ubuntu/.cache/huggingface/hub/models--mistralai--Mistral-Small-4-119B-2603/snapshots/a11f36bebf709121056b1dbcc943d1c6afbe494d
-[INFO|configuration_utils.py:1035] 2026-12-13 23:27:55,108 >> loading configuration file /home/ubuntu/.cache/huggingface/hub/models--mistralai--Mistral-Small-4-119B-2603/snapshots/a11f36bebf709121056b1dbcc943d1c6afbe494d/config.json
-[INFO|configuration_utils.py:1109] 2026-12-13 23:27:55,112 >> Model config Mistral3Config {
+2026-12-14 01:28:02,350 INFO ============================================================
+2026-12-14 01:28:02,350 INFO Dataset Preprocessing (Text SFT)
+2026-12-14 01:28:02,350 INFO ============================================================
+2026-12-14 01:28:02,350 INFO Input: /tmp/halo_compare_opt_mistral_w2/sample/head-2/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
+2026-12-14 01:28:02,350 INFO Output: /tmp/halo_compare_opt_mistral_w2/sample/head-2/output/prepared (type: local)
+2026-12-14 01:28:02,350 INFO Model: /home/ubuntu/.cache/huggingface/hub/models--mistralai--Mistral-Small-4-119B-2603/snapshots/a11f36bebf709121056b1dbcc943d1c6afbe494d
+2026-12-14 01:28:02,350 INFO Max length: 4096
+2026-12-14 01:28:02,350 INFO Pack sequences: True
+2026-12-14 01:28:02,350 INFO Num shards: 1
+2026-12-14 01:28:02,350 INFO ============================================================
+2026-12-14 01:28:02,633 INFO Processing dataset into /tmp/halo_compare_opt_mistral_w2/sample/head-2/output/prepared.halo-staging
+2026-12-14 01:28:02,633 INFO [map operation (tokenizing train)] Main (rank 0)...
+2026-12-14 01:28:02,990 INFO [map operation (tokenizing train)] Main (rank 0) completed
+2026-12-14 01:28:02,991 INFO Filtered out 0/100000 examples (0.0%) rejected during tokenization of 'train' (rows over max_length=4096)
+2026-12-14 01:28:02,994 INFO [packing the train split] Main (rank 0)...
+2026-12-14 01:28:03,012 INFO [packing the train split] Main (rank 0) completed
+2026-12-14 01:28:03,040 INFO Saved metadata to /tmp/halo_compare_opt_mistral_w2/sample/head-2/output/prepared.halo-staging/metadata.json
+2026-12-14 01:28:03,041 INFO ============================================================
+2026-12-14 01:28:03,041 INFO Preprocessing Complete
+2026-12-14 01:28:03,041 INFO ============================================================
+2026-12-14 01:28:03,041 INFO Train examples: 22345
+2026-12-14 01:28:03,041 INFO Test examples: 0
+2026-12-14 01:28:03,041 INFO Num shards: 1
+2026-12-14 01:28:03,041 INFO Packed: True
+2026-12-14 01:28:03,041 INFO ============================================================
+2026-12-14 01:28:03,081 INFO Saved to /tmp/halo_compare_opt_mistral_w2/sample/head-2/output/prepared
+2026-12-14 01:28:03,081 INFO Done!
+2026-12-14 01:28:04,120 INFO Loading tokenizer from /home/ubuntu/.cache/huggingface/hub/models--mistralai--Mistral-Small-4-119B-2603/snapshots/a11f36bebf709121056b1dbcc943d1c6afbe494d
+[INFO|configuration_utils.py:1035] 2026-12-14 01:28:04,121 >> loading configuration file /home/ubuntu/.cache/huggingface/hub/models--mistralai--Mistral-Small-4-119B-2603/snapshots/a11f36bebf709121056b1dbcc943d1c6afbe494d/config.json
+[INFO|configuration_utils.py:1109] 2026-12-14 01:28:04,125 >> Model config Mistral3Config {
   "architectures": [
     "Mistral3ForConditionalGeneration"
   ],
@@ -227,7 +226,7 @@
   "vision_feature_layer": -1
 }
 
-2026-12-13 23:27:55,782 INFO Tokenizer vocab size: 131072
-2026-12-13 23:27:55,783 INFO Pad token: <pad>
-2026-12-13 23:27:55,783 INFO EOS token: </s>
-[preparation] RESULT {"input_rows_per_second": 64226.075786769434, "content_sha256": "89efddbd0d516ae1ad15d18e00bcb2a882e80af2f522a72263dbad0a57e27fc6", "workers": 16}
+2026-12-14 01:28:04,939 INFO Tokenizer vocab size: 131072
+2026-12-14 01:28:04,939 INFO Pad token: <pad>
+2026-12-14 01:28:04,940 INFO EOS token: </s>
+[preparation] RESULT {"input_rows_per_second": 130378.09647979139, "content_sha256": "89efddbd0d516ae1ad15d18e00bcb2a882e80af2f522a72263dbad0a57e27fc6", "workers": 16}
