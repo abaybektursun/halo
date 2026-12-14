@@ -17,9 +17,9 @@ update this file in the same commit as the manifest, and state no number here th
 
 Combines rank-consensus selective activation checkpointing with a loss-preserving, spill-free Triton kernel stack for Nemotron-H Mamba-2/MoE offline GRPO:
 
-1. **THM-G1 Rank-Consensus Selective Gradient Checkpointing (`halo/models/families/nemotron_h_selective_gc.py`, `halo/models/families/nemotron_h.py`, gated by `HALO_NEMOTRON_SELECTIVE_GC=1`):** Replaces uniform full-layer gradient checkpointing with a DP-synchronized activation-budget planner that selects the highest recompute-to-memory-ratio Nemotron-H blocks to keep uncheckpointed while enforcing rank-uniform collective consensus across EP/DP ranks, eliminating redundant backward recomputation while holding peak VRAM at `61.8 GiB`.
-2. **Fused Zero-Spill Triton `chunked_head_logprobs` (`halo/kernels/head_logprobs.py`):** Fuses the chunked LM-head log-probability / online-softmax forward and atomic-free backward passes in Triton without materializing full vocabulary softmax tensors in HBM.
-3. **Zero-Spill Segment-Aware Triton Mamba-2 SSD (`halo/kernels/triton_mamba2_ssd.py`, `HALO_MAMBA2_SSD=1`):** Replaces `_grouped_chunk_scan` and `_scan_documents` using TwoSum `(hi, lo)` decay accumulation, 2-slice prescaled Ozaki `fp32` tensor-core GEMMs, packed `seq_idx` isolation without host syncs, `BUG-5` segment-boundary `0.0 * (-inf)` NaN select guards, WGMMA / `tcgen05` `BN_BWD=64` tile unlock, and spill-eradicated split backward kernels.
+1. **THM-G1 Rank-Consensus Selective Gradient Checkpointing (`halo/models/families/nemotron_h_selective_gc.py`, `halo/models/families/nemotron_h.py`, default-on `HALO_NEMOTRON_H_SELECTIVE_GC=1`):** Replaces uniform full-layer gradient checkpointing with a rank-uniform activation-budget dynamic program that selects the highest recompute-to-memory-ratio Nemotron-H blocks to keep uncheckpointed while enforcing collective consensus across EP/DP ranks, eliminating redundant backward recomputation while holding peak VRAM at `61.8 GiB`.
+2. **Fused Zero-Spill Triton `chunked_head_logprobs` (`halo/kernels/head_logprobs.py`, default-on `HALO_FUSED_CHUNKED_HEAD_LOGPROBS=1`):** Fuses the chunked LM-head log-probability / online-softmax forward and atomic-free backward passes in Triton with `THM-D3/D7` overflow-free odd FP32 `tanh`/`sech^2`/`expm1`, without materializing full vocabulary softmax tensors in HBM.
+3. **Zero-Spill Segment-Aware Triton Mamba-2 SSD (`halo/kernels/triton_mamba2_ssd.py`, default-on `HALO_MAMBA2_SSD=1`):** Replaces `_grouped_chunk_scan` and `_scan_documents` using TwoSum `(hi, lo)` decay accumulation, 2-slice prescaled Ozaki `fp32` tensor-core GEMMs, packed `seq_idx` isolation without host syncs, formal-audit `BUG-5` segment-boundary `0.0 * (-inf)` NaN select guards, WGMMA / `tcgen05` `BN_BWD=64` tile unlock, and spill-eradicated split backward kernels.
 4. **Fused Nemotron-H & GRPO kernels:** `THM-A9` zero-transpose strided channel-last `causal_conv1d + SiLU` (`nemotron_h_causal_conv1d.py`), fused gated RMSNorm (`nemotron_h_gated_rmsnorm.py`), fused `ReLU^2` (`nemotron_h_relu2.py`), router GEMM + EP group-limited top-k (`nemotron_h_router_gemm.py`, `ep_group_limited_topk.py`), selective log-probs (`selective_logprobs.py`), GRPO score centering (`grpo_score_centering.py`), and multi-tensor `grad_norm` (`grad_norm.py`).
 
 ## Result
@@ -37,7 +37,7 @@ Official 8× NVIDIA B200 `compare.py run nemotron-3.5-lightning-offline-grpo-ep8
 python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-offline-grpo-ep8 --point 6144x8
 ```
 
-Requires 8 `B200` GPUs on one node (`nemotron-3.5-lightning-offline-grpo-ep8`, `seed: 42`, `repeats: 3`).
+Requires 8 `B200` GPUs on one node (`public.ecr.aws/whitecircle/halo:blackwell-1.3.0`, config `scripts/benchmarks/reference/configs/nemotron-3.5-lightning-offline-grpo-ep8.yaml`, `5` minutes per launch, `seed: 42`, `repeats: 3`).
 
 ## What it builds on
 
