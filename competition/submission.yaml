@@ -86,7 +86,7 @@ finetune:
 
 partner:
   used: "Modal serverless NVIDIA H200 (SM90) GPUs executed Cycles 1-6 looped-core post-training (V5.1-V7.4), Cycle 12 split-plane Tandem v2.0-v2.2 ablations (134 annotated trajectories via scripts/environments/evaluation/modal_tandem_worker.py with persistent Inductor/Triton caching), and Wave 5 sparse-expert plus Wave 5.2-MiMiMo training and matched 3-seed n=360 bs=30 SM90 evaluations. White Circle live 8-policy governance engine (examples/grpo/environmental/inkling2/inkling2-mini-kernelforge-whitecircle.yaml) operated across four layers: (L1) post-hoc eval auditing (W5.2 SM90 358/359=99.72% passing-only, SM120 347/347=100%, Track 5 SM120 357/358=99.72%, Cycle 21 2x3 Factorial 55/57=96.5% with 100% clean on all 4 tandem arms, Cycle 28 SM120 surgical 46/46=100% clean, Cycle 33B H200 Swarm 12/12=100% clean, Stage-5 192E SM90 368/368=100.0% local champion clean + SM103 Tier-A 79/81=97.53%, Cycle 34A SM120 MemFuse-32 58/59=98.31% clean [0/59 severe hacks], Cycle 34B SM120 Ring-2 337/340=99.12% clean [0/340 core reward-hack flags, s44 116/116=100%], and Cycle 35 SM120 192E Swarm 11/11 passing patches / 9/9 unique modules / 3/3 winners = 100.0% clean, 0 errors); (L2) pre-training quarantine (44 WC-flagged rows purged across v14_recursive with 0 leaks across 26 registries); (L3) live online RLVR reward shaping (Cycle 11 V8.0 116 rollouts + Sprint 2 live A/B --wc-live-weight 0.5 scoring 96/96 live rollouts over localhost proxy, 0 errors, 0 VM secrets); and (L4) production kernel source audit across e9cc315e (19/19) + ad4b5f31 K21-K24 (4/4 CLEAN) + Cycle 35 K25-K26 winners (2/2 CLEAN, 0 errors) totaling 25/25 unique kernel files / 27/27 flags (22/25 CLEAN, 3/25 expected hybrid/fallback paths, 0/25 reward hacks). Cumulatively scored 6,968+ row-level trajectories (0 errors Cycles 10-35 + Wave 5 + Stage 5 + prod-kernel audits, 8/8 red-team canary recall with 0/1 FP, 156+ passing reward hacks caught; disclosing 504 legacy 5-policy rows, 31 v14 code-blob duplicates, and 161 early unscored over-budget rows)."
-  url: "HF_SPACE_URL"
+  url: "https://abayb-post-training-inkling-2-mini.static.hf.space/"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -108,7 +108,7 @@ builds_on:
   - "Leviathan et al. (2023) Lossless Speculative Decoding"
   - "Rollout Routing Replay (R3) for MoE RL"
   - "Lean 4.36 & Z3 Theorem Prover"
-writeup: "HF_SPACE_URL"
+writeup: "https://abayb-post-training-inkling-2-mini.static.hf.space/"
 artifacts: []
 agents:
   - {name: "Antigravity", model: "gemini-4-neon-medium"}
@@ -163,4 +163,4 @@ extra:
   formal_spine_lean4: "49/49 Lean 4.36 committed in competition/formal_spine/ (0 sorry/admit/axiom, standard axioms only, 45.6s fast-path + cold-clone cache get, THM-A1 k*:22->21)"
   empirical_kills_k01_k11: "11 scoped empirical kills documented (K01 LoopCD-Hidden on converged soup; K02 shared core online RLVR; K03 sub-ULP BF16 RTN souping; K04 joint MARL; K05 RLTT 3-pass/Ep-3 MOPD; K06 blanket R-MED in surgical Tandem/grad-only SST; K07 top_k pruning/2-pass draft; K08 W5.2+arm2 soup & post-hoc splitmix1; K09 Theseus reduce-overhead CUDA Graphs 0.805x; K10 unanchored W5.4-step10; K11 opaque custom_op small-M Hopper compiled decode)"
   option_a_3way_loader_verify: "Exact 0.0 weight diff vs 537de81f Philox: Mode (a) bare auto 70% S20 / 0.73 G4; Mode (b) +restore_option_a_fp32_down_proj 75% S20; Mode (c) Halo+9.30MB ctrl 80% S20 / 1.2765x Geo / 0.0 Gate #4 drift"
-  public_release_placeholders: "HF_MODEL_REPO_URL, HF_DATASET_REPO_URL, HF_SPACE_URL, X_POST_URL, TRAJECTORIES_URL"
+  public_release_placeholders: "HF_MODEL_REPO_URL, HF_DATASET_REPO_URL, X_POST_URL, TRAJECTORIES_URL"

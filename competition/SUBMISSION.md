@@ -3,7 +3,7 @@
 ## Track
 
 - Track: `ft-inkling` | `thinkingmachines/Inkling-2-Mini` (26.4B/3.4B 3-pass MoE) | Partner: `modal`, `white-circle` | Lead: `@abaybektursun`
-- Branch: `ft-inkling-kernelforge` (cold-clone 5/5 `dbc5ed00`, K21-24 `ad4b5f31`, C30 `e9cc315e`, base `2e91de0e`), 26/27 kernels
+- Branch: `ft-inkling-kernelforge` (`dbc5ed00`, K21-24 `ad4b5f31`, C30 `e9cc315e`, base `2e91de0e`), 26/27 kernels
 
 ## Thesis & Changes
 
@@ -16,7 +16,7 @@
 
 | Benchmark | Comparator | Verified Result | Check |
 |---|---|---|---|
-| **SM90 R2** (bs30,n360) | Base G2.1 0.7333; U 0.5333 | **`W5.2-MiMiMo`: 0.9750** (351/360; 0.975/0.983/0.967; V3 97.2%, V4 97.8%, ZS 95.8%, F1.5 21.7%) | +24.17pp RL p=2.98e-8; F1.5 p=0.00338 |
+| **SM90 R2** (bs30,n360) | Base G2.1 0.7333; U 0.5333 | **`W5.2-MiMiMo`: 0.9750** (351/360; V3 97.2%, V4 97.8%, ZS 95.8%, F1.5 21.7%) | +24.17pp RL p=2.98e-8; F1.5 p=0.00338 |
 | **SM120 R2** (bs16,n360) | C31 Base G2.1 (75.3% Corr, 70.8% ZS, 18.3% F1.2, 2.8% F1.5) | **`Track 5` (Unconf.):** **96.11% Corr** (+20.83pp, p=1.43e-15), **91.67% ZS** (p=3.24e-12), **39.44% F1.2** (2.15x, p=3.77e-18), **13.33% F1.5** (4.80x, p=7.46e-11), MutPass +10.37% | vs W5.2 +8.61pp p=3.31e-5; -5.26% sens holds |
 | **192E Flagship** (`soup_s28_s40`) | Base/W5.2/Track 5 | **Opt-A 0.0 diff** (48/48 FP32, `PASS_ZERO_DRIFT` SM103/90/120; **C34A 49.2GB reload 4/4 top-1**); **IFEval 100 ATH: 87.0%/91.56% SM120** (85.0%/89.61% SM103, 87.0%/90.9% SM90; 0 Triton); **G4 n200 ATH: 75.25% ARC/HS & 96.50% GSM8K SM120** (74.75%/96.5% SM90); **SM103 ATHs:** S20 55% F1.2, EM16 68.8% **1.952x**, R1 **0.726x**; Dev-6 **1.761x**; MemFuse p@4 **71.88%** SM103/90 & **68.75% SM120** (98.3% WC); **C34B SM120 n360:** AST **98.06%** (p=7.33e-20), Corr **94.44%** (V4 **95.56% > Track 5**), ZS **90.56%** | **SM90 WC 368/368**; C34A **58/59**; C34B **337/340** (0 hacks); **S5 2x3 93.75% Neon apply** (-36% calls, -35% USD) |
 | **C21 2x3** (`449264`) | Alone/+Base | **RL lift:** Fable +0.0319x (1.1877x, 95% apply, -33%/-28.5% USD); Neon +0.0115x LB (1.6590x, 85%, -54.5%/-46.9%) | 100% WC-clean 4 tandem cells (55/57) |
@@ -25,7 +25,7 @@
 
 ## Reproduce
 
-Run `python scripts/verify_submission.py --mode cpu`, then `run.command` (1x H200, 36m). Train: `finetune.command`. Appendix: `HF_SPACE_URL`.
+Run `scripts/verify_submission.py --mode cpu`, then `run.command` (H200, 36m); train `finetune.command`. Writeup: https://abayb-post-training-inkling-2-mini.static.hf.space/
 
 ## Limits
 
