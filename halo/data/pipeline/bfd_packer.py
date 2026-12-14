@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Literal
 
 import numpy as np
@@ -111,6 +112,19 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
         i32,
         ctypes.POINTER(_ArrowPackedResult),
     ]
+    lib.halo_pack_bfd_batches_chunked_arrow.restype = i32
+    lib.halo_pack_bfd_batches_chunked_arrow.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(i64),
+        i32,
+        i64,
+        i32,
+        i64,
+        i32,
+        i32,
+        ctypes.POINTER(_ArrowPackedResult),
+    ]
     return lib
 
 
@@ -197,6 +211,16 @@ def _compile_and_load(cxx: str | None = None) -> ctypes.CDLL | None:
         )
         return None
 
+    fast_flags = (
+        "-pipe",
+        "-fno-asynchronous-unwind-tables",
+        "-fno-unwind-tables",
+        "-fno-stack-protector",
+        "-fno-ident",
+        "-fno-semantic-interposition",
+    )
+    cxx_lang = ("-x", "c", "-std=c99") if os.path.basename(compiler) in ("g++", "clang++") else ()
+
     last_exc: Exception | None = None
     for root in _candidate_cache_roots():
         if not _is_exec_writable_dir(root):
@@ -209,14 +233,93 @@ def _compile_and_load(cxx: str | None = None) -> ctypes.CDLL | None:
                 fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".so", dir=cache_dir)
                 os.close(fd)
                 try:
-                    cmd = [compiler, "-O2", "-shared", "-fPIC", "-pthread", _C_SOURCE_PATH, "-o", tmp_path]
-                    if os.path.basename(compiler) in ("g++", "clang++"):
+                    built = False
+                    if available_cpu_count() >= 2:
+                        parts = [("HALO_BFD_1", "-O2"), ("HALO_BFD_2", "-O1")]
+                        objs: list[str] = []
+                        try:
+                            for idx in range(len(parts)):
+                                ofd, opath = tempfile.mkstemp(prefix=f".tmp_b{idx}_", suffix=".o", dir=cache_dir)
+                                os.close(ofd)
+                                objs.append(opath)
+
+                            def _build_part(
+                                item: tuple[str, str, str],
+                                _ff: tuple[str, ...] = fast_flags,
+                                _cl: tuple[str, ...] = cxx_lang,
+                            ) -> bool:
+                                macro, opt, opath = item
+                                cmd_p = [
+                                    compiler,
+                                    opt,
+                                    *_ff,
+                                    *_cl,
+                                    f"-D{macro}=1",
+                                    "-c",
+                                    "-fPIC",
+                                    "-pthread",
+                                    _C_SOURCE_PATH,
+                                    "-o",
+                                    opath,
+                                ]
+                                r = subprocess.run(cmd_p, check=False, capture_output=True, text=True)
+                                if r.returncode != 0:
+                                    cmd_fb = [
+                                        compiler,
+                                        opt,
+                                        *_cl,
+                                        f"-D{macro}=1",
+                                        "-c",
+                                        "-fPIC",
+                                        "-pthread",
+                                        _C_SOURCE_PATH,
+                                        "-o",
+                                        opath,
+                                    ]
+                                    r2 = subprocess.run(cmd_fb, check=False, capture_output=True, text=True)
+                                    return r2.returncode == 0
+                                return True
+
+                            with ThreadPoolExecutor(max_workers=len(parts)) as pool:
+                                ok_list = list(
+                                    pool.map(_build_part, [(m, o, p) for (m, o), p in zip(parts, objs, strict=True)])
+                                )
+                            if all(ok_list):
+                                lres = subprocess.run(
+                                    [
+                                        compiler,
+                                        "-shared",
+                                        "-pthread",
+                                        "-Wl,--hash-style=gnu",
+                                        "-Wl,--no-eh-frame-hdr",
+                                        *objs,
+                                        "-o",
+                                        tmp_path,
+                                    ],
+                                    check=False,
+                                    capture_output=True,
+                                    text=True,
+                                )
+                                if lres.returncode != 0:
+                                    subprocess.run(
+                                        [compiler, "-shared", "-pthread", *objs, "-o", tmp_path],
+                                        check=True,
+                                        capture_output=True,
+                                        text=True,
+                                    )
+                                built = True
+                        except Exception:
+                            built = False
+                        finally:
+                            for opath in objs:
+                                with contextlib.suppress(OSError):
+                                    os.unlink(opath)
+
+                    if not built:
                         cmd = [
                             compiler,
                             "-O2",
-                            "-x",
-                            "c",
-                            "-std=c99",
+                            *cxx_lang,
                             "-shared",
                             "-fPIC",
                             "-pthread",
@@ -224,12 +327,7 @@ def _compile_and_load(cxx: str | None = None) -> ctypes.CDLL | None:
                             "-o",
                             tmp_path,
                         ]
-                    subprocess.run(
-                        cmd,
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                    )
+                        subprocess.run(cmd, check=True, capture_output=True, text=True)
                     os.chmod(tmp_path, 0o755)
                     os.replace(tmp_path, so_path)
                 except Exception:
@@ -526,6 +624,68 @@ def _trl_pack_batches(examples: pa.Table, seq_length: int, overflow_name: str, b
     return pa.concat_tables(tables)
 
 
+def _try_pack_bfd_batches_chunked(
+    lib: ctypes.CDLL,
+    examples: pa.Table,
+    seq_length: int,
+    overflow_mode: int,
+    batch_size: int,
+    threads: int,
+) -> pa.Table | None:
+    """Zero-copy fast path for single-column multi-chunk non-null int32-offset ListArray tables."""
+    if examples.num_columns != 1:
+        return None
+    col = examples.column(0)
+    if col.num_chunks <= 1 or not pa.types.is_list(col.type):
+        return None
+    val_type = col.type.value_type
+    if not _is_supported_primitive(val_type):
+        return None
+    eb = val_type.bit_width // 8
+    chunks = [c for c in col.chunks if len(c) > 0]
+    if not chunks:
+        return None
+    for c in chunks:
+        if c.null_count > 0 or c.values.null_count > 0:
+            return None
+
+    nchunks = len(chunks)
+    off_ptrs = (ctypes.c_void_p * nchunks)()
+    val_ptrs = (ctypes.c_void_p * nchunks)()
+    row_cnts = (ctypes.c_int64 * nchunks)()
+    for i, c in enumerate(chunks):
+        off_arr = c.offsets
+        obuf = off_arr.buffers()[1]
+        vals = c.values
+        vbuf = vals.buffers()[1]
+        if obuf is None or (len(vals) > 0 and vbuf is None):
+            return None
+        off_ptrs[i] = obuf.address + off_arr.offset * 4
+        val_ptrs[i] = (vbuf.address + vals.offset * eb) if (vbuf is not None and len(vals) > 0) else 0
+        row_cnts[i] = len(c)
+
+    res = _ArrowPackedResult()
+    rc = lib.halo_pack_bfd_batches_chunked_arrow(
+        off_ptrs,
+        val_ptrs,
+        row_cnts,
+        nchunks,
+        int(seq_length),
+        overflow_mode,
+        int(batch_size),
+        eb,
+        threads,
+        ctypes.byref(res),
+    )
+    if rc != 0:
+        lib.halo_result_free_struct(ctypes.byref(res))
+        if rc == -3:
+            return None
+        raise ValueError(_ERR_MESSAGES.get(rc, f"Native chunked BFD pack failed with status {rc}"))
+    eb_arr = (ctypes.c_int32 * 1)(eb)
+    return _build_arrow_outputs(lib, res, [chunks[0]], 0, eb_arr, list(examples.column_names))
+
+
 def pack_bfd_batches(
     examples: pa.Table,
     seq_length: int,
@@ -546,13 +706,17 @@ def pack_bfd_batches(
     if lib is None or seq_length < 1 or seq_length > (1 << 26):
         return _trl_pack_batches(examples, seq_length, overflow_name, batch_size)
 
+    threads = _resolve_num_threads(num_threads)
+    chunked_out = _try_pack_bfd_batches_chunked(lib, examples, seq_length, overflow_mode, batch_size, threads)
+    if chunked_out is not None:
+        return chunked_out
+
     columns, col_names = _validate_and_extract_columns(examples)
     if columns is None:
         return _trl_pack_batches(examples, seq_length, overflow_name, batch_size)
 
     row_count, off_is_i64, off_ptr, vmap_ptr, vmap_off, num_cols, val_ptrs, elem_bytes = _prepare_c_inputs(columns)
     res = _ArrowPackedResult()
-    threads = _resolve_num_threads(num_threads)
     rc = lib.halo_pack_bfd_batches_arrow(
         off_ptr,
         off_is_i64,

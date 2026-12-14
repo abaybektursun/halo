@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -207,25 +208,51 @@ def _candidate_cache_roots() -> list[str]:
     return deduped
 
 
+_FAST_CC_FLAGS = (
+    "-pipe",
+    "-fno-asynchronous-unwind-tables",
+    "-fno-unwind-tables",
+    "-fno-stack-protector",
+    "-fno-ident",
+    "-fno-semantic-interposition",
+)
+
+
 def _build_compile_cmd(
-    compiler: str, src_path: str, out_path: str, *, march_native: bool, part_macro: str | None = None, opt: str = "-O2"
+    compiler: str,
+    src_path: str,
+    out_path: str,
+    *,
+    march_native: bool,
+    part_macro: str | None = None,
+    opt: str = "-O2",
+    fast_flags: bool = True,
 ) -> list[str]:
     arch_flags = ["-march=native"] if march_native else []
     extra = [f"-D{part_macro}=1", "-c"] if part_macro else ["-shared"]
+    ff = list(_FAST_CC_FLAGS) if fast_flags else []
     if os.path.basename(compiler) in ("g++", "clang++"):
-        return [compiler, opt, *arch_flags, "-x", "c", "-std=c99", *extra, "-fPIC", "-pthread", src_path, "-o", out_path]
-    return [compiler, opt, *arch_flags, *extra, "-fPIC", "-pthread", src_path, "-o", out_path]
+        return [compiler, opt, *arch_flags, *ff, "-x", "c", "-std=c99", *extra, "-fPIC", "-pthread", src_path, "-o", out_path]
+    return [compiler, opt, *arch_flags, *ff, *extra, "-fPIC", "-pthread", src_path, "-o", out_path]
 
 
 def _compile_shared_object(compiler: str, src_path: str, out_path: str, cache_dir: str) -> None:
-    """Compile ``bpe_encoder.c`` into ``out_path`` using 4 parallel object units when multi-CPU, else single TU."""
+    """Compile ``bpe_encoder.c`` into ``out_path`` using 8 balanced parallel TUs when multi-CPU, else single TU."""
     use_parallel = available_cpu_count() >= 4
     if use_parallel:
         parts = [
-            ("HALO_PART_1", "-O1"),
-            ("HALO_PART_2", "-O1"),
-            ("HALO_PART_3", "-O2"),
-            ("HALO_PART_4", "-O2"),
+            ("HALO_PART_1", "-O0"),
+            ("HALO_PART_2A", "-O1"),
+            ("HALO_PART_2B", "-O1"),
+            ("HALO_PART_2C", "-O2"),
+            ("HALO_PART_3A", "-O2"),
+            ("HALO_PART_3B", "-O2"),
+            ("HALO_PART_3C", "-O2"),
+            ("HALO_PART_3D", "-O2"),
+            ("HALO_PART_3E", "-O1"),
+            ("HALO_PART_4A", "-O2"),
+            ("HALO_PART_4B", "-O0"),
+            ("HALO_PART_4C", "-O1"),
         ]
         objs: list[str] = []
         try:
@@ -236,10 +263,14 @@ def _compile_shared_object(compiler: str, src_path: str, out_path: str, cache_di
 
             def _compile_part(item: tuple[str, str, str]) -> bool:
                 macro, opt, opath = item
-                cmd = _build_compile_cmd(compiler, src_path, opath, march_native=True, part_macro=macro, opt=opt)
+                cmd = _build_compile_cmd(
+                    compiler, src_path, opath, march_native=True, part_macro=macro, opt=opt, fast_flags=True
+                )
                 res = subprocess.run(cmd, check=False, capture_output=True, text=True)
                 if res.returncode != 0:
-                    cmd = _build_compile_cmd(compiler, src_path, opath, march_native=False, part_macro=macro, opt=opt)
+                    cmd = _build_compile_cmd(
+                        compiler, src_path, opath, march_native=False, part_macro=macro, opt=opt, fast_flags=False
+                    )
                     res2 = subprocess.run(cmd, check=False, capture_output=True, text=True)
                     return res2.returncode == 0
                 return True
@@ -247,7 +278,24 @@ def _compile_shared_object(compiler: str, src_path: str, out_path: str, cache_di
             with ThreadPoolExecutor(max_workers=len(parts)) as pool:
                 ok_list = list(pool.map(_compile_part, [(m, o, p) for (m, o), p in zip(parts, objs, strict=True)]))
             if all(ok_list):
-                subprocess.run([compiler, "-shared", "-pthread", *objs, "-o", out_path], check=True, capture_output=True, text=True)
+                link_cmd = [
+                    compiler,
+                    "-shared",
+                    "-pthread",
+                    "-Wl,--hash-style=gnu",
+                    "-Wl,--no-eh-frame-hdr",
+                    *objs,
+                    "-o",
+                    out_path,
+                ]
+                lres = subprocess.run(link_cmd, check=False, capture_output=True, text=True)
+                if lres.returncode != 0:
+                    subprocess.run(
+                        [compiler, "-shared", "-pthread", *objs, "-o", out_path],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
                 return
         except Exception:
             pass
@@ -256,10 +304,10 @@ def _compile_shared_object(compiler: str, src_path: str, out_path: str, cache_di
                 with contextlib.suppress(OSError):
                     os.unlink(opath)
 
-    cmd = _build_compile_cmd(compiler, src_path, out_path, march_native=True)
+    cmd = _build_compile_cmd(compiler, src_path, out_path, march_native=True, fast_flags=True)
     res = subprocess.run(cmd, check=False, capture_output=True, text=True)
     if res.returncode != 0:
-        cmd = _build_compile_cmd(compiler, src_path, out_path, march_native=False)
+        cmd = _build_compile_cmd(compiler, src_path, out_path, march_native=False, fast_flags=False)
         subprocess.run(cmd, check=True, capture_output=True, text=True)
 
 
@@ -623,29 +671,38 @@ def try_load_fast_local_bpe_tokenizer(model_dir: str) -> FastLocalBpeTokenizer |
     tcfg_path = os.path.join(model_dir, "tokenizer_config.json")
     if not (os.path.isfile(tjson_path) and os.path.isfile(tcfg_path)):
         return None
-    lib = _native_lib()
-    if lib is None:
-        return None
-
+    # Overlap cold C99 compilation with JSON config & tokenizer.json header parsing.
+    lib_fut = None
+    pool: ThreadPoolExecutor | None = None
+    if not _native_state["loaded"]:
+        pool = ThreadPoolExecutor(max_workers=1)
+        lib_fut = pool.submit(_native_lib)
     try:
-        with open(tcfg_path, encoding="utf-8") as f:
-            tcfg = json.load(f)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    if not isinstance(tcfg, dict):
-        return None
+        try:
+            with open(tcfg_path, encoding="utf-8") as f:
+                tcfg = json.load(f)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(tcfg, dict):
+            return None
 
-    # Refuse custom code tokenizers (auto_map) so custom subclasses run through AutoTokenizer.
-    if tcfg.get("auto_map"):
-        return None
+        # Refuse custom code tokenizers (auto_map) so custom subclasses run through AutoTokenizer.
+        if tcfg.get("auto_map"):
+            return None
 
-    split_special = bool(tcfg.get("split_special_tokens", False))
-    meta = _read_tokenizer_header_from_file(tjson_path)
-    if meta is None:
-        return None
-    spec = _extract_native_spec(meta, split_special)
-    if spec is None:
-        return None
+        split_special = bool(tcfg.get("split_special_tokens", False))
+        meta = _read_tokenizer_header_from_file(tjson_path)
+        if meta is None:
+            return None
+        spec = _extract_native_spec(meta, split_special)
+        if spec is None:
+            return None
+        lib = lib_fut.result() if lib_fut is not None else _native_lib()
+        if lib is None:
+            return None
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
     regex_mode, has_nfc, ignore_merges, added_bytes, added_ids, added_strs, native_added_ok = spec
 
     # Map every added token in tokenizer.json by content -> id and id -> content.
@@ -748,16 +805,26 @@ def _available_thread_count() -> int:
     return max(1, min(affinity, available_cpu_count()))
 
 
+_NON_ASCII_RUN_RE = re.compile(r"[^\x00-\x7f]+")
+
+
 def _can_python_nfc_reencode(text: str, added_strs: tuple[str, ...]) -> bool:
     """True when Python's ``unicodedata.normalize('NFC', text)`` is provably identical to Rust tokenizers' NFC."""
     if not text.isascii():
-        for ch in set(text):
-            if ord(ch) >= 0x80 and unicodedata.category(ch) == "Cn":
-                return False
+        seen: set[str] = set()
+        for run in _NON_ASCII_RUN_RE.findall(text):
+            for ch in run:
+                if ch not in seen:
+                    seen.add(ch)
+                    if unicodedata.category(ch) == "Cn":
+                        return False
     if added_strs:
-        for tok in added_strs:
-            if tok in text:
-                return False
+        # Fast pre-check by distinct first characters (e.g. only '<' for Qwen3!) avoids O(N*K) full-string scans.
+        first_chars = {tok[0] for tok in added_strs if tok}
+        if any(fc in text for fc in first_chars):
+            for tok in added_strs:
+                if tok in text:
+                    return False
     return True
 
 
@@ -861,9 +928,11 @@ def _resolve_fallback_texts(
     hf_texts: list[str] = []
 
     if model.has_nfc and model.native_added_ok:
+        is_norm = unicodedata.is_normalized
+        norm_fn = unicodedata.normalize
         for i, text in enumerate(fb_texts):
             if text and _can_python_nfc_reencode(text, model.added_strs):
-                norm = unicodedata.normalize("NFC", text)
+                norm = text if is_norm("NFC", text) else norm_fn("NFC", text)
                 if norm:
                     nfc_indices.append(i)
                     nfc_texts.append(norm)
@@ -934,14 +1003,16 @@ def _finalize_handle_to_arrow(
     fb_lens_np: np.ndarray,
     *,
     include_attention_mask: bool,
+    zero_copy_chunks: bool = False,
 ) -> tuple[list[pa.Array], list[pa.Array], int] | None:
     lib = model._lib
     res = _BpeFinalizeResult()
+    max_toks_arg = 0 if (zero_copy_chunks and not include_attention_mask) else _MAX_ARROW_LIST_TOKENS
     rc2 = lib.halo_bpe_finalize_arrow(
         handle.job_ptr,
         fb_vals_np.ctypes.data if len(fb_vals_np) else 0,
         fb_lens_np.ctypes.data if len(fb_lens_np) else 0,
-        _MAX_ARROW_LIST_TOKENS,
+        max_toks_arg,
         ctypes.byref(res),
     )
     if rc2 != 0:
@@ -1132,6 +1203,7 @@ def encode_parquet_column_native(
     include_attention_mask: bool = True,
     backend_tokenizer: Any | None = None,
     lazy_backend_fn: Callable[[], Any] | None = None,
+    zero_copy_chunks: bool = False,
 ) -> tuple[list[pa.Array], list[pa.Array], int, int] | None:
     """Fused parallel C99 Snappy Parquet page reader + ByteLevel BPE directly into Arrow ListArray chunks.
 
@@ -1194,7 +1266,12 @@ def encode_parquet_column_native(
         raise
 
     fin = _finalize_handle_to_arrow(
-        model, handle, fb_vals_np, fb_lens_np, include_attention_mask=include_attention_mask
+        model,
+        handle,
+        fb_vals_np,
+        fb_lens_np,
+        include_attention_mask=include_attention_mask,
+        zero_copy_chunks=zero_copy_chunks,
     )
     if fin is None:
         return None
